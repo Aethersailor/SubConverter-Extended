@@ -8,8 +8,8 @@
 #ifndef CPPHTTPLIB_HTTPLIB_H
 #define CPPHTTPLIB_HTTPLIB_H
 
-#define CPPHTTPLIB_VERSION "0.67.0"
-#define CPPHTTPLIB_VERSION_NUM "0x004300"
+#define CPPHTTPLIB_VERSION "0.68.0"
+#define CPPHTTPLIB_VERSION_NUM "0x004400"
 
 #ifdef _WIN32
 #if defined(_WIN32_WINNT) && _WIN32_WINNT < 0x0A00
@@ -32,6 +32,11 @@
 
 #ifndef CPPHTTPLIB_KEEPALIVE_TIMEOUT_SECOND
 #define CPPHTTPLIB_KEEPALIVE_TIMEOUT_SECOND 5
+#endif
+
+// Whether a Server starts with set_keep_alive_parking(true).
+#ifndef CPPHTTPLIB_KEEPALIVE_PARKING
+#define CPPHTTPLIB_KEEPALIVE_PARKING false
 #endif
 
 #ifndef CPPHTTPLIB_KEEPALIVE_TIMEOUT_CHECK_INTERVAL_USECOND
@@ -374,6 +379,8 @@ using socklen_t = int;
 #ifdef __linux__
 #include <resolv.h>
 #undef _res // Undefine _res macro to avoid conflicts with user code (#2278)
+#include <sys/epoll.h>
+#include <sys/eventfd.h>
 #endif
 #include <csignal>
 #include <netinet/tcp.h>
@@ -391,6 +398,11 @@ using socket_t = int;
 
 #if defined(__APPLE__)
 #include <TargetConditionals.h>
+#endif
+
+#if defined(__APPLE__) || defined(__FreeBSD__)
+#define CPPHTTPLIB_KQUEUE_POLLER
+#include <sys/event.h>
 #endif
 
 #include <algorithm>
@@ -913,7 +925,7 @@ inline bool parse_url(const std::string &url, UrlComponents &uc) {
   size_t pos = 0;
 
   auto sep = url.find("://");
-  if (sep != std::string::npos) {
+  if (sep < url.find_first_of("/?#")) {
     // Schemes are case-insensitive (RFC 3986 3.1)
     uc.scheme = case_ignore::to_lower(url.substr(0, sep));
 
@@ -2301,6 +2313,8 @@ public:
 
   using StartHandler = std::function<void()>;
 
+  using AcceptHandler = std::function<bool(socket_t sock)>;
+
   using WebSocketHandler =
       std::function<void(const Request &, ws::WebSocket &)>;
   using SubProtocolSelector =
@@ -2366,6 +2380,8 @@ public:
 
   Server &set_start_handler(StartHandler handler);
 
+  Server &set_accept_handler(AcceptHandler handler);
+
   Server &set_logger(Logger logger);
   Server &set_pre_compression_logger(Logger logger);
   Server &set_error_logger(ErrorLogger error_logger);
@@ -2399,6 +2415,10 @@ public:
   template <class Rep, class Period>
   Server &set_idle_interval(const std::chrono::duration<Rep, Period> &duration);
 
+  // Keeps idle keep-alive connections in an event loop instead of a worker
+  // thread each. Call it before listen(). See README for what changes.
+  Server &set_keep_alive_parking(bool on);
+
   Server &set_payload_max_length(size_t length);
 
   Server &set_compress(bool on);
@@ -2413,6 +2433,8 @@ public:
       const std::chrono::duration<Rep, Period> &duration);
 
   Server &set_websocket_max_missed_pongs(int count);
+
+  Server &set_websocket_max_message_length(size_t length);
 
   bool bind_to_port(const std::string &host, int port, int socket_flags = 0);
   int bind_to_any_port(const std::string &host, int socket_flags = 0);
@@ -2435,8 +2457,9 @@ protected:
                        const std::function<void(Request &)> &setup_request,
                        bool *websocket_upgraded = nullptr);
 
-  // Runs the per-connection serving loop and stops an exception thrown by a
-  // user callback from escaping the worker thread.
+  // Runs a user callback, or the per-connection serving loop that calls user
+  // callbacks, and stops an exception thrown by one from escaping the
+  // server's threads.
   //
   // process_request() wraps only routing() and the hooks before a WebSocket
   // upgrade in a try/catch. Content providers, the post-routing, error,
@@ -2469,6 +2492,13 @@ protected:
   // stop() takes the listening socket away; listen() then waits for handlers
   bool is_stopping() const { return svr_sock_ == INVALID_SOCKET; }
 
+  // See set_keep_alive_parking(). Defined in the implementation part.
+  struct KeepAliveConnection;
+  struct ParkingState;
+  std::unique_ptr<ParkingState> parking_;
+  bool keep_alive_parking_ = false;
+  bool idle_interval_set_ = false;
+
   std::vector<std::string> trusted_proxies_;
 
   size_t keep_alive_max_count_ = CPPHTTPLIB_KEEPALIVE_MAX_COUNT;
@@ -2489,6 +2519,8 @@ protected:
   time_t websocket_ping_interval_sec_ =
       CPPHTTPLIB_WEBSOCKET_PING_INTERVAL_SECOND;
   int websocket_max_missed_pongs_ = CPPHTTPLIB_WEBSOCKET_MAX_MISSED_PONGS;
+  size_t websocket_max_message_length_ =
+      CPPHTTPLIB_WEBSOCKET_MAX_PAYLOAD_LENGTH;
 
 private:
   using Handlers =
@@ -2528,6 +2560,12 @@ private:
                                 SocketOptions socket_options) const;
   int bind_internal(const std::string &host, int port, int socket_flags);
   bool listen_internal();
+  bool accept_loop(TaskQueue &task_queue);
+  bool parking_loop(TaskQueue &task_queue);
+  bool admit_accepted_socket(socket_t sock) const;
+  struct PlainConnection;
+  void resume_connection(std::shared_ptr<KeepAliveConnection> conn);
+  bool abandon_listen_socket();
 
   bool routing(Request &req, Response &res, Stream &strm,
                bool skip_pre_routing);
@@ -2575,6 +2613,9 @@ private:
                          ContentReceiver multipart_receiver) const;
 
   virtual bool process_and_close_socket(socket_t sock);
+  // The connection that parking_loop() keeps for a socket it has accepted.
+  virtual std::shared_ptr<KeepAliveConnection>
+  new_keep_alive_connection(socket_t sock);
 
   void output_log(const Request &req, const Response &res) const;
   void output_pre_compression_log(const Request &req,
@@ -2626,6 +2667,7 @@ private:
   HandlerWithResponse pre_request_handler_;
   Expect100ContinueHandler expect_100_continue_handler_;
   StartHandler start_handler_;
+  AcceptHandler accept_handler_;
 
   mutable std::mutex logger_mutex_;
   Logger logger_;
@@ -3535,6 +3577,12 @@ public:
 
 private:
   bool process_and_close_socket(socket_t sock) override;
+  std::shared_ptr<KeepAliveConnection>
+  new_keep_alive_connection(socket_t sock) override;
+  struct TlsConnection;
+  // Creates a session and runs the handshake. Null on failure, which sets
+  // last_ssl_error_.
+  tls::session_t start_session(socket_t sock);
 
   tls::ctx_t ctx_ = nullptr;
   // update_certs_pem() replaces the certificates and CAs that handshakes read
@@ -3944,6 +3992,126 @@ EncodingType encoding_type(const Request &req, const Response &res,
                            const std::string &content_type);
 
 EncodingType encoding_type(const Request &req, const Response &res);
+
+// Creates a connected pair of stream sockets that child processes do not
+// inherit. Windows has no socketpair(), so it is emulated there.
+bool create_socket_pair(socket_t sv[2]);
+
+// Ends a Poller's wait() from another thread. The poller watches fd() for
+// readability, level-triggered, and calls drain() when it is reported.
+class PollerWaker {
+public:
+  ~PollerWaker();
+
+  // An eventfd on Linux, a socket pair elsewhere.
+  bool open();
+  socket_t fd() const { return fd_; }
+  // An address inside the poller, which no caller's token can be.
+  uintptr_t token() const { return reinterpret_cast<uintptr_t>(this); }
+
+  // From any thread. While one is pending, later calls make no syscall.
+  void wake() noexcept;
+
+  void drain() noexcept;
+
+private:
+  socket_t fd_ = INVALID_SOCKET;
+  socket_t pair_fd_ = INVALID_SOCKET; // the end wake() writes; none on Linux
+  std::atomic<bool> pending_{false};
+};
+
+// One-shot readiness notification for a reactor:
+//  - A delivered event disarms the descriptor; arm() it again to wait again.
+//  - A hang-up or an error counts as readable.
+//  - Only an unarmed descriptor may be armed, and an armed one must be
+//    disarmed before it is closed.
+//  - wake() may be called from any thread; the rest belongs to one thread.
+class Poller {
+public:
+  using Token = uintptr_t;
+
+  virtual ~Poller() = default;
+
+  virtual bool arm(socket_t fd, Token token) = 0;
+  virtual void disarm(socket_t fd) = 0;
+
+  // Fills `ready` in no particular order and returns whether wake() was
+  // called. A negative timeout waits until either happens.
+  virtual bool wait(int timeout_ms, std::vector<Token> &ready) = 0;
+
+  virtual void wake() noexcept = 0;
+};
+
+// poll() on POSIX, WSAPoll() on Windows. Works everywhere.
+class PollPoller final : public Poller {
+public:
+  // nullptr when the descriptors cannot be created.
+  static std::unique_ptr<Poller> create();
+
+  bool arm(socket_t fd, Token token) override;
+  void disarm(socket_t fd) override;
+  bool wait(int timeout_ms, std::vector<Token> &ready) override;
+  void wake() noexcept override { waker_.wake(); }
+
+private:
+  PollPoller() = default;
+  void remove_at(size_t index);
+
+  PollerWaker waker_;
+
+  // fds_[0] is the waker's, which is always armed; tokens_[i] belongs to
+  // fds_[i].
+  std::vector<struct pollfd> fds_;
+  std::vector<Token> tokens_;
+  std::unordered_map<socket_t, size_t> index_;
+};
+
+#ifdef __linux__
+// epoll with EPOLLONESHOT. Waits in O(ready) instead of O(armed).
+class EpollPoller final : public Poller {
+public:
+  // nullptr when the descriptors cannot be created.
+  static std::unique_ptr<Poller> create();
+  ~EpollPoller() override;
+
+  bool arm(socket_t fd, Token token) override;
+  void disarm(socket_t fd) override;
+  bool wait(int timeout_ms, std::vector<Token> &ready) override;
+  void wake() noexcept override { waker_.wake(); }
+
+private:
+  EpollPoller() = default;
+
+  int epfd_ = -1;
+  PollerWaker waker_; // always armed
+  std::vector<struct epoll_event> events_;
+};
+#endif
+
+#ifdef CPPHTTPLIB_KQUEUE_POLLER
+// kqueue with EV_ONESHOT. Waits in O(ready) instead of O(armed).
+class KqueuePoller final : public Poller {
+public:
+  // nullptr when the descriptors cannot be created.
+  static std::unique_ptr<Poller> create();
+  ~KqueuePoller() override;
+
+  bool arm(socket_t fd, Token token) override;
+  void disarm(socket_t fd) override;
+  bool wait(int timeout_ms, std::vector<Token> &ready) override;
+  void wake() noexcept override { waker_.wake(); }
+
+private:
+  KqueuePoller() = default;
+
+  int kq_ = -1;
+  PollerWaker waker_; // always armed
+  std::vector<struct kevent> events_;
+};
+#endif
+
+// The best poller for this platform, or nullptr when it cannot be created.
+std::unique_ptr<Poller> make_poller();
 
 class BufferStream final : public Stream {
 public:
@@ -4728,9 +4896,17 @@ namespace impl {
 
 bool is_valid_utf8(const std::string &s);
 
-// Three states: a frame, a failure (the connection cannot be read on), or a
-// timeout with the stream still usable.
-enum class FrameRead { Ok, Fail, Timeout };
+// A frame, a failure (the connection cannot be read on), a timeout with the
+// stream still usable, or a frame the peer should not have sent: one that
+// breaks the protocol, or one longer than the limit.
+enum class FrameRead { Ok, Fail, Timeout, ProtocolError, TooBig };
+
+// The settings a Server or WebSocketClient gives each WebSocket it creates
+struct Options {
+  time_t ping_interval_sec = CPPHTTPLIB_WEBSOCKET_PING_INTERVAL_SECOND;
+  int max_missed_pongs = CPPHTTPLIB_WEBSOCKET_MAX_MISSED_PONGS;
+  size_t max_message_length = CPPHTTPLIB_WEBSOCKET_MAX_PAYLOAD_LENGTH;
+};
 
 // A frame read in as many calls as it takes. A timeout leaves what was read
 // so far in place, and the next read() goes on from there, so the stream is
@@ -4775,6 +4951,13 @@ public:
   const Request &request() const;
   bool is_open() const;
 
+  // Why the connection ended, once read() has returned Fail (RFC 6455 7.1.5,
+  // 7.1.6): the code and reason of the peer's Close, NoStatus when it had no
+  // code, ProtocolError when it was malformed, and Abnormal when none came.
+  // After a close() of our own, the peer's reply is what is reported.
+  CloseStatus close_status() const;
+  std::string close_reason() const;
+
   // Bound how long read() waits before returning Timeout. 0 waits forever.
   // A server handler owns its connection's timeout this way; a client sets it
   // through WebSocketClient. Safe to call while another thread is in read().
@@ -4793,27 +4976,25 @@ private:
   friend class httplib::Server;
   friend class httplib::ws::WebSocketClient;
 
-  WebSocket(
-      Stream &strm, const Request &req, bool is_server,
-      time_t ping_interval_sec = CPPHTTPLIB_WEBSOCKET_PING_INTERVAL_SECOND,
-      int max_missed_pongs = CPPHTTPLIB_WEBSOCKET_MAX_MISSED_PONGS,
-      std::function<bool()> server_stopping = nullptr)
+  WebSocket(Stream &strm, const Request &req, bool is_server,
+            const impl::Options &options,
+            std::function<bool()> server_stopping = nullptr)
       : strm_(strm), req_(req), is_server_(is_server),
-        ping_interval_sec_(ping_interval_sec),
-        max_missed_pongs_(max_missed_pongs),
+        ping_interval_sec_(options.ping_interval_sec),
+        max_missed_pongs_(options.max_missed_pongs),
+        max_message_length_(options.max_message_length),
         server_stopping_(std::move(server_stopping)) {
     interrupt_reads();
     start_heartbeat();
   }
 
-  WebSocket(
-      std::unique_ptr<Stream> &&owned_strm, const Request &req, bool is_server,
-      time_t ping_interval_sec = CPPHTTPLIB_WEBSOCKET_PING_INTERVAL_SECOND,
-      int max_missed_pongs = CPPHTTPLIB_WEBSOCKET_MAX_MISSED_PONGS,
-      std::function<bool()> server_stopping = nullptr)
+  WebSocket(std::unique_ptr<Stream> &&owned_strm, const Request &req,
+            bool is_server, const impl::Options &options,
+            std::function<bool()> server_stopping = nullptr)
       : strm_(*owned_strm), owned_strm_(std::move(owned_strm)), req_(req),
-        is_server_(is_server), ping_interval_sec_(ping_interval_sec),
-        max_missed_pongs_(max_missed_pongs),
+        is_server_(is_server), ping_interval_sec_(options.ping_interval_sec),
+        max_missed_pongs_(options.max_missed_pongs),
+        max_message_length_(options.max_message_length),
         server_stopping_(std::move(server_stopping)) {
     interrupt_reads();
     start_heartbeat();
@@ -4825,6 +5006,8 @@ private:
   }
   void start_heartbeat();
   bool send_frame(Opcode op, const char *data, size_t len, bool fin = true);
+  bool send_close(const std::string &payload);
+  void set_close_status(const std::string &payload);
 
   Stream &strm_;
   std::unique_ptr<Stream> owned_strm_;
@@ -4832,6 +5015,8 @@ private:
   bool is_server_;
   time_t ping_interval_sec_;
   int max_missed_pongs_;
+  // The largest frame or message read() accepts; 0 means no limit
+  size_t max_message_length_;
   int unacked_pings_ = 0;
   std::atomic<bool> closed_{false};
   // Set when the peer stopped answering pings, to end a read() waiting on it
@@ -4854,6 +5039,10 @@ private:
   impl::FrameReader frames_;
   std::string message_;
   ReadResult message_kind_ = Fail; // Text or Binary while one is assembled
+  // The peer's Close, set once under read_mutex_. close_reason_ is written
+  // before close_status_ leaves Abnormal and is not changed after.
+  std::atomic<CloseStatus> close_status_{CloseStatus::Abnormal};
+  std::string close_reason_;
   std::thread ping_thread_;
   std::mutex ping_mutex_;
   std::condition_variable ping_cv_;
@@ -4877,6 +5066,8 @@ public:
   void close(CloseStatus status = CloseStatus::Normal,
              const std::string &reason = "");
   bool is_open() const;
+  CloseStatus close_status() const;
+  std::string close_reason() const;
   const std::string &subprotocol() const;
   void set_read_timeout(time_t sec, time_t usec = 0);
   template <class Rep, class Period>
@@ -4888,6 +5079,7 @@ public:
 
   void set_websocket_ping_interval(time_t sec);
   void set_websocket_max_missed_pongs(int count);
+  void set_websocket_max_message_length(size_t length);
   void set_tcp_nodelay(bool on);
   void set_address_family(int family);
   void set_ipv6_v6only(bool on);
@@ -4970,6 +5162,8 @@ private:
   time_t websocket_ping_interval_sec_ =
       CPPHTTPLIB_WEBSOCKET_PING_INTERVAL_SECOND;
   int websocket_max_missed_pongs_ = CPPHTTPLIB_WEBSOCKET_MAX_MISSED_PONGS;
+  size_t websocket_max_message_length_ =
+      CPPHTTPLIB_WEBSOCKET_MAX_PAYLOAD_LENGTH;
   int address_family_ = AF_UNSPEC;
   bool tcp_nodelay_ = CPPHTTPLIB_WEBSOCKET_TCP_NODELAY;
   bool ipv6_v6only_ = CPPHTTPLIB_IPV6_V6ONLY;
@@ -5504,7 +5698,8 @@ bool connect_nonblocking(session_t session, socket_t sock, time_t timeout_sec,
                          time_t timeout_usec, TlsError *err,
                          const std::function<bool()> &interrupted = nullptr);
 bool accept_nonblocking(session_t session, socket_t sock, time_t timeout_sec,
-                        time_t timeout_usec, TlsError *err);
+                        time_t timeout_usec, TlsError *err,
+                        const std::function<bool()> &interrupted = nullptr);
 
 // I/O (non-blocking capable)
 ssize_t read(session_t session, void *buf, size_t len, TlsError &err);
@@ -6065,9 +6260,9 @@ inline FrameRead FrameReader::read(Stream &strm, Opcode &opcode,
     reset();
     return FrameRead::Fail;
   };
-  auto fail = [&]() {
+  auto reject = [&](FrameRead r) {
     reset();
-    return FrameRead::Fail;
+    return r;
   };
 
   while (have_ < need_) {
@@ -6077,15 +6272,15 @@ inline FrameRead FrameReader::read(Stream &strm, Opcode &opcode,
     if (have_ < 2 || need_ > 2) { continue; }
 
     // RSV1, RSV2, RSV3 must be 0 when no extension is negotiated
-    if (head_[0] & 0x70) { return fail(); }
+    if (head_[0] & 0x70) { return reject(FrameRead::ProtocolError); }
     // RFC 6455 Section 5.5: control frames MUST NOT be fragmented and
     // MUST have a payload length of 125 bytes or less
     auto len7 = head_[1] & 0x7F;
     if ((head_[0] & 0x08) && (!(head_[0] & 0x80) || len7 > 125)) {
-      return fail();
+      return reject(FrameRead::ProtocolError);
     }
     auto masked = (head_[1] & 0x80) != 0;
-    if (masked != expect_masked) { return fail(); }
+    if (masked != expect_masked) { return reject(FrameRead::ProtocolError); }
     // The extended length and the mask key follow
     need_ = 2 + (len7 == 126 ? 2 : len7 == 127 ? 8 : 0) + (masked ? 4 : 0);
   }
@@ -6096,7 +6291,7 @@ inline FrameRead FrameReader::read(Stream &strm, Opcode &opcode,
       len = (static_cast<uint64_t>(head_[2]) << 8) | head_[3];
     } else if (len == 127) {
       // RFC 6455 Section 5.2: the most significant bit MUST be 0
-      if (head_[2] & 0x80) { return fail(); }
+      if (head_[2] & 0x80) { return reject(FrameRead::ProtocolError); }
       len = 0;
       for (size_t i = 2; i < 10; i++) {
         len = (len << 8) | head_[i];
@@ -6105,7 +6300,7 @@ inline FrameRead FrameReader::read(Stream &strm, Opcode &opcode,
     // A max_len of 0 means no limit, as payload_max_length does, and a length
     // size_t cannot hold (32-bit builds) is refused either way.
     if ((max_len > 0 && len > max_len) || !detail::fits_in_size_t(len)) {
-      return fail();
+      return reject(FrameRead::TooBig);
     }
     len_ = static_cast<size_t>(len);
     sized_ = true;
@@ -6148,15 +6343,37 @@ inline FrameRead read_websocket_frame(Stream &strm, Opcode &opcode,
 
 // RFC 6455 §5.5.1, §7.4: a Close payload is empty, or a status code that may
 // be sent followed by a UTF-8 reason.
+// The status code a Close payload of at least 2 bytes starts with
+inline uint16_t close_code(const std::string &payload) {
+  return static_cast<uint16_t>((static_cast<uint8_t>(payload[0]) << 8) |
+                               static_cast<uint8_t>(payload[1]));
+}
+
 inline bool is_valid_close_payload(const std::string &payload) {
   if (payload.empty()) { return true; }
   if (payload.size() < 2) { return false; }
-  auto code = (static_cast<uint8_t>(payload[0]) << 8) |
-              static_cast<uint8_t>(payload[1]);
+  auto code = close_code(payload);
   auto may_be_sent = (1000 <= code && code <= 1003) ||
                      (1007 <= code && code <= 1014) ||
                      (3000 <= code && code <= 4999);
   return may_be_sent && is_valid_utf8(payload.substr(2));
+}
+
+// The payload of a Close with this status and reason. The reason is cut to fit
+// a control frame (RFC 6455 Section 5.5), back to a whole UTF-8 character, and
+// a code that may not be sent, such as NoStatus, goes without a payload.
+inline std::string close_payload(CloseStatus status,
+                                 const std::string &reason = std::string()) {
+  auto code = static_cast<uint16_t>(status);
+  std::string payload{static_cast<char>(code >> 8),
+                      static_cast<char>(code & 0xff)};
+  auto short_reason = reason.substr(0, 123);
+  while (!short_reason.empty() && !is_valid_utf8(short_reason)) {
+    short_reason.pop_back();
+  }
+  payload += short_reason;
+  if (!is_valid_close_payload(payload)) { payload.clear(); }
+  return payload;
 }
 
 } // namespace impl
@@ -7081,6 +7298,10 @@ public:
   // question that was answered a moment ago. Consumed by that read.
   void set_readable_hint() { readable_hint_ = true; }
 
+  // Frees the read buffer of an idle stream until its next read. Nothing may
+  // be buffered.
+  void release_buffer();
+
 private:
   bool ensure_readable();
 
@@ -7137,30 +7358,27 @@ inline bool keep_alive(const std::atomic<socket_t> &svr_sock, socket_t sock,
   return false;
 }
 
-// `has_buffered_request` reports whether the connection's stream already holds
-// bytes of the next request. A client may pipeline its requests (RFC 9112
-// 9.3.2), so reading one request can pull the start of the next one into the
-// stream's buffer; that request must be served without waiting for the socket
-// to become readable again, since its bytes are no longer on the socket.
-// `callback` is told whether keep_alive() has just seen the socket go readable.
-template <typename P, typename T>
-inline bool process_server_socket_core(const std::atomic<socket_t> &svr_sock,
-                                       socket_t sock,
+// Serves the requests of one connection while they come. A client may
+// pipeline its requests (RFC 9112 9.3.2), so reading one request can pull the
+// start of the next one into the stream's buffer; that request must be served
+// without waiting for the socket to become readable again, since its bytes are
+// no longer on the socket. Otherwise `wait_for_next_request` waits for the
+// socket, and returning false ends the loop. `served` counts the requests
+// served on this connection so far.
+template <typename S, typename W, typename T>
+inline bool process_server_socket_core(S &strm, size_t &served,
                                        size_t keep_alive_max_count,
-                                       time_t keep_alive_timeout_sec,
-                                       P has_buffered_request, T callback) {
+                                       W wait_for_next_request, T callback) {
   auto ret = false;
   // A keep_alive_max_count of 0 sets no limit.
-  for (size_t served = 0;
-       keep_alive_max_count == 0 || served < keep_alive_max_count; served++) {
-    auto socket_readable = false;
-    if (!has_buffered_request()) {
-      if (!keep_alive(svr_sock, sock, keep_alive_timeout_sec)) { break; }
-      socket_readable = true;
+  for (; keep_alive_max_count == 0 || served < keep_alive_max_count; served++) {
+    if (!strm.is_readable()) {
+      if (!wait_for_next_request()) { break; }
+      strm.set_readable_hint();
     }
     auto close_connection = served + 1 == keep_alive_max_count;
     auto connection_closed = false;
-    ret = callback(socket_readable, close_connection, connection_closed);
+    ret = callback(strm, close_connection, connection_closed);
     if (!ret || connection_closed) { break; }
   }
   return ret;
@@ -7177,14 +7395,11 @@ process_server_socket(const std::atomic<socket_t> &svr_sock, socket_t sock,
   // the next, pipelined request.
   SocketStream strm(sock, read_timeout_sec, read_timeout_usec,
                     write_timeout_sec, write_timeout_usec);
+  size_t served = 0;
   return process_server_socket_core(
-      svr_sock, sock, keep_alive_max_count, keep_alive_timeout_sec,
-      [&]() { return strm.is_readable(); },
-      [&](bool socket_readable, bool close_connection,
-          bool &connection_closed) {
-        if (socket_readable) { strm.set_readable_hint(); }
-        return callback(strm, close_connection, connection_closed);
-      });
+      strm, served, keep_alive_max_count,
+      [&]() { return keep_alive(svr_sock, sock, keep_alive_timeout_sec); },
+      callback);
 }
 
 inline bool process_client_socket(
@@ -7211,8 +7426,10 @@ inline int shutdown_socket(socket_t sock) noexcept {
 // the final shutdown+close. Closing with unread data in the receive queue
 // (or bytes arriving after the receive side is closed) makes the stack send
 // an abortive RST instead of a graceful FIN, which can make the peer see the
-// response as a failed read even though it was fully written.
-inline void drain_and_close_socket(socket_t sock) noexcept {
+// response as a failed read even though it was fully written. With a
+// `wait_msec` of 0, it reads once, without waiting.
+inline void drain_and_close_socket(socket_t sock,
+                                   time_t wait_msec = 100) noexcept {
 #ifdef _WIN32
   shutdown(sock, SD_SEND);
 #else
@@ -7222,19 +7439,21 @@ inline void drain_and_close_socket(socket_t sock) noexcept {
   char buf[CPPHTTPLIB_RECV_BUFSIZ];
   size_t total = 0;
   const auto deadline = std::chrono::steady_clock::now() +
-                        std::chrono::milliseconds(100); // bound #1
+                        std::chrono::milliseconds(wait_msec); // bound #1
+  auto usec_left = [&]() {
+    const auto left = std::chrono::duration_cast<std::chrono::microseconds>(
+                          deadline - std::chrono::steady_clock::now())
+                          .count();
+    return static_cast<time_t>(
+        (std::max)(left, std::chrono::microseconds::rep(0)));
+  };
 
-  while (total < size_t(1024u * 1024u)) { // bound #2
-    const auto remaining =
-        std::chrono::duration_cast<std::chrono::microseconds>(
-            deadline - std::chrono::steady_clock::now())
-            .count();
-    if (remaining <= 0) { break; }
-    if (select_read(sock, 0, static_cast<time_t>(remaining)) <= 0) { break; }
+  do {
+    if (select_read(sock, 0, usec_left()) <= 0) { break; }
     const auto n = read_socket(sock, buf, sizeof(buf), CPPHTTPLIB_RECV_FLAGS);
     if (n <= 0) { break; }
     total += static_cast<size_t>(n);
-  }
+  } while (usec_left() > 0 && total < size_t(1024u * 1024u)); // bound #2
 
   shutdown_socket(sock);
   close_socket(sock);
@@ -7783,6 +8002,338 @@ inline bool is_accept_transient_error() {
   return err == EINTR || err == EAGAIN || err == EWOULDBLOCK ||
          err == ECONNABORTED;
 #endif
+}
+
+inline socket_t accept_socket(socket_t svr_sock) {
+#if defined _WIN32
+  // sockets connected via WASAccept inherit flags NO_HANDLE_INHERIT,
+  // OVERLAPPED
+  return WSAAccept(svr_sock, nullptr, nullptr, nullptr, 0);
+#elif defined SOCK_CLOEXEC
+  return accept4(svr_sock, nullptr, nullptr, SOCK_CLOEXEC);
+#else
+  return accept(svr_sock, nullptr, nullptr);
+#endif
+}
+
+inline bool is_would_block_error() {
+#ifdef _WIN32
+  return WSAGetLastError() == WSAEWOULDBLOCK;
+#else
+  return errno == EAGAIN || errno == EWOULDBLOCK;
+#endif
+}
+
+inline bool create_socket_pair(socket_t sv[2]) {
+#ifdef _WIN32
+  auto listener = create_socket(
+      std::string(), "127.0.0.1", 0, AF_INET, 0, false, false, nullptr,
+      [](socket_t sock, struct addrinfo &ai, bool &) {
+        return ::bind(sock, ai.ai_addr, static_cast<int>(ai.ai_addrlen)) == 0 &&
+               ::listen(sock, 1) == 0;
+      });
+  if (listener == INVALID_SOCKET) { return false; }
+
+  socket_t a = INVALID_SOCKET;
+  socket_t b = INVALID_SOCKET;
+  sockaddr_in addr{};
+  auto addr_len = static_cast<int>(sizeof(addr));
+  if (::getsockname(listener, reinterpret_cast<sockaddr *>(&addr), &addr_len) ==
+      0) {
+    a = create_socket(std::string(), "127.0.0.1", ntohs(addr.sin_port), AF_INET,
+                      0, true, false, nullptr,
+                      [](socket_t sock, struct addrinfo &ai, bool &) {
+                        return ::connect(sock, ai.ai_addr,
+                                         static_cast<int>(ai.ai_addrlen)) == 0;
+                      });
+    // Unlike accept(), this keeps the listener's no-inherit flag.
+    if (a != INVALID_SOCKET) {
+      b = WSAAccept(listener, nullptr, nullptr, nullptr, 0);
+    }
+  }
+  close_socket(listener);
+
+  // Any local process could connect while the listener was open, so make sure
+  // that the connection we accepted is the one we made.
+  if (b != INVALID_SOCKET) {
+    sockaddr_in local{}, peer{};
+    auto local_len = static_cast<int>(sizeof(local));
+    auto peer_len = static_cast<int>(sizeof(peer));
+    if (::getsockname(a, reinterpret_cast<sockaddr *>(&local), &local_len) !=
+            0 ||
+        ::getpeername(b, reinterpret_cast<sockaddr *>(&peer), &peer_len) != 0 ||
+        local.sin_port != peer.sin_port ||
+        local.sin_addr.s_addr != peer.sin_addr.s_addr) {
+      close_socket(b);
+      b = INVALID_SOCKET;
+    }
+  }
+
+  if (b == INVALID_SOCKET) {
+    if (a != INVALID_SOCKET) { close_socket(a); }
+    return false;
+  }
+  sv[0] = a;
+  sv[1] = b;
+  return true;
+#else
+#ifdef SOCK_CLOEXEC
+  return ::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) == 0;
+#else
+  if (::socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) { return false; }
+  fcntl(sv[0], F_SETFD, FD_CLOEXEC);
+  fcntl(sv[1], F_SETFD, FD_CLOEXEC);
+  return true;
+#endif
+#endif
+}
+
+inline PollerWaker::~PollerWaker() {
+  if (pair_fd_ != INVALID_SOCKET) { close_socket(pair_fd_); }
+  if (fd_ != INVALID_SOCKET) { close_socket(fd_); }
+}
+
+inline bool PollerWaker::open() {
+  // wake() must not block its caller, and drain() must not block the poller.
+#ifdef __linux__
+  fd_ = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+  return fd_ != INVALID_SOCKET;
+#else
+  socket_t sv[2];
+  if (!create_socket_pair(sv)) { return false; }
+  fd_ = sv[0];
+  pair_fd_ = sv[1];
+  set_nonblocking(fd_, true);
+  set_nonblocking(pair_fd_, true);
+  return true;
+#endif
+}
+
+inline void PollerWaker::wake() noexcept {
+  if (pending_.exchange(true)) { return; }
+#ifdef __linux__
+  const uint64_t one = 1;
+  auto r = write(fd_, &one, sizeof(one));
+  (void)r;
+#else
+  const char c = 1;
+  send_socket(pair_fd_, &c, 1, CPPHTTPLIB_SEND_FLAGS);
+#endif
+}
+
+inline void PollerWaker::drain() noexcept {
+  // While pending_ is set, at most one wake is unread, and one read takes it.
+#ifdef __linux__
+  uint64_t count;
+  auto r = read(fd_, &count, sizeof(count));
+  (void)r;
+#else
+  char buf[64];
+  read_socket(fd_, buf, sizeof(buf), CPPHTTPLIB_RECV_FLAGS);
+#endif
+  // Only after the read: cleared before it, a wake() in between would be read
+  // here and leave pending_ set with nothing to read. One skipped during the
+  // read is fine, as the caller checks what it was woken for afterwards.
+  pending_ = false;
+}
+
+inline std::unique_ptr<Poller> PollPoller::create() {
+  std::unique_ptr<PollPoller> poller(new PollPoller());
+  if (!poller->waker_.open()) { return nullptr; }
+
+  struct pollfd pfd;
+  pfd.fd = poller->waker_.fd();
+  pfd.events = POLLIN;
+  pfd.revents = 0;
+  poller->fds_.push_back(pfd);
+  poller->tokens_.push_back(0);
+  return std::unique_ptr<Poller>(poller.release());
+}
+
+inline bool PollPoller::arm(socket_t fd, Token token) {
+  assert(index_.find(fd) == index_.end());
+
+  struct pollfd pfd;
+  pfd.fd = fd;
+  pfd.events = POLLIN;
+  pfd.revents = 0;
+  index_[fd] = fds_.size();
+  fds_.push_back(pfd);
+  tokens_.push_back(token);
+  return true;
+}
+
+inline void PollPoller::disarm(socket_t fd) {
+  auto it = index_.find(fd);
+  if (it != index_.end()) { remove_at(it->second); }
+}
+
+// Fills the hole with the last entry, so that arm() and disarm() are O(1).
+inline void PollPoller::remove_at(size_t index) {
+  assert(index > 0 && index < fds_.size());
+  auto last = fds_.size() - 1;
+  index_.erase(fds_[index].fd);
+  if (index != last) {
+    fds_[index] = fds_[last];
+    tokens_[index] = tokens_[last];
+    index_[fds_[index].fd] = index;
+  }
+  fds_.pop_back();
+  tokens_.pop_back();
+}
+
+inline bool PollPoller::wait(int timeout_ms, std::vector<Token> &ready) {
+  ready.clear();
+
+  auto n = handle_EINTR([&]() {
+    return poll_wrapper(fds_.data(), static_cast<nfds_t>(fds_.size()),
+                        timeout_ms);
+  });
+  if (n <= 0) { return false; }
+
+  auto woken = fds_[0].revents != 0;
+  if (woken) {
+    n--;
+    waker_.drain();
+  }
+
+  // Walk backwards: remove_at() moves the last entry, already seen, into the
+  // freed slot.
+  for (auto i = fds_.size(); n > 0 && i-- > 1;) {
+    auto revents = fds_[i].revents;
+    if (revents == 0) { continue; }
+    n--;
+    assert(!(revents & POLLNVAL)); // closed while armed
+    if (!(revents & POLLNVAL)) { ready.push_back(tokens_[i]); }
+    remove_at(i);
+  }
+  return woken;
+}
+
+#ifdef __linux__
+inline std::unique_ptr<Poller> EpollPoller::create() {
+  std::unique_ptr<EpollPoller> poller(new EpollPoller());
+  poller->epfd_ = epoll_create1(EPOLL_CLOEXEC);
+  if (poller->epfd_ < 0 || !poller->waker_.open()) { return nullptr; }
+
+  epoll_event ev{};
+  ev.events = EPOLLIN; // level-triggered: it stays readable until drained
+  ev.data.u64 = poller->waker_.token();
+  if (epoll_ctl(poller->epfd_, EPOLL_CTL_ADD, poller->waker_.fd(), &ev) != 0) {
+    return nullptr;
+  }
+  poller->events_.resize(256);
+  return std::unique_ptr<Poller>(poller.release());
+}
+
+inline EpollPoller::~EpollPoller() {
+  if (epfd_ >= 0) { close(epfd_); }
+}
+
+inline bool EpollPoller::arm(socket_t fd, Token token) {
+  epoll_event ev{};
+  ev.events = EPOLLIN | EPOLLONESHOT;
+  ev.data.u64 = token;
+  // A delivered descriptor stays registered, only disabled, so modify it.
+  // One that was closed in between, or never armed, has to be added.
+  return epoll_ctl(epfd_, EPOLL_CTL_MOD, fd, &ev) == 0 ||
+         (errno == ENOENT && epoll_ctl(epfd_, EPOLL_CTL_ADD, fd, &ev) == 0);
+}
+
+inline void EpollPoller::disarm(socket_t fd) {
+  epoll_ctl(epfd_, EPOLL_CTL_DEL, fd, nullptr);
+}
+
+inline bool EpollPoller::wait(int timeout_ms, std::vector<Token> &ready) {
+  ready.clear();
+  auto n = handle_EINTR([&]() {
+    return epoll_wait(epfd_, events_.data(), static_cast<int>(events_.size()),
+                      timeout_ms);
+  });
+
+  auto woken = false;
+  for (auto i = 0; i < n; i++) {
+    auto token = static_cast<Token>(events_[static_cast<size_t>(i)].data.u64);
+    if (token == waker_.token()) {
+      woken = true;
+      waker_.drain();
+    } else {
+      ready.push_back(token);
+    }
+  }
+  return woken;
+}
+#endif
+
+#ifdef CPPHTTPLIB_KQUEUE_POLLER
+inline std::unique_ptr<Poller> KqueuePoller::create() {
+  std::unique_ptr<KqueuePoller> poller(new KqueuePoller());
+  poller->kq_ = kqueue();
+  if (poller->kq_ < 0) { return nullptr; }
+  fcntl(poller->kq_, F_SETFD, FD_CLOEXEC);
+  if (!poller->waker_.open()) { return nullptr; }
+
+  // Level-triggered: it stays readable until drained.
+  struct kevent ev;
+  EV_SET(&ev, poller->waker_.fd(), EVFILT_READ, EV_ADD, 0, 0,
+         reinterpret_cast<void *>(poller->waker_.token()));
+  if (kevent(poller->kq_, &ev, 1, nullptr, 0, nullptr) != 0) { return nullptr; }
+  poller->events_.resize(256);
+  return std::unique_ptr<Poller>(poller.release());
+}
+
+inline KqueuePoller::~KqueuePoller() {
+  if (kq_ >= 0) { close(kq_); }
+}
+
+inline bool KqueuePoller::arm(socket_t fd, Token token) {
+  // EV_ONESHOT deletes the event once it is delivered.
+  struct kevent ev;
+  EV_SET(&ev, fd, EVFILT_READ, EV_ADD | EV_ONESHOT, 0, 0,
+         reinterpret_cast<void *>(token));
+  return kevent(kq_, &ev, 1, nullptr, 0, nullptr) == 0;
+}
+
+inline void KqueuePoller::disarm(socket_t fd) {
+  struct kevent ev;
+  EV_SET(&ev, fd, EVFILT_READ, EV_DELETE, 0, 0, nullptr);
+  kevent(kq_, &ev, 1, nullptr, 0, nullptr);
+}
+
+inline bool KqueuePoller::wait(int timeout_ms, std::vector<Token> &ready) {
+  ready.clear();
+  struct timespec ts;
+  ts.tv_sec = timeout_ms / 1000;
+  ts.tv_nsec = static_cast<long>(timeout_ms % 1000) * 1000000;
+  auto n = handle_EINTR([&]() {
+    return kevent(kq_, nullptr, 0, events_.data(),
+                  static_cast<int>(events_.size()),
+                  timeout_ms < 0 ? nullptr : &ts);
+  });
+
+  auto woken = false;
+  for (auto i = 0; i < n; i++) {
+    auto token = reinterpret_cast<Token>(events_[static_cast<size_t>(i)].udata);
+    if (token == waker_.token()) {
+      woken = true;
+      waker_.drain();
+    } else {
+      ready.push_back(token);
+    }
+  }
+  return woken;
+}
+#endif
+
+inline std::unique_ptr<Poller> make_poller() {
+#if defined(__linux__)
+  auto poller = EpollPoller::create();
+  if (poller) { return poller; }
+#elif defined(CPPHTTPLIB_KQUEUE_POLLER)
+  auto poller = KqueuePoller::create();
+  if (poller) { return poller; }
+#endif
+  return PollPoller::create();
 }
 
 inline bool bind_ip_address(socket_t sock, const std::string &host) {
@@ -9683,8 +10234,10 @@ inline void parse_disposition_params(const std::string &s, Params &params) {
         std::string val;
         divide_param_pair(b, e, key, val);
 
+        // Parameter names are case-insensitive (RFC 2045 §5.1)
         if (!key.empty()) {
-          params.emplace(trim_double_quotes_copy(key), unquote_param(val));
+          params.emplace(case_ignore::to_lower(trim_double_quotes_copy(key)),
+                         unquote_param(val));
         }
       });
 }
@@ -10744,7 +11297,8 @@ inline bool parse_www_authenticate(const Response &res,
         if (unquoted.size() != val.size()) {
           unquoted = unescape_quoted_pairs(unquoted);
         }
-        auth[std::move(key_part)] = std::move(unquoted);
+        // auth-param names are case-insensitive (RFC 9110 Section 11.2)
+        auth[case_ignore::to_lower(key_part)] = std::move(unquoted);
       });
 
   // RFC 7616 Section 3.3 requires realm and nonce on every Digest challenge;
@@ -11204,14 +11758,11 @@ inline bool process_server_socket_ssl(
   // of a pipelined request, which keep_alive() cannot see on the socket.
   SSLSocketStream strm(sock, session, read_timeout_sec, read_timeout_usec,
                        write_timeout_sec, write_timeout_usec);
+  size_t served = 0;
   return process_server_socket_core(
-      svr_sock, sock, keep_alive_max_count, keep_alive_timeout_sec,
-      [&]() { return strm.is_readable(); },
-      [&](bool socket_readable, bool close_connection,
-          bool &connection_closed) {
-        if (socket_readable) { strm.set_readable_hint(); }
-        return callback(strm, close_connection, connection_closed);
-      });
+      strm, served, keep_alive_max_count,
+      [&]() { return keep_alive(svr_sock, sock, keep_alive_timeout_sec); },
+      callback);
 }
 
 template <typename T>
@@ -12952,8 +13503,7 @@ inline SocketStream::SocketStream(
       read_timeout_usec_(read_timeout_usec),
       write_timeout_sec_(write_timeout_sec),
       write_timeout_usec_(write_timeout_usec),
-      max_timeout_msec_(max_timeout_msec), start_time_(start_time),
-      read_buff_(read_buff_size_, 0) {}
+      max_timeout_msec_(max_timeout_msec), start_time_(start_time) {}
 
 inline SocketStream::~SocketStream() = default;
 
@@ -12991,6 +13541,11 @@ inline bool SocketStream::ensure_readable() {
 inline const char *SocketStream::buffered_data(size_t &size) const {
   size = read_buff_content_size_ - read_buff_off_;
   return size ? read_buff_.data() + read_buff_off_ : nullptr;
+}
+
+inline void SocketStream::release_buffer() {
+  assert(read_buff_off_ == read_buff_content_size_);
+  std::vector<char>().swap(read_buff_);
 }
 
 inline void SocketStream::consume_buffered(size_t size) {
@@ -13033,6 +13588,8 @@ inline ssize_t SocketStream::read(char *ptr, size_t size) {
   read_buff_content_size_ = 0;
 
   if (size < read_buff_size_) {
+    // Allocated on the first use, which an idle connection may never make.
+    if (read_buff_.empty()) { read_buff_.resize(read_buff_size_); }
     auto n = read_socket(sock_, read_buff_.data(), read_buff_size_,
                          CPPHTTPLIB_RECV_FLAGS);
     if (n <= 0) {
@@ -13857,6 +14414,228 @@ WebSocketSSLStream::set_read_interrupt(std::function<bool()> interrupted) {
  * Group 4: Server implementation
  */
 
+// A kept-alive connection that the event loop of set_keep_alive_parking()
+// owns while it is idle, and a worker owns while it serves a request. A
+// derived class adds the transport: the stream, and for TLS the session.
+struct Server::KeepAliveConnection {
+  KeepAliveConnection(socket_t s, Server &server) : svr(server), sock(s) {}
+  // Every owner closes it before letting go, which the transport hooks need;
+  // this is only a net, which cannot reach them any more.
+  virtual ~KeepAliveConnection() {
+    if (sock != INVALID_SOCKET) { detail::drain_and_close_socket(sock, 0); }
+  }
+
+  // On a worker before the first request, e.g. for a TLS handshake. False
+  // closes the connection. One that reads from the socket clears turn.woken.
+  virtual bool open() { return true; }
+  // Serves requests while they come: serve_on() with the transport's stream.
+  virtual bool serve() = 0;
+  // Before it is parked. Nothing is buffered then.
+  virtual void release_buffers() {}
+  // Before the socket of an open connection is closed, e.g. to send TLS
+  // close_notify.
+  virtual void shut_down(bool /*graceful*/) {}
+
+  // On a worker, once the event loop has seen the socket readable. Afterwards
+  // turn.park tells whether it may be parked again.
+  bool resume() {
+    turn = Turn();
+    return svr.serve_guarded([this]() {
+      if (!opened) {
+        detail::get_remote_ip_and_port(sock, remote_addr, remote_port);
+        detail::get_local_ip_and_port(sock, local_addr, local_port);
+        if (!open()) { return false; }
+        opened = true;
+      }
+      return serve();
+    });
+  }
+
+  // From the event loop, which must not wait for the peer.
+  void close_idle() {
+    assert(sock != INVALID_SOCKET);
+    if (opened) {
+      detail::set_nonblocking(sock, true);
+      shut_down(true);
+    }
+    detail::drain_and_close_socket(sock, 0);
+    sock = INVALID_SOCKET;
+  }
+
+  // From the worker that served it.
+  void close_served(bool graceful) {
+    assert(sock != INVALID_SOCKET);
+    if (opened) {
+      shut_down(graceful);
+      detail::drain_and_close_socket(sock);
+    } else {
+      // It never got as far as a request, e.g. a failed TLS handshake.
+      detail::shutdown_socket(sock);
+      detail::close_socket(sock);
+    }
+    sock = INVALID_SOCKET;
+  }
+
+  template <typename S>
+  bool serve_on(S &strm,
+                const std::function<void(Request &)> &setup_request = nullptr) {
+    return detail::process_server_socket_core(
+        strm, served, svr.keep_alive_max_count_,
+        [this]() { return wait_for_next_request(); },
+        [&](Stream &s, bool close_connection, bool &connection_closed) {
+          return svr.process_request(s, remote_addr, remote_port, local_addr,
+                                     local_port, close_connection,
+                                     connection_closed, setup_request,
+                                     &turn.websocket_upgraded);
+        });
+  }
+
+  bool wait_for_next_request() {
+    // The event loop saw the socket readable just before this ran.
+    if (turn.woken) {
+      turn.woken = false;
+      return true;
+    }
+    if (svr.is_stopping()) { return false; }
+    // Waiting here for a slow client would keep the worker from others.
+    turn.park = detail::select_read(sock, 0, 0) <= 0;
+    return !turn.park;
+  }
+
+  // A worker's time with it, from resume() until it is parked or closed.
+  struct Turn {
+    bool woken = true;
+    bool park = false;
+    bool websocket_upgraded = false;
+  };
+
+  Server &svr;
+  socket_t sock;
+  int remote_port = 0;
+  int local_port = 0;
+  bool opened = false; // by resume(), once open() has succeeded
+  Turn turn;
+  size_t served = 0;
+  std::string remote_addr;
+  std::string local_addr;
+
+  // While parked
+  std::list<std::shared_ptr<KeepAliveConnection>>::iterator parked_at;
+  std::chrono::steady_clock::time_point deadline;
+};
+
+struct Server::PlainConnection final : Server::KeepAliveConnection {
+  PlainConnection(socket_t s, Server &server)
+      : KeepAliveConnection(s, server),
+        strm(s, server.read_timeout_sec_, server.read_timeout_usec_,
+             server.write_timeout_sec_, server.write_timeout_usec_) {}
+
+  bool serve() override { return serve_on(strm); }
+  void release_buffers() override { strm.release_buffer(); }
+
+  // Kept across requests: it may hold the start of a pipelined request.
+  detail::SocketStream strm;
+};
+
+struct Server::ParkingState {
+  using Clock = std::chrono::steady_clock;
+  using Token = detail::Poller::Token;
+  using Connection = std::shared_ptr<KeepAliveConnection>;
+
+  // Kept for the Server's life, so that stop() can wake() it without a lock.
+  std::unique_ptr<detail::Poller> poller;
+
+  // The listening socket while parking_loop() watches it. Whichever of stop()
+  // and parking_loop() takes it out of here decides who closes it, so that it
+  // is never closed while the poller still watches it.
+  std::atomic<socket_t> listen_sock{INVALID_SOCKET};
+
+  // From stop(): whether parking_loop() takes over closing `sock`.
+  bool release_listen(socket_t sock) {
+    if (!listen_sock.compare_exchange_strong(sock, INVALID_SOCKET)) {
+      return false;
+    }
+    poller->wake();
+    return true;
+  }
+
+  // From a worker: hands an idle connection back, unless the loop has ended.
+  bool give_back(Connection conn) {
+    {
+      std::lock_guard<std::mutex> guard(mutex);
+      if (closed) { return false; }
+      returned.push_back(std::move(conn));
+    }
+    poller->wake();
+    return true;
+  }
+
+  // The rest belongs to parking_loop(). A parked connection's token is its
+  // address, and `parked` lists them in the order they expire.
+
+  // Closes it and returns false when the poller cannot watch it: unwatched,
+  // it would only wait for its deadline.
+  bool park(Connection conn, Clock::time_point deadline) {
+    auto &c = *conn;
+    c.deadline = deadline;
+    c.parked_at = parked.insert(parked.end(), std::move(conn));
+    if (poller->arm(c.sock, reinterpret_cast<Token>(&c))) { return true; }
+    unpark(reinterpret_cast<Token>(&c))->close_idle();
+    return false;
+  }
+
+  Connection unpark(Token token) {
+    auto &c = *reinterpret_cast<KeepAliveConnection *>(token);
+    auto conn = std::move(*c.parked_at);
+    parked.erase(c.parked_at);
+    return conn;
+  }
+
+  Clock::time_point next_deadline() const {
+    return parked.empty() ? (Clock::time_point::max)()
+                          : parked.front()->deadline;
+  }
+
+  void expire(Clock::time_point now) {
+    while (!parked.empty() && parked.front()->deadline <= now) {
+      poller->disarm(parked.front()->sock);
+      parked.front()->close_idle();
+      parked.pop_front();
+    }
+  }
+
+  // Closes them here rather than wherever the last reference goes, which may
+  // be a worker that has just given one back, or the destructor, which cannot
+  // reach the transport.
+  void close_all() {
+    std::vector<Connection> left;
+    {
+      std::lock_guard<std::mutex> guard(mutex);
+      closed = true;
+      left.swap(returned);
+    }
+    for (auto &conn : parked) {
+      poller->disarm(conn->sock);
+      conn->close_idle();
+    }
+    for (auto &conn : left) {
+      conn->close_idle();
+    }
+    for (auto &conn : backlog) {
+      conn->close_idle();
+    }
+    parked.clear();
+    backlog.clear();
+  }
+
+  std::mutex mutex;
+  std::vector<Connection> returned;
+  bool closed = false;
+
+  std::list<Connection> parked;
+  std::list<Connection> backlog;
+};
+
 // HTTP server implementation
 inline Server::Server()
     : new_task_queue([] {
@@ -13866,6 +14645,7 @@ inline Server::Server()
 #ifndef _WIN32
   signal(SIGPIPE, SIG_IGN);
 #endif
+  set_keep_alive_parking(CPPHTTPLIB_KEEPALIVE_PARKING);
 }
 
 inline Server::~Server() = default;
@@ -14126,6 +14906,11 @@ inline Server &Server::set_start_handler(StartHandler handler) {
   return *this;
 }
 
+inline Server &Server::set_accept_handler(AcceptHandler handler) {
+  accept_handler_ = std::move(handler);
+  return *this;
+}
+
 inline Server &Server::set_address_family(int family) {
   address_family_ = family;
   return *this;
@@ -14201,6 +14986,20 @@ inline Server &Server::set_write_timeout(time_t sec, time_t usec) {
 inline Server &Server::set_idle_interval(time_t sec, time_t usec) {
   idle_interval_sec_ = sec;
   idle_interval_usec_ = usec;
+  idle_interval_set_ = true;
+  return *this;
+}
+
+inline Server &Server::set_keep_alive_parking(bool on) {
+  // Never destroyed once made: stop() may use it from another thread.
+  if (on && !parking_) {
+    auto poller = detail::make_poller();
+    if (poller) {
+      parking_.reset(new ParkingState());
+      parking_->poller = std::move(poller);
+    }
+  }
+  keep_alive_parking_ = on;
   return *this;
 }
 
@@ -14231,6 +15030,11 @@ inline Server &Server::set_static_file_compression_max_length(size_t length) {
 
 inline Server &Server::set_websocket_max_missed_pongs(int count) {
   websocket_max_missed_pongs_ = count;
+  return *this;
+}
+
+inline Server &Server::set_websocket_max_message_length(size_t length) {
+  websocket_max_message_length_ = length;
   return *this;
 }
 
@@ -14280,7 +15084,7 @@ inline void Server::stop() noexcept {
   // bind_to_port() without listen_after_bind() still owns the descriptor. The
   // exchange is what makes this safe to call concurrently with the accept loop.
   socket_t sock = svr_sock_.exchange(INVALID_SOCKET);
-  if (sock != INVALID_SOCKET) {
+  if (sock != INVALID_SOCKET && !(parking_ && parking_->release_listen(sock))) {
     detail::shutdown_socket(sock);
     detail::close_socket(sock);
   }
@@ -14913,78 +15717,79 @@ inline bool Server::listen_internal() {
   {
     std::unique_ptr<TaskQueue> task_queue(new_task_queue());
 
-    while (svr_sock_ != INVALID_SOCKET) {
-#ifndef _WIN32
-      if (idle_interval_sec_ > 0 || idle_interval_usec_ > 0) {
-#endif
-        auto val = detail::select_read(svr_sock_, idle_interval_sec_,
-                                       idle_interval_usec_);
-        if (val == 0) { // Timeout
-          task_queue->on_idle();
-          continue;
-        }
-#ifndef _WIN32
-      }
-#endif
-
-#if defined _WIN32
-      // sockets connected via WASAccept inherit flags NO_HANDLE_INHERIT,
-      // OVERLAPPED
-      socket_t sock = WSAAccept(svr_sock_, nullptr, nullptr, nullptr, 0);
-#elif defined SOCK_CLOEXEC
-      socket_t sock = accept4(svr_sock_, nullptr, nullptr, SOCK_CLOEXEC);
-#else
-      socket_t sock = accept(svr_sock_, nullptr, nullptr);
-#endif
-
-      if (sock == INVALID_SOCKET) {
-        // NOTE: Winsock reports failures through WSAGetLastError() and never
-        // touches the CRT errno, so the two have to be asked platform by
-        // platform rather than by testing errno here.
-        if (detail::is_accept_resource_error()) {
-          // The per-process descriptor limit or the network stack's buffer
-          // space has been reached. Try to accept new connections after a
-          // short sleep.
-          std::this_thread::sleep_for(std::chrono::microseconds{1});
-          continue;
-        } else if (detail::is_accept_transient_error()) {
-          continue;
-        }
-        // Take the descriptor out of svr_sock_ before closing it: a later
-        // stop() would otherwise shutdown()/close() a value the OS may have
-        // reused, and keep_alive() watches svr_sock_ to notice the server is
-        // gone. The exchange also settles the race with a concurrent stop(),
-        // since whichever side takes the descriptor closes it exactly once.
-        auto listen_sock = svr_sock_.exchange(INVALID_SOCKET);
-        if (listen_sock != INVALID_SOCKET) {
-          detail::close_socket(listen_sock);
-          ret = false;
-          output_error_log(Error::Connection, nullptr);
-        } else {
-          ; // The server socket was closed by user.
-        }
-        break;
-      }
-
-      detail::set_socket_opt_time(sock, SOL_SOCKET, SO_RCVTIMEO,
-                                  read_timeout_sec_, read_timeout_usec_);
-      detail::set_socket_opt_time(sock, SOL_SOCKET, SO_SNDTIMEO,
-                                  write_timeout_sec_, write_timeout_usec_);
-
-      if (tcp_nodelay_) { set_socket_opt(sock, IPPROTO_TCP, TCP_NODELAY, 1); }
-
-      if (!task_queue->enqueue(
-              [this, sock]() { process_and_close_socket(sock); })) {
-        output_error_log(Error::ResourceExhaustion, nullptr);
-        detail::shutdown_socket(sock);
-        detail::close_socket(sock);
-      }
-    }
+    ret = keep_alive_parking_ && parking_ ? parking_loop(*task_queue)
+                                          : accept_loop(*task_queue);
 
     task_queue->shutdown();
   }
 
   is_decommissioned = !ret;
+  return ret;
+}
+
+// Closes the socket and returns false when the accept handler refuses it.
+inline bool Server::admit_accepted_socket(socket_t sock) const {
+  detail::set_socket_opt_time(sock, SOL_SOCKET, SO_RCVTIMEO, read_timeout_sec_,
+                              read_timeout_usec_);
+  detail::set_socket_opt_time(sock, SOL_SOCKET, SO_SNDTIMEO, write_timeout_sec_,
+                              write_timeout_usec_);
+  if (tcp_nodelay_) { set_socket_opt(sock, IPPROTO_TCP, TCP_NODELAY, 1); }
+
+  // After the timeouts, so that a handler reading from the socket returns.
+  if (accept_handler_ &&
+      !serve_guarded([&]() { return accept_handler_(sock); })) {
+    detail::shutdown_socket(sock);
+    detail::close_socket(sock);
+    return false;
+  }
+  return true;
+}
+
+// Serves each connection on one worker thread for its whole life.
+inline bool Server::accept_loop(TaskQueue &task_queue) {
+  auto ret = true;
+  while (svr_sock_ != INVALID_SOCKET) {
+#ifndef _WIN32
+    if (idle_interval_sec_ > 0 || idle_interval_usec_ > 0) {
+#endif
+      auto val = detail::select_read(svr_sock_, idle_interval_sec_,
+                                     idle_interval_usec_);
+      if (val == 0) { // Timeout
+        task_queue.on_idle();
+        continue;
+      }
+#ifndef _WIN32
+    }
+#endif
+
+    auto sock = detail::accept_socket(svr_sock_);
+
+    if (sock == INVALID_SOCKET) {
+      // NOTE: Winsock reports failures through WSAGetLastError() and never
+      // touches the CRT errno, so the two have to be asked platform by
+      // platform rather than by testing errno here.
+      if (detail::is_accept_resource_error()) {
+        // The per-process descriptor limit or the network stack's buffer
+        // space has been reached. Try to accept new connections after a
+        // short sleep.
+        std::this_thread::sleep_for(std::chrono::microseconds{1});
+        continue;
+      } else if (detail::is_accept_transient_error()) {
+        continue;
+      }
+      if (abandon_listen_socket()) { ret = false; }
+      break;
+    }
+
+    if (!admit_accepted_socket(sock)) { continue; }
+
+    if (!task_queue.enqueue(
+            [this, sock]() { process_and_close_socket(sock); })) {
+      output_error_log(Error::ResourceExhaustion, nullptr);
+      detail::shutdown_socket(sock);
+      detail::close_socket(sock);
+    }
+  }
   return ret;
 }
 
@@ -15660,6 +16465,10 @@ Server::process_request(Stream &strm, const std::string &remote_addr,
       connection_closed = true;
       if (websocket_upgraded) { *websocket_upgraded = true; }
       auto stopping = [this] { return is_stopping(); };
+      ws::impl::Options options;
+      options.ping_interval_sec = websocket_ping_interval_sec_;
+      options.max_missed_pongs = websocket_max_missed_pongs_;
+      options.max_message_length = websocket_max_message_length_;
       if (CPPHTTPLIB_WEBSOCKET_TCP_NODELAY) {
         set_socket_opt(strm.socket(), IPPROTO_TCP, TCP_NODELAY, 1);
       }
@@ -15674,17 +16483,14 @@ Server::process_request(Stream &strm, const std::string &remote_addr,
             strm.socket(), const_cast<tls::session_t>(req.ssl),
             CPPHTTPLIB_WEBSOCKET_SERVER_READ_TIMEOUT_SECOND, 0,
             write_timeout_sec_, write_timeout_usec_));
-        ws::WebSocket ws(std::move(ws_strm), req, true,
-                         websocket_ping_interval_sec_,
-                         websocket_max_missed_pongs_, stopping);
+        ws::WebSocket ws(std::move(ws_strm), req, true, options, stopping);
         ws_route->handler(req, ws);
         return true;
       }
 #endif
       // Use WebSocket-specific read timeout instead of HTTP timeout
       strm.set_read_timeout(CPPHTTPLIB_WEBSOCKET_SERVER_READ_TIMEOUT_SECOND, 0);
-      ws::WebSocket ws(strm, req, true, websocket_ping_interval_sec_,
-                       websocket_max_missed_pongs_, stopping);
+      ws::WebSocket ws(strm, req, true, options, stopping);
       ws_route->handler(req, ws);
       return true;
     }
@@ -15800,6 +16606,190 @@ inline bool Server::process_and_close_socket(socket_t sock) {
 
   detail::drain_and_close_socket(sock);
   return ret;
+}
+
+// After accept() failed for good. Takes the descriptor out of svr_sock_
+// before closing it: a later stop() would otherwise shutdown()/close() a value
+// the OS may have reused, and keep_alive() watches svr_sock_ to notice the
+// server is gone. The exchange also settles the race with a concurrent stop(),
+// since whichever side takes the descriptor closes it exactly once. Returns
+// false when stop() took it first.
+inline bool Server::abandon_listen_socket() {
+  auto sock = svr_sock_.exchange(INVALID_SOCKET);
+  if (sock == INVALID_SOCKET) { return false; }
+  detail::close_socket(sock);
+  output_error_log(Error::Connection, nullptr);
+  return true;
+}
+
+// Like accept_loop(), but a connection waiting for its next request sits in
+// the poller instead of keeping a worker. A worker serves a connection while it
+// has requests to read, then gives it back to this loop.
+inline bool Server::parking_loop(TaskQueue &task_queue) {
+  using Clock = ParkingState::Clock;
+  using Connection = ParkingState::Connection;
+  const ParkingState::Token listen_token = 0;
+  const auto never = (Clock::time_point::max)();
+
+  auto &st = *parking_;
+  auto &poller = *st.poller;
+
+  std::vector<ParkingState::Token> ready;
+  poller.wait(0, ready); // drops a wake() left from an earlier stop()
+  {
+    std::lock_guard<std::mutex> guard(st.mutex);
+    st.closed = false;
+  }
+
+  // Publish the listening socket before checking that stop() has not taken it,
+  // so that a stop() from now on leaves closing it to this loop.
+  auto listen_sock = svr_sock_.load();
+  st.listen_sock = listen_sock;
+  auto listening = listen_sock != INVALID_SOCKET && svr_sock_ == listen_sock;
+  if (listening) { detail::set_nonblocking(listen_sock, true); }
+  auto listen_rearm_at = Clock::now(); // `never` while it is armed
+  auto fatal = false;
+
+  const auto check_interval =
+      std::chrono::duration_cast<Clock::duration>(std::chrono::microseconds(
+          CPPHTTPLIB_KEEPALIVE_TIMEOUT_CHECK_INTERVAL_USECOND));
+  // Never shorter than the interval keep_alive() first waits, so that a
+  // request sent right after connecting is served even with a timeout of 0.
+  const auto keep_alive =
+      (std::max)(Clock::duration(std::chrono::seconds(keep_alive_timeout_sec_)),
+                 check_interval);
+  // Only an interval the user asked for: Windows' default exists for the sake
+  // of stop(), which wake() already serves here.
+  const auto idle = std::chrono::microseconds(
+      idle_interval_set_ ? idle_interval_sec_ * 1000000 + idle_interval_usec_
+                         : 0);
+  auto next_idle = idle.count() > 0 ? Clock::now() + idle : never;
+
+  auto park = [&](Connection conn, Clock::time_point now) {
+    if (!st.park(std::move(conn), now + keep_alive)) {
+      output_error_log(Error::ResourceExhaustion, nullptr);
+    }
+  };
+  auto dispatch = [&](const Connection &conn) {
+    return task_queue.enqueue([this, conn]() { resume_connection(conn); });
+  };
+  // The only way into the queue besides the backlog, which nothing overtakes.
+  // When the queue is full, a new connection is turned away, as accept_loop()
+  // does, and an established one waits in the backlog, since closing it would
+  // lose its request. A TaskQueue gives no sign when it has room again, so the
+  // backlog is retried every check_interval.
+  auto submit = [&](Connection conn) {
+    if (st.backlog.empty() && dispatch(conn)) { return; }
+    if (conn->opened) {
+      st.backlog.push_back(std::move(conn));
+      return;
+    }
+    conn->close_idle();
+    output_error_log(Error::ResourceExhaustion, nullptr);
+  };
+
+  std::vector<Connection> returned;
+  while (listening && svr_sock_ == listen_sock) {
+    auto now = Clock::now();
+    if (now >= listen_rearm_at) {
+      listen_rearm_at =
+          poller.arm(listen_sock, listen_token) ? never : now + check_interval;
+    }
+
+    // At most a minute, which keeps the timeout below within an int.
+    auto until = (std::min)({st.next_deadline(), listen_rearm_at, next_idle,
+                             st.backlog.empty() ? never : now + check_interval,
+                             now + std::chrono::seconds(60)});
+    // Rounded up, so that the wait does not end just short of the deadline.
+    auto timeout = std::chrono::duration_cast<std::chrono::milliseconds>(
+        until - now + std::chrono::microseconds(999));
+    poller.wait(static_cast<int>((std::max)(timeout.count(),
+                                            std::chrono::milliseconds::rep(0))),
+                ready);
+    if (svr_sock_ != listen_sock) { break; }
+    now = Clock::now();
+
+    {
+      std::lock_guard<std::mutex> guard(st.mutex);
+      returned.swap(st.returned);
+    }
+    for (auto &conn : returned) {
+      park(std::move(conn), now);
+    }
+    returned.clear();
+
+    // Connections that found the queue full go first, in their order.
+    while (!st.backlog.empty() && dispatch(st.backlog.front())) {
+      st.backlog.pop_front();
+    }
+
+    for (auto token : ready) {
+      if (token == listen_token) {
+        listen_rearm_at = now;
+        // A batch per round, so that a burst of new connections does not
+        // hold up the ones that are ready.
+        for (auto i = 0; i < 64; i++) {
+          auto sock = detail::accept_socket(listen_sock);
+          if (sock == INVALID_SOCKET) {
+            if (detail::is_would_block_error()) { break; }
+            if (detail::is_accept_resource_error()) {
+              // Out of descriptors: let the deadlines free some first.
+              listen_rearm_at = now + check_interval;
+              break;
+            }
+            if (detail::is_accept_transient_error()) { continue; }
+            fatal = true;
+            break;
+          }
+          // Some platforms make it non-blocking like the listening socket.
+          detail::set_nonblocking(sock, false);
+          if (!admit_accepted_socket(sock)) { continue; }
+          park(new_keep_alive_connection(sock), now);
+          if (idle.count() > 0) { next_idle = now + idle; }
+        }
+        continue;
+      }
+
+      submit(st.unpark(token));
+    }
+    if (fatal) { break; }
+
+    st.expire(now);
+    if (now >= next_idle) {
+      task_queue.on_idle();
+      next_idle = now + idle;
+    }
+  }
+
+  // A worker still serving a request closes its connection itself.
+  st.close_all();
+  poller.disarm(listen_sock);
+
+  // See ParkingState::listen_sock.
+  if (st.listen_sock.exchange(INVALID_SOCKET) == INVALID_SOCKET) {
+    // stop() handed it over.
+    detail::shutdown_socket(listen_sock);
+    detail::close_socket(listen_sock);
+    return true;
+  }
+  return !(fatal && abandon_listen_socket());
+}
+
+inline std::shared_ptr<Server::KeepAliveConnection>
+Server::new_keep_alive_connection(socket_t sock) {
+  return std::make_shared<PlainConnection>(sock, *this);
+}
+
+inline void
+Server::resume_connection(std::shared_ptr<KeepAliveConnection> conn) {
+  auto &st = *parking_;
+  auto &c = *conn;
+  auto ret = c.resume();
+  if (c.turn.park) {
+    c.release_buffers(); // it may stay idle for long
+    if (st.give_back(conn)) { return; }
+  }
+  c.close_served(!c.turn.websocket_upgraded && ret);
 }
 
 inline void Server::output_log(const Request &req, const Response &res) const {
@@ -19313,7 +20303,73 @@ inline bool SSLServer::is_valid() const {
   return ctx_ != nullptr && Server::is_valid();
 }
 
-inline bool SSLServer::process_and_close_socket(socket_t sock) {
+#ifdef CPPHTTPLIB_OPENSSL_SUPPORT
+namespace detail {
+
+// Before these, SSL_free_buffers() could free a buffer that a record whose
+// body has not arrived yet still uses (CVE-2024-4741). `version` is
+// OpenSSL_version_num().
+inline bool ssl_free_buffers_is_safe(unsigned long version) {
+  if (version >= 0x30400000UL) { return true; }
+  if (version >= 0x30300000UL) { return version >= 0x30300010UL; } // 3.3.1
+  if (version >= 0x30200000UL) { return version >= 0x30200020UL; } // 3.2.2
+  if (version >= 0x30100000UL) { return version >= 0x30100060UL; } // 3.1.6
+  return version >= 0x300000e0UL;                                  // 3.0.14
+}
+
+} // namespace detail
+#endif
+
+// A connection that keep-alive parking keeps for SSLServer. The worker that
+// first resumes it runs the handshake, so one that has not sent its
+// ClientHello yet waits in the event loop like an idle connection.
+struct SSLServer::TlsConnection final : Server::KeepAliveConnection {
+  TlsConnection(socket_t s, SSLServer &server)
+      : KeepAliveConnection(s, server), ssl_svr(server) {}
+  ~TlsConnection() override { tls::free_session(session); }
+
+  bool open() override {
+    // A handshake would hold up the stop() that is under way.
+    if (ssl_svr.is_stopping()) { return false; }
+    session = ssl_svr.start_session(sock);
+    if (!session) { return false; }
+    // The handshake has read what the event loop saw, so a client that sends
+    // nothing after it is parked instead of being waited for.
+    turn.woken = false;
+    return true;
+  }
+
+  // The session, not the stream, holds what a pipelined request has left.
+  bool serve() override {
+    detail::SSLSocketStream strm(
+        sock, session, ssl_svr.read_timeout_sec_, ssl_svr.read_timeout_usec_,
+        ssl_svr.write_timeout_sec_, ssl_svr.write_timeout_usec_);
+    return serve_on(strm, [this](Request &req) { req.ssl = session; });
+  }
+
+  void release_buffers() override {
+#if defined(CPPHTTPLIB_OPENSSL_SUPPORT) && !defined(OPENSSL_IS_BORINGSSL) &&   \
+    !defined(LIBRESSL_VERSION_NUMBER)
+    // The record buffers are most of an idle session's memory, and the next
+    // read makes new ones. The library that runs decides whether that is safe.
+    static const auto safe =
+        detail::ssl_free_buffers_is_safe(OpenSSL_version_num());
+    if (safe) { SSL_free_buffers(static_cast<SSL *>(session)); }
+#endif
+  }
+
+  void shut_down(bool graceful) override { tls::shutdown(session, graceful); }
+
+  SSLServer &ssl_svr;
+  tls::session_t session = nullptr;
+};
+
+inline std::shared_ptr<Server::KeepAliveConnection>
+SSLServer::new_keep_alive_connection(socket_t sock) {
+  return std::make_shared<TlsConnection>(sock, *this);
+}
+
+inline tls::session_t SSLServer::start_session(socket_t sock) {
   using namespace tls;
 
   session_t session = nullptr;
@@ -19326,36 +20382,25 @@ inline bool SSLServer::process_and_close_socket(socket_t sock) {
 
   if (!session) {
     last_ssl_error_ = static_cast<int>(get_error());
-    detail::shutdown_socket(sock);
-    detail::close_socket(sock);
-    return false;
+    return nullptr;
   }
 
-  // Use scope_exit to ensure cleanup on all paths (including exceptions)
-  bool handshake_done = false;
-  bool ret = false;
-  bool websocket_upgraded = false;
+  // Frees the session on all paths but success (including exceptions)
+  auto accepted = false;
   auto cleanup = detail::scope_exit([&] {
-    if (handshake_done) { shutdown(session, !websocket_upgraded && ret); }
-    free_session(session);
-    if (handshake_done) {
-      detail::drain_and_close_socket(sock);
-    } else {
-      detail::shutdown_socket(sock);
-      detail::close_socket(sock);
-    }
+    if (!accepted) { free_session(session); }
   });
 
   // Perform TLS accept handshake with timeout
   TlsError tls_err;
-  auto accepted = false;
   {
     auto handshake_left = detail::scope_exit([&] {
       std::lock_guard<std::mutex> guard(ctx_mutex_);
       if (--handshakes_in_progress_ == 0) { ctx_cv_.notify_all(); }
     });
-    accepted = accept_nonblocking(session, sock, read_timeout_sec_,
-                                  read_timeout_usec_, &tls_err);
+    accepted =
+        accept_nonblocking(session, sock, read_timeout_sec_, read_timeout_usec_,
+                           &tls_err, [this]() { return is_stopping(); });
   }
   if (!accepted) {
 #ifdef CPPHTTPLIB_OPENSSL_SUPPORT
@@ -19370,10 +20415,27 @@ inline bool SSLServer::process_and_close_socket(socket_t sock) {
 #else
     last_ssl_error_ = static_cast<int>(get_error());
 #endif
+    return nullptr;
+  }
+  return session;
+}
+
+inline bool SSLServer::process_and_close_socket(socket_t sock) {
+  auto session = start_session(sock);
+  if (!session) {
+    detail::shutdown_socket(sock);
+    detail::close_socket(sock);
     return false;
   }
 
-  handshake_done = true;
+  // Use scope_exit to ensure cleanup on all paths (including exceptions)
+  bool ret = false;
+  bool websocket_upgraded = false;
+  auto cleanup = detail::scope_exit([&] {
+    tls::shutdown(session, !websocket_upgraded && ret);
+    tls::free_session(session);
+    detail::drain_and_close_socket(sock);
+  });
 
   std::string remote_addr;
   int remote_port = 0;
@@ -20753,7 +21815,8 @@ inline bool connect_nonblocking(session_t session, socket_t sock,
 
 inline bool accept_nonblocking(session_t session, socket_t sock,
                                time_t timeout_sec, time_t timeout_usec,
-                               TlsError *err) {
+                               TlsError *err,
+                               const std::function<bool()> &interrupted) {
   if (!session) {
     if (err) { err->code = ErrorCode::Fatal; }
     return false;
@@ -20778,10 +21841,14 @@ inline bool accept_nonblocking(session_t session, socket_t sock,
     auto ssl_err = SSL_get_error(ssl, res);
     switch (ssl_err) {
     case SSL_ERROR_WANT_READ:
-      if (detail::select_until(sock, POLLIN, deadline) > 0) { continue; }
+      if (detail::select_until(sock, POLLIN, deadline, interrupted) > 0) {
+        continue;
+      }
       break;
     case SSL_ERROR_WANT_WRITE:
-      if (detail::select_until(sock, POLLOUT, deadline) > 0) { continue; }
+      if (detail::select_until(sock, POLLOUT, deadline, interrupted) > 0) {
+        continue;
+      }
       break;
     default: break;
     }
@@ -22108,13 +23175,14 @@ inline bool connect_nonblocking(session_t session, socket_t sock,
 
 inline bool accept_nonblocking(session_t session, socket_t sock,
                                time_t timeout_sec, time_t timeout_usec,
-                               TlsError *err) {
+                               TlsError *err,
+                               const std::function<bool()> &interrupted) {
   // A failed handshake leaves its SNI behind, so start without it
   impl::mbedpending_sni().clear();
 
   // Same implementation as connect for Mbed TLS
-  bool result =
-      connect_nonblocking(session, sock, timeout_sec, timeout_usec, err);
+  bool result = connect_nonblocking(session, sock, timeout_sec, timeout_usec,
+                                    err, interrupted);
 
   // After successful handshake, capture SNI from thread-local storage
   if (result && session) {
@@ -23289,7 +24357,8 @@ inline bool connect_nonblocking(session_t session, socket_t sock,
 
 inline bool accept_nonblocking(session_t session, socket_t sock,
                                time_t timeout_sec, time_t timeout_usec,
-                               TlsError *err) {
+                               TlsError *err,
+                               const std::function<bool()> &interrupted) {
   if (!session) {
     if (err) { err->code = ErrorCode::Fatal; }
     return false;
@@ -23307,9 +24376,13 @@ inline bool accept_nonblocking(session_t session, socket_t sock,
   while ((ret = wolfSSL_accept(wsession->ssl)) != SSL_SUCCESS) {
     int ssl_error = wolfSSL_get_error(wsession->ssl, ret);
     if (ssl_error == SSL_ERROR_WANT_READ) {
-      if (detail::select_until(sock, POLLIN, deadline) > 0) { continue; }
+      if (detail::select_until(sock, POLLIN, deadline, interrupted) > 0) {
+        continue;
+      }
     } else if (ssl_error == SSL_ERROR_WANT_WRITE) {
-      if (detail::select_until(sock, POLLOUT, deadline) > 0) { continue; }
+      if (detail::select_until(sock, POLLOUT, deadline, interrupted) > 0) {
+        continue;
+      }
     }
 
     // Error or timeout
@@ -23897,40 +24970,55 @@ inline bool WebSocket::send_frame(Opcode op, const char *data, size_t len,
                                   bool fin) {
   std::lock_guard<std::mutex> lock(write_mutex_);
   if (closed_) { return false; }
-  return detail::write_websocket_frame(strm_, op, data, len, fin, !is_server_);
+  // A failed write may have sent part of the frame, whose header announces the
+  // whole length, so the peer would read the next frames as the rest of it.
+  if (!detail::write_websocket_frame(strm_, op, data, len, fin, !is_server_)) {
+    closed_ = true;
+    return false;
+  }
+  return true;
+}
+
+// Sends this side's one Close frame and marks the connection closed. Returns
+// false when it already was.
+inline bool WebSocket::send_close(const std::string &payload) {
+  if (closed_.exchange(true)) { return false; }
+  ping_cv_.notify_all();
+  std::lock_guard<std::mutex> lock(write_mutex_);
+  detail::write_websocket_frame(strm_, Opcode::Close, payload.data(),
+                                payload.size(), true, !is_server_);
+  return true;
 }
 
 inline ReadResult WebSocket::read(std::string &msg) {
+  // RFC 6455 Section 7.1.7: a connection failed on the peer's error is told
+  // why with a Close frame, and nothing more is read from it.
+  auto fail_with = [&](CloseStatus status) {
+    send_close(impl::close_payload(status));
+    return Fail;
+  };
+
   // Answers a control frame; any other opcode here is a protocol error.
   // Returns false when the connection is done.
   auto handle_control = [&](Opcode op, const std::string &payload) -> bool {
     switch (op) {
-    case Opcode::Ping: {
-      std::lock_guard<std::mutex> lock(write_mutex_);
-      detail::write_websocket_frame(strm_, Opcode::Pong, payload.data(),
-                                    payload.size(), true, !is_server_);
-      return true;
-    }
+    case Opcode::Ping:
+      return send_frame(Opcode::Pong, payload.data(), payload.size());
     case Opcode::Pong: {
       std::lock_guard<std::mutex> lock(ping_mutex_);
       unacked_pings_ = 0;
       return true;
     }
-    case Opcode::Close: {
+    case Opcode::Close:
+      // The reply to a close() of our own, too
+      set_close_status(payload);
       // RFC 6455 §5.5.1: a Close is echoed back, unless its payload is
       // malformed, which is answered with a protocol error instead.
-      if (closed_.exchange(true)) { return false; }
-      auto reply = payload;
-      if (!impl::is_valid_close_payload(payload)) {
-        auto code = static_cast<uint16_t>(CloseStatus::ProtocolError);
-        reply = {static_cast<char>(code >> 8), static_cast<char>(code & 0xff)};
-      }
-      std::lock_guard<std::mutex> lock(write_mutex_);
-      detail::write_websocket_frame(strm_, Opcode::Close, reply.data(),
-                                    reply.size(), true, !is_server_);
+      send_close(impl::is_valid_close_payload(payload)
+                     ? payload
+                     : impl::close_payload(CloseStatus::ProtocolError));
       return false;
-    }
-    default: closed_ = true; return false;
+    default: fail_with(CloseStatus::ProtocolError); return false;
     }
   };
 
@@ -23948,13 +25036,12 @@ inline ReadResult WebSocket::read(std::string &msg) {
     std::string payload;
     bool fin;
 
-    // While a message is assembled, only what is left of the limit, but room
-    // for a control frame, which may come between its fragments.
+    // What is left of the limit (all of it between messages), but always room
+    // for a control frame, which the limit does not cover.
     auto max_len =
-        CPPHTTPLIB_WEBSOCKET_MAX_PAYLOAD_LENGTH == 0 || message_kind_ == Fail
-            ? size_t(CPPHTTPLIB_WEBSOCKET_MAX_PAYLOAD_LENGTH)
-            : (std::max)(size_t(125), CPPHTTPLIB_WEBSOCKET_MAX_PAYLOAD_LENGTH -
-                                          message_.size());
+        max_message_length_ == 0
+            ? size_t(0)
+            : (std::max)(size_t(125), max_message_length_ - message_.size());
     auto r = frames_.read(strm_, opcode, payload, fin, is_server_, max_len);
     if (r != impl::FrameRead::Ok && server_stopping()) { return going_away(); }
     // A timeout leaves what was read of the frame and of the message for the
@@ -23966,6 +25053,12 @@ inline ReadResult WebSocket::read(std::string &msg) {
     // finds the connection closed.
     if (r == impl::FrameRead::Timeout && read_timeout_set_ && !closed_) {
       return Timeout;
+    }
+    if (r == impl::FrameRead::ProtocolError) {
+      return fail_with(CloseStatus::ProtocolError);
+    }
+    if (r == impl::FrameRead::TooBig) {
+      return fail_with(CloseStatus::MessageTooBig);
     }
     if (r != impl::FrameRead::Ok) {
       closed_ = true;
@@ -23980,8 +25073,7 @@ inline ReadResult WebSocket::read(std::string &msg) {
     // RFC 6455 5.4: a message is a Text or Binary frame and the continuation
     // frames after it, with only control frames between them.
     if (continues == (message_kind_ == Fail)) {
-      closed_ = true;
-      return Fail;
+      return fail_with(CloseStatus::ProtocolError);
     }
     if (continues) {
       message_ += payload;
@@ -23989,10 +25081,8 @@ inline ReadResult WebSocket::read(std::string &msg) {
       message_ = std::move(payload);
       message_kind_ = opcode == Opcode::Text ? Text : Binary;
     }
-    if (CPPHTTPLIB_WEBSOCKET_MAX_PAYLOAD_LENGTH > 0 &&
-        message_.size() > CPPHTTPLIB_WEBSOCKET_MAX_PAYLOAD_LENGTH) {
-      closed_ = true;
-      return Fail;
+    if (max_message_length_ > 0 && message_.size() > max_message_length_) {
+      return fail_with(CloseStatus::MessageTooBig);
     }
     if (!fin) { continue; }
 
@@ -24022,27 +25112,7 @@ inline bool WebSocket::send(const char *data, size_t len) {
 }
 
 inline void WebSocket::close(CloseStatus status, const std::string &reason) {
-  if (closed_.exchange(true)) { return; }
-  ping_cv_.notify_all();
-  std::string payload;
-  auto code = static_cast<uint16_t>(status);
-  payload.push_back(static_cast<char>((code >> 8) & 0xFF));
-  payload.push_back(static_cast<char>(code & 0xFF));
-  // RFC 6455 Section 5.5: control frame payload must not exceed 125 bytes
-  // Close frame has 2-byte status code, so reason is limited to 123 bytes,
-  // cut back to a whole UTF-8 character
-  auto short_reason = reason.substr(0, 123);
-  while (!short_reason.empty() && !impl::is_valid_utf8(short_reason)) {
-    short_reason.pop_back();
-  }
-  payload += short_reason;
-  // A code that may not be sent, such as NoStatus, goes without a payload
-  if (!impl::is_valid_close_payload(payload)) { payload.clear(); }
-  {
-    std::lock_guard<std::mutex> lock(write_mutex_);
-    detail::write_websocket_frame(strm_, Opcode::Close, payload.data(),
-                                  payload.size(), true, !is_server_);
-  }
+  if (!send_close(impl::close_payload(status, reason))) { return; }
 
   // RFC 6455 Section 7.1.1: after sending a Close frame, wait for the peer's
   // Close response before closing the TCP connection.
@@ -24068,7 +25138,10 @@ inline void WebSocket::close(CloseStatus status, const std::string &reason) {
   while (std::chrono::steady_clock::now() < deadline &&
          frames_.read(strm_, op, resp, fin, is_server_, 125) ==
              impl::FrameRead::Ok) {
-    if (op == Opcode::Close) { break; }
+    if (op == Opcode::Close) {
+      set_close_status(resp);
+      break;
+    }
   }
 }
 
@@ -24109,11 +25182,7 @@ inline void WebSocket::start_heartbeat() {
         return;
       }
       lock.unlock();
-      if (!send_frame(Opcode::Ping, nullptr, 0)) {
-        lock.lock();
-        closed_ = true;
-        break;
-      }
+      if (!send_frame(Opcode::Ping, nullptr, 0)) { return; }
       lock.lock();
       unacked_pings_++;
     }
@@ -24123,6 +25192,25 @@ inline void WebSocket::start_heartbeat() {
 inline const Request &WebSocket::request() const { return req_; }
 
 inline bool WebSocket::is_open() const { return !closed_; }
+
+inline CloseStatus WebSocket::close_status() const { return close_status_; }
+
+inline std::string WebSocket::close_reason() const {
+  return close_status_ == CloseStatus::Abnormal ? std::string() : close_reason_;
+}
+
+// Called with read_mutex_ held. Only the first Close counts.
+inline void WebSocket::set_close_status(const std::string &payload) {
+  if (close_status_ != CloseStatus::Abnormal) { return; }
+  if (payload.empty()) {
+    close_status_ = CloseStatus::NoStatus;
+  } else if (impl::is_valid_close_payload(payload)) {
+    close_reason_ = payload.substr(2);
+    close_status_ = static_cast<CloseStatus>(impl::close_code(payload));
+  } else {
+    close_status_ = CloseStatus::ProtocolError;
+  }
+}
 
 inline void WebSocket::set_read_timeout(time_t sec, time_t usec) {
   // 0 waits forever here, as it does for SO_RCVTIMEO. The stream waits with
@@ -24366,9 +25454,12 @@ inline Result WebSocketClient::connect() {
   }
   subprotocol_ = std::move(upgrade.selected_subprotocol);
 
-  ws_ = std::unique_ptr<WebSocket>(new WebSocket(std::move(strm), req, false,
-                                                 websocket_ping_interval_sec_,
-                                                 websocket_max_missed_pongs_));
+  impl::Options options;
+  options.ping_interval_sec = websocket_ping_interval_sec_;
+  options.max_missed_pongs = websocket_max_missed_pongs_;
+  options.max_message_length = websocket_max_message_length_;
+  ws_ = std::unique_ptr<WebSocket>(
+      new WebSocket(std::move(strm), req, false, options));
   // The stream was created with the timeout already; tell the WebSocket
   // whether it came from the caller, so read() knows to report it as Timeout.
   ws_->read_timeout_set_ = read_timeout_set_;
@@ -24397,6 +25488,14 @@ inline void WebSocketClient::close(CloseStatus status,
 
 inline bool WebSocketClient::is_open() const { return ws_ && ws_->is_open(); }
 
+inline CloseStatus WebSocketClient::close_status() const {
+  return ws_ ? ws_->close_status() : CloseStatus::Abnormal;
+}
+
+inline std::string WebSocketClient::close_reason() const {
+  return ws_ ? ws_->close_reason() : std::string();
+}
+
 inline const std::string &WebSocketClient::subprotocol() const {
   return subprotocol_;
 }
@@ -24421,6 +25520,10 @@ inline void WebSocketClient::set_websocket_ping_interval(time_t sec) {
 
 inline void WebSocketClient::set_websocket_max_missed_pongs(int count) {
   websocket_max_missed_pongs_ = count;
+}
+
+inline void WebSocketClient::set_websocket_max_message_length(size_t length) {
+  websocket_max_message_length_ = length;
 }
 
 inline void WebSocketClient::set_tcp_nodelay(bool on) { tcp_nodelay_ = on; }
