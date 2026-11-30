@@ -78,15 +78,13 @@ type updater struct {
 	platform   string
 	arch       string
 	assetName  string
-	maxArchive int64
 	config     updateConfig
 }
 
 type portableTargetInfo struct {
-	Platform       string
-	Architecture   string
-	AssetName      string
-	MaxArchiveSize int64
+	Platform     string
+	Architecture string
+	AssetName    string
 }
 
 func defaultConfig() updateConfig {
@@ -133,7 +131,6 @@ func newUpdater() (*updater, error) {
 		platform:   target.Platform,
 		arch:       target.Architecture,
 		assetName:  target.AssetName,
-		maxArchive: target.MaxArchiveSize,
 	}
 	if info, err := os.Lstat(stateDir); err == nil {
 		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {

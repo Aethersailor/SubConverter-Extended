@@ -217,7 +217,8 @@ std::string proxyToMellow(std::vector<Proxy> &nodes,
 void proxyToMellow(std::vector<Proxy> &nodes, INIReader &ini,
                    std::vector<RulesetContent> &ruleset_content_array,
                    const ProxyGroupConfigs &extra_proxy_group,
-                   extra_settings &ext);
+                   extra_settings &ext, std::size_t max_output_bytes =
+                       std::numeric_limits<std::size_t>::max());
 std::string proxyToLoon(std::vector<Proxy> &nodes, const std::string &base_conf,
                         std::vector<RulesetContent> &ruleset_content_array,
                         const ProxyGroupConfigs &extra_proxy_group,
@@ -259,7 +260,8 @@ std::string proxyToQuanX(std::vector<Proxy> &nodes,
 void proxyToQuanX(std::vector<Proxy> &nodes, INIReader &ini,
                   std::vector<RulesetContent> &ruleset_content_array,
                   const ProxyGroupConfigs &extra_proxy_group,
-                  extra_settings &ext);
+                  extra_settings &ext, std::size_t max_output_bytes =
+                      std::numeric_limits<std::size_t>::max());
 std::string proxyToQuan(std::vector<Proxy> &nodes, const std::string &base_conf,
                         std::vector<RulesetContent> &ruleset_content_array,
                         const ProxyGroupConfigs &extra_proxy_group,
@@ -269,7 +271,8 @@ std::string proxyToQuan(std::vector<Proxy> &nodes, const std::string &base_conf,
 void proxyToQuan(std::vector<Proxy> &nodes, INIReader &ini,
                  std::vector<RulesetContent> &ruleset_content_array,
                  const ProxyGroupConfigs &extra_proxy_group,
-                 extra_settings &ext);
+                 extra_settings &ext, std::size_t max_output_bytes =
+                     std::numeric_limits<std::size_t>::max());
 std::string proxyToSSD(std::vector<Proxy> &nodes, std::string &group,
                        std::string &userinfo, extra_settings &ext,
                        std::size_t max_output_bytes =

@@ -7,13 +7,16 @@
 #include <set>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <unordered_set>
 #include <utility>
 
 #include "config/ruleset_comment.h"
 #include "handler/settings.h"
 #include "handler/settings_view.h"
+#include "parser/mihomo_bridge.h"
 #include "utils/base64/base64.h"
+#include "utils/bounded_output.h"
 #include "utils/logger.h"
 #include "utils/concurrent_lru_cache.h"
 #include "utils/cooperative_cpu.h"
@@ -34,7 +37,7 @@ string_array Surge2RuleTypes = {basic_types, "IP-CIDR6", "USER-AGENT", "URL-REGE
 string_array SurgeRuleTypes = {basic_types, "IP-CIDR6", "USER-AGENT", "URL-REGEX", "AND", "OR", "NOT", "PROCESS-NAME", "IN-PORT", "DEST-PORT", "SRC-IP"};
 string_array QuanXRuleTypes = {basic_types, "USER-AGENT", "HOST", "HOST-SUFFIX", "HOST-KEYWORD"};
 string_array SurfRuleTypes = {basic_types, "IP-CIDR6", "PROCESS-NAME", "IN-PORT", "DEST-PORT", "SRC-IP"};
-string_array SingBoxRuleTypes = {basic_types, "IP-VERSION", "INBOUND", "PROTOCOL", "NETWORK", "GEOSITE", "SRC-GEOIP", "DOMAIN-REGEX", "PROCESS-NAME", "PROCESS-PATH", "PACKAGE-NAME", "PORT", "PORT-RANGE", "SRC-PORT", "SRC-PORT-RANGE", "USER", "USER-ID"};
+string_array SingBoxRuleTypes = {basic_types, "IP-CIDR6", "IP-VERSION", "INBOUND", "PROTOCOL", "NETWORK", "GEOSITE", "SRC-GEOIP", "DOMAIN-REGEX", "PROCESS-NAME", "PROCESS-PATH", "PACKAGE-NAME", "PORT", "PORT-RANGE", "SRC-PORT", "SRC-PORT-RANGE", "USER", "USER-ID"};
 
 static std::string convertRulesetUncached(const std::string &content, int type)
 {
@@ -148,6 +151,124 @@ std::string materializeRulesetContent(const RulesetContent &content)
         return *content.resolved_content;
     return waitWithoutCpuPermit([&] { return content.rule_content.get(); });
 }
+
+namespace {
+
+#ifdef USE_MIHOMO_PARSER
+std::string inlineMrsDomain(std::string_view domain)
+{
+    const bool inclusive_suffix = domain.starts_with("+.");
+    const bool subdomains_only = domain.starts_with('.');
+    if(inclusive_suffix)
+        domain.remove_prefix(2);
+    else if(subdomains_only)
+        domain.remove_prefix(1);
+
+    constexpr std::string_view plain =
+        "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-.";
+    if(!subdomains_only && domain.find_first_not_of(plain) == domain.npos)
+        return (inclusive_suffix ? "DOMAIN-SUFFIX," : "DOMAIN,") + std::string(domain);
+
+    // Mihomo's '*' matches one label, while a leading dot excludes the apex.
+    std::string rule = "DOMAIN-REGEX,(?i)^";
+    if(inclusive_suffix)
+        rule += R"(([^.]+\.)*)";
+    else if(subdomains_only)
+        rule += R"(([^.]+\.)+)";
+    for(unsigned char ch : domain)
+    {
+        if(ch == '*')
+            rule += "[^.]+";
+        else if(ch == '.')
+            rule += R"(\.)";
+        else if(ch >= 0x80 || plain.find(ch) != plain.npos)
+            rule += static_cast<char>(ch);
+        else
+        {
+            // Also escape CSV and YAML delimiters in literal labels.
+            constexpr char hex[] = "0123456789abcdef";
+            rule += R"(\x)";
+            rule += hex[ch >> 4];
+            rule += hex[ch & 15];
+        }
+    }
+    return rule + '$';
+}
+#endif
+
+struct MrsTargetCapabilities
+{
+    bool domain_regex = true;
+    bool ipv6 = true;
+};
+
+std::string materializeInlineRuleset(const RulesetContent &source, size_t max_output_bytes,
+                                     MrsTargetCapabilities target = {})
+{
+    std::string content = materializeRulesetContent(source);
+    const size_t path_end = source.rule_path.find_first_of("?#");
+    const std::string_view path = std::string_view(source.rule_path).substr(0, path_end);
+    const bool mrs_path = path.size() >= 4 && !path.starts_with("data:") &&
+                          toLower(std::string(path.substr(path.size() - 4))) == ".mrs";
+    if(!mrs_path && !content.starts_with("\x28\xb5\x2f\xfd"))
+    {
+        if(content.empty() || content.starts_with("[]") || source.rule_type == RULESET_SURGE)
+            return content;
+        return convertRuleset(content, source.rule_type);
+    }
+
+    if(source.rule_type != RULESET_CLASH_DOMAIN && source.rule_type != RULESET_CLASH_IPCIDR)
+        throw RulesetConversionError(source, "MRS expansion requires a clash-domain or clash-ipcidr source.");
+#ifdef USE_MIHOMO_PARSER
+    const bool ipcidr = source.rule_type == RULESET_CLASH_IPCIDR;
+    std::string decoded;
+    try
+    {
+        const auto behavior = ipcidr ? mihomo::MrsBehavior::IPCidr : mihomo::MrsBehavior::Domain;
+        decoded = mihomo::decodeMrsRuleset(content, behavior, max_output_bytes);
+    }
+    catch(const std::invalid_argument &error)
+    {
+        throw RulesetConversionError(source, error.what());
+    }
+
+    ForceMaxCooperativeBatch checkpoint(effectiveSettings().resourceControlEffective == "force_max", 128);
+    BoundedOutputSink output(max_output_bytes);
+    std::string_view remaining = decoded;
+    while(!remaining.empty())
+    {
+        const size_t end = remaining.find('\n');
+        const auto entry = remaining.substr(0, end);
+        if(ipcidr)
+        {
+            const bool ipv6 = entry.find(':') != entry.npos;
+            if(ipv6 && !target.ipv6)
+                throw RulesetConversionError(source, "This target cannot represent an IPv6 prefix from the MRS source.");
+            output.append(ipv6 ? "IP-CIDR6," : "IP-CIDR,");
+            output.append(entry);
+        }
+        else
+        {
+            const auto rule = inlineMrsDomain(entry);
+            if(!target.domain_regex && rule.starts_with("DOMAIN-REGEX,"))
+                throw RulesetConversionError(source, "This target cannot represent a domain pattern from the MRS source.");
+            output.append(rule);
+        }
+        output.append('\n');
+        checkpoint.complete();
+        if(end == remaining.npos)
+            break;
+        remaining.remove_prefix(end + 1);
+    }
+    return output.release();
+#else
+    (void)max_output_bytes;
+    (void)target;
+    throw RulesetConversionError(source, "MRS expansion requires the Mihomo bridge.");
+#endif
+}
+
+} // namespace
 
 size_t rulesetConversionCacheMaxBytes()
 {
@@ -437,7 +558,7 @@ bool rulesetToStash(YAML::Node &base_rule,
                     bool overwrite_original_rules,
                     StashRuleConversionStats &stash_stats,
                     RuleConversionStats *stats,
-                    std::string &error)
+                    std::string &error, size_t max_output_bytes)
 {
     stash_stats = StashRuleConversionStats{};
     stash_stats.input_sources = ruleset_content_array.size();
@@ -559,7 +680,7 @@ bool rulesetToStash(YAML::Node &base_rule,
             continue;
         }
 
-        std::string retrieved = materializeRulesetContent(source);
+        std::string retrieved = materializeInlineRuleset(source, max_output_bytes);
         if(!stashRulesetGroupIsSafe(source.rule_group))
             return fail("a Stash ruleset policy name contains an unsafe value",
                         "Stash 规则集的策略名称包含不安全值");
@@ -574,8 +695,6 @@ bool rulesetToStash(YAML::Node &base_rule,
         }
         if(startsWith(retrieved, "[]"))
             retrieved.erase(0, 2);
-        else
-            retrieved = convertRuleset(retrieved, source.rule_type);
 
         std::stringstream stream(retrieved);
         std::string line;
@@ -619,7 +738,9 @@ bool rulesetToStash(YAML::Node &base_rule,
     return true;
 }
 
-void rulesetToClash(YAML::Node &base_rule, std::vector<RulesetContent> &ruleset_content_array, bool overwrite_original_rules, bool new_field_name, RuleConversionStats *stats)
+void rulesetToClash(YAML::Node &base_rule, std::vector<RulesetContent> &ruleset_content_array,
+                    bool overwrite_original_rules, bool new_field_name, RuleConversionStats *stats,
+                    size_t max_output_bytes)
 {
     ForceMaxCooperativeBatch checkpoint(
         effectiveSettings().resourceControlEffective == "force_max", 128);
@@ -641,7 +762,7 @@ void rulesetToClash(YAML::Node &base_rule, std::vector<RulesetContent> &ruleset_
         if(max_allowed_rules && total_rules > max_allowed_rules)
             break;
         rule_group = x.rule_group;
-        retrieved_rules = materializeRulesetContent(x);
+        retrieved_rules = materializeInlineRuleset(x, max_output_bytes);
         if(retrieved_rules.empty())
         {
             writeLog(LOG_LEVEL_WARNING, "获取规则集失败或规则集为空：'" + x.rule_path + "'。");
@@ -656,7 +777,6 @@ void rulesetToClash(YAML::Node &base_rule, std::vector<RulesetContent> &ruleset_
             local_stats.add();
             continue;
         }
-        retrieved_rules = convertRuleset(retrieved_rules, x.rule_type);
         char delimiter = getLineBreak(retrieved_rules);
 
         strStrm.clear();
@@ -694,7 +814,9 @@ void rulesetToClash(YAML::Node &base_rule, std::vector<RulesetContent> &ruleset_
         stats->add(local_stats.rules);
 }
 
-std::string rulesetToClashStr(YAML::Node &base_rule, std::vector<RulesetContent> &ruleset_content_array, bool overwrite_original_rules, bool new_field_name, RuleConversionStats *stats)
+std::string rulesetToClashStr(YAML::Node &base_rule, std::vector<RulesetContent> &ruleset_content_array,
+                              bool overwrite_original_rules, bool new_field_name, RuleConversionStats *stats,
+                              size_t max_output_bytes)
 {
     ForceMaxCooperativeBatch checkpoint(
         effectiveSettings().resourceControlEffective == "force_max", 128);
@@ -721,7 +843,7 @@ std::string rulesetToClashStr(YAML::Node &base_rule, std::vector<RulesetContent>
         if(max_allowed_rules && total_rules > max_allowed_rules)
             break;
         rule_group = x.rule_group;
-        retrieved_rules = materializeRulesetContent(x);
+        retrieved_rules = materializeInlineRuleset(x, max_output_bytes);
         if(retrieved_rules.empty())
         {
             writeLog(LOG_LEVEL_WARNING, "获取规则集失败或规则集为空：'" + x.rule_path + "'。");
@@ -736,7 +858,6 @@ std::string rulesetToClashStr(YAML::Node &base_rule, std::vector<RulesetContent>
             local_stats.add();
             continue;
         }
-        retrieved_rules = convertRuleset(retrieved_rules, x.rule_type);
         char delimiter = getLineBreak(retrieved_rules);
 
         strStrm.clear();
@@ -768,7 +889,9 @@ std::string rulesetToClashStr(YAML::Node &base_rule, std::vector<RulesetContent>
     return output_content;
 }
 
-void rulesetToSurge(INIReader &base_rule, std::vector<RulesetContent> &ruleset_content_array, int surge_ver, bool overwrite_original_rules, const std::string &remote_path_prefix, RuleConversionStats *stats)
+void rulesetToSurge(INIReader &base_rule, std::vector<RulesetContent> &ruleset_content_array,
+                    int surge_ver, bool overwrite_original_rules, const std::string &remote_path_prefix,
+                    RuleConversionStats *stats, size_t max_output_bytes)
 {
     ForceMaxCooperativeBatch checkpoint(
         effectiveSettings().resourceControlEffective == "force_max", 128);
@@ -917,14 +1040,14 @@ void rulesetToSurge(INIReader &base_rule, std::vector<RulesetContent> &ruleset_c
             }
             else
                 continue;
-            retrieved_rules = materializeRulesetContent(x);
+            retrieved_rules = materializeInlineRuleset(x, max_output_bytes,
+                {.domain_regex = false, .ipv6 = surge_ver != -2});
             if(retrieved_rules.empty())
             {
                 writeLog(LOG_LEVEL_WARNING, "获取规则集失败或规则集为空：'" + x.rule_path + "'。");
                 continue;
             }
 
-            retrieved_rules = convertRuleset(retrieved_rules, x.rule_type);
             char delimiter = getLineBreak(retrieved_rules);
 
             strStrm.clear();
@@ -1245,7 +1368,9 @@ bool preserveSingBoxBaseActionRule(const rapidjson::Value &rule) {
 
 } // namespace
 
-void rulesetToSingBox(rapidjson::Document &base_rule, std::vector<RulesetContent> &ruleset_content_array, bool overwrite_original_rules, RuleConversionStats *stats)
+void rulesetToSingBox(rapidjson::Document &base_rule, std::vector<RulesetContent> &ruleset_content_array,
+                      bool overwrite_original_rules, RuleConversionStats *stats,
+                      size_t max_output_bytes)
 {
     ForceMaxCooperativeBatch checkpoint(
         effectiveSettings().resourceControlEffective == "force_max", 128);
@@ -1303,7 +1428,7 @@ void rulesetToSingBox(rapidjson::Document &base_rule, std::vector<RulesetContent
         if(settings.maxAllowedRules && total_rules > settings.maxAllowedRules)
             break;
         rule_group = x.rule_group;
-        retrieved_rules = materializeRulesetContent(x);
+        retrieved_rules = materializeInlineRuleset(x, max_output_bytes);
         if(retrieved_rules.empty())
         {
             writeLog(LOG_LEVEL_WARNING, "获取规则集失败或规则集为空：'" + x.rule_path + "'。");
@@ -1321,7 +1446,6 @@ void rulesetToSingBox(rapidjson::Document &base_rule, std::vector<RulesetContent
             }
             continue;
         }
-        retrieved_rules = convertRuleset(retrieved_rules, x.rule_type);
         char delimiter = getLineBreak(retrieved_rules);
 
         strStrm.clear();

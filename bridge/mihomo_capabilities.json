@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "module": "github.com/metacubex/mihomo",
-  "module_version": "v1.19.35-0.20261120001809-100ff73ae769",
+  "module_version": "v1.19.35-0.20261129002152-4ffa6eea4bcb",
   "schemes": [
     "hysteria",
     "hysteria2",
@@ -434,6 +434,14 @@
       },
       "username": {
         "kind": "string",
+        "required": false
+      },
+      "ws": {
+        "kind": "bool",
+        "required": false
+      },
+      "ws-opts": {
+        "kind": "object",
         "required": false
       }
     },

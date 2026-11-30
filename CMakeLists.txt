@@ -213,7 +213,7 @@ TARGET_LINK_LIBRARIES(${BUILD_TARGET_NAME} ${LIBCRON_LIBRARIES})
 # c-shared 模式：解决 musl/Alpine 环境下 Go runtime 初始化问题
 IF(EXISTS "${CMAKE_SOURCE_DIR}/bridge/libmihomo.so")
     MESSAGE(STATUS "Found mihomo Go shared library (.so), enabling native parser support")
-    TARGET_INCLUDE_DIRECTORIES(${BUILD_TARGET_NAME} PRIVATE "${CMAKE_SOURCE_DIR}/bridge")
+    TARGET_INCLUDE_DIRECTORIES(${BUILD_TARGET_NAME} BEFORE PRIVATE "${CMAKE_SOURCE_DIR}/bridge")
     TARGET_COMPILE_DEFINITIONS(${BUILD_TARGET_NAME} PRIVATE USE_MIHOMO_PARSER)
     
     # Link pthread (required by Go runtime on Linux)
@@ -226,7 +226,7 @@ IF(EXISTS "${CMAKE_SOURCE_DIR}/bridge/libmihomo.so")
     
 ELSEIF(EXISTS "${CMAKE_SOURCE_DIR}/bridge/libmihomo.a")
     MESSAGE(STATUS "Found mihomo Go static library (.a), enabling native parser support")
-    TARGET_INCLUDE_DIRECTORIES(${BUILD_TARGET_NAME} PRIVATE "${CMAKE_SOURCE_DIR}/bridge")
+    TARGET_INCLUDE_DIRECTORIES(${BUILD_TARGET_NAME} BEFORE PRIVATE "${CMAKE_SOURCE_DIR}/bridge")
     TARGET_COMPILE_DEFINITIONS(${BUILD_TARGET_NAME} PRIVATE USE_MIHOMO_PARSER)
     
     # Link pthread BEFORE Go library (required by Go runtime)
@@ -249,7 +249,7 @@ ELSEIF(EXISTS "${CMAKE_SOURCE_DIR}/bridge/libmihomo.a")
     ENDIF()
 ELSE()
     MESSAGE(WARNING
-        "mihomo Go library not found; Clash/ClashR node parsing is disabled")
+        "mihomo Go library not found; Clash/ClashR node parsing and inline MRS expansion are disabled")
 ENDIF()
 
 IF(WIN32)

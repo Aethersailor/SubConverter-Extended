@@ -2,6 +2,7 @@ package main
 
 /*
 #include <stdlib.h>
+enum { MRS_OK, MRS_INVALID, MRS_OUTPUT_LIMIT };
 */
 import "C"
 import (
@@ -83,6 +84,25 @@ func ConvertSubscription(data *C.char) *C.char {
 	}
 
 	return C.CString(string(result))
+}
+
+//export DecodeMrsRuleset
+func DecodeMrsRuleset(data *C.char, size C.size_t, ipcidr C.int, limit C.size_t, result **C.char, resultSize *C.size_t) C.int {
+	if data == nil || uint64(size) > uint64(^uint(0)>>1) {
+		return C.MRS_INVALID
+	}
+	// The C++ owner keeps this binary buffer alive for the synchronous call.
+	input := unsafe.Slice((*byte)(unsafe.Pointer(data)), int(size))
+	text, err := decodeMrsRuleset(input, ipcidr != 0, uint64(limit))
+	if err == errMrsOutputLimit {
+		return C.MRS_OUTPUT_LIMIT
+	}
+	if err != nil {
+		return C.MRS_INVALID
+	}
+	*result = (*C.char)(C.CBytes(text))
+	*resultSize = C.size_t(len(text))
+	return C.MRS_OK
 }
 
 // FreeString frees memory allocated by Go (must be called from C++ after using the result)

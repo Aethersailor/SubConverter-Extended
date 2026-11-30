@@ -53,7 +53,7 @@ func testUpdater(t *testing.T) *updater {
 	if err := os.MkdirAll(state, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	return &updater{root: root, stateDir: state, pending: filepath.Join(state, "pending.json"), statePath: filepath.Join(state, "status.json"), logPath: filepath.Join(state, "update.log"), config: defaultConfig(), arch: runtime.GOARCH, assetName: "SubConverter-Extended-%s-linux-" + runtime.GOARCH + ".tar.gz", maxArchive: 26_214_400}
+	return &updater{root: root, stateDir: state, pending: filepath.Join(state, "pending.json"), statePath: filepath.Join(state, "status.json"), logPath: filepath.Join(state, "update.log"), config: defaultConfig(), arch: runtime.GOARCH, assetName: "SubConverter-Extended-%s-linux-" + runtime.GOARCH + ".tar.gz"}
 }
 
 // Run the errno filter in a child, so neither the test runner nor later tests

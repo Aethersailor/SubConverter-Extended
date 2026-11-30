@@ -32,6 +32,7 @@ COPY bridge/age.go ./
 COPY bridge/parser.go ./
 COPY bridge/preprocess.go ./
 COPY bridge/mieru.go ./
+COPY bridge/mrs.go ./
 COPY bridge/cmd/portable-updater/ ./cmd/portable-updater/
 
 RUN set -xe && \

@@ -19,8 +19,6 @@ GITHUB_DOWNLOAD_ROOT="https://github.com/${GITHUB_REPOSITORY}/releases/download"
 USER_AGENT='SubConverter-Extended-OpenWrt-Updater/1'
 MAX_RELEASE_MANIFEST_SIZE=1048576
 MAX_RELEASE_SUMS_SIZE=1048576
-# Keep this aligned with scripts/ci/size-budgets.json release-openwrt.
-MAX_RELEASE_APK_SIZE=26214400
 
 PROGRAM_ROOT='/opt/subconverter-extended'
 BUILD_INFO="${PROGRAM_ROOT}/BUILD-INFO.json"
@@ -591,8 +589,7 @@ validate_release_json() {
   sums_state="$(json_one "$release_file" "@.assets[@.name=\"${sums_name}\"].state" 2>/dev/null || :)"
 
   [ "$asset_state" = 'uploaded' ] && [ "$manifest_state" = 'uploaded' ] && [ "$sums_state" = 'uploaded' ] || return 1
-  is_uint "$asset_size" && [ "$asset_size" -gt 0 ] && \
-    [ "$asset_size" -le "$MAX_RELEASE_APK_SIZE" ] || return 1
+  is_uint "$asset_size" && [ "$asset_size" -gt 0 ] || return 1
   is_uint "$manifest_size" && [ "$manifest_size" -gt 0 ] && \
     [ "$manifest_size" -le "$MAX_RELEASE_MANIFEST_SIZE" ] || return 1
   is_uint "$sums_size" && [ "$sums_size" -gt 0 ] && \
@@ -831,7 +828,6 @@ resolve_release_manifest_bundle() {
      { [ -n "$expected_tag" ] && [ "$manifest_tag" != "$expected_tag" ]; } || \
      ! is_revision "$manifest_revision" || [ -z "$manifest_build_date" ] || \
      ! is_uint "$manifest_asset_size" || [ "$manifest_asset_size" -le 0 ] || \
-     [ "$manifest_asset_size" -gt "$MAX_RELEASE_APK_SIZE" ] || \
      ! is_sha256 "$manifest_asset_sha" || \
      ! is_uint "$manifest_sums_size" || [ "$manifest_sums_size" -le 0 ] || \
      [ "$manifest_sums_size" -gt "$MAX_RELEASE_SUMS_SIZE" ] || \

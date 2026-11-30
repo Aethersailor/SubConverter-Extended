@@ -7,6 +7,8 @@
 #include <cstdint>
 #include <cstddef>
 #include <memory>
+#include <limits>
+#include <stdexcept>
 
 #include <yaml-cpp/yaml.h>
 #include <rapidjson/document.h>
@@ -50,6 +52,13 @@ struct RuleConversionStats
     }
 };
 
+class RulesetConversionError : public std::runtime_error
+{
+public:
+    RulesetConversionError(const RulesetContent &source, const char *reason)
+        : std::runtime_error("[" + source.rule_group + "] " + reason) {}
+};
+
 struct StashRuleConversionStats
 {
     size_t input_sources = 0;
@@ -71,15 +80,23 @@ void configureRulesetConversionCache(size_t max_entries,
                                      size_t max_bytes);
 void setRulesetConversionCacheGrowthFrozen(bool frozen) noexcept;
 std::string appendClashRuleTarget(const std::string &rule, const std::string &target, bool no_resolve_only = false);
-void rulesetToClash(YAML::Node &base_rule, std::vector<RulesetContent> &ruleset_content_array, bool overwrite_original_rules, bool new_field_name, RuleConversionStats *stats = nullptr);
-std::string rulesetToClashStr(YAML::Node &base_rule, std::vector<RulesetContent> &ruleset_content_array, bool overwrite_original_rules, bool new_field_name, RuleConversionStats *stats = nullptr);
+void rulesetToClash(YAML::Node &base_rule, std::vector<RulesetContent> &ruleset_content_array,
+                    bool overwrite_original_rules, bool new_field_name, RuleConversionStats *stats = nullptr,
+                    size_t max_output_bytes = std::numeric_limits<size_t>::max());
+std::string rulesetToClashStr(YAML::Node &base_rule, std::vector<RulesetContent> &ruleset_content_array,
+                              bool overwrite_original_rules, bool new_field_name, RuleConversionStats *stats = nullptr,
+                              size_t max_output_bytes = std::numeric_limits<size_t>::max());
 bool rulesetToStash(YAML::Node &base_rule,
                     const std::vector<RulesetContent> &ruleset_content_array,
                     bool overwrite_original_rules,
                     StashRuleConversionStats &stash_stats,
                     RuleConversionStats *stats,
-                    std::string &error);
-void rulesetToSurge(INIReader &base_rule, std::vector<RulesetContent> &ruleset_content_array, int surge_ver, bool overwrite_original_rules, const std::string& remote_path_prefix, RuleConversionStats *stats = nullptr);
-void rulesetToSingBox(rapidjson::Document &base_rule, std::vector<RulesetContent> &ruleset_content_array, bool overwrite_original_rules, RuleConversionStats *stats = nullptr);
+                    std::string &error, size_t max_output_bytes = std::numeric_limits<size_t>::max());
+void rulesetToSurge(INIReader &base_rule, std::vector<RulesetContent> &ruleset_content_array,
+                    int surge_ver, bool overwrite_original_rules, const std::string &remote_path_prefix,
+                    RuleConversionStats *stats = nullptr, size_t max_output_bytes = std::numeric_limits<size_t>::max());
+void rulesetToSingBox(rapidjson::Document &base_rule, std::vector<RulesetContent> &ruleset_content_array,
+                      bool overwrite_original_rules, RuleConversionStats *stats = nullptr,
+                      size_t max_output_bytes = std::numeric_limits<size_t>::max());
 
 #endif // RULECONVERT_H_INCLUDED

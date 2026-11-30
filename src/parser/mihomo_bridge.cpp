@@ -8,6 +8,10 @@
 #include <cstring>
 #include "utils/parser_memory.h"
 
+#ifdef USE_MIHOMO_PARSER
+#include "libmihomo.h"
+#endif
+
 // Go library functions (generated from libconvert.h)
 extern "C" {
 char *ConvertSubscription(char *data);
@@ -63,6 +67,30 @@ private:
 } // namespace
 
 namespace mihomo {
+
+std::string decodeMrsRuleset(const std::string &content, MrsBehavior behavior,
+                             std::size_t max_output_bytes) {
+#ifdef USE_MIHOMO_PARSER
+  LargeParseMemoryGuard memory_guard(content.size());
+  char *raw_text = nullptr;
+  std::size_t text_size = 0;
+  const auto status = DecodeMrsRuleset(const_cast<char *>(content.data()),
+                                      content.size(), behavior == MrsBehavior::IPCidr,
+                                      max_output_bytes, &raw_text, &text_size);
+  if (status == MRS_OUTPUT_LIMIT)
+    throw BoundedOutputExceeded();
+  if (status != MRS_OK)
+    throw std::invalid_argument("Invalid MRS ruleset or mismatched behavior.");
+  std::unique_ptr<char, decltype(&FreeString)> text(raw_text, &FreeString);
+  reserveBoundedOutputBytes(text_size);
+  return std::string(text.get(), text_size);
+#else
+  (void)content;
+  (void)behavior;
+  (void)max_output_bytes;
+  throw std::runtime_error("MRS expansion requires the Mihomo bridge.");
+#endif
+}
 
 std::vector<ProxyNode> parseSubscription(const std::string &subscription) {
   reserveSubscriptionParseMemory(subscription);
