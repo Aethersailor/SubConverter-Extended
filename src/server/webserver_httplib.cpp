@@ -948,7 +948,7 @@ int WebServer::start_web_server_multi(listener_args *args) {
     backend = "beast";
   if (backend == "beast")
     return startBeastWebServer(*this, args);
-  if (!backend.empty() && backend != "httplib") {
+  if (backend != "httplib") {
     writeLog(LOG_LEVEL_FATAL,
              "HTTP_BACKEND_INVALID value_length=" +
                  std::to_string(backend.size()));

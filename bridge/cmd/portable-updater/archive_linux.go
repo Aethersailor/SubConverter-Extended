@@ -91,7 +91,7 @@ func extractPortableArchive(archivePath, stagingRoot string) (string, error) {
 			if err != nil {
 				return "", err
 			}
-			written, copyErr := io.CopyN(output, tarReader, header.Size)
+			_, copyErr := io.CopyN(output, tarReader, header.Size)
 			if copyErr == nil {
 				copyErr = output.Sync()
 			}
@@ -101,9 +101,6 @@ func extractPortableArchive(archivePath, stagingRoot string) (string, error) {
 			}
 			if closeErr != nil {
 				return "", closeErr
-			}
-			if written != header.Size {
-				return "", errors.New("portable archive entry was truncated")
 			}
 		case tar.TypeSymlink, tar.TypeLink:
 			return "", fmt.Errorf("portable archive links are not supported: %q", header.Name)

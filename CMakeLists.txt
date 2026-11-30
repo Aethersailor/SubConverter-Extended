@@ -59,8 +59,6 @@ int main(){std::to_string(0);}
 
 INCLUDE("${CMAKE_CURRENT_SOURCE_DIR}/cmake/bundled_yaml_cpp.cmake")
 SET(YAML_CPP_LIBRARY yaml-cpp::yaml-cpp)
-SET(YAML_CPP_INCLUDE_DIRS "${SCE_YAML_CPP_SOURCE_DIR}/include")
-SET(YAML_CPP_LIBRARY_DIRS "")
 
 IF(NOT BUILD_STATIC_LIBRARY)
 

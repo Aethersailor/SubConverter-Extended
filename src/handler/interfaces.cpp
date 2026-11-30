@@ -8276,12 +8276,10 @@ private:
   }
 
 #ifndef NO_JS_RUNTIME
-  void executeQuickJsPass(qjs::Context &context,
-                          bool resolved_subscriptions) {
+  void executeQuickJsPass(qjs::Context &context) {
     ScopedBoundedOutputReservation memory([this](uint64_t bytes) {
       return chargeWorkingBytes(bytes);
     });
-    (void)resolved_subscriptions;
     Settings lane_settings = *settings_;
     SettingsSnapshot lane_snapshot =
         std::make_shared<const Settings>(std::move(lane_settings));
@@ -8342,8 +8340,7 @@ private:
     }
   }
 
-  void startQuickJsPass(ConversionFlow &flow,
-                        bool resolved_subscriptions) {
+  void startQuickJsPass(ConversionFlow &flow) {
     QuickJsLane *lane = globalQuickJsLane();
     if (!lane)
       throw std::runtime_error("force max QuickJS lane unavailable");
@@ -8359,22 +8356,16 @@ private:
     auto self = shared_from_this();
     if (!runQuickJsOnFlow(
             flow, *lane, std::move(options),
-            [self, resolved_subscriptions](qjs::Context &context) {
-              self->executeQuickJsPass(context,
-                                       resolved_subscriptions);
+            [self](qjs::Context &context) {
+              self->executeQuickJsPass(context);
             },
-            [self, resolved_subscriptions](
-                ConversionFlow &resumed,
-                QuickJsTaskResult result) mutable {
-              self->quickJsPassReady(resumed, result,
-                                     resolved_subscriptions);
+            [self](ConversionFlow &resumed, QuickJsTaskResult result) {
+              self->quickJsPassReady(resumed, result);
             }))
       throw std::runtime_error("failed to submit force max QuickJS pass");
   }
 
-  void quickJsPassReady(ConversionFlow &flow, QuickJsTaskResult result,
-                        bool resolved_subscriptions) {
-    (void)resolved_subscriptions;
+  void quickJsPassReady(ConversionFlow &flow, QuickJsTaskResult result) {
     if (result.status != QuickJsTaskStatus::Success) {
       if (result.status == QuickJsTaskStatus::Capacity) {
         working_capacity_exceeded_ = true;
@@ -8692,7 +8683,7 @@ private:
 #ifndef NO_JS_RUNTIME
       if (requiresQuickJsLane()) {
         releaseResolvedDependencyPayloads();
-        startQuickJsPass(flow, false);
+        startQuickJsPass(flow);
         return;
       }
 #endif

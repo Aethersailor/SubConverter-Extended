@@ -2246,7 +2246,7 @@ void explodeClash(Node yamlnode, std::vector<Proxy> &nodes) {
     uint32_t index = nodes.size();
     const std::string section = yamlnode["proxies"].IsDefined() ? "proxies" : "Proxy";
     for (uint32_t i = 0; i < yamlnode[section].size(); i++) {
-        std::string proxytype, ps, server, port, cipher, group, password = "", ports, tempPassword; //common
+        std::string proxytype, ps, server, port, cipher, group, password = "", ports; //common
         std::string type = "none", id, aid = "0", net = "tcp", path, host, edge, tls, sni; //vmess
         std::string fp = "chrome", pbk, sid, packet_encoding; //vless
         std::string plugin, pluginopts, pluginopts_mode, pluginopts_host, pluginopts_mux; //ss
@@ -3904,10 +3904,10 @@ bool explodeSurge(std::string surge, std::vector<Proxy> &nodes) {
 
     for (auto &x: proxies) {
         std::string remarks, server, port, method, username, password, sni; //common
-        std::string plugin, pluginopts, pluginopts_mode, pluginopts_host, mod_url, mod_md5; //ss
+        std::string plugin, pluginopts, pluginopts_mode, pluginopts_host; //ss
         std::string id, net, tls, host, edge, path, fp; //v2
         std::string protocol, protoparam; //ssr
-        std::string section, ip, ipv6, private_key, public_key, mtu, test_url, client_id, peer, keepalive; //wireguard
+        std::string section, ip, ipv6, private_key, mtu, test_url, peer, keepalive; //wireguard
         string_array dns_servers;
         string_multimap wireguard_config;
         std::string version, aead = "1", obfs_uri, reuse_text, snell_mode,
@@ -3948,22 +3948,8 @@ bool explodeSurge(std::string surge, std::vector<Proxy> &nodes) {
             case "reject-tinygif"_hash:
                 continue;
             case "custom"_hash: //surge 2 style custom proxy
-                //remove module detection to speed up parsing and compatible with broken module
-                /*
-                mod_url = trim(configs[5]);
-                if(parsedMD5.count(mod_url) > 0)
-                {
-                    mod_md5 = parsedMD5[mod_url]; //read calculated MD5 from map
-                }
-                else
-                {
-                    mod_md5 = getMD5(webGet(mod_url)); //retrieve module and calculate MD5
-                    parsedMD5.insert(std::pair<std::string, std::string>(mod_url, mod_md5)); //save unrecognized module MD5 to map
-                }
-                */
-
-                //if(mod_md5 == modSSMD5) //is SSEncrypt module
             {
+                // Ignore the legacy module URL so unavailable modules still parse.
                 if (configs.size() < 5)
                     continue;
                 server = trim(configs[1]);
@@ -4012,8 +3998,6 @@ bool explodeSurge(std::string surge, std::vector<Proxy> &nodes) {
                 ssConstruct(node, SS_DEFAULT_GROUP, remarks, server, port, password, method, plugin, pluginopts, udp,
                             tfo, scv);
             }
-            //else
-            //    continue;
             break;
             case "ss"_hash: //surge 3 style ss proxy
                 server = trim(configs[1]);
@@ -5328,18 +5312,16 @@ void explodeSingbox(rapidjson::Value &outbounds, std::vector<Proxy> &nodes) {
     uint32_t index = nodes.size();
     for (rapidjson::SizeType i = 0; i < outbounds.Size(); ++i) {
         if (outbounds[i].IsObject()) {
-            std::string proxytype, ps, server, port, cipher, group, password, ports, tempPassword; //common
+            std::string proxytype, ps, server, port, cipher, group, password, ports; //common
             std::string type = "none", id, aid = "0", net = "tcp", path, host, edge, tls, sni; //vmess
-            std::string fp = "chrome", pbk, sid, packet_encoding; //vless
-            std::string plugin, pluginopts, pluginopts_mode, pluginopts_host, pluginopts_mux; //ss
-            std::string protocol, protoparam, obfs, obfsparam; //ssr
+            std::string pbk, sid, packet_encoding; //vless
+            std::string plugin, pluginopts; //ss
             std::string flow, mode; //trojan
             std::string user; //socks
-            std::string ip, ipv6, private_key, public_key, mtu; //wireguard
+            std::string public_key; //wireguard
             std::string auth, auth_str, up, down, obfsParam, insecure, alpn,
                         hysteria_network, hop_interval; //hysteria
             std::string obfsPassword; //hysteria2
-            string_array dns_server;
             std::string fingerprint;
             std::string congestion_control, udp_relay_mode; //quic
             tribool udp, tfo, scv, rrt, disableSni;

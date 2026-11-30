@@ -159,8 +159,6 @@ struct OwnerAdmission::Core
                : options.wait_bytes;
   }
 
-  bool hasWaiting() const noexcept { return waiting_entries != 0; }
-
   bool hasLegalWaiting() const noexcept {
     for (const auto &queue : queues)
       if (!queue.empty() && canGrant(queue.front()->options.bytes,

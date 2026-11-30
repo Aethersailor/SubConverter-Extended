@@ -63,8 +63,6 @@ void processEscapeChar(std::string &str)
     string_size pos = str.find('\\');
     while(pos != std::string::npos)
     {
-        if(pos == str.size())
-            break;
         switch(str[pos + 1])
         {
         case 'n':

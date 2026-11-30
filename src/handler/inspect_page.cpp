@@ -567,12 +567,6 @@ std::string page(Request &request, Response &response) {
             background: var(--accent-gradient);
         }
 
-        .hint {
-            color: var(--text-muted);
-            font-size: 0.86rem;
-            line-height: 1.45;
-        }
-
         .summary-grid {
             display: grid;
             grid-template-columns: repeat(auto-fit, minmax(132px, 1fr));

@@ -178,10 +178,7 @@ func isCompatibleProxyValue(value any, kind string) bool {
 			return true
 		case string:
 			_, err := strconv.ParseBool(typed)
-			if err == nil {
-				return true
-			}
-			return typed == "0" || typed == "1"
+			return err == nil
 		case int, int8, int16, int32, int64,
 			uint, uint8, uint16, uint32, uint64:
 			integer, ok := proxyInteger(value)

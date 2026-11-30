@@ -887,7 +887,7 @@ void refreshRulesets(RulesetConfigs &ruleset_list,
   RequestStageTimer rules_timer(RequestStage::Rules);
   ruleset_content_array.clear();
   ruleset_content_array.reserve(ruleset_list.size());
-  std::string rule_group, rule_url, rule_url_typed, interval;
+  std::string rule_group, rule_url, rule_url_typed;
   RulesetContent rc;
 
   const Settings &settings = effectiveSettings();
@@ -2130,9 +2130,7 @@ ExternalConfigLoadStatus loadExternalYAML(YAML::Node &node,
                                           ExternalConfig &ext,
                                           FetchContext context) {
   const Settings &settings = effectiveSettings();
-  YAML::Node section = node["custom"], object;
-  std::string name, type, url, interval;
-  std::string group, strLine;
+  YAML::Node section = node["custom"];
 
   section["clash_rule_base"] >> ext.clash_rule_base;
   section["surge_rule_base"] >> ext.surge_rule_base;

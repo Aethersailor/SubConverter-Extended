@@ -58,7 +58,6 @@ if (UNIX AND NOT PCRE2_FOUND)
 		if (PCRE2_CONFIG_CFLAGS)
 			string (REGEX MATCHALL "-I[^ ]+" _pcre2_dashI ${PCRE2_CONFIG_CFLAGS})
 			string (REGEX REPLACE "-I" "" _pcre2_includepath "${_pcre2_dashI}")
-			string (REGEX REPLACE "-I[^ ]+" "" _pcre2_cflags_other ${PCRE2_CONFIG_CFLAGS})
 		endif (PCRE2_CONFIG_CFLAGS)
 		execute_process (COMMAND ${PCRE2_CONFIG} --libs8
 			ERROR_QUIET OUTPUT_STRIP_TRAILING_WHITESPACE
