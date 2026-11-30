@@ -36,16 +36,7 @@ func decodeMrsRuleset(input []byte, ipcidr bool, limit uint64) ([]byte, error) {
 	if _, err = io.CopyN(io.Discard, decoder, header.Extra); err != nil {
 		return nil, err
 	}
-	// Even "::/0\n" needs 32 range bytes. The fixed allowance covers the
-	// version byte, three array lengths, and bitmap word rounding.
-	bodyLimit := int64(math.MaxInt - 1)
-	if limit < uint64(bodyLimit-64)/8 {
-		bodyLimit = 64 + int64(limit)*8
-	}
-	body, err := io.ReadAll(io.LimitReader(decoder, bodyLimit+1))
-	if int64(len(body)) > bodyLimit {
-		return nil, errMrsOutputLimit
-	}
+	body, err := io.ReadAll(decoder)
 	if err != nil || len(body) == 0 || body[0] != 1 {
 		return nil, errInvalidMrs
 	}
@@ -152,14 +143,13 @@ func dumpMrsDomains(body []byte, limit uint64) ([]byte, error) {
 }
 
 // In Mihomo's level-order trie each zero introduces one child label and each
-// one terminates a node. Check the traversal indices and depth before giving
-// the frame to the official recursive enumerator.
+// one terminates a node. The tree ends when every discovered node is visited.
 func validMrsDomainTree(leaves, bitmap, labels []byte) bool {
 	nodes := len(labels) + 1
 	if (nodes-1)/64 >= len(leaves)/8 {
 		return false
 	}
-	seen, levelEnd, children, depth := 0, 1, 0, 0
+	seen, children := 0, 0
 	for offset := 0; offset < len(bitmap); offset += 8 {
 		word := binary.BigEndian.Uint64(bitmap[offset:])
 		for i := 0; i < 64; i++ {
@@ -171,16 +161,8 @@ func validMrsDomainTree(leaves, bitmap, labels []byte) bool {
 				continue
 			}
 			seen++
-			if seen == levelEnd {
-				if seen == children+1 {
-					return seen == nodes
-				}
-				// A DNS name fits in 255 wire bytes, including its root.
-				depth++
-				if depth > 255 {
-					return false
-				}
-				levelEnd = children + 1
+			if seen == children+1 {
+				return seen == nodes
 			}
 		}
 	}
