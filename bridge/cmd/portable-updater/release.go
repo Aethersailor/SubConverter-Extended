@@ -388,8 +388,8 @@ func (u *updater) metadataFromAPI(ctx context.Context, source string) (releaseMe
 			return releaseMetadata{}, true, err
 		}
 	}
-	if targetAsset.Size > u.maxArchive || manifestAPIAsset.Size > maxReleaseManifestSize {
-		return releaseMetadata{}, true, errors.New("Release asset exceeds the portable updater size budget")
+	if manifestAPIAsset.Size > maxReleaseManifestSize {
+		return releaseMetadata{}, true, errors.New("Release manifest exceeds the updater size limit")
 	}
 	manifestDigest, _ := parseAPIDigest(manifestAPIAsset.Digest)
 
@@ -469,9 +469,6 @@ func (u *updater) metadataFromLatestManifest(ctx context.Context) (releaseMetada
 		if err != nil {
 			failures = append(failures, fmt.Sprintf("%s: %v", source, err))
 			continue
-		}
-		if asset.Size > u.maxArchive {
-			return releaseMetadata{}, errors.New("portable archive exceeds the updater size budget")
 		}
 		return releaseMetadata{
 			Version:        manifest.Version,
@@ -584,7 +581,7 @@ func (u *updater) downloadRelease(ctx context.Context, metadata releaseMetadata)
 		}
 		temporaryPath := temporary.Name()
 		_ = temporary.Close()
-		err = downloadExpectedFile(ctx, target, temporaryPath, metadata.AssetSize, metadata.AssetSHA256, u.maxArchive)
+		err = downloadExpectedFile(ctx, target, temporaryPath, metadata.AssetSize, metadata.AssetSHA256)
 		if err != nil {
 			_ = os.Remove(temporaryPath)
 			failures = append(failures, fmt.Sprintf("%s: %v", source, err))
@@ -602,8 +599,8 @@ func (u *updater) downloadRelease(ctx context.Context, metadata releaseMetadata)
 	return "", "", fmt.Errorf("all portable archive sources failed: %s", strings.Join(failures, "; "))
 }
 
-func downloadExpectedFile(ctx context.Context, target, destination string, expectedSize int64, expectedSHA string, maximumSize int64) error {
-	if expectedSize < 1 || expectedSize > maximumSize || !validSHA256(expectedSHA) {
+func downloadExpectedFile(ctx context.Context, target, destination string, expectedSize int64, expectedSHA string) error {
+	if expectedSize < 1 || !validSHA256(expectedSHA) {
 		return errors.New("invalid expected archive identity")
 	}
 	response, err := request(ctx, target)
@@ -611,7 +608,7 @@ func downloadExpectedFile(ctx context.Context, target, destination string, expec
 		return err
 	}
 	defer response.Body.Close()
-	if response.ContentLength > maximumSize || (response.ContentLength >= 0 && response.ContentLength != expectedSize) {
+	if response.ContentLength >= 0 && response.ContentLength != expectedSize {
 		return fmt.Errorf("archive Content-Length mismatch: %d != %d", response.ContentLength, expectedSize)
 	}
 	file, err := os.OpenFile(destination, os.O_WRONLY|os.O_TRUNC, 0o600)
@@ -619,7 +616,7 @@ func downloadExpectedFile(ctx context.Context, target, destination string, expec
 		return err
 	}
 	hash := sha256.New()
-	written, copyErr := io.Copy(io.MultiWriter(file, hash), io.LimitReader(response.Body, maximumSize+1))
+	written, copyErr := io.Copy(io.MultiWriter(file, hash), io.LimitReader(response.Body, expectedSize))
 	if copyErr != nil {
 		file.Close()
 		return copyErr
@@ -633,6 +630,12 @@ func downloadExpectedFile(ctx context.Context, target, destination string, expec
 	}
 	if written != expectedSize {
 		return fmt.Errorf("archive size mismatch: %d != %d", written, expectedSize)
+	}
+	if _, err := io.CopyN(io.Discard, response.Body, 1); err != io.EOF {
+		if err != nil {
+			return err
+		}
+		return fmt.Errorf("archive exceeds its declared size of %d bytes", expectedSize)
 	}
 	actualSHA := hex.EncodeToString(hash.Sum(nil))
 	if actualSHA != expectedSHA {

@@ -49,10 +49,9 @@ func portableTarget() (portableTargetInfo, error) {
 		return portableTargetInfo{}, fmt.Errorf("unsupported portable Linux architecture: %s", runtime.GOARCH)
 	}
 	return portableTargetInfo{
-		Platform:       "linux",
-		Architecture:   architecture,
-		AssetName:      "SubConverter-Extended-%s-linux-" + architecture + ".tar.gz",
-		MaxArchiveSize: 26_214_400,
+		Platform:     "linux",
+		Architecture: architecture,
+		AssetName:    "SubConverter-Extended-%s-linux-" + architecture + ".tar.gz",
 	}, nil
 }
 

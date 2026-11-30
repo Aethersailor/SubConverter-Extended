@@ -44,10 +44,9 @@ func portableTarget() (portableTargetInfo, error) {
 		return portableTargetInfo{}, fmt.Errorf("unsupported portable Windows architecture: %s", runtime.GOARCH)
 	}
 	return portableTargetInfo{
-		Platform:       "windows",
-		Architecture:   "amd64",
-		AssetName:      "SubConverter-Extended-%s-windows-amd64.zip",
-		MaxArchiveSize: 18_874_368,
+		Platform:     "windows",
+		Architecture: "amd64",
+		AssetName:    "SubConverter-Extended-%s-windows-amd64.zip",
 	}, nil
 }
 
