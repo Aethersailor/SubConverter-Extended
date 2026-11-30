@@ -76,12 +76,9 @@ void setcd(std::string &file) {
 #else
   char szTemp[4096] = {}, filename[256] = {};
   std::string path;
-  char *ret = realpath(file.data(), szTemp);
-  if (ret == nullptr)
+  if (realpath(file.data(), szTemp) == nullptr)
     return;
-  ret = strcpy(filename, strrchr(szTemp, '/') + 1);
-  if (ret == nullptr)
-    return;
+  strcpy(filename, strrchr(szTemp, '/') + 1);
   strrchr(szTemp, '/')[1] = '\0';
   file.assign(filename);
   path.assign(szTemp);

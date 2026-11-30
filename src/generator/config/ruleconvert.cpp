@@ -934,8 +934,6 @@ void rulesetToSurge(INIReader &base_rule, std::vector<RulesetContent> &ruleset_c
         }
     }
 
-    const std::string rule_match_regex = "^(.*?,.*?)(,.*)(,.*)$";
-
     string_view_array temp(4);
     for(RulesetContent &x : ruleset_content_array)
     {

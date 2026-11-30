@@ -173,12 +173,9 @@ public:
                                         std::exception_ptr)>;
 
     explicit CacheFetchOperation(
-        CacheFetchOwnerKind owner_kind,
         std::chrono::steady_clock::time_point work_deadline =
             std::chrono::steady_clock::time_point::max())
-        : owner_kind_(owner_kind), work_deadline_(work_deadline) {}
-
-    CacheFetchOwnerKind ownerKind() const noexcept { return owner_kind_; }
+        : work_deadline_(work_deadline) {}
 
     AttachResult attachConsumer()
     {
@@ -332,7 +329,6 @@ private:
     std::condition_variable condition_;
     bool done_ = false;
     bool abandoned_ = false;
-    const CacheFetchOwnerKind owner_kind_;
     const std::chrono::steady_clock::time_point work_deadline_;
     uint64_t consumers_ = 0;
     uint64_t next_callback_id_ = 1;
@@ -4055,7 +4051,6 @@ public:
     }
 
     const OwnedWebGetRequest &request() const noexcept { return request_; }
-    OwnedWebGetResult &result() noexcept { return result_; }
     const std::string &effectiveUrl() const noexcept { return effective_url_; }
     const ResolvedProxyPolicy &proxySnapshot() const noexcept {
         return proxy_snapshot_;
@@ -4063,7 +4058,6 @@ public:
     const ResolvedProxyRoute &initialRoute() const noexcept {
         return initial_route_;
     }
-    bool preparedData() const noexcept { return prepared_data_; }
 
 public:
     string_icase_map *requestHeaders() noexcept
@@ -4178,8 +4172,7 @@ public:
                 auto iter = cache_fetches.find(registry_key);
                 if(iter == cache_fetches.end())
                 {
-                    operation = std::make_shared<CacheFetchOperation>(
-                        CacheFetchOwnerKind::Sync);
+                    operation = std::make_shared<CacheFetchOperation>();
                     cache_fetches.emplace(registry_key, operation);
                     owner = true;
                 }
@@ -5222,7 +5215,7 @@ void webGetOwnedAsync(OwnedWebGetRequest request,
                     if(iter == cache_fetches.end())
                     {
                         operation = std::make_shared<CacheFetchOperation>(
-                            CacheFetchOwnerKind::Async, work_deadline);
+                            work_deadline);
                         cache_fetches.emplace(registry_key, operation);
                         owner = true;
                     }

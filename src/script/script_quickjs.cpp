@@ -449,28 +449,6 @@ int ShowMsgbox(const std::string &title, const std::string &content, uint16_t ty
 #endif // _WIN32
 }
 
-template<typename... Targs>
-struct Lambda {
-    template<typename Tret, typename T>
-    static Tret lambda_ptr_exec(Targs... args) {
-        return (Tret) (*(T*)fn<T>())(args...);
-    }
-
-    template<typename Tret = void, typename Tfp = Tret(*)(Targs...), typename T>
-    static Tfp ptr(T& t) {
-        fn<T>(&t);
-        return (Tfp) lambda_ptr_exec<Tret, T>;
-    }
-
-    template<typename T>
-    static void* fn(void* new_fn = nullptr) {
-        static void* fn;
-        if (new_fn != nullptr)
-            fn = new_fn;
-        return fn;
-    }
-};
-
 uint32_t currentTime()
 {
     return time(nullptr);

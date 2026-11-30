@@ -6418,7 +6418,7 @@ void proxyToQuan(std::vector<Proxy> &nodes, INIReader &ini,
     string_array filtered_nodelist;
     std::string type;
     std::string singlegroup;
-    std::string name, proxies;
+    std::string proxies;
 
     switch (x.Type) {
     case ProxyGroupType::Select:
@@ -7246,7 +7246,7 @@ void proxyToMellow(std::vector<Proxy> &nodes, INIReader &ini,
   std::string url;
   tribool tfo, scv;
   std::vector<Proxy> nodelist;
-  string_array vArray, remarks_list;
+  string_array remarks_list;
   RemarkSet used_remarks;
   used_remarks.reserve(nodes.size());
 
@@ -7865,7 +7865,7 @@ std::string proxyToLoon(std::vector<Proxy> &nodes, const std::string &base_conf,
   for (const ProxyGroupConfig &x : extra_proxy_group) {
     const size_t current_group_index = ++loon_group_index;
     string_array filtered_nodelist;
-    std::string group, group_extra;
+    std::string group;
 
     switch (x.Type) {
     case ProxyGroupType::Select:

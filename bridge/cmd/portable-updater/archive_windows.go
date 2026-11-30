@@ -83,7 +83,7 @@ func extractPortableArchive(archivePath, stagingRoot string) (string, error) {
 			input.Close()
 			return "", err
 		}
-		written, copyErr := io.CopyN(output, input, int64(entry.UncompressedSize64))
+		_, copyErr := io.CopyN(output, input, int64(entry.UncompressedSize64))
 		closeInputErr := input.Close()
 		closeOutputErr := output.Close()
 		if copyErr != nil {
@@ -94,9 +94,6 @@ func extractPortableArchive(archivePath, stagingRoot string) (string, error) {
 		}
 		if closeOutputErr != nil {
 			return "", closeOutputErr
-		}
-		if written != int64(entry.UncompressedSize64) {
-			return "", errors.New("portable archive entry was truncated")
 		}
 	}
 	return targetRoot, nil

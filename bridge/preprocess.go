@@ -159,7 +159,7 @@ func normalizeLegacyShadowrocketVMess(line string) string {
 		return line
 	}
 	server, port, ok := splitHostPortLoose(serverPort)
-	if !ok || uuid == "" || server == "" || port == "" {
+	if !ok || uuid == "" || server == "" {
 		return line
 	}
 	if _, err := strconv.Atoi(port); err != nil {
