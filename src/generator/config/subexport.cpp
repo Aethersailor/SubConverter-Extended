@@ -2648,7 +2648,7 @@ std::string proxyToClash(std::vector<Proxy> &nodes,
   if (has_external_rules) {
     yamlnode.remove(rules_field_name);
     rulesetToClash(yamlnode, ruleset_content_array, true,
-                   ext.clash_new_field_name, ext.rule_stats);
+                   ext.clash_new_field_name, ext.rule_stats, max_output_bytes);
     string_array generated_rules;
     if (yamlnode[rules_field_name].IsDefined() &&
         yamlnode[rules_field_name].IsSequence())
@@ -2662,14 +2662,14 @@ std::string proxyToClash(std::vector<Proxy> &nodes,
   if (bounded_output) {
     rulesetToClash(yamlnode, ruleset_content_array,
                    ext.overwrite_original_rules, ext.clash_new_field_name,
-                   ext.rule_stats);
+                   ext.rule_stats, max_output_bytes);
     return dump_with_extracted_fields();
   }
 
   std::string output_content =
       rulesetToClashStr(yamlnode, ruleset_content_array,
                         ext.overwrite_original_rules, ext.clash_new_field_name,
-                        ext.rule_stats);
+                        ext.rule_stats, max_output_bytes);
 
   // 提取 proxy-providers，手动控制输出顺序
   // 使用之前在 998-1002 行已提取的 proxy_providers_yaml
@@ -4214,7 +4214,7 @@ static std::string proxyToStashImpl(
     std::string stash_rule_error;
     if (!rulesetToStash(root, ruleset_content_array,
                         ext.overwrite_original_rules, ext.stash_rule_stats,
-                        ext.rule_stats, stash_rule_error)) {
+                        ext.rule_stats, stash_rule_error, max_output_bytes)) {
       ext.external_rule_error = std::move(stash_rule_error);
       writeLog(LOG_LEVEL_WARNING,
                "STASH_RULE_GENERATION input=" +
@@ -4489,6 +4489,8 @@ std::string proxyToStash(std::vector<Proxy> &nodes,
     return proxyToStashImpl(nodes, base_conf, ruleset_content_array,
                             extra_proxy_group, ext, max_output_bytes);
   } catch (const BoundedOutputExceeded &) {
+    throw;
+  } catch (const RulesetConversionError &) {
     throw;
   } catch (const std::exception &e) {
     writeLog(LOG_LEVEL_ERROR,
@@ -5039,7 +5041,7 @@ std::string proxyToSurge(std::vector<Proxy> &nodes,
   if (ext.enable_rule_generator)
     rulesetToSurge(ini, ruleset_content_array, surge_ver,
                    ext.overwrite_original_rules, ext.managed_config_prefix,
-                   ext.rule_stats);
+                   ext.rule_stats, max_output_bytes);
 
   return ini.to_string(max_output_bytes);
 }
@@ -6255,7 +6257,8 @@ std::string proxyToQuan(std::vector<Proxy> &nodes, const std::string &base_conf,
     return "";
   }
 
-  proxyToQuan(nodes, ini, ruleset_content_array, extra_proxy_group, ext);
+  proxyToQuan(nodes, ini, ruleset_content_array, extra_proxy_group, ext,
+              max_output_bytes);
 
   if (ext.nodelist) {
     string_array allnodes;
@@ -6274,7 +6277,7 @@ std::string proxyToQuan(std::vector<Proxy> &nodes, const std::string &base_conf,
 void proxyToQuan(std::vector<Proxy> &nodes, INIReader &ini,
                  std::vector<RulesetContent> &ruleset_content_array,
                  const ProxyGroupConfigs &extra_proxy_group,
-                 extra_settings &ext) {
+                 extra_settings &ext, size_t max_output_bytes) {
   TargetGenerationStats &generation_stats = ext.target_generation_stats;
   generation_stats = TargetGenerationStats{};
   generation_stats.input_nodes = nodes.size();
@@ -6471,7 +6474,7 @@ void proxyToQuan(std::vector<Proxy> &nodes, INIReader &ini,
 
   if (ext.enable_rule_generator)
     rulesetToSurge(ini, ruleset_content_array, -2, ext.overwrite_original_rules,
-                   "", ext.rule_stats);
+                   "", ext.rule_stats, max_output_bytes);
 }
 
 static std::string escapeQuanXRegexLiteral(const std::string &value) {
@@ -6690,7 +6693,8 @@ std::string proxyToQuanX(std::vector<Proxy> &nodes,
 
   if (!ext.nodelist)
     appendQuanXServerRemotes(ini, ext);
-  proxyToQuanX(nodes, ini, ruleset_content_array, extra_proxy_group, ext);
+  proxyToQuanX(nodes, ini, ruleset_content_array, extra_proxy_group, ext,
+               max_output_bytes);
   if (!ext.nodelist)
     ext.target_generation_stats.remote_references_emitted =
         ext.quanx_server_remotes.size();
@@ -6712,7 +6716,7 @@ std::string proxyToQuanX(std::vector<Proxy> &nodes,
 void proxyToQuanX(std::vector<Proxy> &nodes, INIReader &ini,
                   std::vector<RulesetContent> &ruleset_content_array,
                   const ProxyGroupConfigs &extra_proxy_group,
-                  extra_settings &ext) {
+                  extra_settings &ext, size_t max_output_bytes) {
   TargetGenerationStats &generation_stats = ext.target_generation_stats;
   generation_stats = TargetGenerationStats{};
   generation_stats.input_nodes = nodes.size();
@@ -7101,7 +7105,7 @@ void proxyToQuanX(std::vector<Proxy> &nodes, INIReader &ini,
 
   if (ext.enable_rule_generator)
     rulesetToSurge(ini, ruleset_content_array, -1, ext.overwrite_original_rules,
-                   ext.managed_config_prefix, ext.rule_stats);
+                   ext.managed_config_prefix, ext.rule_stats, max_output_bytes);
 }
 
 std::string proxyToSSD(std::vector<Proxy> &nodes, std::string &group,
@@ -7225,7 +7229,8 @@ std::string proxyToMellow(std::vector<Proxy> &nodes,
     return "";
   }
 
-  proxyToMellow(nodes, ini, ruleset_content_array, extra_proxy_group, ext);
+  proxyToMellow(nodes, ini, ruleset_content_array, extra_proxy_group, ext,
+                max_output_bytes);
 
   return ini.to_string(max_output_bytes);
 }
@@ -7233,7 +7238,7 @@ std::string proxyToMellow(std::vector<Proxy> &nodes,
 void proxyToMellow(std::vector<Proxy> &nodes, INIReader &ini,
                    std::vector<RulesetContent> &ruleset_content_array,
                    const ProxyGroupConfigs &extra_proxy_group,
-                   extra_settings &ext) {
+                   extra_settings &ext, size_t max_output_bytes) {
   TargetGenerationStats &generation_stats = ext.target_generation_stats;
   generation_stats = TargetGenerationStats{};
   generation_stats.input_nodes = nodes.size();
@@ -7376,7 +7381,7 @@ void proxyToMellow(std::vector<Proxy> &nodes, INIReader &ini,
 
   if (ext.enable_rule_generator)
     rulesetToSurge(ini, ruleset_content_array, 0, ext.overwrite_original_rules,
-                   "", ext.rule_stats);
+                   "", ext.rule_stats, max_output_bytes);
 }
 
 static std::string clampLoonAlias(const std::string &alias,
@@ -7988,7 +7993,7 @@ std::string proxyToLoon(std::vector<Proxy> &nodes, const std::string &base_conf,
 
   if (ext.enable_rule_generator)
     rulesetToSurge(ini, ruleset_content_array, -4, ext.overwrite_original_rules,
-                   ext.managed_config_prefix, ext.rule_stats);
+                   ext.managed_config_prefix, ext.rule_stats, max_output_bytes);
 
   return ini.to_string(max_output_bytes);
 }
@@ -8821,7 +8826,7 @@ std::string proxyToSingBox(std::vector<Proxy> &nodes,
     return json | SerializeObject(max_output_bytes);
 
   rulesetToSingBox(json, ruleset_content_array, ext.overwrite_original_rules,
-                   ext.rule_stats);
+                   ext.rule_stats, max_output_bytes);
 
   return json | SerializeObject(max_output_bytes);
 }

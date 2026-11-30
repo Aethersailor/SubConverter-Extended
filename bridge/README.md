@@ -13,10 +13,13 @@ The bridge is integrated into the C++ build:
   skip invalid nodes and fail only when no valid nodes remain.
 - `src/parser/mihomo_bridge.cpp` calls the exported Go functions and converts
   Mihomo JSON output into C++ proxy nodes.
+- `DecodeMrsRuleset` uses Mihomo's domain trie and CIDR set readers for inline
+  expansion of `clash-domain` and `clash-ipcidr` MRS sources. Native rule
+  providers retain the original MRS URL for the client.
 - `src/generator/config/nodemanip.cpp` selects the parser after the request
   target has been resolved. `clash` and `clashr` use the Mihomo bridge and fail
-  closed on parser errors; every other target uses the legacy parser without
-  invoking the bridge. Consequently, `target=auto` uses Mihomo only when its
+  closed on parser errors; every other target uses the legacy node parser.
+  Consequently, `target=auto` uses Mihomo for node parsing only when its
   User-Agent resolves to `clash` or `clashr`.
 - `CMakeLists.txt` enables `USE_MIHOMO_PARSER` automatically when either
   `bridge/libmihomo.so` or `bridge/libmihomo.a` is present.

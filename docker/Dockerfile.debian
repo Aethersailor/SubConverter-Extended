@@ -26,6 +26,7 @@ COPY bridge/age.go ./
 COPY bridge/parser.go ./
 COPY bridge/preprocess.go ./
 COPY bridge/mieru.go ./
+COPY bridge/mrs.go ./
 
 RUN set -xe && \
     retry_go_dependency() { \

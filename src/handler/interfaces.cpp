@@ -6591,7 +6591,7 @@ static SubStageResponse dispatchTargetGenerator(
     SubscriptionNodeState &subscription, TargetGenerationState &generation,
     const std::string *resolved_base_content = nullptr,
     std::vector<PendingUpload> *deferred_uploads = nullptr,
-    size_t max_output_bytes = std::numeric_limits<size_t>::max()) {
+    size_t max_output_bytes = std::numeric_limits<size_t>::max()) try {
   auto &argument = request.argument;
   int *status_code = &response.status_code;
   auto &target = parsed.target;
@@ -7094,6 +7094,11 @@ static SubStageResponse dispatchTargetGenerator(
              "GIST_OPTIONAL_UPLOAD_FAILED action=return-conversion-result");
   writeLog(LOG_LEVEL_INFO, "生成完成。");
   return {};
+} catch (const RulesetConversionError &error) {
+  response.status_code = 400;
+  response.content_type = "text/plain; charset=utf-8";
+  return {true, std::string("Cannot expand MRS ruleset / 无法展开 MRS 规则集：") +
+                    error.what()};
 }
 
 static std::string assembleSubResponse(

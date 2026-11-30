@@ -24,6 +24,7 @@ extern const char *_GoStringPtr(_GoString_ s);
 #line 3 "converter.go"
 
 #include <stdlib.h>
+enum { MRS_OK, MRS_INVALID, MRS_OUTPUT_LIMIT };
 
 #line 1 "cgo-generated-wrapper"
 
@@ -91,6 +92,7 @@ extern void ReleaseUnusedMemory(void);
 extern char* ResolveAgeRecipient(char* key);
 extern char* EncryptAgeArmored(char* data, char* recipient);
 extern char* ConvertSubscription(char* data);
+extern int DecodeMrsRuleset(char* data, size_t size, int ipcidr, size_t limit, char** result, size_t* resultSize);
 extern void FreeString(char* s);
 
 #ifdef __cplusplus

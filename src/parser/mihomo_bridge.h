@@ -1,11 +1,17 @@
 #ifndef MIHOMO_BRIDGE_H
 #define MIHOMO_BRIDGE_H
 
+#include <cstddef>
 #include <string>
 #include <vector>
 
 
 namespace mihomo {
+
+enum class MrsBehavior { Domain, IPCidr };
+
+std::string decodeMrsRuleset(const std::string &content, MrsBehavior behavior,
+                             std::size_t max_output_bytes);
 
 /**
  * @brief Proxy node structure parsed from subscription links
