@@ -2235,6 +2235,10 @@ static void proxyToClashImpl(std::vector<Proxy> &nodes, YAML::Node &yamlnode,
   // 立即生成 proxy-providers 配置段（在 proxy-groups 之前）
   if (ext.use_proxy_provider && !ext.providers.empty()) {
     YAML::Node provider_node;
+    const std::string health_check_url =
+        ext.provider_health_check_url.empty()
+            ? "https://www.gstatic.com/generate_204"
+            : ext.provider_health_check_url;
 
     for (const ProxyProvider &p : ext.providers) {
       YAML::Node single_provider = provider_node[p.name];
@@ -2269,7 +2273,7 @@ static void proxyToClashImpl(std::vector<Proxy> &nodes, YAML::Node &yamlnode,
       // 健康检查配置
       YAML::Node health_check = single_provider["health-check"];
       setClashBoolean(health_check["enable"], true);
-      health_check["url"] = std::string("https://www.gstatic.com/generate_204");
+      health_check["url"] = health_check_url;
       setClashInteger(health_check["interval"], 300);
 
       // 添加 override 配置（如果用户指定了 udp 或 scv 参数）

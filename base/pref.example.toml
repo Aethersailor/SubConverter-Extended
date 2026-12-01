@@ -89,6 +89,8 @@ reload_conf_on_request = false
 interval = 3600
 # 默认省略 proxy 字段，让 Mihomo 按自身规则和模式决定下载路径；设为 true 时显式生成 proxy: DIRECT。订阅链接中的 proxy_direct: 前缀可逐条覆盖。
 proxy_direct = false
+# Clash/ClashR 自动生成的 proxy-provider 健康检查 URL，省略或留空时使用下方默认地址。
+#health_check_url = "https://www.gstatic.com/generate_204"
 
 [custom_openclash_rules]
 # 是否在服务端发起请求前，将可识别的官方 COCR 主分支 GitHub/jsDelivr 取源地址切换到 git.asailor.org。不会改写生成结果中的 URL。
