@@ -4127,6 +4127,8 @@ static std::string buildEffectiveSubPolicy(Request &request,
       parsed.generate_classical_rule_provider.get();
   policy.generator.provider_proxy_direct =
       parsed.provider_proxy_direct.get(settings.proxyProviderDirect);
+  policy.generator.provider_health_check_url =
+      settings.proxyProviderHealthCheckUrl;
   // 无论 expand 取何值，均强制使用 Mihomo 新字段名（proxy-groups / rules）
   // 避免因全局配置为旧字段名而导致 Mihomo 无法识别
   policy.generator.clash_new_field_name = true;

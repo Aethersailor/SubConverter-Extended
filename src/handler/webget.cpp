@@ -529,6 +529,11 @@ static HttpUrlTarget parse_http_url_target(const std::string &url)
     return result;
 }
 
+bool isValidHttpUrl(const std::string &url)
+{
+    return parse_http_url_target(url).valid;
+}
+
 enum class LoopbackKind
 {
     None,

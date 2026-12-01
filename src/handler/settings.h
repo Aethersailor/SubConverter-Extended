@@ -92,6 +92,7 @@ struct Settings {
   int updateInterval = 0;
   int proxyProviderInterval = kDefaultProxyProviderInterval;
   bool proxyProviderDirect = kDefaultProxyProviderDirect;
+  std::string proxyProviderHealthCheckUrl;
   bool surgePolicyPath = true;
   bool surfboardPolicyPath = true;
   bool loonRemoteProxy = true;

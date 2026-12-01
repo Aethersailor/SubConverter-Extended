@@ -303,6 +303,15 @@ static bool requireProxyProviderDirect(const std::string &value) {
   return proxy_direct;
 }
 
+static std::string readProxyProviderHealthCheckUrl(const std::string &value) {
+  std::string url = trim(value);
+  if (!url.empty() && !isValidHttpUrl(url)) {
+    throw std::invalid_argument(
+        "proxy_provider.health_check_url 必须是包含主机的 HTTP(S) URL。");
+  }
+  return url;
+}
+
 static bool pathInsideRoot(const std::string &path, const std::string &root) {
   return isPathInScope(path, root);
 }
@@ -1064,6 +1073,15 @@ void readYAMLConf(YAML::Node &node,
       global.proxyProviderDirect =
           requireProxyProviderDirect(proxy_direct.as<std::string>());
     }
+    const YAML::Node health_check_url = proxy_provider["health_check_url"];
+    if (health_check_url.IsDefined() && !health_check_url.IsNull()) {
+      if (!health_check_url.IsScalar()) {
+        throw std::invalid_argument(
+            "proxy_provider.health_check_url 必须是字符串。");
+      }
+      global.proxyProviderHealthCheckUrl =
+          readProxyProviderHealthCheckUrl(health_check_url.as<std::string>());
+    }
   }
 
   if (node["custom_openclash_rules"].IsDefined()) {
@@ -1409,6 +1427,16 @@ void readTOMLConf(toml::value &root,
       }
       global.proxyProviderDirect = proxy_direct.as_boolean();
     }
+    if (section_proxy_provider.contains("health_check_url")) {
+      const auto &health_check_url =
+          section_proxy_provider.as_table().at("health_check_url");
+      if (!health_check_url.is_string()) {
+        throw std::invalid_argument(
+            "proxy_provider.health_check_url 必须是字符串。");
+      }
+      global.proxyProviderHealthCheckUrl =
+          readProxyProviderHealthCheckUrl(health_check_url.as_string());
+    }
   }
 
   if (filter)
@@ -1685,6 +1713,7 @@ bool readConf() {
     global.proxyBypass = kDefaultProxyBypass;
     global.proxyProviderInterval = kDefaultProxyProviderInterval;
     global.proxyProviderDirect = kDefaultProxyProviderDirect;
+    global.proxyProviderHealthCheckUrl.clear();
     global.stashBase = kDefaultStashRuleBase;
     global.surgePolicyPath = true;
     global.surfboardPolicyPath = true;
@@ -1846,6 +1875,10 @@ bool readConf() {
       ini.get_if_exist("proxy_direct", proxy_direct);
       global.proxyProviderDirect =
           requireProxyProviderDirect(proxy_direct);
+    }
+    if (ini.item_exist("health_check_url")) {
+      global.proxyProviderHealthCheckUrl =
+          readProxyProviderHealthCheckUrl(ini.get("health_check_url"));
     }
   }
 
