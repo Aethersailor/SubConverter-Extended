@@ -140,11 +140,7 @@ bool invalidationPresent(const std::string &path) {
 } // namespace
 
 std::string readCacheFile(const std::string &path) {
-    if(!isPathInScope(path, cache_directory))
-        return "";
-    // The cache root, rather than the configuration working directory, owns
-    // this read. Keep the general fileGet(..., true) boundary unchanged.
-    return fileGet(path);
+    return fileGetWithin(path, cache_directory);
 }
 
 CacheUpdateResult updateCacheFiles(const std::string &body_path,

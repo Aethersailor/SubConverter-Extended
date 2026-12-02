@@ -10,6 +10,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <sys/stat.h>
 #include <vector>
 
@@ -747,11 +748,34 @@ bool isInScope(const std::string &path)
     return !error && isPathInScope(path, root.string());
 }
 
+namespace {
+std::string readAndCloseFile(std::FILE *fp, std::size_t bytes)
+{
+    std::unique_ptr<std::FILE, decltype(&closeFile)> stream(fp, closeFile);
+    std::string content(bytes, '\0');
+    std::size_t offset = 0;
+    while(offset < content.size())
+    {
+        const std::size_t count =
+            std::fread(&content[offset], 1, content.size() - offset, fp);
+        if(count == 0)
+        {
+            content.clear();
+            break;
+        }
+        offset += count;
+    }
+    const bool read_failed = std::ferror(fp) != 0;
+    const int close_result = closeFile(stream.release());
+    if(read_failed || close_result != 0)
+        content.clear();
+    return content;
+}
+} // namespace
+
 // TODO: Add preprocessor option to disable (open web service safety)
 std::string fileGet(const std::string &path, bool scope_limit)
 {
-    std::string content;
-
     if(scope_limit && !isInScope(path))
         return "";
 
@@ -773,25 +797,37 @@ std::string fileGet(const std::string &path, bool scope_limit)
         closeFile(fp);
         return "";
     }
-    content.resize(static_cast<std::size_t>(total));
-    std::size_t offset = 0;
-    while(offset < content.size())
-    {
-        const std::size_t count =
-            std::fread(&content[offset], 1, content.size() - offset, fp);
-        if(count == 0)
-        {
-            content.clear();
-            break;
-        }
-        offset += count;
-    }
-    const bool read_failed = std::ferror(fp) != 0;
-    const int close_result = closeFile(fp);
-    if(read_failed || close_result != 0)
-        content.clear();
-    return content;
+    return readAndCloseFile(fp, static_cast<std::size_t>(total));
 }
+
+std::string fileGetWithin(const std::string &path, const std::string &root)
+{
+    if(root.empty() || path.find('\0') != path.npos || root.find('\0') != root.npos) return {};
+#if !defined(_WIN32) && defined(O_NOFOLLOW)
+    // Opening a regular leaf without following it proves containment in the
+    // supplied directory, including when the directory itself is a symlink.
+    std::string_view name(path);
+    if(name.starts_with(root) && name.size() > root.size() && name[root.size()] == '/') {
+        name.remove_prefix(root.size() + 1);
+        if(!name.empty() && name != "." && name != ".." && name.find('/') == name.npos) {
+            const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+            if(fd >= 0) {
+                struct stat info{};
+                if(fstat(fd, &info) == 0 && S_ISREG(info.st_mode) && info.st_size >= 0 &&
+                   static_cast<uintmax_t>(info.st_size) <= std::string().max_size()) {
+                    if(auto *fp = fdopen(fd, "rb"))
+                        return readAndCloseFile(fp, static_cast<std::size_t>(info.st_size));
+                }
+                close(fd);
+                return {};
+            }
+            if(errno != ELOOP) return {};
+        }
+    }
+#endif
+    return isPathInScope(path, root) ? fileGet(path) : std::string{};
+}
+
 
 std::string fileGetBounded(const std::string &path, std::size_t max_bytes,
                            bool scope_limit)
