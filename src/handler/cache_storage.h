@@ -2,9 +2,13 @@
 #define CACHE_STORAGE_H_INCLUDED
 
 #include <string>
+#include <shared_mutex>
+
+extern std::shared_mutex cache_files_mutex;
 
 enum class CacheUpdateResult {
     Complete,
+    NotStored,
     Unchanged,
     UnchangedHeadersInvalidated,
     HeadersInvalidated,

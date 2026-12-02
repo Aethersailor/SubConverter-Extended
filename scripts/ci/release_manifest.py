@@ -159,6 +159,31 @@ def verify_manifest(*, root: Path, manifest: dict) -> None:
         raise ValueError("release manifest content is not canonical")
 
 
+def draft_upload_plan(root: Path, draft: dict, version: str, marker: str) -> tuple[list[Path], list[int]]:
+    if (draft["tag_name"] != version or draft["draft"] is not True or draft["prerelease"]
+            or marker not in (draft["body"] or "").splitlines()):
+        raise ValueError("existing release is not this run's draft")
+    manifest_path = root / "RELEASE-MANIFEST.json"
+    manifest = json.loads(manifest_path.read_bytes())
+    expected = {a["name"]: (a["size"], "sha256:" + a["sha256"]) for a in manifest["assets"]}
+    expected[manifest_path.name] = (manifest_path.stat().st_size, "sha256:" + _sha256(manifest_path))
+    seen = set()
+    starters = []
+    for asset in draft["assets"]:
+        name = asset["name"]
+        if name not in expected or name in seen:
+            raise ValueError(f"unexpected or duplicate draft asset: {name}")
+        seen.add(name)
+        # GitHub may retain a zero-byte starter after a failed upload.
+        if asset["state"] == "starter" and asset["size"] == 0 and type(asset.get("id")) is int and asset["id"] > 0:
+            starters.append(asset["id"])
+            continue
+        identity = expected.pop(name)
+        if asset["state"] != "uploaded" or identity != (asset["size"], asset.get("digest")):
+            raise ValueError(f"unexpected or changed draft asset: {asset['name']}")
+    return [root / name for name in sorted(expected)], starters
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -175,6 +200,12 @@ def main() -> int:
     verify = subparsers.add_parser("verify")
     verify.add_argument("--root", type=Path, required=True)
     verify.add_argument("--manifest", type=Path, required=True)
+    missing = subparsers.add_parser("missing")
+    missing.add_argument("--root", type=Path, required=True)
+    missing.add_argument("--draft", type=Path, required=True)
+    missing.add_argument("--version", required=True)
+    missing.add_argument("--marker", required=True)
+    missing.add_argument("--starters", type=Path, required=True)
     args = parser.parse_args()
 
     if args.command == "build":
@@ -191,6 +222,12 @@ def main() -> int:
             encoding="utf-8",
             newline="\n",
         )
+    elif args.command == "missing":
+        draft = json.loads(args.draft.read_bytes())
+        paths, starters = draft_upload_plan(args.root, draft, args.version, args.marker)
+        args.starters.write_text("".join(f"{asset_id}\n" for asset_id in starters), encoding="utf-8")
+        for path in paths:
+            print(path)
     else:
         manifest = json.loads(args.manifest.read_text(encoding="utf-8"))
         verify_manifest(root=args.root, manifest=manifest)

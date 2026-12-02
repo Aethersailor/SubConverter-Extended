@@ -50,30 +50,47 @@ func portableTarget() (portableTargetInfo, error) {
 	}, nil
 }
 
-func validationCommand(root string) (*exec.Cmd, error) {
+func validationCommand(root, pref string) (*exec.Cmd, error) {
 	if testWindowsFailInstalled == "1" && !strings.Contains(strings.ToLower(root), ".update\\staging\\") {
 		command := exec.Command("cmd.exe", "/d", "/c", "exit", "88")
 		command.Dir = filepath.Dir(root)
 		return command, nil
 	}
-	pref := ""
-	for _, name := range []string{"pref.toml", "pref.yml", "pref.ini"} {
-		candidate := filepath.Join(root, "base", name)
-		if info, err := os.Stat(candidate); err == nil && info.Mode().IsRegular() {
-			pref = candidate
-			break
-		}
-	}
 	if pref == "" {
-		example := filepath.Join(root, "base", "pref.example.toml")
-		content, err := os.ReadFile(example)
+		for _, name := range []string{"pref.toml", "pref.yml", "pref.ini"} {
+			candidate := filepath.Join(root, "base", name)
+			if info, err := os.Stat(candidate); err == nil && info.Mode().IsRegular() {
+				pref = candidate
+				break
+			}
+		}
+		if pref == "" {
+			pref = filepath.Join(root, "base", "pref.toml")
+		}
+	} else if !filepath.IsAbs(pref) {
+		pref = filepath.Join(root, pref)
+	}
+	if _, err := os.Stat(pref); errors.Is(err, os.ErrNotExist) {
+		extension := strings.ToLower(filepath.Ext(pref))
+		switch extension {
+		case ".yaml", ".yml":
+			extension = ".yml"
+		case ".ini":
+		default:
+			extension = ".toml"
+		}
+		content, err := os.ReadFile(filepath.Join(root, "base", "pref.example"+extension))
 		if err != nil {
-			return nil, fmt.Errorf("read Windows validation configuration example: %w", err)
+			return nil, err
 		}
-		pref = filepath.Join(root, "base", "pref.toml")
+		if err := os.MkdirAll(filepath.Dir(pref), 0o700); err != nil {
+			return nil, err
+		}
 		if err := os.WriteFile(pref, content, 0o600); err != nil {
-			return nil, fmt.Errorf("create Windows validation configuration: %w", err)
+			return nil, err
 		}
+	} else if err != nil {
+		return nil, err
 	}
 	command := exec.Command(filepath.Join(root, "subconverter.exe"), "-f", pref)
 	command.Dir = root
@@ -130,32 +147,6 @@ func atomicSwapDirectories(left, right string) error {
 		return fmt.Errorf("%w: retain previous Windows root after activation: %w", errSwapIncomplete, err)
 	}
 	return nil
-}
-
-func repairInterruptedSwap(root, candidate string) error {
-	exchangeOld := candidate + ".exchange-old"
-	rootExists := pathExists(root)
-	candidateExists := pathExists(candidate)
-	oldExists := pathExists(exchangeOld)
-
-	switch {
-	case !oldExists:
-		return nil
-	case !rootExists && candidateExists:
-		if err := os.Rename(candidate, root); err != nil {
-			return err
-		}
-		return os.Rename(exchangeOld, candidate)
-	case rootExists && !candidateExists:
-		return os.Rename(exchangeOld, candidate)
-	default:
-		return fmt.Errorf("ambiguous interrupted Windows exchange: root=%t candidate=%t old=%t", rootExists, candidateExists, oldExists)
-	}
-}
-
-func pathExists(path string) bool {
-	_, err := os.Stat(path)
-	return err == nil
 }
 
 func processAlive(pid int) bool {

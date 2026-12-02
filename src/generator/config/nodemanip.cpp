@@ -235,7 +235,9 @@ static int addSubscriptionNodes(std::string &link, std::vector<Proxy> &allNodes,
       // Recursive call or simplified processing for each link
       // Since we are already inside addNodes, and we know these are likely
       // links it's safest to treat them as individual subscriptions/nodes
-      addNodes(l, allNodes, groupID, parse_set);
+      if (addNodes(l, allNodes, groupID, parse_set) == -1 &&
+          !effectiveSettings().skipFailedLinks)
+        return -1;
     }
     return 0; // Handled
   }
@@ -256,8 +258,8 @@ static int addSubscriptionNodes(std::string &link, std::vector<Proxy> &allNodes,
     }
     strSub = fileGet(link);
   }
-  // Surge install-config links wrap a remote subscription URL.
-  else if (startsWith(link, "surge:///install-config")) {
+  // Both forms carry a subscription, even when its text contains "://".
+  else if (startsWith(link, "data:") || startsWith(link, "surge:///install-config")) {
     isSubscription = true;
   }
   // 规则 1: HTTP(S) 开头的链接
@@ -529,7 +531,9 @@ int addNodes(std::string link, std::vector<Proxy> &allNodes, int groupID,
     for (const auto &l : links) {
       if (l.empty())
         continue;
-      addNodes(l, allNodes, groupID, parse_set);
+      if (addNodes(l, allNodes, groupID, parse_set) == -1 &&
+          !effectiveSettings().skipFailedLinks)
+        return -1;
     }
     return 0;
   }

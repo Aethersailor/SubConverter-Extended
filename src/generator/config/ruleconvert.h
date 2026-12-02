@@ -19,13 +19,16 @@
 enum class RulesetDelivery
 {
     ServerFetched,
-    NativeStashProvider
+    NativeStashProvider,
+    ClashProvider
 };
 
 enum class RulesetRefreshMode
 {
     FetchAll,
-    PreferNativeStashProviders
+    PreferNativeStashProviders,
+    PreferClashProviders,
+    PreferClashClassicalProviders
 };
 
 struct RulesetContent
@@ -42,6 +45,16 @@ struct RulesetContent
     // keep rule_content so compat/adaptive retain their established path.
     std::shared_ptr<const std::string> resolved_content;
 };
+
+struct RulesetTargetCapabilities
+{
+    bool domain_regex = true;
+    bool ipv6 = true;
+    bool native_domains = false;
+};
+
+std::string convertRulesetSource(const RulesetContent &source, const std::string &content,
+                                 size_t max_output_bytes, RulesetTargetCapabilities target = {});
 
 struct RuleConversionStats
 {

@@ -20,14 +20,17 @@ A correction requires a new version.
 3. The tag push starts `Formal Release`. Before building, the workflow checks
    that the event SHA, checkout SHA, and peeled tag SHA are identical and that
    the tag commit is on the first-parent history of `master`. It also checks
-   that the GitHub Release and both registry version tags are absent.
+   that the GitHub Release and both registry version tags are absent. It records
+   each registry's current `latest` digest for promotion and recovery.
 4. Run-scoped candidate images and all packages are built from the same tag
    checkout. Package `BUILD-INFO.json`, OCI labels, asset checksums, and registry
-   manifests identify that revision. The workflow rechecks version tag
-   availability before publishing the version images to Docker Hub and GHCR.
-5. The workflow creates a draft GitHub Release, downloads its uploaded assets
-   again, and verifies their checksums and manifest against the expected
-   revision and both registry digests.
+   manifests identify that revision. The workflow builds the multi-platform
+   index from the verified image digests in both registries and checks both
+   destinations before writing a version tag.
+5. The workflow creates a draft associated with the run, uploads its assets,
+   and records the release ID and manifest checksum. It downloads the assets
+   again and verifies them against that checksum, the source revision and the
+   registry digests.
 6. The workflow publishes the GitHub Release and advances `latest` in each
    registry to the verified version digest. If either promotion fails or a
    digest differs, it attempts to restore both previous `latest` digests.
@@ -43,9 +46,12 @@ Corrections use a new version.
 
 ## Recovery
 
-Before tag creation, make corrections on `dev`. Once the version tag is
-published, keep the version and its source identity. If a release fails after a
-version image or a Release is published, check which assets and digests already
-exist before deciding how to recover. The finalization job expects a draft
-GitHub Release at entry, so rerunning it after publication does not resume the
-`latest` promotion. Verify both `latest` digests after a failed promotion.
+Before tag creation, make corrections on `dev`. After an interrupted publication,
+use **Re-run failed jobs** on the original Actions run while its one-day build
+artifacts are available. This reuses the successful build outputs. The publish
+job accepts an existing version tag only when its index digest matches those
+artifacts. The draft uploader verifies each existing asset and fills missing
+ones in the same run's draft. If the Release is already public, finalization
+verifies its recorded ID and manifest again and completes the missing `latest`
+promotion. A changed version digest, a different draft, or an independently
+advanced `latest` requires investigation.

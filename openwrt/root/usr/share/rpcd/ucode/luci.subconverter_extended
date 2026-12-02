@@ -2,7 +2,7 @@
 
 'use strict';
 
-import { access, popen, readfile } from 'fs';
+import { access, lstat, popen, readfile } from 'fs';
 import { cursor } from 'uci';
 import { connect } from 'ubus';
 import { init_enabled } from 'luci.sys';
@@ -44,6 +44,11 @@ function manual_updates() {
 	return trim(readfile('/usr/share/subconverter-extended/package-manager') || '') == 'ipk';
 }
 
+function trusted_runtime_dir() {
+	const dir = lstat('/tmp/subconverter-extended');
+	return dir?.type == 'directory' && dir.uid == 0 && !dir.perm.group_write && !dir.perm.other_write;
+}
+
 function updater_status() {
 	if (manual_updates()) {
 		const identity = parse_json(readfile(build_info)) || {};
@@ -54,7 +59,7 @@ function updater_status() {
 	if (access(updater))
 		result = parse_json(read_command(`${updater} status 2>/dev/null`));
 
-	if (!result)
+	if (!result && trusted_runtime_dir())
 		result = parse_json(readfile(update_state));
 
 	if (!result) {
@@ -86,7 +91,7 @@ function service_running() {
 function update_in_progress() {
 	if (manual_updates())
 		return false;
-	return access(update_lock) || access(update_pending);
+	return access(update_pending) || (trusted_runtime_dir() && access(update_lock));
 }
 
 function service_config() {
@@ -126,7 +131,7 @@ function status() {
 	const running = service_running();
 	const config = service_config();
 	const identity = parse_json(readfile(build_info)) || {};
-	const runtime = parse_json(readfile(runtime_state)) || {};
+	const runtime = (trusted_runtime_dir() ? parse_json(readfile(runtime_state)) : null) || {};
 	const effective_port = +runtime.listen_port >= 1 && +runtime.listen_port <= 65535
 		? +runtime.listen_port : (config.listen_port || 25500);
 
@@ -151,9 +156,10 @@ function status() {
 }
 
 function logs() {
-	const previous = access(previous_service_log)
+	const trusted = trusted_runtime_dir();
+	const previous = trusted && access(previous_service_log)
 		? complete_log_lines(read_command(`tail -c 24001 ${previous_service_log} 2>/dev/null`), 24000) : '';
-	const application = access(service_log)
+	const application = trusted && access(service_log)
 		? complete_log_lines(read_command(`tail -c 24001 ${service_log} 2>/dev/null`), 24000) : '';
 	const system = complete_log_lines(read_command(
 		'logread -e subconverter-extended -l 100 2>/dev/null | tail -c 16001'

@@ -15,7 +15,7 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-func validationCommand(root string) (*exec.Cmd, error) {
+func validationCommand(root, _ string) (*exec.Cmd, error) {
 	command := exec.Command(filepath.Join(root, "start.sh"))
 	command.Dir = root
 	return command, nil
@@ -78,16 +78,6 @@ func atomicSwapDirectories(left, right string) error {
 	}
 	if err := syncExchangeParents(left, right); err != nil {
 		return fmt.Errorf("%w: %w", errSwapIncomplete, err)
-	}
-	return nil
-}
-
-func syncExchangeParents(left, right string) error {
-	if err := syncDirectory(filepath.Dir(left)); err != nil {
-		return err
-	}
-	if filepath.Dir(left) != filepath.Dir(right) {
-		return syncDirectory(filepath.Dir(right))
 	}
 	return nil
 }
@@ -184,68 +174,6 @@ func prepareLinuxRecovery(root string) error {
 		return err
 	}
 	return syncDirectory(stateDir)
-}
-
-func repairInterruptedSwap(root, candidate string) error {
-	exchangeOld := candidate + ".exchange-old"
-	if _, err := os.Lstat(exchangeOld); errors.Is(err, os.ErrNotExist) {
-		return nil
-	} else if err != nil {
-		return err
-	}
-	var pending pendingTransaction
-	if err := readJSONFile(filepath.Join(root+".update", "pending.json"), maxStateFileSize, &pending); err != nil {
-		return err
-	}
-	if pending.Schema != stateSchema || pending.Root != root || pending.CandidateRoot != candidate {
-		return errors.New("interrupted exchange does not match the pending transaction")
-	}
-	identity := func(path string) (buildInfo, bool, error) {
-		info, err := os.Lstat(path)
-		if errors.Is(err, os.ErrNotExist) {
-			return buildInfo{}, false, nil
-		}
-		if err != nil || !info.IsDir() {
-			return buildInfo{}, false, fmt.Errorf("exchange path must be a real directory: %s: %v", path, err)
-		}
-		var build buildInfo
-		if err := readJSONFile(filepath.Join(path, "BUILD-INFO.json"), maxStateFileSize, &build); err != nil {
-			return buildInfo{}, false, err
-		}
-		if err := validateBuildInfo(build); err != nil {
-			return buildInfo{}, false, err
-		}
-		if build != pending.Old && build != pending.New {
-			return buildInfo{}, false, fmt.Errorf("unrecognized interrupted exchange identity: %s", path)
-		}
-		return build, true, nil
-	}
-	oldBuild, _, err := identity(exchangeOld)
-	if err != nil {
-		return err
-	}
-	rootBuild, rootExists, err := identity(root)
-	if err != nil {
-		return err
-	}
-	candidateBuild, candidateExists, err := identity(candidate)
-	if err != nil {
-		return err
-	}
-	switch {
-	case !rootExists && candidateExists && oldBuild != candidateBuild:
-		// Restore the pre-exchange layout; recover then validates before retrying.
-		if err := os.Rename(exchangeOld, root); err != nil {
-			return err
-		}
-	case rootExists && !candidateExists && oldBuild != rootBuild:
-		if err := os.Rename(exchangeOld, candidate); err != nil {
-			return err
-		}
-	default:
-		return fmt.Errorf("ambiguous interrupted Linux exchange: root=%t candidate=%t", rootExists, candidateExists)
-	}
-	return syncExchangeParents(root, candidate)
 }
 
 func processAlive(pid int) bool {

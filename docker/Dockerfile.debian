@@ -229,6 +229,7 @@ RUN apt-get update && \
 
 COPY --from=builder /src/subconverter /usr/bin/subconverter
 COPY --from=builder /src/base /base/
+COPY resources/package-defaults/generate.ini resources/package-defaults/gistconf.ini /base/
 
 # 确保二进制可执行
 RUN chmod +x /usr/bin/subconverter

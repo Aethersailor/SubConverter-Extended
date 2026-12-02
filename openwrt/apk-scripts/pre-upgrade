@@ -6,7 +6,8 @@ set -e
 [ ! -d /tmp/subconverter-extended/update.lock ] || exit 1
 [ ! -s /etc/subconverter/update/pending.json ] || exit 1
 
-state_file='/tmp/subconverter-extended-package-upgrade-state'
+umask 077
+state_file='/var/run/subconverter-extended-package-upgrade-state'
 was_running=false
 was_enabled=false
 # The legacy package had no updater. Treat first integration as enabled/running.

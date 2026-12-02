@@ -77,6 +77,19 @@ public:
 
   ~BoundedExecutor() { shutdown(); }
 
+  // Posted work provides its own completion and error handling.
+  ExecutorSubmitStatus tryPost(std::function<void()> invoke) {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (stopping_) return ExecutorSubmitStatus::Stopping;
+      if (current_executor_ == this) return ExecutorSubmitStatus::Recursive;
+      if (tasks_.size() >= queue_capacity_) return ExecutorSubmitStatus::QueueFull;
+      tasks_.emplace_back(std::move(invoke));
+    }
+    cv_.notify_one();
+    return ExecutorSubmitStatus::Accepted;
+  }
+
   template <class Function>
   auto trySubmit(Function &&function)
       -> ExecutorSubmission<std::invoke_result_t<std::decay_t<Function>>> {
@@ -84,25 +97,9 @@ public:
     auto task = std::make_shared<std::packaged_task<Result()>>(
         std::forward<Function>(function));
     std::future<Result> future = task->get_future();
-    std::function<void()> invoke = [task] { (*task)(); };
-    ExecutorSubmitStatus status = ExecutorSubmitStatus::Accepted;
-    {
-      std::lock_guard<std::mutex> lock(mutex_);
-      if (stopping_) {
-        status = ExecutorSubmitStatus::Stopping;
-      } else if (current_executor_ == this) {
-        status = ExecutorSubmitStatus::Recursive;
-      } else if (tasks_.size() >= queue_capacity_) {
-        status = ExecutorSubmitStatus::QueueFull;
-      } else {
-        tasks_.emplace_back(std::move(invoke));
-      }
-    }
-
-    if (status == ExecutorSubmitStatus::Accepted) {
-      cv_.notify_one();
+    const auto status = tryPost([task] { (*task)(); });
+    if (status == ExecutorSubmitStatus::Accepted)
       return {status, std::move(future)};
-    }
     task.reset();
     std::promise<Result> rejected;
     std::future<Result> rejected_future = rejected.get_future();

@@ -353,7 +353,8 @@ YAML::Node buildCanonicalClashProxy(const Proxy &proxy,
   YAML::Node result(YAML::NodeType::Map);
   result["name"] = stringToYaml(proxy.Remark);
   result["server"] = stringToYaml(proxy.Hostname);
-  result["port"] = proxy.Port;
+  if (canonical.contains("port"))
+    result["port"] = proxy.Port;
 
   for (auto item = canonical.begin(); item != canonical.end(); ++item) {
     const std::string &key = item.key();

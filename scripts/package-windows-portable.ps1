@@ -34,7 +34,14 @@ Remove-Item -LiteralPath $ZipPath -Force -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Path $PackageDir | Out-Null
 Copy-Item -LiteralPath $ExePath -Destination (Join-Path $PackageDir "subconverter.exe")
 Copy-Item -LiteralPath $UpdaterPath -Destination (Join-Path $PackageDir "subconverter-update.exe")
-Copy-Item -LiteralPath (Join-Path $Root "base") -Destination (Join-Path $PackageDir "base") -Recurse
+function Invoke-PackagePython {
+  & python @args
+  if ($LASTEXITCODE -ne 0 -and (Get-Command py -ErrorAction SilentlyContinue)) {
+    & py -3 @args
+  }
+  if ($LASTEXITCODE -ne 0) { throw "Package preparation failed: $($args[0])" }
+}
+Invoke-PackagePython "scripts/ci/stage_base.py" (Join-Path $PackageDir "base")
 
 $IdentityArgs = @(
   "scripts/ci/write_build_info.py",
@@ -47,18 +54,7 @@ $IdentityArgs = @(
 if ($Version -eq "dev") {
   $IdentityArgs += "--allow-dev"
 }
-& python @IdentityArgs
-if ($LASTEXITCODE -ne 0 -and (Get-Command py -ErrorAction SilentlyContinue)) {
-  & py -3 @IdentityArgs
-}
-if ($LASTEXITCODE -ne 0) {
-  throw "Failed to write package identity with python or py -3."
-}
-
-$BundledCocrPath = Join-Path $PackageDir "base\Custom_OpenClash_Rules"
-if (Test-Path -LiteralPath $BundledCocrPath) {
-  Remove-Item -LiteralPath $BundledCocrPath -Recurse -Force
-}
+Invoke-PackagePython @IdentityArgs
 
 Get-Content -LiteralPath $DllListPath | ForEach-Object {
   if ($_ -and (Test-Path -LiteralPath $_ -PathType Leaf)) {

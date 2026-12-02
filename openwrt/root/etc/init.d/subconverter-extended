@@ -28,8 +28,7 @@ start_service() {
 	config_get resource_control service resource_control
 	config_get log_level service log_level
 	config_get statistics_enabled service statistics_enabled
-	mkdir -p /tmp/subconverter-extended || return 1
-	chmod 0700 /tmp/subconverter-extended || return 1
+	/usr/libexec/subconverter-extended-runtime-dir || return 1
 	rm -f /tmp/subconverter-extended/runtime.json || return 1
 	if [ -s "$SERVICE_LOG" ]; then
 		tail -c 262144 "$SERVICE_LOG" > "${SERVICE_LOG}.1.tmp" || return 1
@@ -79,6 +78,7 @@ start_service() {
 }
 
 reload_service() {
+	/usr/libexec/subconverter-extended-runtime-dir || return 1
 	if [ "$(cat /usr/share/subconverter-extended/package-manager 2>/dev/null)" != ipk ] && \
 	   [ "${SUBCONVERTER_UPDATE_TRANSACTION:-0}" != '1' ] && \
 	   [ -s /etc/subconverter/update/pending.json ]; then

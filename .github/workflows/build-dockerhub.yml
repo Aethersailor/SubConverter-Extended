@@ -76,6 +76,8 @@ jobs:
 
   prepare:
     name: "🔧 Prepare Metadata"
+    permissions:
+      contents: read
     runs-on: ubuntu-latest
     needs: source-head
     if: needs.source-head.outputs.current == 'true' && (github.ref != 'refs/heads/dev' || (!contains(github.event.head_commit.message, '[skip ci]') && !contains(github.event.head_commit.message, '[ci skip]')))
@@ -88,11 +90,12 @@ jobs:
       tags: ${{ steps.meta.outputs.tags }}
       build_date: ${{ steps.metadata.outputs.build_date }}
       linux_matrix: ${{ steps.linux_matrix.outputs.matrix }}
+      previous_dockerhub: ${{ steps.preconditions.outputs.previous_dockerhub }}
+      previous_ghcr: ${{ steps.preconditions.outputs.previous_ghcr }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6
         with:
-          token: ${{ secrets.PAT_TOKEN || github.token }}
           fetch-depth: 0
 
       - name: Resolve build metadata
@@ -104,6 +107,7 @@ jobs:
             --github-output "$GITHUB_OUTPUT"
 
       - name: Verify formal release preconditions
+        id: preconditions
         if: steps.metadata.outputs.mode == 'release'
         shell: bash
         env:
@@ -148,39 +152,15 @@ jobs:
               ;;
           esac
 
-          assert_registry_tag_absent() {
-            local registry="$1"
-            local repository="$2"
-            local token_url="$3"
-            local token
-            local status
-            token="$(curl --fail-with-body --silent --show-error "$token_url" | python3 -c 'import json,sys; print(json.load(sys.stdin)["token"])')"
-            status="$(curl -sS -o /tmp/registry-manifest -w '%{http_code}' \
-              -H "Authorization: Bearer $token" \
-              -H 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json' \
-              "https://$registry/v2/$repository/manifests/$VERSION")"
-            case "$status" in
-              404) ;;
-              200)
-                echo "::error::$registry/$repository:$VERSION already exists and must not be overwritten."
-                exit 1
-                ;;
-              *)
-                cat /tmp/registry-manifest >&2
-                echo "::error::Could not prove $registry/$repository:$VERSION is absent (HTTP $status)."
-                exit 1
-                ;;
-            esac
-          }
-
-          assert_registry_tag_absent \
-            registry-1.docker.io \
-            aethersailor/subconverter-extended \
-            "https://auth.docker.io/token?service=registry.docker.io&scope=repository:aethersailor/subconverter-extended:pull"
-          assert_registry_tag_absent \
-            ghcr.io \
-            aethersailor/subconverter-extended \
-            "https://ghcr.io/token?service=ghcr.io&scope=repository:aethersailor/subconverter-extended:pull"
+          for image in aethersailor/subconverter-extended ghcr.io/aethersailor/subconverter-extended; do
+            version_digest="$(bash scripts/ci/registry-tag-digest.sh "$image" "$VERSION")"
+            test "$version_digest" = absent || { echo "::error::$image:$VERSION already exists"; exit 1; }
+            previous="$(bash scripts/ci/registry-tag-digest.sh "$image" latest)"
+            [[ "$previous" =~ ^sha256:[0-9a-f]{64}$ ]]
+            name=dockerhub
+            if [[ "$image" == ghcr.io/* ]]; then name=ghcr; fi
+            echo "previous_$name=$previous" >> "$GITHUB_OUTPUT"
+          done
 
       - name: Refresh dependency snapshot on dev
         if: steps.metadata.outputs.mode == 'dev' && inputs.refresh_dependencies
@@ -252,7 +232,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6
         with:
-          token: ${{ secrets.PAT_TOKEN || github.token }}
+          persist-credentials: false
           fetch-depth: 0
 
       - name: Download dependency snapshot
@@ -398,12 +378,16 @@ jobs:
         if: steps.check_changes.outputs.changed == 'true' && github.event_name != 'pull_request' && github.ref == 'refs/heads/dev'
         shell: bash
         env:
+          GH_TOKEN: ${{ secrets.PAT_TOKEN || github.token }}
           SOURCE_REVISION: ${{ github.sha }}
         run: |
           set -euo pipefail
           BRANCH_NAME="dev"
 
-          git fetch --no-tags origin "refs/heads/$BRANCH_NAME:refs/remotes/origin/$BRANCH_NAME"
+          push_git() {
+            git -c credential.helper= -c 'credential.helper=!gh auth git-credential' "$@"
+          }
+          push_git fetch --no-tags origin "refs/heads/$BRANCH_NAME:refs/remotes/origin/$BRANCH_NAME"
           remote_revision="$(git rev-parse "origin/$BRANCH_NAME")"
           if [ "$remote_revision" != "$SOURCE_REVISION" ]; then
             echo "::warning::dev advanced from $SOURCE_REVISION to $remote_revision; skipping stale generated-file writeback."
@@ -414,7 +398,7 @@ jobs:
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add scripts/ci/dependencies.lock.json bridge/go.mod bridge/go.sum bridge/libmihomo.h bridge/mihomo_capabilities.json bridge/proxy_validation_generated.go src/parser/mihomo_schemes.h src/parser/param_compat.h include/httplib.h include/nlohmann/json.hpp include/inja.hpp include/jpcre2.hpp include/quickjspp.hpp include/libcron include/date include/toml.hpp include/toml11
           git commit -m "chore: update generated development inputs after build [skip ci]"
-          git push origin "HEAD:refs/heads/$BRANCH_NAME"
+          push_git push origin "HEAD:refs/heads/$BRANCH_NAME"
 
   build-openwrt-softfloat:
     name: OpenWrt ARM software-float packages
@@ -493,13 +477,15 @@ jobs:
     timeout-minutes: 90
     name: "🪟 Windows Build (amd64)"
     runs-on: windows-latest
+    permissions:
+      contents: read
     needs: prepare
     if: needs.prepare.outputs.is_release == 'true'
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6
         with:
-          token: ${{ github.event_name == 'pull_request' && github.token || secrets.PAT_TOKEN }}
+          persist-credentials: false
           fetch-depth: 0
 
       - name: Download dependency snapshot
@@ -676,7 +662,14 @@ jobs:
             test "$(docker image inspect --format '{{ index .Config.Labels "org.opencontainers.image.created" }}' "$image")" = "${{ needs.prepare.outputs.build_date }}"
           done
 
-      - name: Re-verify formal version tags are absent
+      - name: Checkout release helpers
+        if: needs.prepare.outputs.mode == 'release'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/ci
+
+      - name: Re-verify formal tag identity
         if: needs.prepare.outputs.mode == 'release'
         shell: bash
         env:
@@ -690,37 +683,9 @@ jobs:
             echo "::error::Remote annotated tag $VERSION no longer peels to the approved source SHA."
             exit 1
           fi
-          assert_absent() {
-            local registry="$1"
-            local repository="$2"
-            local token_url="$3"
-            local token
-            local status
-            token="$(curl --fail-with-body --silent --show-error "$token_url" | python3 -c 'import json,sys; print(json.load(sys.stdin)["token"])')"
-            status="$(curl -sS -o /tmp/manifest -w '%{http_code}' \
-              -H "Authorization: Bearer $token" \
-              -H 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json' \
-              "https://$registry/v2/$repository/manifests/$VERSION")"
-            if [ "$status" = "404" ]; then
-              return
-            fi
-            if [ "$status" = "200" ]; then
-              echo "::error::$registry/$repository:$VERSION appeared during the build; refusing overwrite."
-            else
-              echo "::error::Could not re-prove absence of $registry/$repository:$VERSION (HTTP $status)."
-            fi
-            exit 1
-          }
-          assert_absent \
-            registry-1.docker.io \
-            aethersailor/subconverter-extended \
-            "https://auth.docker.io/token?service=registry.docker.io&scope=repository:aethersailor/subconverter-extended:pull"
-          assert_absent \
-            ghcr.io \
-            aethersailor/subconverter-extended \
-            "https://ghcr.io/token?service=ghcr.io&scope=repository:aethersailor/subconverter-extended:pull"
 
       - name: Push built candidates and publish manifests
+        id: promotion
         shell: bash
         run: |
           set -euo pipefail
@@ -756,6 +721,7 @@ jobs:
             return 1
           }
 
+          arch_digests=()
           for arch in "${ARCHES[@]}"; do
             candidate="ci-${{ needs.prepare.outputs.mode }}-${arch}"
             if [ "${{ needs.prepare.outputs.mode }}" = "release" ]; then
@@ -774,15 +740,43 @@ jobs:
               echo "::error::Candidate digest differs across registries for $arch."
               exit 1
             fi
+            arch_digests+=("$dockerhub_candidate_digest")
           done
+
+          if [ "${{ needs.prepare.outputs.mode }}" = release ]; then
+            VERSION="${{ needs.prepare.outputs.version }}"
+            index_tag="ci-$VERSION-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-index"
+            expected=""
+            missing=()
+            for image in "${IMAGE_NAMES[@]}"; do
+              sources=()
+              for digest in "${arch_digests[@]}"; do sources+=("$image@$digest"); done
+              docker buildx imagetools create -t "$image:$index_tag" "${sources[@]}"
+              digest="$(resolve_digest "$image:$index_tag")"
+              if [ -n "$expected" ] && [ "$expected" != "$digest" ]; then
+                echo "::error::Candidate index digests differ across registries."
+                exit 1
+              fi
+              expected="$digest"
+              current="$(bash scripts/ci/registry-tag-digest.sh "$image" "$VERSION")"
+              if [ "$current" = absent ]; then
+                missing+=("$image")
+              elif (( GITHUB_RUN_ATTEMPT == 1 )) || [ "$current" != "$expected" ]; then
+                echo "::error::$image:$VERSION already exists with an unapproved publication identity."
+                exit 1
+              fi
+            done
+            for image in "${missing[@]}"; do
+              docker buildx imagetools create -t "$image:$VERSION" "$image@$expected"
+            done
+            echo "release_digest=$expected" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
 
           for IMAGE_NAME in "${IMAGE_NAMES[@]}"; do
             SOURCES=()
             for arch in "${ARCHES[@]}"; do
-              candidate="ci-${{ needs.prepare.outputs.mode }}-${arch}"
-              if [ "${{ needs.prepare.outputs.mode }}" = "release" ]; then
-                candidate="ci-${{ needs.prepare.outputs.version }}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${arch}"
-              fi
+              candidate="ci-dev-${arch}"
               SOURCES+=("${IMAGE_NAME}:${candidate}")
             done
             for TAG in $TAGS; do
@@ -826,6 +820,9 @@ jobs:
               echo "::error::Could not resolve the manifest digest for $TAG."
               exit 1
             fi
+            if [ "${{ needs.prepare.outputs.mode }}" = release ]; then
+              test "$digest" = "${{ steps.promotion.outputs.release_digest }}"
+            fi
             if [[ "$TAG" == ghcr.io/* ]]; then
               GHCR_DIGEST="$digest"
               echo "ghcr_digest=$digest" >> "$GITHUB_OUTPUT"
@@ -855,6 +852,9 @@ jobs:
 
   create-release:
     name: "🚀 Release Artifacts"
+    outputs:
+      manifest_sha256: ${{ steps.manifest.outputs.sha256 }}
+      release_id: ${{ steps.draft.outputs.release_id }}
     runs-on: ubuntu-latest
     needs: [prepare, build-linux, build-openwrt-softfloat, build-windows-amd64, merge-manifest]
     if: >-
@@ -1090,6 +1090,7 @@ jobs:
           cp SHA256SUMS release-assets/SHA256SUMS
 
       - name: Generate release manifest
+        id: manifest
         shell: bash
         run: |
           python3 scripts/ci/release_manifest.py build \
@@ -1103,20 +1104,16 @@ jobs:
           python3 scripts/ci/release_manifest.py verify \
             --root release-assets \
             --manifest release-assets/RELEASE-MANIFEST.json
+          echo "sha256=$(sha256sum release-assets/RELEASE-MANIFEST.json | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
 
-      - name: Create draft Release without overwrites
+      - name: Create or complete this run's draft Release
+        id: draft
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.prepare.outputs.version }}
-        run: |
-          set -euo pipefail
-          gh release create "$VERSION" release-assets/* \
-            --repo "$GITHUB_REPOSITORY" \
-            --draft \
-            --verify-tag \
-            --title "$VERSION" \
-            --notes-file release-notes.md
+          REVISION: ${{ needs.prepare.outputs.sha }}
+        run: bash scripts/ci/create-release-draft.sh
 
   finalize-release:
     name: "🔒 Freeze Release and Advance latest"
@@ -1139,7 +1136,8 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Re-verify draft assets and tag identity
+      - name: Re-verify release assets and tag identity
+        id: assets
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -1150,17 +1148,17 @@ jobs:
           test "$(git rev-parse HEAD)" = "$REVISION"
           test "$(git rev-list -n 1 "$VERSION")" = "$REVISION"
           test "$(git ls-remote origin "refs/tags/$VERSION^{}" | awk '{print $1}')" = "$REVISION"
-          is_draft="$(gh release view "$VERSION" \
-            --repo "$GITHUB_REPOSITORY" \
-            --json isDraft \
-            --jq '.isDraft')"
-          if [ "$is_draft" != "true" ]; then
-            echo "::error::Release $VERSION is not a draft."
-            exit 1
-          fi
+          release="$(gh release view "$VERSION" --repo "$GITHUB_REPOSITORY" --json databaseId,isDraft,isPrerelease,tagName)"
+          test "$(jq -r .databaseId <<< "$release")" = "${{ needs.create-release.outputs.release_id }}"
+          test "$(jq -r .tagName <<< "$release")" = "$VERSION"
+          test "$(jq -r .isPrerelease <<< "$release")" = false
+          is_draft="$(jq -r .isDraft <<< "$release")"
+          [[ "$is_draft" == true || ( "$is_draft" == false && "$GITHUB_RUN_ATTEMPT" -gt 1 ) ]]
+          echo "is_draft=$is_draft" >> "$GITHUB_OUTPUT"
 
           mkdir verified-assets
           gh release download "$VERSION" --repo "$GITHUB_REPOSITORY" --dir verified-assets
+          echo "${{ needs.create-release.outputs.manifest_sha256 }}  verified-assets/RELEASE-MANIFEST.json" | sha256sum -c -
           python3 scripts/ci/release_manifest.py verify \
             --root verified-assets \
             --manifest verified-assets/RELEASE-MANIFEST.json
@@ -1202,14 +1200,18 @@ jobs:
           }
           test "$(inspect_digest "aethersailor/subconverter-extended:${{ needs.prepare.outputs.version }}")" = "${{ needs.merge-manifest.outputs.dockerhub_digest }}"
           test "$(inspect_digest "ghcr.io/aethersailor/subconverter-extended:${{ needs.prepare.outputs.version }}")" = "${{ needs.merge-manifest.outputs.ghcr_digest }}"
-          dockerhub_latest="$(inspect_digest aethersailor/subconverter-extended:latest)"
-          ghcr_latest="$(inspect_digest ghcr.io/aethersailor/subconverter-extended:latest)"
-          [[ "$dockerhub_latest" =~ ^sha256:[0-9a-f]{64}$ ]]
-          [[ "$ghcr_latest" =~ ^sha256:[0-9a-f]{64}$ ]]
-          echo "dockerhub_latest=$dockerhub_latest" >> "$GITHUB_OUTPUT"
-          echo "ghcr_latest=$ghcr_latest" >> "$GITHUB_OUTPUT"
+          for image in aethersailor/subconverter-extended ghcr.io/aethersailor/subconverter-extended; do
+            previous="${{ needs.prepare.outputs.previous_dockerhub }}"
+            if [[ "$image" == ghcr.io/* ]]; then previous="${{ needs.prepare.outputs.previous_ghcr }}"; fi
+            current="$(inspect_digest "$image:latest")"
+            if [[ "$current" != "$previous" && "$current" != "${{ needs.merge-manifest.outputs.dockerhub_digest }}" ]]; then
+              echo "::error::$image:latest has advanced since this release was prepared."
+              exit 1
+            fi
+          done
 
       - name: Publish GitHub Release
+        if: steps.assets.outputs.is_draft == 'true'
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -1230,40 +1232,40 @@ jobs:
           inspect_digest() {
             docker buildx imagetools inspect "$1" | awk '$1 == "Digest:" && digest == "" {digest = $2} END {if (digest == "") exit 1; print digest}'
           }
-          OLD_DOCKERHUB="${{ steps.version_images.outputs.dockerhub_latest }}"
-          OLD_GHCR="${{ steps.version_images.outputs.ghcr_latest }}"
-          test "$(inspect_digest aethersailor/subconverter-extended:latest)" = "$OLD_DOCKERHUB"
-          test "$(inspect_digest ghcr.io/aethersailor/subconverter-extended:latest)" = "$OLD_GHCR"
-
+          images=(aethersailor/subconverter-extended ghcr.io/aethersailor/subconverter-extended)
+          previous=("${{ needs.prepare.outputs.previous_dockerhub }}" "${{ needs.prepare.outputs.previous_ghcr }}")
+          desired="${{ needs.merge-manifest.outputs.dockerhub_digest }}"
           rollback_latest() {
-            echo "::warning::Restoring the pre-release latest pointers after a promotion failure."
-            docker buildx imagetools create \
-              -t aethersailor/subconverter-extended:latest \
-              "aethersailor/subconverter-extended@$OLD_DOCKERHUB" || true
-            docker buildx imagetools create \
-              -t ghcr.io/aethersailor/subconverter-extended:latest \
-              "ghcr.io/aethersailor/subconverter-extended@$OLD_GHCR" || true
+            for i in "${!images[@]}"; do
+              image="${images[i]}"
+              if [[ "${previous[i]}" != "$desired" && "$(inspect_digest "$image:latest")" == "$desired" ]]; then
+                docker buildx imagetools create -t "$image:latest" "$image@${previous[i]}" || true
+              fi
+            done
           }
-
-          if ! docker buildx imagetools create \
-            -t aethersailor/subconverter-extended:latest \
-            "aethersailor/subconverter-extended:$VERSION"; then
-            rollback_latest
-            exit 1
-          fi
-          if ! docker buildx imagetools create \
-            -t ghcr.io/aethersailor/subconverter-extended:latest \
-            "ghcr.io/aethersailor/subconverter-extended:$VERSION"; then
-            rollback_latest
-            exit 1
-          fi
-
-          if [ "$(inspect_digest aethersailor/subconverter-extended:latest)" != "${{ needs.merge-manifest.outputs.dockerhub_digest }}" ] || \
-             [ "$(inspect_digest ghcr.io/aethersailor/subconverter-extended:latest)" != "${{ needs.merge-manifest.outputs.ghcr_digest }}" ]; then
-            rollback_latest
-            echo "::error::latest digest verification failed."
-            exit 1
-          fi
+          for i in "${!images[@]}"; do
+            image="${images[i]}"
+            if ! current="$(inspect_digest "$image:latest")"; then
+              rollback_latest
+              exit 1
+            fi
+            if [[ "$current" == "$desired" ]]; then continue; fi
+            if [[ "$current" != "${previous[i]}" ]]; then
+              echo "::error::$image:latest changed independently."
+              rollback_latest
+              exit 1
+            fi
+            if ! docker buildx imagetools create -t "$image:latest" "$image@$desired"; then
+              rollback_latest
+              exit 1
+            fi
+          done
+          for image in "${images[@]}"; do
+            if [[ "$(inspect_digest "$image:latest")" != "$desired" ]]; then
+              rollback_latest
+              exit 1
+            fi
+          done
 
   verify-release-complete:
     name: "✅ Verify Formal Release Completion"
