@@ -3825,16 +3825,16 @@ static std::string parseSubRequestArguments(Request &request,
   parsed.surge_version_text = getUrlArg(argument, "ver");
   parsed.explain_mode = isTruthyRequestValue(getUrlArg(argument, "explain"));
   parsed.explain.enabled = parsed.explain_mode;
-  parsed.explain.proxy_config =
-      parseProxy(settings.proxyConfig, settings.proxyBypass).describe();
-  parsed.explain.proxy_ruleset =
-      parseProxy(settings.proxyRuleset, settings.proxyBypass).describe();
-  parsed.explain.proxy_subscription =
-      parseProxy(settings.proxySubscription, settings.proxyBypass).describe();
-  parsed.explain.proxy_bypass =
-      ProxyBypassPolicy::parse(settings.proxyBypass).describe();
   parsed.explain.requested_target = parsed.target;
   if (parsed.explain_mode) {
+    parsed.explain.proxy_config =
+        parseProxy(settings.proxyConfig, settings.proxyBypass).describe();
+    parsed.explain.proxy_ruleset =
+        parseProxy(settings.proxyRuleset, settings.proxyBypass).describe();
+    parsed.explain.proxy_subscription =
+        parseProxy(settings.proxySubscription, settings.proxyBypass).describe();
+    parsed.explain.proxy_bypass =
+        ProxyBypassPolicy::parse(settings.proxyBypass).describe();
     std::string rawUrlForLog = getUrlArg(argument, "url");
     const bool target_is_known = parsed.target == "auto" ||
                                  findTargetDescriptor(parsed.target) != nullptr;
@@ -5416,7 +5416,12 @@ static SubStageResponse processSubscriptionNodes(
         resolution->require_resolved;
   }
 
+  auto logSourceFetch = [](const std::string &url) {
+    if (shouldLog(LOG_LEVEL_INFO))
+      writeLog(LOG_LEVEL_INFO, "正在从 URL 获取节点数据：" + summarizeUrlForLog(url) + "。");
+  };
   auto logRouteSelection = [&]() {
+    if (!shouldLog(LOG_LEVEL_INFO)) return;
     const size_t provider_count = ext.providers.size();
     const size_t remote_count = ext.quanx_server_remotes.size() +
                                 ext.surge_policy_paths.size() +
@@ -5478,7 +5483,7 @@ static SubStageResponse processSubscriptionNodes(
     importItems(urls, true);
     for (std::string &x : urls) {
       x = regTrim(x);
-      writeLog(LOG_LEVEL_INFO, "正在从 URL 获取节点数据：" + summarizeUrlForLog(x) + "。");
+      logSourceFetch(x);
       source_calls++;
       if (addNodes(x, insert_nodes, groupID, parse_set) == -1) {
         source_failures++;
@@ -5706,29 +5711,31 @@ static SubStageResponse processSubscriptionNodes(
                      summarizeUrlForLog(provider.url));
 
         ext.providers.push_back(provider);
-        SubExplainProvider explain_provider;
-        explain_provider.name_generated = generated_provider_name;
-        if (generated_provider_name) {
-          const std::string safe_name =
-              "Provider_Auto_" +
-              std::to_string(++generated_explain_provider_index);
-          explain_provider.name = safe_name;
-          explain_provider.path = "./providers/" + safe_name + ".yaml";
-        } else {
-          explain_provider.name = provider.name;
-          explain_provider.path = provider.path;
+        if (parsed.explain_mode) {
+          SubExplainProvider explain_provider;
+          explain_provider.name_generated = generated_provider_name;
+          if (generated_provider_name) {
+            const std::string safe_name =
+                "Provider_Auto_" +
+                std::to_string(++generated_explain_provider_index);
+            explain_provider.name = safe_name;
+            explain_provider.path = "./providers/" + safe_name + ".yaml";
+          } else {
+            explain_provider.name = provider.name;
+            explain_provider.path = provider.path;
+          }
+          explain_provider.tag = provider.tag;
+          explain_provider.source_summary = summarizeUrlForLog(provider.url);
+          explain_provider.filter_present = !provider.filter.empty();
+          explain_provider.exclude_filter_present =
+              !provider.exclude_filter.empty();
+          explain_provider.group_id = provider.groupId;
+          explain_provider.interval = provider.interval;
+          explain_provider.proxy_direct = provider.proxy_direct;
+          if (item.has_user_agent)
+            explain_provider.explicit_user_agent_length = provider.user_agent.size();
+          explain.providers.push_back(std::move(explain_provider));
         }
-        explain_provider.tag = provider.tag;
-        explain_provider.source_summary = summarizeUrlForLog(provider.url);
-        explain_provider.filter_present = !provider.filter.empty();
-        explain_provider.exclude_filter_present =
-            !provider.exclude_filter.empty();
-        explain_provider.group_id = provider.groupId;
-        explain_provider.interval = provider.interval;
-        explain_provider.proxy_direct = provider.proxy_direct;
-        if (item.has_user_agent)
-          explain_provider.explicit_user_agent_length = provider.user_agent.size();
-        explain.providers.push_back(std::move(explain_provider));
       }
     } else {
       writeLog(LOG_LEVEL_INFO, "未检测到订阅 URL，禁用 proxy-provider 模式。");
@@ -5740,8 +5747,7 @@ static SubStageResponse processSubscriptionNodes(
                "正在直接解析 " + std::to_string(node_urls.size()) +
                    " 个节点链接。");
       auto parse_local_source = [&](const std::string &x, int source_group_id) {
-        writeLog(LOG_LEVEL_INFO, "正在从 URL 获取节点数据：" + summarizeUrlForLog(x) +
-                        "。");
+        logSourceFetch(x);
         source_calls++;
         if (addNodes(x, nodes, source_group_id, parse_set) == -1) {
           source_failures++;
@@ -5998,17 +6004,19 @@ static SubStageResponse processSubscriptionNodes(
                    std::to_string(provider.group_id) + " interval=" +
                    std::to_string(provider.interval) + " source=" +
                    summarizeUrlForLog(provider.url));
-      SubExplainProvider explain_provider;
-      explain_provider.backend = "stash-client";
-      explain_provider.name = provider.name;
-      explain_provider.tag = provider.source_tag;
-      explain_provider.source_summary = summarizeUrlForLog(provider.url);
-      explain_provider.path = provider.path;
-      explain_provider.name_generated = item.requested_name.empty();
-      explain_provider.group_id = provider.group_id;
-      explain_provider.interval = provider.interval;
-      explain_provider.proxy_direct = false;
-      explain.providers.push_back(std::move(explain_provider));
+      if (parsed.explain_mode) {
+        SubExplainProvider explain_provider;
+        explain_provider.backend = "stash-client";
+        explain_provider.name = provider.name;
+        explain_provider.tag = provider.source_tag;
+        explain_provider.source_summary = summarizeUrlForLog(provider.url);
+        explain_provider.path = provider.path;
+        explain_provider.name_generated = item.requested_name.empty();
+        explain_provider.group_id = provider.group_id;
+        explain_provider.interval = provider.interval;
+        explain_provider.proxy_direct = false;
+        explain.providers.push_back(std::move(explain_provider));
+      }
       ext.stash_proxy_providers.push_back(std::move(provider));
     }
 
@@ -6290,7 +6298,7 @@ static SubStageResponse processSubscriptionNodes(
       return failedSourceResponse();
     for (std::string &x : urls) {
       x = regTrim(x);
-      writeLog(LOG_LEVEL_INFO, "正在从 URL 获取节点数据：" + summarizeUrlForLog(x) + "。");
+      logSourceFetch(x);
       source_calls++;
       parse_settings item_parse_set = parse_set;
       if (native_remote_target) {
