@@ -4612,43 +4612,33 @@ static std::string buildExternalConfigFetchPlan(
              " 不存在、不可读或超出允许的本地目录。请检查文件路径和 "
              "base_path；本次未生成不完整的配置。";
     }
+    auto refresh_mode = RulesetRefreshMode::FetchAll;
+    if (parsed.target == "stash")
+      refresh_mode = RulesetRefreshMode::PreferNativeStashProviders;
+    else if ((parsed.target == "clash" || parsed.target == "clashr") &&
+             (!policy.generator.managed_config_prefix.empty() || policy.generator.clash_script))
+      refresh_mode = policy.generator.clash_classical_ruleset && !policy.generator.managed_config_prefix.empty()
+                         ? RulesetRefreshMode::PreferClashClassicalProviders
+                         : RulesetRefreshMode::PreferClashProviders;
+    const bool reuse_cached_rulesets =
+        !settings.updateRulesetOnRequest && policy.custom_rulesets == settings.customRulesets &&
+        settings.rulesetsContent.size() == policy.custom_rulesets.size();
     if (!dependency_resolution) {
-      const bool stash_native_rulesets = parsed.target == "stash";
-      if (stash_native_rulesets) {
-        const bool reuse_cached_rulesets =
-            policy.custom_rulesets == settings.customRulesets &&
-            !settings.updateRulesetOnRequest &&
-            settings.rulesetsContent.size() == policy.custom_rulesets.size();
-        refreshRulesets(policy.custom_rulesets, plan.ruleset_content,
-                        rulesetFetchContext,
-                        RulesetRefreshMode::PreferNativeStashProviders,
-                        reuse_cached_rulesets ? &settings.rulesetsContent
-                                              : nullptr);
-      } else if (policy.custom_rulesets != settings.customRulesets) {
-        refreshRulesets(policy.custom_rulesets, plan.ruleset_content,
-                        rulesetFetchContext);
-      } else if (settings.updateRulesetOnRequest) {
-        refreshRulesets(policy.custom_rulesets, plan.ruleset_content,
-                        rulesetFetchContext);
-      } else {
+      if (reuse_cached_rulesets && refresh_mode != RulesetRefreshMode::PreferNativeStashProviders)
         plan.ruleset_content = settings.rulesetsContent;
-      }
+      else
+        refreshRulesets(policy.custom_rulesets, plan.ruleset_content, rulesetFetchContext,
+                        refresh_mode, reuse_cached_rulesets ? &settings.rulesetsContent : nullptr);
     } else {
       plan.ruleset_content.clear();
       plan.ruleset_content.reserve(policy.custom_rulesets.size());
       const ProxyPolicy ruleset_proxy =
           parseProxy(settings.proxyRuleset, settings.proxyBypass);
-      const bool reuse_cached_rulesets =
-          policy.custom_rulesets == settings.customRulesets &&
-          !settings.updateRulesetOnRequest &&
-          settings.rulesetsContent.size() == policy.custom_rulesets.size();
       for (size_t index = 0; index < policy.custom_rulesets.size(); ++index) {
         if (reuse_cached_rulesets) {
           RulesetContent content = settings.rulesetsContent[index];
-          if (content.delivery == RulesetDelivery::NativeStashProvider) {
-            content.resolved_content =
-                std::make_shared<const std::string>();
-          } else if (!content.resolved_content) {
+          content.delivery = rulesetDelivery(refresh_mode, content.rule_type, content.rule_path, content.options);
+          if (content.delivery == RulesetDelivery::ServerFetched && !content.resolved_content) {
             AsyncConversionResourceRequest request;
             request.kind = ConversionResourceKind::Ruleset;
             request.source_index = index;
@@ -4704,26 +4694,8 @@ static std::string buildExternalConfigFetchPlan(
                    "规则集选项 no-resolve 仅适用于 clash-ipcidr，已对策略组 '" +
                        content.rule_group + "' 安全忽略。");
         }
-        std::string native_path = toLower(content.rule_path);
-        const size_t query = native_path.find_first_of("?#");
-        if (query != std::string::npos)
-          native_path.erase(query);
-        const bool native_stash_provider =
-            parsed.target == "stash" &&
-            (startsWith(content.rule_path, "https://") ||
-             startsWith(content.rule_path, "http://")) &&
-            (content.rule_type == RULESET_CLASH_DOMAIN ||
-             content.rule_type == RULESET_CLASH_IPCIDR ||
-             content.rule_type == RULESET_CLASH_CLASSICAL) &&
-            (!content.options.stash_format.empty() ||
-             endsWith(native_path, ".mrs") ||
-             endsWith(native_path, ".yaml") ||
-             endsWith(native_path, ".yml"));
-        if (native_stash_provider) {
-          content.delivery = RulesetDelivery::NativeStashProvider;
-          content.resolved_content =
-              std::make_shared<const std::string>();
-        } else {
+        content.delivery = rulesetDelivery(refresh_mode, content.rule_type, content.rule_path, content.options);
+        if (content.delivery == RulesetDelivery::ServerFetched) {
           AsyncConversionResourceRequest request;
           request.kind = ConversionResourceKind::Ruleset;
           request.source_index = index;

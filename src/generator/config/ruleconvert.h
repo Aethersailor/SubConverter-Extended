@@ -19,13 +19,16 @@
 enum class RulesetDelivery
 {
     ServerFetched,
-    NativeStashProvider
+    NativeStashProvider,
+    ClashProvider
 };
 
 enum class RulesetRefreshMode
 {
     FetchAll,
-    PreferNativeStashProviders
+    PreferNativeStashProviders,
+    PreferClashProviders,
+    PreferClashClassicalProviders
 };
 
 struct RulesetContent
