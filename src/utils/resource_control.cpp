@@ -1723,6 +1723,10 @@ void configureResourceControl(Settings &settings) {
         std::max<uint64_t>(1, snapshot.max_cpu_permits / 2);
   }
   configureRequestAdmissionLimits(admission_entries, admission_bytes);
+  const auto memory = resourceEnvelopeMemoryLedger(snapshot.envelope);
+  settings.mrsWorkspaceBytes = memory.valid
+      ? memory.headroom_bytes / std::max<uint64_t>(1, snapshot.max_cpu_permits)
+      : Settings::defaultMrsWorkspaceBytes;
   configureRetainedResponseByteLimit(retained_bytes);
   settings.resourceControlEffective = snapshot.effective_mode;
   {

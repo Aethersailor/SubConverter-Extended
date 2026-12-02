@@ -10,40 +10,68 @@ import (
 	"strings"
 
 	"github.com/klauspost/compress/zstd"
+	"github.com/metacubex/mihomo/common/utils"
 	"github.com/metacubex/mihomo/component/cidr"
-	"github.com/metacubex/mihomo/component/trie"
 )
 
 var errInvalidMrs = errors.New("invalid MRS ruleset")
 var errMrsOutputLimit = errors.New("MRS expansion exceeds output limit")
+var errMrsDecodeLimit = errors.New("MRS exceeds decoder memory budget")
 
-func decodeMrsRuleset(input []byte, ipcidr bool, limit uint64) ([]byte, error) {
-	decoder, err := zstd.NewReader(bytes.NewReader(input), zstd.WithDecoderConcurrency(1))
+// Standalone bridge callers do not supply the service's measured memory budget.
+const defaultMrsDecodeBytes = 64 << 20
+
+func decodeMrsRulesetWithBudget(input []byte, ipcidr bool, textLimit, decodeLimit uint64) ([]byte, error) {
+	decodeLimit = min(decodeLimit, uint64(math.MaxInt-1))
+	if decodeLimit == 0 {
+		return nil, errMrsDecodeLimit
+	}
+	decoder, err := zstd.NewReader(bytes.NewReader(input),
+		zstd.WithDecoderConcurrency(1), zstd.WithDecoderMaxMemory(max(decodeLimit, zstd.MinWindowSize)))
 	if err != nil {
 		return nil, err
 	}
 	defer decoder.Close()
-	var header struct {
-		Magic        [4]byte
-		Behavior     byte
-		Count, Extra int64
+	// The zstd streaming option bounds the window. The reader bounds the
+	// entire serialized MRS across frames, including its extension field.
+	plain := &io.LimitedReader{R: decoder, N: int64(decodeLimit) + 1}
+	var header [21]byte
+	if _, err := io.ReadFull(plain, header[:]); err != nil {
+		return nil, mrsReadError(plain, err)
 	}
-	if binary.Read(decoder, binary.BigEndian, &header) != nil ||
-		string(header.Magic[:]) != "MRS\x01" || header.Behavior > 1 ||
-		(header.Behavior == 1) != ipcidr || header.Count <= 0 || header.Extra < 0 {
+	count := int64(binary.BigEndian.Uint64(header[5:13]))
+	extra := int64(binary.BigEndian.Uint64(header[13:]))
+	if string(header[:4]) != "MRS\x01" || header[4] > 1 ||
+		(header[4] == 1) != ipcidr || count <= 0 || extra < 0 {
 		return nil, errInvalidMrs
 	}
-	if _, err = io.CopyN(io.Discard, decoder, header.Extra); err != nil {
-		return nil, err
+	if extra >= plain.N {
+		return nil, errMrsDecodeLimit
 	}
-	body, err := io.ReadAll(decoder)
-	if err != nil || len(body) == 0 || body[0] != 1 {
+	if extra != 0 {
+		if _, err := io.CopyN(io.Discard, plain, extra); err != nil {
+			return nil, mrsReadError(plain, err)
+		}
+	}
+	body, err := io.ReadAll(plain)
+	if err != nil || plain.N == 0 {
+		return nil, mrsReadError(plain, err)
+	}
+	if len(body) == 0 || body[0] != 1 {
 		return nil, errInvalidMrs
 	}
 	if ipcidr {
-		return dumpMrsCIDRs(body, limit)
+		return dumpMrsCIDRs(body, textLimit)
 	}
-	return dumpMrsDomains(body, limit)
+	return dumpMrsDomains(body, textLimit)
+}
+
+func mrsReadError(plain *io.LimitedReader, err error) error {
+	if plain.N == 0 || errors.Is(err, zstd.ErrDecoderSizeExceeded) ||
+		errors.Is(err, zstd.ErrWindowSizeExceeded) {
+		return errMrsDecodeLimit
+	}
+	return errInvalidMrs
 }
 
 // Mihomo allocates each array from its declared count before reading it.
@@ -93,25 +121,47 @@ func dumpMrsDomains(body []byte, limit uint64) ([]byte, error) {
 	leaves, okLeaves := takeMrsArray(&data, 8)
 	bitmap, okBitmap := takeMrsArray(&data, 8)
 	labels, okLabels := takeMrsArray(&data, 1)
-	if !okLeaves || !okBitmap || !okLabels || len(data) != 0 ||
-		!validMrsDomainTree(leaves, bitmap, labels) {
+	if !okLeaves || !okBitmap || !okLabels || len(data) != 0 {
 		return nil, errInvalidMrs
 	}
-	set, err := trie.ReadDomainSetBin(bytes.NewReader(body))
-	if err != nil {
-		return nil, err
+	if uint64(len(labels)) > math.MaxUint32 {
+		return nil, errMrsDecodeLimit
 	}
-	// Foreach emits separate exact and subdomain-only keys. Compact the pair
-	// back to "+.domain", as Mihomo's native text exporter does.
+	parents := mrsDomainParents(leaves, bitmap, labels)
+	if parents == nil {
+		return nil, errInvalidMrs
+	}
 	positions := make(map[string]int)
 	var keys []string
 	var size uint64
-	set.Foreach(func(pattern string) bool {
+	var path []byte
+	// Only terminal nodes produce text. Walking their parents avoids a Go
+	// call frame per input label and retains Mihomo's rune reversal semantics.
+	for node := 0; node <= len(labels); node++ {
+		leafWord := binary.BigEndian.Uint64(leaves[(node/64)*8:])
+		if leafWord&(uint64(1)<<(node%64)) == 0 {
+			continue
+		}
+		path = path[:0]
+		var high byte
+		for child := node; child != 0; child = int(parents[child-1]) {
+			label := labels[child-1]
+			path = append(path, label)
+			high |= label
+		}
+		key := bytes.TrimPrefix(path, []byte("+"))
+		var pattern string
+		if high < 0x80 {
+			pattern = string(key)
+		} else {
+			slices.Reverse(key)
+			pattern = utils.Reverse(string(key))
+		}
 		domain := strings.TrimPrefix(pattern, ".")
 		if domain == "" || strings.ContainsAny(domain, "\x00\r\n") {
-			err = errInvalidMrs
-			return false
+			return nil, errInvalidMrs
 		}
+		// Mihomo emits exact and subdomain-only keys separately.
 		if index, found := positions[domain]; found {
 			size -= uint64(len(keys[index]))
 			keys[index] = "+." + domain
@@ -122,13 +172,8 @@ func dumpMrsDomains(body []byte, limit uint64) ([]byte, error) {
 			size += uint64(len(pattern)) + 1
 		}
 		if size > limit || size > math.MaxInt {
-			err = errMrsOutputLimit
-			return false
+			return nil, errMrsOutputLimit
 		}
-		return true
-	})
-	if err != nil {
-		return nil, err
 	}
 	if len(keys) == 0 {
 		return nil, errInvalidMrs
@@ -144,27 +189,32 @@ func dumpMrsDomains(body []byte, limit uint64) ([]byte, error) {
 
 // In Mihomo's level-order trie each zero introduces one child label and each
 // one terminates a node. The tree ends when every discovered node is visited.
-func validMrsDomainTree(leaves, bitmap, labels []byte) bool {
+func mrsDomainParents(leaves, bitmap, labels []byte) []uint32 {
 	nodes := len(labels) + 1
-	if (nodes-1)/64 >= len(leaves)/8 {
-		return false
+	if (nodes-1)/64 >= len(leaves)/8 || uint64(len(bitmap))*8 < 2*uint64(len(labels))+1 {
+		return nil
 	}
+	parents := make([]uint32, len(labels))
 	seen, children := 0, 0
 	for offset := 0; offset < len(bitmap); offset += 8 {
 		word := binary.BigEndian.Uint64(bitmap[offset:])
 		for i := 0; i < 64; i++ {
 			if word&(uint64(1)<<i) == 0 {
-				children++
-				if children >= nodes {
-					return false
+				if children >= len(labels) {
+					return nil
 				}
+				parents[children] = uint32(seen)
+				children++
 				continue
 			}
 			seen++
 			if seen == children+1 {
-				return seen == nodes
+				if seen == nodes {
+					return parents
+				}
+				return nil
 			}
 		}
 	}
-	return false
+	return nil
 }

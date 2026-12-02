@@ -61,6 +61,8 @@ struct Settings {
   std::string custom_group;
   LogLevel logLevel = LOG_LEVEL_INFO;
   long maxAllowedDownloadSize = 1048576L;
+  static constexpr uint64_t defaultMrsWorkspaceBytes = 64ULL * 1024 * 1024;
+  uint64_t mrsWorkspaceBytes = defaultMrsWorkspaceBytes;
   string_map aliases;
   std::string serveFileRoot;
 

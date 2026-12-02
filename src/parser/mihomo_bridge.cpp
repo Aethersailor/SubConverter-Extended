@@ -69,14 +69,19 @@ private:
 namespace mihomo {
 
 std::string decodeMrsRuleset(const std::string &content, MrsBehavior behavior,
-                             std::size_t max_output_bytes) {
+                             std::size_t max_output_bytes, uint64_t workspace_bytes) {
 #ifdef USE_MIHOMO_PARSER
   LargeParseMemoryGuard memory_guard(content.size());
   char *raw_text = nullptr;
   std::size_t text_size = 0;
-  const auto status = DecodeMrsRuleset(const_cast<char *>(content.data()),
-                                      content.size(), behavior == MrsBehavior::IPCidr,
-                                      max_output_bytes, &raw_text, &text_size);
+  const auto decode_limit = static_cast<std::size_t>(std::min<uint64_t>(workspace_bytes / 8, SIZE_MAX));
+  const auto text_limit = static_cast<std::size_t>(std::min<uint64_t>(workspace_bytes / 4, max_output_bytes));
+  const auto status = DecodeMrsRulesetWithBudget(
+      const_cast<char *>(content.data()), content.size(),
+      behavior == MrsBehavior::IPCidr, text_limit, decode_limit,
+      &raw_text, &text_size);
+  if (status == MRS_DECODE_LIMIT || (status == MRS_OUTPUT_LIMIT && text_limit < max_output_bytes))
+    throw std::invalid_argument("MRS ruleset exceeds the decoder memory budget.");
   if (status == MRS_OUTPUT_LIMIT)
     throw BoundedOutputExceeded();
   if (status != MRS_OK)
@@ -88,6 +93,7 @@ std::string decodeMrsRuleset(const std::string &content, MrsBehavior behavior,
   (void)content;
   (void)behavior;
   (void)max_output_bytes;
+  (void)workspace_bytes;
   throw std::runtime_error("MRS expansion requires the Mihomo bridge.");
 #endif
 }

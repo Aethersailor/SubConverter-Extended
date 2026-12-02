@@ -225,7 +225,11 @@ std::string materializeInlineRuleset(const RulesetContent &source, size_t max_ou
     try
     {
         const auto behavior = ipcidr ? mihomo::MrsBehavior::IPCidr : mihomo::MrsBehavior::Domain;
-        decoded = mihomo::decodeMrsRuleset(content, behavior, max_output_bytes);
+        // Window, growing buffers, Mihomo indexes and exported text coexist.
+        // Size them from available memory, independently of wire size and
+        // the requested output limit (a valid range can render very briefly).
+        decoded = mihomo::decodeMrsRuleset(content, behavior, max_output_bytes,
+                                           effectiveSettings().mrsWorkspaceBytes);
     }
     catch(const std::invalid_argument &error)
     {
