@@ -114,7 +114,7 @@ static std::string sanitizeRuleProviderFileName(const std::string &name)
     return result.empty() ? "provider" : result;
 }
 
-static std::string normalizeRuleProviderPathKey(std::string path)
+std::string normalizeClashProviderPath(std::string path)
 {
     std::replace(path.begin(), path.end(), '\\', '/');
     while(startsWith(path, "./"))
@@ -152,7 +152,7 @@ collectRuleProviderPaths(const YAML::Node &base_rule)
             continue;
         const YAML::Node path = provider.second["path"];
         if(path.IsScalar())
-            paths.emplace(normalizeRuleProviderPathKey(path.as<std::string>()));
+            paths.emplace(normalizeClashProviderPath(path.as<std::string>()));
     }
     return paths;
 }
@@ -174,7 +174,7 @@ static std::string reserveRuleProviderPath(
         const std::string path =
             "./providers/" + unique_name + "-" + behavior + "-" +
             url_hash + "." + extension;
-        if(used_paths.emplace(normalizeRuleProviderPathKey(path)).second)
+        if(used_paths.emplace(normalizeClashProviderPath(path)).second)
             return path;
     }
 }

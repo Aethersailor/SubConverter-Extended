@@ -2235,6 +2235,41 @@ static void proxyToClashImpl(std::vector<Proxy> &nodes, YAML::Node &yamlnode,
   // 立即生成 proxy-providers 配置段（在 proxy-groups 之前）
   if (ext.use_proxy_provider && !ext.providers.empty()) {
     YAML::Node provider_node;
+    const YAML::Node base_providers = static_cast<const YAML::Node &>(yamlnode)["proxy-providers"];
+    std::unordered_set<std::string> template_paths;
+    if (base_providers.IsDefined() && base_providers.IsMap() && base_providers.size()) {
+      std::unordered_set<std::string_view> overrides;
+      for (const auto &provider : ext.providers)
+        overrides.insert(provider.name);
+      for (const auto &entry : base_providers) {
+        if (!entry.first.IsScalar() || overrides.contains(entry.first.Scalar()))
+          continue;
+        // Build a fresh map: overriding an anchored template entry in place
+        // would also replace unrelated providers aliased to it.
+        provider_node[entry.first.Scalar()] = entry.second;
+        if (!entry.second.IsMap()) continue;
+        const auto path = entry.second["path"];
+        if (path.IsScalar())
+          template_paths.insert(normalizeClashProviderPath(path.Scalar()));
+      }
+    }
+    if (!template_paths.empty()) {
+      auto used_paths = template_paths;
+      for (const auto &provider : ext.providers)
+        used_paths.insert(normalizeClashProviderPath(provider.path));
+      for (auto &provider : ext.providers) {
+        if (!template_paths.contains(normalizeClashProviderPath(provider.path)))
+          continue;
+        const auto stem = provider.path.substr(0, provider.path.rfind('.'));
+        for (size_t suffix = 1;; ++suffix) {
+          auto path = stem + "_" + std::to_string(suffix) + ".yaml";
+          if (used_paths.insert(normalizeClashProviderPath(path)).second) {
+            provider.path = std::move(path);
+            break;
+          }
+        }
+      }
+    }
     const std::string health_check_url =
         ext.provider_health_check_url.empty()
             ? "https://www.gstatic.com/generate_204"
@@ -2242,8 +2277,6 @@ static void proxyToClashImpl(std::vector<Proxy> &nodes, YAML::Node &yamlnode,
 
     for (const ProxyProvider &p : ext.providers) {
       YAML::Node single_provider = provider_node[p.name];
-      if (single_provider.IsDefined())
-        single_provider = YAML::Node();
       single_provider["type"] = std::string("http");
       single_provider["url"] = p.url;
       setClashInteger(single_provider["interval"], p.interval);
@@ -2301,6 +2334,8 @@ static void proxyToClashImpl(std::vector<Proxy> &nodes, YAML::Node &yamlnode,
       }
     }
 
+    if (base_providers.IsDefined())
+      yamlnode.remove("proxy-providers");
     yamlnode["proxy-providers"] = provider_node;
     writeLog(LOG_LEVEL_INFO,
              "已生成 " + std::to_string(ext.providers.size()) +
@@ -2407,6 +2442,7 @@ static void proxyToClashImpl(std::vector<Proxy> &nodes, YAML::Node &yamlnode,
               has_regex = !regex_pattern.empty();
               break;
             }
+            continue;
           }
 
           std::string group_target, group_filter;

@@ -16,6 +16,8 @@ struct template_args
     string_map node_list;
 };
 
+std::string normalizeClashProviderPath(std::string path);
+
 int render_template(const std::string &content, const template_args &vars,
                     std::string &output,
                     const std::string &include_scope = "templates",

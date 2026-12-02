@@ -418,6 +418,7 @@ std::string getRuleset(RESPONSE_CALLBACK_ARGS) {
   std::vector<RulesetContent> rca;
   RulesetConfigs confs = INIBinding::from<RulesetConfig>::from_ini(vArray);
   refreshRulesets(confs, rca, FetchContext::PublicRequest);
+  bool has_content = false;
   for (RulesetContent &x : rca) {
     std::string content;
     try {
@@ -472,18 +473,22 @@ std::string getRuleset(RESPONSE_CALLBACK_ARGS) {
         request.context->suggestFailure(RequestFailureAttribution::Server);
       return "Service is shutting down.\n服务正在关闭。\n";
     }
-    content = convertRuleset(content, x.rule_type);
-    if (content.empty())
-      continue;
-    if (rca.size() > 1 && getLineBreak(content) == '\r')
-      std::replace(content.begin(), content.end(), '\r', '\n');
-    if (!output_content.empty() && output_content.back() != '\n' &&
-        content.front() != '\n' && !content.starts_with("\r\n"))
-      output_content += '\n';
-    output_content += content;
+    const bool native_domains = type_int == 3 && x.rule_type == RULESET_CLASH_DOMAIN;
+    try {
+      content = convertRulesetSource(x, content, std::numeric_limits<size_t>::max(),
+                                    {.domain_regex = type_int == 4 || type_int == 6,
+                                     .native_domains = native_domains});
+      if (content.empty()) continue;
+      has_content = true;
+      appendRulesetOutput(output_content, std::move(content), type_int, group,
+                          {ClashRuleTypes, SurgeRuleTypes, QuanXRuleTypes}, native_domains);
+    } catch (const RulesetConversionError &error) {
+      *status_code = 400;
+      return std::string("Cannot convert ruleset / 无法转换规则集：") + error.what();
+    }
   }
 
-  if (output_content.empty()) {
+  if (!has_content) {
     *status_code = 400;
     return "Invalid request: no valid rules were found in the supplied "
            "ruleset source.\n"
@@ -493,9 +498,7 @@ std::string getRuleset(RESPONSE_CALLBACK_ARGS) {
            "请检查链接是否可访问，以及规则集类型是否与内容匹配。";
   }
 
-  return formatRulesetOutput(
-      std::move(output_content), type_int, group,
-      RulesetTypeCatalogs{ClashRuleTypes, SurgeRuleTypes, QuanXRuleTypes});
+  return finishRulesetOutput(std::move(output_content), type_int);
 }
 
 bool checkExternalBase(const std::string &path, std::string &dest,
@@ -5490,6 +5493,11 @@ static SubStageResponse processSubscriptionNodes(
     }
     writeLog(LOG_LEVEL_INFO, event);
   };
+  auto failedSourceResponse = [&]() -> SubStageResponse {
+    *status_code = 400;
+    return {true, "Invalid request: a source does not contain supported proxy nodes.\n"
+                  "无效请求：某个来源未能提供受支持的节点。请检查订阅链接、节点格式和过滤条件。"};
+  };
 
   if (!settings.insertUrls.empty() && argEnableInsert) {
     groupID = -1;
@@ -5508,14 +5516,7 @@ static SubStageResponse processSubscriptionNodes(
                        summarizeUrlForLog(x));
         else {
           logRouteSelection();
-          *status_code = 400;
-          return {true,
-                  "Invalid request: this link does not contain any supported "
-                  "proxy nodes.\n"
-                  "无效请求：该链接不包含任何受支持的代理节点。\n"
-                  "Please check whether the link is reachable and the node "
-                  "URI format is supported.\n"
-                  "请检查链接是否可访问，以及节点 URI 格式是否受支持。"};
+          return failedSourceResponse();
         }
       }
       groupID--;
@@ -5587,9 +5588,10 @@ static SubStageResponse processSubscriptionNodes(
       bool url_decoded = false;
       std::string user_agent;
       bool has_user_agent = false;
+      int group_id = 0;
     };
     std::vector<SubscriptionLinkItem> subscription_urls;
-    std::vector<std::string> node_urls;
+    std::vector<std::pair<std::string, int>> node_urls;
 
     for (size_t index = 0; index < urls.size(); ++index) {
       std::string &x = urls[index];
@@ -5602,8 +5604,10 @@ static SubStageResponse processSubscriptionNodes(
       std::string link = tagged.link.empty() ? x : tagged.link;
       bool isNodeLink = tagged.has_node ||
                         mihomo::isSupportedNonHttpSchemeLink(link);
+      const int source_group_id = groupID++;
+      const bool inline_subscription = startsWith(link, "data:");
 
-      if (isNodeLink) {
+      if (isNodeLink || inline_subscription) {
         if (tagged.has_interval) {
           *status_code = 400;
           return {true, providerIntervalScopeError(index)};
@@ -5617,15 +5621,18 @@ static SubStageResponse processSubscriptionNodes(
           node_link = "tag:" + tagged.tag + "," + node_link;
         writeLog(LOG_LEVEL_INFO, "检测到节点链接：" + summarizeUrlForLog(link) +
                         "，将直接解析。");
-        node_urls.push_back(node_link);
-        explain.node_link_count++;
-      } else if (isLink(link) || mihomo::isHttpSchemeLink(link)) {
+        node_urls.emplace_back(std::move(node_link), source_group_id);
+        if (inline_subscription)
+          explain.subscription_url_count++;
+        else
+          explain.node_link_count++;
+      } else if (mihomo::isHttpSchemeLink(link)) {
         writeLog(LOG_LEVEL_INFO, "检测到订阅链接：" + summarizeUrlForLog(link) +
                         "，将创建 provider。");
         subscription_urls.push_back(
             {link, tagged.tag, tagged.provider, tagged.interval,
              tagged.proxy_direct, tagged.has_interval, tagged.has_proxy_direct,
-             tagged.link_decoded, tagged.user_agent, tagged.has_user_agent});
+             tagged.link_decoded, tagged.user_agent, tagged.has_user_agent, source_group_id});
         explain.subscription_url_count++;
       } else {
         if (tagged.has_interval) {
@@ -5641,7 +5648,7 @@ static SubStageResponse processSubscriptionNodes(
           node_link = "tag:" + tagged.tag + "," + link;
         writeLog(LOG_LEVEL_WARNING, "未知 URL 类型：" + summarizeUrlForLog(link) +
                         "，按节点链接处理。");
-        node_urls.push_back(node_link);
+        node_urls.emplace_back(std::move(node_link), source_group_id);
         explain.node_link_count++;
         explain.unknown_node_link_count++;
       }
@@ -5702,7 +5709,7 @@ static SubStageResponse processSubscriptionNodes(
         provider.proxy_direct =
             item.has_proxy_direct ? item.proxy_direct
                                   : ext.provider_proxy_direct;
-        provider.groupId = groupID;
+        provider.groupId = item.group_id;
         provider.path = "./providers/" + provider.name + ".yaml";
         provider.user_agent =
             item.has_user_agent ? item.user_agent : provider_user_agent;
@@ -5750,7 +5757,6 @@ static SubStageResponse processSubscriptionNodes(
         if (item.has_user_agent)
           explain_provider.explicit_user_agent_length = provider.user_agent.size();
         explain.providers.push_back(std::move(explain_provider));
-        groupID++;
       }
     } else {
       writeLog(LOG_LEVEL_INFO, "未检测到订阅 URL，禁用 proxy-provider 模式。");
@@ -5761,18 +5767,29 @@ static SubStageResponse processSubscriptionNodes(
       writeLog(LOG_LEVEL_INFO,
                "正在直接解析 " + std::to_string(node_urls.size()) +
                    " 个节点链接。");
-      importItems(node_urls, true, FetchContext::PublicRequest);
-      for (std::string &x : node_urls) {
+      auto parse_local_source = [&](const std::string &x, int source_group_id) {
         writeLog(LOG_LEVEL_INFO, "正在从 URL 获取节点数据：" + summarizeUrlForLog(x) +
                         "。");
         source_calls++;
-        if (addNodes(x, nodes, groupID, parse_set) == -1) {
+        if (addNodes(x, nodes, source_group_id, parse_set) == -1) {
           source_failures++;
           writeLog(LOG_LEVEL_WARNING,
                    "已跳过无效节点链接：" + summarizeUrlForLog(x) +
                        "，继续处理其他节点。");
         }
-        groupID++;
+      };
+      for (const auto &[link, source_group_id] : node_urls) {
+        if (link.find("!!import:") == std::string::npos) {
+          parse_local_source(link, source_group_id);
+          continue;
+        }
+        string_array imported{link};
+        if (importItems(imported, true, FetchContext::PublicRequest) != 0) {
+          ++source_failures;
+          continue;
+        }
+        for (const auto &item : imported)
+          parse_local_source(item, source_group_id);
       }
     }
   } else if (quanx_remote_eligible) {
@@ -6297,7 +6314,8 @@ static SubStageResponse processSubscriptionNodes(
       }
     }
   } else {
-    importItems(urls, true, FetchContext::PublicRequest);
+    if (importItems(urls, true, FetchContext::PublicRequest) != 0 && !settings.skipFailedLinks)
+      return failedSourceResponse();
     for (std::string &x : urls) {
       x = regTrim(x);
       writeLog(LOG_LEVEL_INFO, "正在从 URL 获取节点数据：" + summarizeUrlForLog(x) + "。");
@@ -6331,6 +6349,8 @@ static SubStageResponse processSubscriptionNodes(
   explain.insert_node_count = insert_nodes.size();
   explain.direct_node_count = nodes.size();
   logRouteSelection();
+  if (!settings.skipFailedLinks && source_failures != 0)
+    return failedSourceResponse();
   if (!argProviderHeaders.empty() && !ext.nodelist && ext.providers.empty() &&
       ext.stash_proxy_providers.empty()) {
     *status_code = 400;
@@ -6658,6 +6678,11 @@ static SubStageResponse dispatchTargetGenerator(
       output = proxyToClash(nodes, base_content, ruleset_content,
                             policy.custom_proxy_groups, target == "clashr",
                             ext, max_output_bytes);
+      if (parsed.explain_mode) {
+        for (size_t i = 0; i < ext.providers.size(); ++i)
+          if (!parsed.explain.providers[i].name_generated)
+            parsed.explain.providers[i].path = ext.providers[i].path;
+      }
       if (!ext.external_rule_error.empty()) {
         *status_code = 400;
         return {true, ext.external_rule_error};
@@ -7099,7 +7124,7 @@ static SubStageResponse dispatchTargetGenerator(
 } catch (const RulesetConversionError &error) {
   response.status_code = 400;
   response.content_type = "text/plain; charset=utf-8";
-  return {true, std::string("Cannot expand MRS ruleset / 无法展开 MRS 规则集：") +
+  return {true, std::string("Cannot convert ruleset / 无法转换规则集：") +
                     error.what()};
 }
 

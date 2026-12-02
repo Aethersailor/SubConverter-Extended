@@ -8,10 +8,9 @@
 #include "utils/regexp.h"
 #include "utils/string.h"
 
-std::string formatRulesetOutput(std::string converted_content, int type,
-                                const std::string &group,
-                                const RulesetTypeCatalogs &catalogs) {
-  std::string output_content;
+void appendRulesetOutput(std::string &output_content, std::string converted_content, int type,
+                         const std::string &group, const RulesetTypeCatalogs &catalogs,
+                         bool native_domains) {
   std::string strLine;
   const std::string rule_match_regex = "^(.*?,.*?)(,.*)(,.*)$";
 
@@ -35,12 +34,22 @@ std::string formatRulesetOutput(std::string converted_content, int type,
     return 0;
   };
 
-  output_content.reserve(input_size);
+  if (output_content.empty())
+    output_content.reserve(input_size);
 
-  if (type == 3 || type == 4 || type == 6)
+  if (output_content.empty() && (type == 3 || type == 4 || type == 6))
     output_content = "payload:\n";
 
   while (getline(ss, strLine, delimiter)) {
+    if (native_domains) {
+      output_content += "  - '";
+      for (char c : strLine) {
+        if (c == '\'') output_content += '\'';
+        output_content += c;
+      }
+      output_content += "'\n";
+      continue;
+    }
     stripRulesetComment(strLine);
     switch (type) {
     case 2:
@@ -123,6 +132,9 @@ std::string formatRulesetOutput(std::string converted_content, int type,
     output_content += '\n';
   }
 
+}
+
+std::string finishRulesetOutput(std::string output_content, int type) {
   if (output_content == "payload:\n") {
     switch (type) {
     case 3:
