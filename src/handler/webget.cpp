@@ -2830,7 +2830,8 @@ private:
 
     bool hasDispatchableWork()
     {
-        if(pending_prune_requested_.load(std::memory_order_acquire) ||
+        if(dns_ready_.load(std::memory_order_acquire) ||
+           pending_prune_requested_.load(std::memory_order_acquire) ||
            deadlineNanoseconds(std::chrono::steady_clock::now()) >=
                next_pending_deadline_ns_.load(std::memory_order_acquire))
             return true;
@@ -3077,7 +3078,10 @@ private:
                 // DNS can finish during curl setup. Wake the reactor only if it is already waiting.
                 if(result->exchange(code) != dns_waiting) return;
                 std::lock_guard lock(wake->mutex);
-                if(wake->engine) wake->engine->wakeWorker();
+                if(wake->engine) {
+                    wake->engine->dns_ready_.store(true, std::memory_order_release);
+                    wake->engine->wakeWorker();
+                }
             });
         return result;
     }
@@ -3131,6 +3135,7 @@ private:
 
     void resumeResolvedHosts()
     {
+        if(!dns_ready_.exchange(false, std::memory_order_acq_rel)) return;
         for(auto it = resolving_hosts_.begin(); it != resolving_hosts_.end();)
         {
             auto transfer = it->lock();
@@ -3178,7 +3183,7 @@ private:
                 wake_generation_.load(std::memory_order_acquire);
             const uint64_t fetch_generation =
                 globalFetchMemoryCapacityGeneration();
-            if(stopping_ ||
+            if(stopping_ || dns_ready_.load(std::memory_order_acquire) ||
                (!pending_.empty() && !fetch_admission_blocked_))
                 return;
             for(const auto &transfer : delayed_)
@@ -3406,6 +3411,7 @@ private:
     std::unordered_map<CURL *, std::shared_ptr<Transfer>> active_;
     std::vector<std::weak_ptr<Transfer>> resolving_hosts_;
     std::shared_ptr<DnsWake> dns_wake_ = std::make_shared<DnsWake>();
+    std::atomic<bool> dns_ready_{false};
     std::atomic<uint64_t> pending_count_{0};
     std::atomic<uint64_t> active_count_{0};
     std::atomic<uint64_t> running_handles_snapshot_{0};
