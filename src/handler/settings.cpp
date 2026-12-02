@@ -1600,8 +1600,10 @@ void readTOMLConf(toml::value &root,
     global.cacheSubscription = cache_subscription;
     global.cacheConfig = cache_config;
     global.cacheRuleset = cache_ruleset;
+    find_if_exist(section_advanced, "serve_cache_on_fetch_fail", global.serveCacheOnFetchFail);
   } else {
     global.cacheSubscription = global.cacheConfig = global.cacheRuleset = 0;
+    global.serveCacheOnFetchFail = false;
   }
 
   auto section_statistics =

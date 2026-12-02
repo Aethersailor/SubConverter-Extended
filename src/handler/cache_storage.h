@@ -5,6 +5,7 @@
 
 enum class CacheUpdateResult {
     Complete,
+    NotStored,
     Unchanged,
     UnchangedHeadersInvalidated,
     HeadersInvalidated,
