@@ -29,12 +29,15 @@
 #include "handler/curl_handle_pool.h"
 #include "handler/settings.h"
 #include "handler/settings_view.h"
+#include "runtime/blocking_io_executor.h"
 #include "runtime/compute_executor.h"
 #include "runtime/memory_budget.h"
 #include "server/client_ip.h"
+#include "server/socket.h"
 #include "server/request_context.h"
 #include "server/webserver.h"
 #include "utils/base64/base64.h"
+#include "utils/bounded_executor.h"
 #include "utils/cooperative_cpu.h"
 #include "utils/defer.h"
 #include "utils/file.h"
@@ -352,6 +355,8 @@ struct HttpUrlTarget
 {
     bool valid = false;
     std::string host;
+    bool https = false;
+    unsigned port = 0;
 };
 
 static CURLcode curl_init();
@@ -442,6 +447,8 @@ static HttpUrlTarget parse_http_url_target(const std::string &url)
     {
         scheme = toLower(scheme);
         valid = scheme == "http" || scheme == "https";
+        result.https = scheme == "https";
+        result.port = result.https ? 443 : 80;
     }
     if(valid && host.size() >= 2 && host.front() == '[' && host.back() == ']')
         host = host.substr(1, host.size() - 2);
@@ -459,6 +466,8 @@ static HttpUrlTarget parse_http_url_target(const std::string &url)
             curl_free(raw_port);
             raw_port = nullptr;
             valid = valid_http_port(port);
+            if(valid)
+                result.port = static_cast<unsigned>(to_int(port, 0));
         }
         else if(port_result != CURLUE_NO_PORT)
             valid = false;
@@ -479,6 +488,7 @@ static HttpUrlTarget parse_http_url_target(const std::string &url)
     const std::string scheme = toLower(url.substr(0, scheme_end));
     if(scheme != "http" && scheme != "https")
         return result;
+    result.https = scheme == "https";
     const size_t authority_start = scheme_end + 3;
     const size_t authority_end = url.find_first_of("/?#", authority_start);
     std::string authority = url.substr(
@@ -523,6 +533,8 @@ static HttpUrlTarget parse_http_url_target(const std::string &url)
        (!port.empty() && !valid_http_port(port)) || authority.back() == ':')
         return result;
     result.host = normalize_http_host(host);
+    result.port = port.empty() ? (result.https ? 443 : 80)
+                               : static_cast<unsigned>(to_int(port, 0));
 #endif
 
     result.valid = !result.host.empty();
@@ -532,33 +544,6 @@ static HttpUrlTarget parse_http_url_target(const std::string &url)
 bool isValidHttpUrl(const std::string &url)
 {
     return parse_http_url_target(url).valid;
-}
-
-enum class LoopbackKind
-{
-    None,
-    Hostname,
-    Ipv4,
-    Ipv6,
-};
-
-static LoopbackKind classify_loopback_host(const std::string &host)
-{
-    if(host == "localhost" || endsWith(host, ".localhost"))
-        return LoopbackKind::Hostname;
-
-    const client_ip::Address address = client_ip::parseAddress(host);
-    if(address.family == client_ip::Family::IPv4 && address.bytes[0] == 127)
-        return host.find(':') == std::string::npos ? LoopbackKind::Ipv4
-                                                   : LoopbackKind::Ipv6;
-    if(address.family != client_ip::Family::IPv6 || address.bytes[15] != 1)
-        return LoopbackKind::None;
-    for(size_t index = 0; index < 15; ++index)
-    {
-        if(address.bytes[index] != 0)
-            return LoopbackKind::None;
-    }
-    return LoopbackKind::Ipv6;
 }
 
 static std::string initial_bypass_no_proxy_pattern(const std::string &host)
@@ -880,11 +865,14 @@ static CURLcode curl_init()
 
 static std::string build_cache_key(const std::string &url,
                                    const ResolvedProxyRoute &route,
-                                   const string_icase_map *request_headers)
+                                   const string_icase_map *request_headers,
+                                   bool restricted)
 {
+    // Restricted callers may only reuse entries fetched under this hop policy.
+    const char *prefix = restricted ? "public-v1-" : "";
     if(route.proxy.mode == ProxyMode::Direct &&
        (!request_headers || request_headers->empty()))
-        return getMD5(url);
+        return prefix + getMD5(url);
 
     std::string identity = "url:" + std::to_string(url.size()) + ":" + url;
     const std::string proxy_identity = route.cacheIdentity();
@@ -905,7 +893,7 @@ static std::string build_cache_key(const std::string &url,
                         default_user_agent;
         }
     }
-    return getMD5(identity);
+    return prefix + getMD5(identity);
 }
 
 static std::string build_async_disk_cache_identity(
@@ -920,6 +908,8 @@ static std::string build_async_disk_cache_identity(
                 route_identity;
     identity += "\ncontext:" +
                 std::to_string(static_cast<int>(request.context));
+    if(isPublicFetchRestricted(request.context))
+        identity += "\npublic-redirect-policy:1";
     identity += "\ntls:" + std::to_string(settings.allowInsecureTls);
     identity += "\nmax-download:" +
                 std::to_string(settings.maxAllowedDownloadSize);
@@ -1058,36 +1048,27 @@ static bool build_jsdelivr_github_url(const std::string &url,
     return true;
 }
 
-static bool parse_ipv4_address(const std::string &address, uint32_t &value)
-{
-    if(!isIPv4(address))
-        return false;
-    string_array octets = split(address, ".");
-    if(octets.size() != 4)
-        return false;
-    value = 0;
-    for(const std::string &octet : octets)
-    {
-        int part = to_int(octet, -1);
-        if(part < 0 || part > 255)
-            return false;
-        value = (value << 8) | static_cast<uint32_t>(part);
-    }
-    return true;
-}
-
 static bool ipv4_in_cidr(uint32_t address, uint32_t network, unsigned int bits)
 {
     uint32_t mask = bits == 0 ? 0 : (0xffffffffu << (32 - bits));
     return (address & mask) == network;
 }
 
-static bool is_blocked_ipv4(const std::string &address)
+static bool is_blocked_ip_address(const std::string &text, bool allow_fake_ip = false)
 {
-    uint32_t ip = 0;
-    if(!parse_ipv4_address(address, ip))
+    const auto address = client_ip::parseAddress(text);
+    const auto &bytes = address.bytes;
+    if(address.family == client_ip::Family::IPv6)
+    {
+        const bool unspecified_or_loopback = bytes[15] <= 1 &&
+            std::all_of(bytes.begin(), bytes.begin() + 15, [](uint8_t b) { return b == 0; });
+        return unspecified_or_loopback || (bytes[0] & 0xfe) == 0xfc ||
+               (bytes[0] == 0xfe && (bytes[1] & 0xc0) == 0x80) || bytes[0] == 0xff;
+    }
+    if(address.family != client_ip::Family::IPv4)
         return false;
-
+    const uint32_t ip = (uint32_t(bytes[0]) << 24) | (uint32_t(bytes[1]) << 16) |
+                        (uint32_t(bytes[2]) << 8) | bytes[3];
     return ipv4_in_cidr(ip, 0x00000000u, 8) ||     // 0.0.0.0/8
            ipv4_in_cidr(ip, 0x0a000000u, 8) ||     // 10.0.0.0/8
            ipv4_in_cidr(ip, 0x64400000u, 10) ||    // 100.64.0.0/10
@@ -1095,40 +1076,10 @@ static bool is_blocked_ipv4(const std::string &address)
            ipv4_in_cidr(ip, 0xa9fe0000u, 16) ||    // 169.254.0.0/16
            ipv4_in_cidr(ip, 0xac100000u, 12) ||    // 172.16.0.0/12
            ipv4_in_cidr(ip, 0xc0a80000u, 16) ||    // 192.168.0.0/16
-           ipv4_in_cidr(ip, 0xc6120000u, 15) ||    // 198.18.0.0/15
+           (!allow_fake_ip && ipv4_in_cidr(ip, 0xc6120000u, 15)) || // Fake-IP
            ipv4_in_cidr(ip, 0xe0000000u, 4) ||     // 224.0.0.0/4
            ipv4_in_cidr(ip, 0xf0000000u, 4) ||     // 240.0.0.0/4
            ip == 0xffffffffu;
-}
-
-static bool is_fake_ipv4(const std::string &address)
-{
-    uint32_t ip = 0;
-    return parse_ipv4_address(address, ip) && ipv4_in_cidr(ip, 0xc6120000u, 15);
-}
-
-static bool is_blocked_ipv6(const std::string &address)
-{
-    std::string value = toLower(trimWhitespace(address, true, true));
-    if(value == "::" || value == "::1")
-        return true;
-    if(startsWith(value, "fe80:") || startsWith(value, "fe80::"))
-        return true;
-    if(value.size() >= 2 && value[0] == 'f' &&
-       (value[1] == 'c' || value[1] == 'd'))
-        return true;
-    std::string::size_type mapped = value.rfind(':');
-    if(mapped != std::string::npos)
-        return is_blocked_ipv4(value.substr(mapped + 1));
-    return false;
-}
-
-static bool is_blocked_ip_address(const std::string &address,
-                                  bool allow_fake_ip = false)
-{
-    if(allow_fake_ip && is_fake_ipv4(address))
-        return false;
-    return is_blocked_ipv4(address) || is_blocked_ipv6(address);
 }
 
 static bool is_blocked_hostname(const std::string &host)
@@ -1141,77 +1092,275 @@ static bool is_blocked_hostname(const std::string &host)
     return false;
 }
 
+static bool public_http_target_allowed(const HttpUrlTarget &target)
+{
+    return target.valid && !is_blocked_hostname(target.host) &&
+           !is_blocked_ip_address(target.host);
+}
+
+static const char *numeric_socket_address(const sockaddr *address, char (&host)[INET6_ADDRSTRLEN])
+{
+    if(address->sa_family == AF_INET)
+        return inet_ntop(AF_INET, &reinterpret_cast<const sockaddr_in *>(address)->sin_addr, host, sizeof(host));
+    if(address->sa_family == AF_INET6)
+        return inet_ntop(AF_INET6, &reinterpret_cast<const sockaddr_in6 *>(address)->sin6_addr, host, sizeof(host));
+    return nullptr;
+}
+
+static bool public_dns_allowed(const std::string &host)
+{
+    addrinfo hints{};
+    hints.ai_socktype = SOCK_STREAM;
+    addrinfo *answers = nullptr;
+    if(getaddrinfo(host.c_str(), nullptr, &hints, &answers) != 0)
+        return true; // a configured proxy may resolve it remotely
+    const std::unique_ptr<addrinfo, decltype(&freeaddrinfo)> owned(answers, freeaddrinfo);
+    for(auto *answer = answers; answer; answer = answer->ai_next)
+    {
+        char ip[INET6_ADDRSTRLEN];
+        if(!numeric_socket_address(answer->ai_addr, ip) || is_blocked_ip_address(ip, true))
+            return false;
+    }
+    return true;
+}
+
+static bool same_http_origin(const HttpUrlTarget &left, const HttpUrlTarget &right)
+{
+    return left.valid && right.valid && left.https == right.https &&
+           left.port == right.port && left.host == right.host;
+}
+
 bool isFetchUrlAllowed(const std::string &url, FetchContext context)
 {
     if(!isPublicFetchRestricted(context))
         return true;
-    std::string checked_url = trimWhitespace(url, true, true);
-    std::string log_url = summarizeUrlForLog(checked_url);
-    if(checked_url.empty() || checked_url != url || has_control_character(checked_url))
+    if(url.empty() || url.front() == ' ' || url.back() == ' ' || has_control_character(url))
     {
-        writeLog(LOG_LEVEL_WARNING, "已阻止公开请求获取格式异常的 URL：" + log_url);
+        writeLog(LOG_LEVEL_WARNING, "已阻止公开请求获取格式异常的 URL：" + summarizeUrlForLog(url));
         return false;
     }
 
-    std::string lower_url = toLower(checked_url);
-    if(startsWith(lower_url, "data:"))
+    if(curl_strnequal(url.c_str(), "data:", 5))
         return true;
-    if(!startsWith(lower_url, "http://") && !startsWith(lower_url, "https://"))
+    if(!curl_strnequal(url.c_str(), "http://", 7) && !curl_strnequal(url.c_str(), "https://", 8))
     {
-        writeLog(LOG_LEVEL_WARNING, "已阻止公开请求获取不支持协议的 URL：" + log_url);
+        writeLog(LOG_LEVEL_WARNING, "已阻止公开请求获取不支持协议的 URL：" + summarizeUrlForLog(url));
         return false;
     }
 
-    const HttpUrlTarget target = parse_http_url_target(checked_url);
+    const HttpUrlTarget target = parse_http_url_target(url);
     if(!target.valid)
     {
         writeLog(LOG_LEVEL_WARNING,
-                 "已阻止公开请求获取格式异常的 HTTP(S) URL：" + log_url);
+                 "已阻止公开请求获取格式异常的 HTTP(S) URL：" + summarizeUrlForLog(url));
         return false;
     }
 
-    const std::string &host = target.host;
-    if(classify_loopback_host(host) != LoopbackKind::None ||
-       is_blocked_hostname(host) ||
-       is_blocked_ip_address(host))
+    if(!public_http_target_allowed(target))
     {
-        writeLog(LOG_LEVEL_WARNING, "已阻止公开请求访问本地或私有主机：" + log_url);
+        writeLog(LOG_LEVEL_WARNING, "已阻止公开请求访问本地或私有主机：" + summarizeUrlForLog(url));
         return false;
     }
 
-    std::string resolved = hostnameToIPAddr(host);
-    if(!resolved.empty() && is_blocked_ip_address(resolved, true))
+    if(!client_ip::parseAddress(target.host).valid() && !public_dns_allowed(target.host))
     {
         writeLog(LOG_LEVEL_WARNING,
-                 "已阻止公开请求：目标主机解析到本地或私有地址：" + log_url);
+                 "已阻止公开请求：目标主机解析到本地或私有地址：" + summarizeUrlForLog(url));
         return false;
     }
     return true;
 }
 
-#if LIBCURL_VERSION_NUM >= 0x075000
-struct curl_prereq_data
+struct PublicFetchGuard
 {
-    bool restricted = false;
+    CURL *easy = nullptr;
+    bool check_peer = false;
+    bool check_redirects = false;
+    bool denied = false;
+    unsigned hops = 0;
+    std::unique_ptr<curl_slist, decltype(&curl_slist_free_all)> cross_origin_headers{nullptr, curl_slist_free_all};
 };
 
-static int public_fetch_prereq_callback(void *clientp, char *conn_primary_ip,
-                                        char *conn_local_ip,
-                                        int conn_primary_port,
-                                        int conn_local_port)
+static int public_fetch_prereq_callback(void *clientp, char *peer, char *, int, int) noexcept
 {
-    auto *context = static_cast<curl_prereq_data *>(clientp);
-    if(context && context->restricted && conn_primary_ip &&
-       is_blocked_ip_address(conn_primary_ip, true))
+    auto &guard = *static_cast<PublicFetchGuard *>(clientp);
+    try
     {
-        writeLog(LOG_LEVEL_WARNING,
-                 "已阻止公开请求连接本地或私有地址：" +
-                     std::string(conn_primary_ip));
+        if(guard.check_peer && (!peer || !client_ip::parseAddress(peer).valid() || is_blocked_ip_address(peer, true)))
+        {
+            guard.denied = true;
+            return CURL_PREREQFUNC_ABORT;
+        }
+        long redirects = 0;
+        curl_easy_getinfo(guard.easy, CURLINFO_REDIRECT_COUNT, &redirects);
+        if(redirects > 0)
+        {
+            char *url = nullptr;
+            if(curl_easy_getinfo(guard.easy, CURLINFO_EFFECTIVE_URL, &url) != CURLE_OK ||
+               !url || !public_http_target_allowed(parse_http_url_target(url)))
+            {
+                guard.denied = true;
+                return CURL_PREREQFUNC_ABORT;
+            }
+        }
+        guard.denied = false;
+        return CURL_PREREQFUNC_OK;
+    }
+    catch(...)
+    {
         return CURL_PREREQFUNC_ABORT;
     }
-    return CURL_PREREQFUNC_OK;
 }
+
+static curl_socket_t open_public_socket(void *data, curlsocktype, curl_sockaddr *address) noexcept
+{
+    try
+    {
+        auto &guard = *static_cast<PublicFetchGuard *>(data);
+        if(guard.check_peer)
+        {
+            char host[INET6_ADDRSTRLEN];
+            if(!numeric_socket_address(&address->addr, host) || is_blocked_ip_address(host, true))
+            {
+                guard.denied = true;
+                return CURL_SOCKET_BAD;
+            }
+        }
+#ifdef SOCK_CLOEXEC
+        return ::socket(address->family, address->socktype | SOCK_CLOEXEC, address->protocol);
+#elif defined(_WIN32) && defined(WSA_FLAG_NO_HANDLE_INHERIT)
+        return WSASocketW(address->family, address->socktype, address->protocol,
+                          nullptr, 0, WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT);
+#else
+        return ::socket(address->family, address->socktype, address->protocol);
 #endif
+    }
+    catch(...) { return CURL_SOCKET_BAD; }
+}
+
+static CURLcode configure_public_fetch(CURL *easy, PublicFetchGuard &guard,
+                                       const ResolvedProxyRoute &route, bool restricted)
+{
+    if(!restricted)
+        return CURLE_OK;
+    guard.easy = easy;
+    guard.check_peer = route.proxy.mode == ProxyMode::Direct ||
+        (route.proxy.mode == ProxyMode::System && route.proxy.endpoint.empty());
+    guard.check_redirects = !guard.check_peer;
+    const bool direct_transport = guard.check_peer || route.proxy.mode == ProxyMode::Cors;
+    CURLcode code = CURLE_OK;
+    if(direct_transport)
+    {
+        code = curl_easy_setopt(easy, CURLOPT_OPENSOCKETFUNCTION, open_public_socket);
+        if(code == CURLE_OK)
+            code = curl_easy_setopt(easy, CURLOPT_OPENSOCKETDATA, &guard);
+        if(code == CURLE_OK)
+            code = curl_easy_setopt(easy, CURLOPT_PREREQFUNCTION, public_fetch_prereq_callback);
+        if(code == CURLE_OK)
+            code = curl_easy_setopt(easy, CURLOPT_PREREQDATA, &guard);
+    }
+    // A proxy's peer address identifies the proxy. Stop at each visible
+    // redirect and use libcurl's resolved next URL before following it.
+    if(code == CURLE_OK && guard.check_redirects)
+        code = curl_easy_setopt(easy, CURLOPT_MAXREDIRS, 0L);
+    return code;
+}
+
+static CURLcode prepare_public_redirect(PublicFetchGuard &guard, const std::string &first_url,
+                                        curl_slist *headers, const ResolvedProxyRoute &route,
+                                        std::string &dns_host)
+{
+    char *next = nullptr;
+    char *current = nullptr;
+    if(guard.hops >= 20 || curl_easy_getinfo(guard.easy, CURLINFO_REDIRECT_URL, &next) != CURLE_OK ||
+       !next || curl_easy_getinfo(guard.easy, CURLINFO_EFFECTIVE_URL, &current) != CURLE_OK || !current)
+        return CURLE_TOO_MANY_REDIRECTS;
+    const std::string url(next);
+    const auto target = parse_http_url_target(url);
+    const auto origin = parse_http_url_target(first_url);
+    const bool same_origin = same_http_origin(target, origin);
+    const bool cors = route.proxy.mode == ProxyMode::Cors;
+    // Compare the relay's path separately from its normalized authority: a
+    // redirect may spell the default port explicitly or change host case.
+    auto relay_upstream = [&](const std::string &wire_url, const HttpUrlTarget &wire_target) {
+        if(!cors || !same_http_origin(wire_target, origin))
+            return std::string();
+        auto path = [](const std::string &value) {
+            const auto offset = value.find_first_of("/?#", value.find("://") + 3);
+            return offset == std::string::npos ? std::string_view() : std::string_view(value).substr(offset);
+        };
+        const auto relay_path = path(route.proxy.endpoint);
+        const auto wire_path = path(wire_url);
+        return wire_path.starts_with(relay_path) ? std::string(wire_path.substr(relay_path.size())) : std::string();
+    };
+    const std::string upstream = relay_upstream(url, target);
+    const bool relayed = !upstream.empty();
+    const auto logical = relayed ? parse_http_url_target(upstream) : target;
+    if(!public_http_target_allowed(logical))
+        return CURLE_REMOTE_ACCESS_DENIED;
+    const auto previous = parse_http_url_target(current);
+    const auto previous_upstream = relay_upstream(current, previous);
+    const auto previous_logical = previous_upstream.empty() ? previous : parse_http_url_target(previous_upstream);
+    if(logical.host != previous_logical.host &&
+       !client_ip::parseAddress(logical.host).valid())
+        dns_host = logical.host;
+    if(relayed && !same_http_origin(logical, previous_logical))
+    {
+        // curl associates these cookies with the relay's wire domain.
+        const CURLcode code = curl_easy_setopt(guard.easy, CURLOPT_COOKIELIST, "ALL");
+        if(code != CURLE_OK)
+            return code;
+    }
+    const bool same_upstream = !cors || (relayed &&
+        same_http_origin(logical, parse_http_url_target(first_url.substr(route.proxy.endpoint.size()))));
+    if(!same_origin || !same_upstream)
+    {
+        if(!guard.cross_origin_headers)
+        {
+            for(auto *entry = headers; entry; entry = entry->next)
+            {
+                const std::string_view line(entry->data);
+                const auto name = toLower(std::string(line.substr(0, line.find_first_of(":;"))));
+                if(name == "authorization" || name == "cookie" || name == "host")
+                    continue;
+                auto *list = curl_slist_append(guard.cross_origin_headers.get(), entry->data);
+                if(!list)
+                    return CURLE_OUT_OF_MEMORY;
+                guard.cross_origin_headers.release();
+                guard.cross_origin_headers.reset(list);
+            }
+        }
+        headers = guard.cross_origin_headers.get();
+    }
+    CURLcode code = curl_easy_setopt(guard.easy, CURLOPT_HTTPHEADER, headers);
+    if(code == CURLE_OK)
+        code = curl_easy_setopt(guard.easy, CURLOPT_URL, url.c_str());
+    if(cors)
+        guard.check_peer = !relayed;
+    ++guard.hops;
+    return code;
+}
+
+static CURLcode set_remaining_fetch_time(CURL *easy, const curl_progress_data &progress)
+{
+    if(progress.cancellation.isCancellationRequested() ||
+       outbound_fetch_shutdown_requested.load(std::memory_order_relaxed))
+        return CURLE_ABORTED_BY_CALLBACK;
+    if(progress.deadline == std::chrono::steady_clock::time_point::max())
+        return CURLE_OK;
+    const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+        progress.deadline - std::chrono::steady_clock::now()).count();
+    if(left <= 0)
+        return CURLE_OPERATION_TIMEDOUT;
+    return curl_easy_setopt(easy, CURLOPT_TIMEOUT_MS, static_cast<long>(std::min<int64_t>(left, LONG_MAX)));
+}
+
+static CURLcode public_fetch_result(CURLcode code, const PublicFetchGuard &guard)
+{
+    if(guard.denied && (code == CURLE_COULDNT_CONNECT || code == CURLE_ABORTED_BY_CALLBACK))
+        return CURLE_REMOTE_ACCESS_DENIED;
+    return code;
+}
 
 static bool should_try_jsdelivr_fallback(CURLcode ret_code, int status_code)
 {
@@ -1224,6 +1373,7 @@ static bool should_try_jsdelivr_fallback(CURLcode ret_code, int status_code)
         case CURLE_FAILED_INIT:
         case CURLE_OUT_OF_MEMORY:
         case CURLE_ABORTED_BY_CALLBACK:
+        case CURLE_REMOTE_ACCESS_DENIED:
         case CURLE_FILESIZE_EXCEEDED:
         case CURLE_WRITE_ERROR:
             return false;
@@ -1233,6 +1383,13 @@ static bool should_try_jsdelivr_fallback(CURLcode ret_code, int status_code)
     }
 
     return status_code == 0 || status_code == 429 || status_code >= 500;
+}
+
+static void remove_origin_credentials(string_icase_map &headers)
+{
+    headers.erase("Authorization");
+    headers.erase("Cookie");
+    headers.erase("Host");
 }
 
 static void clear_fetch_output(FetchResult &result)
@@ -1765,6 +1922,12 @@ std::atomic<CurlMultiEngine *> multi_engine_instance{nullptr};
 
 class CurlMultiEngine
 {
+    struct RedirectWake
+    {
+        std::mutex mutex;
+        CurlMultiEngine *engine = nullptr;
+    };
+
     struct Transfer
     {
         AsyncFetchRequest request;
@@ -1774,7 +1937,9 @@ class CurlMultiEngine
         CURL *easy = nullptr;
         curl_slist *header_list = nullptr;
         std::string effective_url;
-        curl_prereq_data prereq_context;
+        PublicFetchGuard public_guard;
+        std::shared_ptr<std::atomic<CURLcode>> redirect_dns;
+        bool between_hops = false;
         curl_progress_data progress;
         RequestCancellationRegistration cancellation_registration;
         SharedAsyncFetchResult result =
@@ -1931,6 +2096,11 @@ public:
     ~CurlMultiEngine()
     {
         shutdown();
+        if(redirect_wake_)
+        {
+            std::lock_guard<std::mutex> lock(redirect_wake_->mutex);
+            redirect_wake_->engine = nullptr;
+        }
         if(multi_)
             curl_multi_cleanup(multi_);
     }
@@ -2045,6 +2215,8 @@ public:
         wakeWorker();
         if(join_worker)
             worker_.join();
+        if(redirect_resolver_)
+            redirect_resolver_->shutdown(true);
         running_handles_snapshot_.store(0, std::memory_order_relaxed);
         available_.store(false, std::memory_order_release);
         {
@@ -2237,20 +2409,10 @@ private:
                                  cookie.c_str());
         }
 
-#if LIBCURL_VERSION_NUM >= 0x075000
-        transfer->prereq_context.restricted =
-            transfer->request.public_fetch_restricted;
-        if(transfer->request.public_fetch_restricted &&
-           (transfer->route.proxy.mode == ProxyMode::Direct ||
-            (transfer->route.proxy.mode == ProxyMode::System &&
-             transfer->route.proxy.endpoint.empty())))
-        {
-            curl_easy_setopt(transfer->easy, CURLOPT_PREREQFUNCTION,
-                             public_fetch_prereq_callback);
-            curl_easy_setopt(transfer->easy, CURLOPT_PREREQDATA,
-                             &transfer->prereq_context);
-        }
-#endif
+        code = configure_public_fetch(transfer->easy, transfer->public_guard, transfer->route,
+                                      transfer->request.public_fetch_restricted);
+        if(code != CURLE_OK)
+            return code;
 
         switch(transfer->request.method)
         {
@@ -2296,17 +2458,21 @@ private:
     void finish(std::shared_ptr<Transfer> transfer, CURLcode code,
                 bool added)
     {
+        code = public_fetch_result(code, transfer->public_guard);
         clearFetchMemoryWaiter(transfer, false);
         transfer->cancellation_registration.reset();
         if(added)
             active_count_.fetch_sub(1, std::memory_order_relaxed);
-        if(added && multi_ && transfer->easy)
+        if(added && multi_ && transfer->easy && !transfer->between_hops)
             curl_multi_remove_handle(multi_, transfer->easy);
+        transfer->between_hops = false;
         if(transfer->easy)
         {
             long status = 0;
             curl_easy_getinfo(transfer->easy, CURLINFO_HTTP_CODE, &status);
             transfer->result->status_code = static_cast<int>(status);
+            if(code == CURLE_REMOTE_ACCESS_DENIED)
+                transfer->result->status_code = 403;
 #if LIBCURL_VERSION_NUM >= 0x080700
             long used_proxy = 0;
             if(curl_easy_getinfo(transfer->easy, CURLINFO_USED_PROXY,
@@ -2401,7 +2567,7 @@ private:
             transfer->result->fetch_memory.reset();
             transfer->result = std::move(next_result);
             transfer->progress = {};
-            transfer->prereq_context = {};
+            transfer->public_guard = {};
             transfer->cancellation_registration =
                 std::move(next_registration);
             ++transfer->retry_attempts;
@@ -2748,6 +2914,103 @@ private:
         runtime_limit_updates_.fetch_add(1, std::memory_order_relaxed);
     }
 
+    void resumePublicRedirect(const std::shared_ptr<Transfer> &transfer, CURLcode code)
+    {
+        if(code == CURLE_OK)
+            code = set_remaining_fetch_time(transfer->easy, transfer->progress);
+        if(code == CURLE_OK && curl_multi_add_handle(multi_, transfer->easy) == CURLM_OK)
+        {
+            transfer->between_hops = false;
+            return;
+        }
+        finish(transfer, code == CURLE_OK ? CURLE_FAILED_INIT : code, true);
+    }
+
+    void followPublicRedirect(const std::shared_ptr<Transfer> &transfer)
+    {
+        curl_multi_remove_handle(multi_, transfer->easy);
+        transfer->between_hops = true;
+        try
+        {
+            std::string host;
+            const CURLcode code = prepare_public_redirect(transfer->public_guard, transfer->effective_url,
+                                                          transfer->header_list, transfer->route, host);
+            if(code != CURLE_OK || host.empty())
+            {
+                resumePublicRedirect(transfer, code);
+                return;
+            }
+
+            // Only a change of DNS name on a manually followed redirect needs
+            // a lookup. Keep it off the single curl multi thread.
+            if(!redirect_wake_)
+            {
+                redirect_wake_ = std::make_shared<RedirectWake>();
+                redirect_wake_->engine = this;
+            }
+            auto result = std::make_shared<std::atomic<CURLcode>>(CURLE_AGAIN);
+            transfer->redirect_dns = result;
+            resolving_redirects_.emplace_back(transfer);
+            auto publish = [result, wake = redirect_wake_](CURLcode validation) {
+                result->store(validation, std::memory_order_release);
+                std::lock_guard<std::mutex> lock(wake->mutex);
+                if(wake->engine)
+                    wake->engine->wakeWorker();
+            };
+            auto resolve = [host = std::move(host), publish,
+                            cancellation = transfer->request.cancellation, deadline = transfer->request.deadline] {
+                if(cancellation.isCancellationRequested() || outbound_fetch_shutdown_requested.load())
+                    return publish(CURLE_ABORTED_BY_CALLBACK);
+                if(std::chrono::steady_clock::now() >= deadline)
+                    return publish(CURLE_OPERATION_TIMEDOUT);
+                try { publish(public_dns_allowed(host) ? CURLE_OK : CURLE_REMOTE_ACCESS_DENIED); }
+                catch(...) { publish(CURLE_FAILED_INIT); }
+            };
+            if(deterministic_force_max_)
+            {
+                ComputeTaskOptions options;
+                options.deadline = transfer->request.deadline;
+                options.cancellation = transfer->request.cancellation;
+                (void)submitBlockingIo(std::move(options), std::move(resolve),
+                    [publish](SchedulerSubmitStatus status, std::exception_ptr error) {
+                        if(status != SchedulerSubmitStatus::Accepted || error)
+                            publish(CURLE_ABORTED_BY_CALLBACK);
+                    });
+            }
+            else
+            {
+                if(!redirect_resolver_)
+                    redirect_resolver_ = std::make_unique<BoundedExecutor>(
+                        2, std::max<uint64_t>(64, active_connection_limit_.load()));
+                if(redirect_resolver_->trySubmit(std::move(resolve)).status != ExecutorSubmitStatus::Accepted)
+                    publish(CURLE_OUT_OF_MEMORY);
+            }
+        }
+        catch(...) { finish(transfer, CURLE_OUT_OF_MEMORY, true); }
+    }
+
+    void resumeResolvedRedirects()
+    {
+        for(auto it = resolving_redirects_.begin(); it != resolving_redirects_.end();)
+        {
+            auto transfer = it->lock();
+            if(!transfer || !transfer->between_hops)
+            {
+                it = resolving_redirects_.erase(it);
+                continue;
+            }
+            const CURLcode code = transfer->redirect_dns->load(std::memory_order_acquire);
+            if(code == CURLE_AGAIN)
+                ++it;
+            else
+            {
+                it = resolving_redirects_.erase(it);
+                transfer->redirect_dns.reset();
+                resumePublicRedirect(transfer, code);
+            }
+        }
+    }
+
     void drainMessages()
     {
         int remaining = 0;
@@ -2757,7 +3020,13 @@ private:
                 continue;
             auto found = active_.find(message->easy_handle);
             if(found != active_.end())
-                finish(found->second, message->data.result, true);
+            {
+                auto transfer = found->second;
+                if(message->data.result == CURLE_TOO_MANY_REDIRECTS && transfer->public_guard.check_redirects)
+                    followPublicRedirect(transfer);
+                else
+                    finish(std::move(transfer), message->data.result, true);
+            }
         }
     }
 
@@ -2947,6 +3216,7 @@ private:
             prunePending();
             processDelayed();
             processPending();
+            resumeResolvedRedirects();
             performTransfers();
             cancelExpired();
             bool stopping = false;
@@ -2995,6 +3265,9 @@ private:
     std::list<std::shared_ptr<Transfer>> pending_;
     std::deque<std::shared_ptr<Transfer>> delayed_;
     std::unordered_map<CURL *, std::shared_ptr<Transfer>> active_;
+    std::vector<std::weak_ptr<Transfer>> resolving_redirects_;
+    std::shared_ptr<RedirectWake> redirect_wake_;
+    std::unique_ptr<BoundedExecutor> redirect_resolver_;
     std::atomic<uint64_t> pending_count_{0};
     std::atomic<uint64_t> active_count_{0};
     std::atomic<uint64_t> running_handles_snapshot_{0};
@@ -3348,19 +3621,15 @@ static int curlGetSyncLegacy(const FetchArgument &argument,
                      std::string(curl_easy_strerror(retVal)));
         return 0;
     }
-#if LIBCURL_VERSION_NUM >= 0x075000
-    curl_prereq_data prereq_context {
-        isPublicFetchRestricted(argument.context)};
-    if(prereq_context.restricted &&
-       (route.proxy.mode == ProxyMode::Direct ||
-        (route.proxy.mode == ProxyMode::System &&
-         route.proxy.endpoint.empty())))
+    PublicFetchGuard public_guard;
+    retVal = configure_public_fetch(curl_handle, public_guard, route, isPublicFetchRestricted(argument.context));
+    if(retVal != CURLE_OK)
     {
-        curl_easy_setopt(curl_handle, CURLOPT_PREREQFUNCTION,
-                         public_fetch_prereq_callback);
-        curl_easy_setopt(curl_handle, CURLOPT_PREREQDATA, &prereq_context);
+        *result.status_code = 0;
+        if(return_code) *return_code = retVal;
+        if(return_failure) *return_failure = classify_async_failure(retVal, limit);
+        return 0;
     }
-#endif
     header_list = curl_slist_append(header_list, "Content-Type: application/json;charset=utf-8");
     if(argument.request_headers)
     {
@@ -3426,7 +3695,30 @@ static int curlGetSyncLegacy(const FetchArgument &argument,
         break;
     }
 
-    retVal = curl_easy_perform(curl_handle);
+    auto perform = [&] {
+        if(!public_guard.check_redirects)
+            return public_fetch_result(curl_easy_perform(curl_handle), public_guard);
+        public_guard.hops = 0;
+        public_guard.check_peer = route.proxy.mode == ProxyMode::Direct ||
+            (route.proxy.mode == ProxyMode::System && route.proxy.endpoint.empty());
+        CURLcode code = curl_easy_setopt(curl_handle, CURLOPT_URL, new_url.c_str());
+        if(code == CURLE_OK)
+            code = curl_easy_setopt(curl_handle, CURLOPT_HTTPHEADER, header_list);
+        while(code == CURLE_OK)
+        {
+            code = curl_easy_perform(curl_handle);
+            if(code != CURLE_TOO_MANY_REDIRECTS)
+                break;
+            std::string dns_host;
+            code = prepare_public_redirect(public_guard, new_url, header_list, route, dns_host);
+            if(code == CURLE_OK && !dns_host.empty() && !public_dns_allowed(dns_host))
+                code = CURLE_REMOTE_ACCESS_DENIED;
+            if(code == CURLE_OK)
+                code = set_remaining_fetch_time(curl_handle, limit);
+        }
+        return public_fetch_result(code, public_guard);
+    };
+    retVal = perform();
     if(retVal != CURLE_OK &&
        !outbound_fetch_shutdown_requested.load(std::memory_order_relaxed) &&
        (argument.method == HTTP_GET || argument.method == HTTP_HEAD) &&
@@ -3493,13 +3785,13 @@ static int curlGetSyncLegacy(const FetchArgument &argument,
                                  : static_cast<long>(std::clamp<int64_t>(
                                        remaining.count(), 1,
                                        static_cast<int64_t>(LONG_MAX))));
-            retVal = curl_easy_perform(curl_handle);
+            retVal = perform();
         }
     }
 
     long code = 0;
     curl_easy_getinfo(curl_handle, CURLINFO_HTTP_CODE, &code);
-    *result.status_code = code;
+    *result.status_code = retVal == CURLE_REMOTE_ACCESS_DENIED ? 403 : code;
     if(return_code)
         *return_code = retVal;
     if(return_failure)
@@ -3779,8 +4071,16 @@ static int curlGetWithGitHubFallback(
                   summarizeUrlForLog(fallback_url));
     clear_fetch_output(result);
 
+    string_icase_map public_headers;
+    const auto *fallback_headers = argument.request_headers;
+    if(fallback_headers && isPublicFetchRestricted(argument.context))
+    {
+        public_headers = *fallback_headers;
+        remove_origin_credentials(public_headers);
+        fallback_headers = &public_headers;
+    }
     FetchArgument fallback_argument {HTTP_GET, fallback_url, argument.proxy,
-                                     nullptr, argument.request_headers,
+                                     nullptr, fallback_headers,
                                      argument.cookies, argument.cache_ttl,
                                      argument.keep_resp_on_fail,
                                       argument.context, argument.deadline,
@@ -4144,7 +4444,7 @@ public:
     {
         md("cache");
         const std::string cache_key = build_cache_key(
-            effective_url_, initial_route_, requestHeaders());
+            effective_url_, initial_route_, requestHeaders(), isPublicFetchRestricted(request_.context));
         const std::string path = "cache/" + cache_key;
         const std::string header_path = path + "_header";
         if(loadFreshCache(path, header_path))
@@ -4841,12 +5141,15 @@ void startAsyncOwnedCacheNetwork(
                     writeLog(LOG_LEVEL_WARNING,
                              "GitHub Raw 获取失败，正在尝试 jsDelivr 回退源：" +
                                  summarizeUrlForLog(fallback_url));
+                    ScopedSettingsView settings_view(state->settings);
                     const ResolvedProxyRoute fallback_route =
                         resolveProxyRoute(state->proxy_snapshot,
                                           fallback_url,
                                           state->request.context);
                     AsyncFetchRequest fallback_request =
                         makeAsyncOwnedCacheRequest(state, fallback_url);
+                    if(fallback_request.public_fetch_restricted)
+                        remove_origin_credentials(fallback_request.request_headers);
                     // The original body remains charged to retained_bytes (or
                     // its request context) while the fallback is in flight.
                     // Release the fetch reservation first so one sequential
@@ -5012,12 +5315,15 @@ void startAsyncOwnedDirectFetch(
                    build_jsdelivr_github_url(state->effective_url,
                                              fallback_url))
                 {
+                    ScopedSettingsView settings_view(state->settings);
                     const ResolvedProxyRoute fallback_route =
                         resolveProxyRoute(state->proxy_snapshot,
                                           fallback_url,
                                           state->request.context);
                     AsyncFetchRequest fallback_request =
                         makeAsyncOwnedDirectRequest(state, fallback_url);
+                    if(fallback_request.public_fetch_restricted)
+                        remove_origin_credentials(fallback_request.request_headers);
                     original->fetch_memory.reset();
                     multiEngine().submit(
                         std::move(fallback_request), fallback_route,
@@ -5184,8 +5490,8 @@ void webGetOwnedAsync(OwnedWebGetRequest request,
                 proxy_snapshot, request.url, request.context);
             const std::string legacy_cache_key = build_cache_key(
                 request.url, initial_route,
-                request.has_request_headers ? &request.request_headers
-                                            : nullptr);
+                request.has_request_headers ? &request.request_headers : nullptr,
+                isPublicFetchRestricted(request.context));
             const std::string registry_identity =
                 build_async_cache_identity(request, request.url,
                                            initial_route);
