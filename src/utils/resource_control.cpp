@@ -1641,6 +1641,11 @@ void configureResourceControl(Settings &settings) {
     throw std::invalid_argument(
         "advanced.resource_control must be compat, adaptive, or force_max");
   settings.resourceControl = normalized;
+  // Include the public DNS workers in the measured startup thread and memory
+  // footprint. Slow lookups must not occupy the blocking-I/O lane.
+  if (*parsed == ResourceControlMode::ForceMax &&
+      (settings.securityProfile == "public" || settings.securityProfile == "strict"))
+    preparePublicDnsResolver(settings.maxConcurThreads);
   ResourceControlSnapshot snapshot = discover(settings, *parsed);
   {
     std::lock_guard<std::mutex> lock(runtime.mutex);

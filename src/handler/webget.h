@@ -275,6 +275,7 @@ bool joinOwnedWebGetContinuationRuntime(
     bool shutdown_compute = true) noexcept;
 bool asyncFetchEngineAvailable() noexcept;
 bool outboundResolverMayUseThreads() noexcept;
+void preparePublicDnsResolver(int concurrency);
 bool initializeAsyncFetchEngine() noexcept;
 bool prepareAsyncFetchEngineCandidate() noexcept;
 bool commitAsyncFetchEngineCandidate() noexcept;
