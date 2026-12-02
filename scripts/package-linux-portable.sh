@@ -30,8 +30,7 @@ mkdir -p "${PACKAGE_DIR}"
 
 install -m755 subconverter "${PACKAGE_DIR}/subconverter"
 install -m755 subconverter-update "${PACKAGE_DIR}/subconverter-update"
-cp -a base "${PACKAGE_DIR}/"
-rm -rf "${PACKAGE_DIR}/base/Custom_OpenClash_Rules"
+python3 "${SCRIPT_DIR}/ci/stage_base.py" "${PACKAGE_DIR}/base"
 
 copy_dir_contents runtime-libs
 copy_dir_contents runtime-root

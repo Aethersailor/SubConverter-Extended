@@ -308,6 +308,7 @@ LABEL \
 COPY --from=builder /runtime-root/ /
 COPY --from=builder --chmod=0755 /src/subconverter /usr/bin/subconverter
 COPY --from=builder /src/base /base/
+COPY resources/package-defaults/generate.ini resources/package-defaults/gistconf.ini /base/
 
 ENV TZ=Asia/Shanghai
 ENV LD_LIBRARY_PATH="/usr/lib/${ARM_TRIPLET}:/usr/lib"
