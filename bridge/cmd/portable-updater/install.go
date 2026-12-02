@@ -83,7 +83,7 @@ func (u *updater) apply() (int, error) {
 	if err := u.preserveMutableFiles(u.root, candidateRoot); err != nil {
 		return 1, fmt.Errorf("preserve portable user data: %w", err)
 	}
-	if err := u.validateRuntime(candidateRoot, candidate.Version); err != nil {
+	if err := u.validateRuntime(candidateRoot, candidate, true); err != nil {
 		return 1, fmt.Errorf("candidate runtime validation failed before installation: %w", err)
 	}
 
@@ -114,7 +114,7 @@ func (u *updater) apply() (int, error) {
 		}
 		return 1, err
 	}
-	if err := u.validateRuntime(u.root, candidate.Version); err != nil {
+	if err := u.validateRuntime(u.root, candidate, false); err != nil {
 		rollbackErr := atomicSwapDirectories(u.root, candidateRoot)
 		if rollbackErr != nil {
 			return 1, fmt.Errorf("post-install validation failed: %v; rollback failed: %w", err, rollbackErr)
@@ -132,8 +132,9 @@ func (u *updater) apply() (int, error) {
 	if err := u.finalizeAppliedRoot(candidateRoot); err != nil {
 		return 1, err
 	}
-	_ = os.Remove(u.pending)
-	_ = syncDirectory(u.stateDir)
+	if err := u.clearPending(); err != nil {
+		return 1, err
+	}
 	state := u.baseState()
 	state.State = "installed"
 	state.LatestVersion = candidate.Version
@@ -148,6 +149,13 @@ func (u *updater) apply() (int, error) {
 	return updaterExitChanged, nil
 }
 
+func (u *updater) clearPending() error {
+	if err := os.Remove(u.pending); err != nil {
+		return err
+	}
+	return syncDirectory(u.stateDir)
+}
+
 func (u *updater) finalizeAppliedRoot(oldRoot string) error {
 	rollbackRoot := u.rollbackRoot()
 	rollbackParent := filepath.Dir(rollbackRoot)
@@ -160,7 +168,7 @@ func (u *updater) finalizeAppliedRoot(oldRoot string) error {
 	if err := os.Rename(oldRoot, rollbackRoot); err != nil {
 		return fmt.Errorf("retain previous portable root for rollback: %w", err)
 	}
-	return syncDirectory(rollbackParent)
+	return syncExchangeParents(oldRoot, rollbackRoot)
 }
 
 func (u *updater) rollback() (int, error) {
@@ -184,7 +192,7 @@ func (u *updater) rollback() (int, error) {
 	if err := u.preserveMutableFiles(u.root, rollbackRoot); err != nil {
 		return 1, err
 	}
-	if err := u.validateRuntime(rollbackRoot, rollbackInfo.Version); err != nil {
+	if err := u.validateRuntime(rollbackRoot, rollbackInfo, true); err != nil {
 		return 1, fmt.Errorf("rollback root validation failed before exchange: %w", err)
 	}
 	pending := pendingTransaction{
@@ -207,7 +215,7 @@ func (u *updater) rollback() (int, error) {
 	}
 	pending.Phase = "rollback-exchanged"
 	_ = writeJSONAtomic(u.pending, pending, 0o600)
-	if err := u.validateRuntime(u.root, rollbackInfo.Version); err != nil {
+	if err := u.validateRuntime(u.root, rollbackInfo, false); err != nil {
 		restoreErr := atomicSwapDirectories(u.root, rollbackRoot)
 		if restoreErr != nil {
 			return 1, fmt.Errorf("rollback validation failed: %v; restoring the newer root also failed: %w", err, restoreErr)
@@ -215,7 +223,9 @@ func (u *updater) rollback() (int, error) {
 		_ = os.Remove(u.pending)
 		return 1, fmt.Errorf("rollback validation failed and the newer root was restored: %w", err)
 	}
-	_ = os.Remove(u.pending)
+	if err := u.clearPending(); err != nil {
+		return 1, err
+	}
 	state := u.baseState()
 	state.State = "rolled_back"
 	state.LatestVersion = current.Version
@@ -248,13 +258,13 @@ func (u *updater) recover() (int, error) {
 	rootInfo, rootErr := u.currentBuildInfo(u.root)
 	candidateInfo, candidateErr := u.currentBuildInfo(pending.CandidateRoot)
 
-	rootIsNew := rootErr == nil && rootInfo.Revision == pending.New.Revision
-	rootIsOld := rootErr == nil && rootInfo.Revision == pending.Old.Revision
-	candidateIsNew := candidateErr == nil && candidateInfo.Revision == pending.New.Revision
-	candidateIsOld := candidateErr == nil && candidateInfo.Revision == pending.Old.Revision
+	rootIsNew := rootErr == nil && rootInfo == pending.New
+	rootIsOld := rootErr == nil && rootInfo == pending.Old
+	candidateIsNew := candidateErr == nil && candidateInfo == pending.New
+	candidateIsOld := candidateErr == nil && candidateInfo == pending.Old
 
 	if rootIsOld && candidateIsNew {
-		if err := u.validateRuntime(pending.CandidateRoot, pending.New.Version); err != nil {
+		if err := u.validateRuntime(pending.CandidateRoot, pending.New, true); err != nil {
 			return 1, fmt.Errorf("pending candidate no longer validates: %w", err)
 		}
 		if err := atomicSwapDirectories(u.root, pending.CandidateRoot); err != nil {
@@ -263,23 +273,44 @@ func (u *updater) recover() (int, error) {
 		rootIsNew = true
 		candidateIsOld = true
 	}
+	oldRoot := pending.CandidateRoot
+	rollback := strings.HasPrefix(pending.Phase, "rollback-")
+	finalized := false
+	if rootIsNew && !candidateIsOld && !rollback {
+		if _, err := os.Lstat(oldRoot); errors.Is(err, os.ErrNotExist) {
+			retained, err := u.currentBuildInfo(u.rollbackRoot())
+			if err == nil && retained == pending.Old {
+				oldRoot = u.rollbackRoot()
+				candidateIsOld = true
+				finalized = true
+			}
+		}
+	}
 	if !rootIsNew || !candidateIsOld {
 		return 1, errors.New("cannot safely reconcile the pending portable update roots")
 	}
-	if err := u.validateRuntime(u.root, pending.New.Version); err != nil {
-		if rollbackErr := atomicSwapDirectories(u.root, pending.CandidateRoot); rollbackErr != nil {
+	if err := u.validateRuntime(u.root, pending.New, false); err != nil {
+		if rollbackErr := atomicSwapDirectories(u.root, oldRoot); rollbackErr != nil {
 			return 1, fmt.Errorf("recovered root validation failed: %v; rollback also failed: %w", err, rollbackErr)
 		}
 		_ = os.Remove(u.pending)
 		return 1, fmt.Errorf("pending update validation failed and was rolled back: %w", err)
 	}
-	if strings.HasPrefix(pending.Phase, "rollback-") {
-		// The exchanged rollback directory already contains the newer root and
-		// remains a valid one-step forward rollback target.
-	} else if err := u.finalizeAppliedRoot(pending.CandidateRoot); err != nil {
+	if finalized {
+		if err := syncDirectory(filepath.Dir(pending.CandidateRoot)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return 1, err
+		}
+		if err := syncDirectory(filepath.Dir(oldRoot)); err != nil {
+			return 1, err
+		}
+	} else if !rollback {
+		if err := u.finalizeAppliedRoot(oldRoot); err != nil {
+			return 1, err
+		}
+	}
+	if err := u.clearPending(); err != nil {
 		return 1, err
 	}
-	_ = os.Remove(u.pending)
 	state := u.baseState()
 	state.State = "recovered"
 	state.LatestVersion = pending.New.Version
@@ -289,6 +320,78 @@ func (u *updater) recover() (int, error) {
 	}
 	u.logf("recovered pending transaction to %s", pending.New.Version)
 	return updaterExitChanged, nil
+}
+
+func syncExchangeParents(left, right string) error {
+	if err := syncDirectory(filepath.Dir(left)); err != nil {
+		return err
+	}
+	if filepath.Dir(left) != filepath.Dir(right) {
+		return syncDirectory(filepath.Dir(right))
+	}
+	return nil
+}
+
+func repairInterruptedSwap(root, candidate string) error {
+	exchangeOld := candidate + ".exchange-old"
+	if _, err := os.Lstat(exchangeOld); errors.Is(err, os.ErrNotExist) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	var pending pendingTransaction
+	if err := readJSONFile(filepath.Join(root+".update", "pending.json"), maxStateFileSize, &pending); err != nil {
+		return err
+	}
+	if pending.Schema != stateSchema || pending.Root != root || pending.CandidateRoot != candidate {
+		return errors.New("interrupted exchange does not match the pending transaction")
+	}
+	identity := func(path string) (buildInfo, bool, error) {
+		info, err := os.Lstat(path)
+		if errors.Is(err, os.ErrNotExist) {
+			return buildInfo{}, false, nil
+		}
+		if err != nil || !info.IsDir() {
+			return buildInfo{}, false, fmt.Errorf("exchange path must be a real directory: %s: %v", path, err)
+		}
+		var build buildInfo
+		if err := readJSONFile(filepath.Join(path, "BUILD-INFO.json"), maxStateFileSize, &build); err != nil {
+			return buildInfo{}, false, err
+		}
+		if err := validateBuildInfo(build); err != nil {
+			return buildInfo{}, false, err
+		}
+		if build != pending.Old && build != pending.New {
+			return buildInfo{}, false, fmt.Errorf("unrecognized interrupted exchange identity: %s", path)
+		}
+		return build, true, nil
+	}
+	oldBuild, _, err := identity(exchangeOld)
+	if err != nil {
+		return err
+	}
+	rootBuild, rootExists, err := identity(root)
+	if err != nil {
+		return err
+	}
+	candidateBuild, candidateExists, err := identity(candidate)
+	if err != nil {
+		return err
+	}
+	switch {
+	case !rootExists && candidateExists && oldBuild != candidateBuild:
+		// Restore the pre-exchange layout; recover then validates before retrying.
+		if err := os.Rename(exchangeOld, root); err != nil {
+			return err
+		}
+	case rootExists && !candidateExists && oldBuild != rootBuild:
+		if err := os.Rename(exchangeOld, candidate); err != nil {
+			return err
+		}
+	default:
+		return fmt.Errorf("ambiguous interrupted portable exchange: root=%t candidate=%t", rootExists, candidateExists)
+	}
+	return syncExchangeParents(root, candidate)
 }
 
 func (u *updater) extractCandidate(archivePath string) (string, error) {
@@ -456,7 +559,7 @@ func (u *updater) applicationRunning() bool {
 	return processAlive(identity.PID)
 }
 
-func (u *updater) validateRuntime(root, expectedVersion string) error {
+func (u *updater) validateRuntime(root string, expected buildInfo, checkConversion bool) error {
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		return err
@@ -466,12 +569,27 @@ func (u *updater) validateRuntime(root, expectedVersion string) error {
 	runtimeState := filepath.Join(u.stateDir, fmt.Sprintf("validation-runtime-%d.json", os.Getpid()))
 	_ = os.Remove(runtimeState)
 
-	command, err := validationCommand(root)
+	pref := os.Getenv("PREF_PATH")
+	if checkConversion {
+		probeDir, err := os.MkdirTemp(u.stateDir, "validation-")
+		if err != nil {
+			return err
+		}
+		defer os.RemoveAll(probeDir)
+		pref = filepath.Join(probeDir, "pref.ini")
+		if err := os.WriteFile(pref, []byte("[common]\ndefault_external_config=local.ini\n[advanced]\nenable_cache=false\n"), 0o600); err != nil {
+			return err
+		}
+		if err := os.WriteFile(filepath.Join(probeDir, "local.ini"), []byte("[custom]\nenable_rule_generator=false\n"), 0o600); err != nil {
+			return err
+		}
+	}
+	command, err := validationCommand(root, pref)
 	if err != nil {
 		return err
 	}
 	command.Env = append(os.Environ(),
-		"PREF_PATH="+filepath.Join(root, "base", "pref.toml"),
+		"PREF_PATH="+pref,
 		"PORT="+strconv.Itoa(port),
 		"SUBCONVERTER_LISTEN_ADDRESS=127.0.0.1",
 		"SUBCONVERTER_LISTEN_PORT="+strconv.Itoa(port),
@@ -525,31 +643,34 @@ func (u *updater) validateRuntime(root, expectedVersion string) error {
 	}
 	versionBody, _ := io.ReadAll(io.LimitReader(versionResponse.Body, 512))
 	versionResponse.Body.Close()
-	expectedPrefix := "SubConverter-Extended " + expectedVersion
-	if versionResponse.StatusCode != http.StatusOK || !strings.HasPrefix(strings.TrimSpace(string(versionBody)), expectedPrefix) || !strings.HasSuffix(strings.TrimSpace(string(versionBody)), " backend") {
+	version := strings.TrimSpace(string(versionBody))
+	expectedPrefix := "SubConverter-Extended " + expected.Version
+	if versionResponse.StatusCode != http.StatusOK || (version != expectedPrefix+" backend" && version != expectedPrefix+"-"+expected.Revision[:7]+" backend") {
 		_ = terminateProcess(command.Process)
 		<-waited
 		return fmt.Errorf("portable runtime version mismatch: %q", strings.TrimSpace(string(versionBody)))
 	}
 
-	parameters := url.Values{}
-	parameters.Set("target", "clash")
-	parameters.Set("url", "ss://YWVzLTEyOC1nY206cGFzc3dvcmQ@example.com:8388#Smoke")
-	parameters.Set("insert", "false")
-	parameters.Set("emoji", "false")
-	parameters.Set("list", "true")
-	conversionResponse, err := client.Get(baseURL + "/sub?" + parameters.Encode())
-	if err != nil {
-		_ = terminateProcess(command.Process)
-		<-waited
-		return err
-	}
-	conversionBody, _ := io.ReadAll(io.LimitReader(conversionResponse.Body, 1<<20))
-	conversionResponse.Body.Close()
-	if conversionResponse.StatusCode != http.StatusOK || !bytes.Contains(conversionBody, []byte("name: Smoke")) || !bytes.Contains(conversionBody, []byte("server: example.com")) {
-		_ = terminateProcess(command.Process)
-		<-waited
-		return errors.New("portable runtime conversion validation failed")
+	if checkConversion {
+		parameters := url.Values{}
+		parameters.Set("target", "clash")
+		parameters.Set("url", "ss://YWVzLTEyOC1nY206cGFzc3dvcmQ@example.com:8388#Smoke")
+		parameters.Set("insert", "false")
+		parameters.Set("emoji", "false")
+		parameters.Set("list", "true")
+		conversionResponse, err := client.Get(baseURL + "/sub?" + parameters.Encode())
+		if err != nil {
+			_ = terminateProcess(command.Process)
+			<-waited
+			return err
+		}
+		conversionBody, _ := io.ReadAll(io.LimitReader(conversionResponse.Body, 1<<20))
+		conversionResponse.Body.Close()
+		if conversionResponse.StatusCode != http.StatusOK || !bytes.Contains(conversionBody, []byte("name: Smoke")) || !bytes.Contains(conversionBody, []byte("server: example.com")) {
+			_ = terminateProcess(command.Process)
+			<-waited
+			return errors.New("portable runtime conversion validation failed")
+		}
 	}
 
 	if err := terminateProcess(command.Process); err != nil {
