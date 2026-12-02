@@ -14,7 +14,7 @@ export root pkgname
 add_group_and_user
 
 refresh_luci_rpcd() {
-	rpc_bytecode="/tmp/luci.subconverter_extended.apk.$$"
+	rpc_bytecode="$(mktemp /tmp/luci.subconverter_extended.apk.XXXXXX)" || return 1
 	if ! command -v ucode >/dev/null 2>&1 || \
 	   ! command -v ubus >/dev/null 2>&1 || \
 	   ! command -v jsonfilter >/dev/null 2>&1 || \
@@ -62,8 +62,15 @@ if [ "${SUBCONVERTER_UPDATE_TRANSACTION:-0}" = '1' ]; then
 	exit 0
 fi
 
-state_file='/tmp/subconverter-extended-package-upgrade-state'
+state_file='/var/run/subconverter-extended-package-upgrade-state'
 if [ -z "$root" ]; then
+	if [ ! -f "$state_file" ]; then
+		legacy='/tmp/subconverter-extended-package-upgrade-state'
+		[ -f "$legacy" ] && [ ! -L "$legacy" ] && [ -O "$legacy" ] || exit 1
+		legacy_mode="$(LC_ALL=C ls -ldn "$legacy")" || exit 1
+		case "$legacy_mode" in ?????w*|????????w*) exit 1 ;; esac
+		state_file="$legacy"
+	fi
 	[ -f "$state_file" ] || exit 1
 	was_running="$(sed -n 's/^running=//p' "$state_file")"
 	was_enabled="$(sed -n 's/^enabled=//p' "$state_file")"

@@ -12,7 +12,7 @@ export root pkgname
 add_group_and_user
 
 refresh_luci_rpcd() {
-	rpc_bytecode="/tmp/luci.subconverter_extended.apk.$$"
+	rpc_bytecode="$(mktemp /tmp/luci.subconverter_extended.apk.XXXXXX)" || return 1
 	if ! command -v ucode >/dev/null 2>&1 || \
 	   ! command -v ubus >/dev/null 2>&1 || \
 	   ! command -v jsonfilter >/dev/null 2>&1 || \

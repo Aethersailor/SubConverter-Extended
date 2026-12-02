@@ -11,6 +11,7 @@ start_service() {
 
 	[ "$(cat /usr/share/subconverter-extended/package-manager 2>/dev/null)" != ipk ] || return 0
 	command -v apk >/dev/null 2>&1 || return 0
+	/usr/libexec/subconverter-extended-runtime-dir || return 1
 	config_load 'subconverter-extended'
 	[ -x "$UPDATER" ] || return 1
 	if [ -s /etc/subconverter/update/pending.json ]; then
@@ -42,6 +43,7 @@ start_service() {
 }
 
 reload_service() {
+	/usr/libexec/subconverter-extended-runtime-dir || return 1
 	if [ "${SUBCONVERTER_UPDATE_TRANSACTION:-0}" != '1' ] && \
 	   [ -s /etc/subconverter/update/pending.json ]; then
 		logger -t subconverter-extended-update \

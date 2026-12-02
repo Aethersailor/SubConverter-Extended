@@ -1,0 +1,18 @@
+#!/bin/sh
+
+dir=/tmp/subconverter-extended
+[ "$(id -u)" = 0 ] || exit 1
+if [ ! -e "$dir" ] && [ ! -L "$dir" ]; then
+	(umask 077 && mkdir "$dir") 2>/dev/null && exit 0
+fi
+if [ -d "$dir" ] && [ ! -L "$dir" ] && [ -O "$dir" ]; then
+	# Older packages created this directory as root with 0755.
+	mode=$(LC_ALL=C ls -ldn "$dir") || exit 1
+	case "$mode" in
+		drwx------*) exit 0 ;;
+		?????w*|????????w*) ;;
+		*) chmod 0700 "$dir" && exit 0 ;;
+	esac
+fi
+echo "Unsafe runtime directory: $dir" >&2
+exit 1

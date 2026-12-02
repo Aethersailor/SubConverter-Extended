@@ -93,6 +93,7 @@ create_config() {
 }
 
 ensure_openwrt_resource_links() {
+  /usr/libexec/subconverter-extended-runtime-dir || return 1
   mkdir -p "$CONFIG_DIR" /tmp/subconverter-extended/cache
 
   # Older OpenWrt packages copied pref.example.* to /etc unchanged.  These

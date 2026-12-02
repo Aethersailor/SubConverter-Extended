@@ -41,6 +41,7 @@ fi
 
 uci commit "$PACKAGE" || exit 1
 
+/usr/libexec/subconverter-extended-runtime-dir || exit 1
 mkdir -p /etc/subconverter/update /tmp/subconverter-extended/cache || exit 1
 
 if [ ! -e /etc/subconverter/base ] && [ ! -L /etc/subconverter/base ]; then

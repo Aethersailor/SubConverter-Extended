@@ -94,7 +94,6 @@ log_message() {
   level="$1"
   shift
   message="$(sanitize_text "$*")"
-  mkdir -p "$RUNTIME_DIR"
   if [ -f "$LOG_FILE" ]; then
     log_size="$(wc -c < "$LOG_FILE" 2>/dev/null || printf '0')"
     case "$log_size" in
@@ -124,7 +123,6 @@ refresh_rollback_available() {
 }
 
 write_state() {
-  mkdir -p "$RUNTIME_DIR"
   refresh_persistent_summary
   state_tmp="${STATE_FILE}.$$"
   cat > "$state_tmp" <<EOF
@@ -155,6 +153,7 @@ emit_state() {
     cat "$STATE_FILE"
     return 0
   fi
+  [ -n "$ARCH" ] || read_architecture >/dev/null 2>&1 || :
   refresh_current_version
   STATE_OK='true'
   STATE_NAME='idle'
@@ -173,8 +172,8 @@ json_one() {
   [ -s "$json_file" ] || return 1
   json_output="$(jsonfilter -i "$json_file" -e "$expression" 2>/dev/null)" || return 1
   [ -n "$json_output" ] || return 1
-  json_lines="$(printf '%s\n' "$json_output" | awk 'END { print NR }')"
-  [ "$json_lines" = '1' ] || return 1
+  case "$json_output" in *'
+'*) return 1 ;; esac
   printf '%s\n' "$json_output"
 }
 
@@ -221,12 +220,7 @@ refresh_current_version() {
   fi
 }
 
-require_root() {
-  if [ "$(id -u)" != '0' ]; then
-    printf '%s\n' 'This updater must run as root.' >&2
-    return 1
-  fi
-}
+
 
 require_commands() {
   missing=''
@@ -363,7 +357,6 @@ curl_to_file() {
 }
 
 acquire_lock() {
-  mkdir -p "$RUNTIME_DIR"
   if mkdir "$LOCK_DIR" 2>/dev/null; then
     printf '%s\n' "$$" > "${LOCK_DIR}/pid"
     LOCK_HELD=1
@@ -1183,6 +1176,7 @@ verify_build_identity() {
 
 verify_http_runtime() {
   expected_version="$1"
+  revision_prefix="$(read_build_info revision | cut -c1-7)"
   attempt=0
   while [ "$attempt" -lt 30 ]; do
     runtime_version="$(json_one "$RUNTIME_STATE_FILE" '@.version' 2>/dev/null || :)"
@@ -1203,23 +1197,46 @@ verify_http_runtime() {
        curl --fail --silent --show-error --max-time 3 \
          --header 'Origin: http://127.0.0.1' \
           --noproxy '*' --output "$version_file" "http://${host}:${port}/version" 2>/dev/null && \
-       grep -Eq "^SubConverter-Extended ${expected_version}(-[0-9a-f]{7})? backend$" "$version_file" && \
-       curl --fail --silent --show-error --max-time 5 \
-         --output "${RUNTIME_DIR}/conversion.$$" \
-         --noproxy '*' "http://${host}:${port}/sub?target=clash&url=ss%3A%2F%2FYWVzLTEyOC1nY206cGFzc3dvcmQ%40example.com%3A8388%23Smoke&insert=false&emoji=false&list=true" 2>/dev/null && \
-       grep -Fq 'name: Smoke' "${RUNTIME_DIR}/conversion.$$" && \
-       grep -Fq 'server: example.com' "${RUNTIME_DIR}/conversion.$$"; then
+       { grep -Fxq "SubConverter-Extended ${expected_version} backend" "$version_file" ||
+         grep -Fxq "SubConverter-Extended ${expected_version}-${revision_prefix} backend" "$version_file"; }; then
       rm -f "$health_file" "$version_file"
-      rm -f "${RUNTIME_DIR}/conversion.$$"
       return 0
     fi
-    rm -f "$health_file" "$version_file" "${RUNTIME_DIR}/conversion.$$"
+    rm -f "$health_file" "$version_file"
     attempt=$((attempt + 1))
     sleep 1
   done
-  VERIFY_ERROR="Service health/version/conversion verification failed on ${host}:${port}."
+  VERIFY_ERROR="Service health/version verification failed on ${host}:${port}."
   return 1
 }
+
+verify_packaged_conversion() (
+  probe="$(mktemp -d "$RUNTIME_DIR/conversion.XXXXXX")" || exit 1
+  trap 'rm -rf "$probe"' EXIT
+  printf '%s\n' '[common]' 'default_external_config=local.ini' '[advanced]' 'enable_cache=false' > "$probe/pref.ini" || exit 1
+  printf '%s\n' '[custom]' 'enable_rule_generator=false' > "$probe/local.ini" || exit 1
+  printf '%s\n' '[probe]' 'path=nodes.yaml' 'target=clash' 'list=true' 'insert=false' 'emoji=false' \
+    'url=ss://YWVzLTEyOC1nY206cGFzc3dvcmQ@example.com:8388#Smoke' > "$probe/generate.ini" || exit 1
+
+  # Historic launchers do not forward CLI arguments. Use the installed
+  # package's glibc loader for a one-shot conversion without a listener.
+  for loader in "$PROGRAM_ROOT"/lib64/ld-linux*.so* "$PROGRAM_ROOT"/lib/ld-linux*.so* \
+                "$PROGRAM_ROOT"/lib/*/ld-linux*.so* "$PROGRAM_ROOT"/usr/lib/*/ld-linux*.so*; do
+    [ ! -x "$loader" ] || break
+  done
+  [ -x "$loader" ] || exit 1
+  libpath=''
+  for lib in "$PROGRAM_ROOT"/lib/*-linux-* "$PROGRAM_ROOT"/usr/lib/*-linux-* \
+             "$PROGRAM_ROOT/lib64" "$PROGRAM_ROOT/lib" "$PROGRAM_ROOT/usr/lib"; do
+    [ ! -d "$lib" ] || libpath="${libpath:+$libpath:}$lib"
+  done
+  SUBCONVERTER_RESOURCE_CONTROL=compat SUBCONVERTER_STATISTICS_ENABLED=false \
+    ucode -e 'exit(system(ARGV, 30000) == 0 ? 0 : 1)' -- \
+    "$loader" --library-path "$libpath" "$PROGRAM_ROOT/subconverter" \
+    -f "$probe/pref.ini" -g --artifact probe >/dev/null 2>&1 &&
+    grep -Fq 'name: Smoke' "$probe/nodes.yaml" &&
+    grep -Fq 'server: example.com' "$probe/nodes.yaml"
+)
 
 verify_installed_release() {
   expected_version="$1"
@@ -1249,25 +1266,16 @@ verify_installed_release() {
 }
 
 install_cached_apk() {
-  apk_file="$1"
-  if ! SUBCONVERTER_UPDATE_TRANSACTION=1 apk \
-      --preserve-env \
-      --wait 60 \
-      --allow-untrusted \
-      --force-non-repository \
-      --cache-packages \
-      --simulate \
-      add "$apk_file" >/dev/null 2>&1; then
+  local apk_file="$1" operation="${2:-apply}"
+  set -- --preserve-env --wait 60 --allow-untrusted --force-non-repository --cache-packages
+  if [ "$operation" != apply ] &&
+     SUBCONVERTER_UPDATE_TRANSACTION=1 apk "$@" --no-network --simulate add "$apk_file" >/dev/null 2>&1; then
+    set -- "$@" --no-network
+  elif ! SUBCONVERTER_UPDATE_TRANSACTION=1 apk "$@" --simulate add "$apk_file" >/dev/null 2>&1; then
     INSTALL_ERROR='APK simulation rejected the selected local Release package.'
     return 1
   fi
-  if ! SUBCONVERTER_UPDATE_TRANSACTION=1 apk \
-      --preserve-env \
-      --wait 60 \
-      --allow-untrusted \
-      --force-non-repository \
-      --cache-packages \
-      add "$apk_file" > "${RUNTIME_DIR}/apk-install.log" 2>&1; then
+  if ! SUBCONVERTER_UPDATE_TRANSACTION=1 apk "$@" add "$apk_file" > "${RUNTIME_DIR}/apk-install.log" 2>&1; then
     INSTALL_ERROR="APK installation failed: $(sanitize_text "$(tail -n 8 "${RUNTIME_DIR}/apk-install.log" 2>/dev/null || :)")."
     return 1
   fi
@@ -1289,6 +1297,10 @@ stop_service_for_transaction() {
 }
 
 start_for_validation() {
+  verify_packaged_conversion || {
+    VERIFY_ERROR='The installed package failed the isolated conversion check.'
+    return 1
+  }
   SUBCONVERTER_UPDATE_TRANSACTION=1 "$SERVICE_INIT" start >/dev/null 2>&1 || {
     VERIFY_ERROR='Unable to start the installed service for validation.'
     return 1
@@ -1362,7 +1374,7 @@ rollback_transaction() {
     write_state
     return 1
   fi
-  if ! install_cached_apk "$recovery_cache_file"; then
+  if ! install_cached_apk "$recovery_cache_file" recover; then
     STATE_ERROR="Rollback APK installation failed after update failure: ${INSTALL_ERROR}"
     write_last_failure "$STATE_LATEST_VERSION" "$STATE_ERROR"
     write_state
@@ -1520,7 +1532,7 @@ perform_transaction() {
     return 1
   fi
   set_state installing true 65 "Installing ${target_version}." ''
-  if ! install_cached_apk "$target_cache_file"; then
+  if ! install_cached_apk "$target_cache_file" "$operation"; then
     rollback_transaction "$recovery_cache_file" "$recovery_size" "$recovery_sha" \
       "$recovery_version" "$recovery_revision" "$recovery_build_date" \
       "$was_running" "$was_enabled" "$INSTALL_ERROR"
@@ -1680,6 +1692,54 @@ check_impl() {
   return 0
 }
 
+resolve_current_recovery() {
+  local tag arch size sha revision build_date cached
+  RECOVERY_LOCAL_FILE=''
+  if [ -s "$LAST_GOOD_FILE" ] && [ "$(json_one "$LAST_GOOD_FILE" '@.schema')" = 1 ]; then
+    tag="$(json_one "$LAST_GOOD_FILE" '@.version')"
+    arch="$(json_one "$LAST_GOOD_FILE" '@.arch')"
+    size="$(json_one "$LAST_GOOD_FILE" '@.size')"
+    sha="$(json_one "$LAST_GOOD_FILE" '@.sha256')"
+    revision="$(json_one "$LAST_GOOD_FILE" '@.revision')"
+    build_date="$(json_one "$LAST_GOOD_FILE" '@.build_date')"
+    cached="$(json_one "$LAST_GOOD_FILE" '@.cache_file')"
+    if [ "$tag" = "$STATE_CURRENT_VERSION" ] && [ "$arch" = "$ARCH" ] &&
+       [ "$(dirname "$cached")" = "$APK_CACHE_DIR" ] && [ ! -L "$cached" ] &&
+       is_uint "$size" && [ "$size" -gt 0 ] && is_sha256 "$sha" && is_revision "$revision" &&
+       verify_build_identity "$tag" "$revision" "$build_date" && verify_cached_apk "$cached" "$size" "$sha"; then
+      RECOVERY_TAG="$tag"
+      RECOVERY_ASSET_NAME="${DISPLAY_NAME}-${tag}-openwrt-${arch}.apk"
+      RECOVERY_ASSET_SIZE="$size"
+      RECOVERY_ASSET_SHA256="$sha"
+      RECOVERY_REVISION="$revision"
+      RECOVERY_BUILD_DATE="$build_date"
+      RECOVERY_LOCAL_FILE="$cached"
+      return 0
+    fi
+  fi
+  resolve_release_bundle "tags/${STATE_CURRENT_VERSION}" "$STATE_CURRENT_VERSION" "$1" || return 1
+  save_bundle_values RECOVERY
+}
+
+retain_current_recovery() {
+  local destination="$1" tmp
+  if verify_cached_apk "$destination" "$RECOVERY_ASSET_SIZE" "$RECOVERY_ASSET_SHA256"; then
+    return 0
+  fi
+  if [ -z "$RECOVERY_LOCAL_FILE" ]; then
+    download_verified_file "$RECOVERY_ASSET_URL" "$destination" "$RECOVERY_ASSET_SIZE" "$RECOVERY_ASSET_SHA256" 1200
+    return $?
+  fi
+  tmp="${destination}.$$.tmp"
+  if { ln "$RECOVERY_LOCAL_FILE" "$tmp" 2>/dev/null || cp "$RECOVERY_LOCAL_FILE" "$tmp"; } &&
+     verify_cached_apk "$tmp" "$RECOVERY_ASSET_SIZE" "$RECOVERY_ASSET_SHA256" && mv -f "$tmp" "$destination"; then
+    return 0
+  fi
+  rm -f "$tmp"
+  STATE_ERROR='Cannot retain the verified local recovery APK.'
+  return 1
+}
+
 apply_worker() {
   STATE_OPERATION='apply'
   refresh_current_version
@@ -1714,12 +1774,11 @@ apply_worker() {
     return 1
   fi
 
-  if ! resolve_release_bundle "tags/${STATE_CURRENT_VERSION}" "$STATE_CURRENT_VERSION" apply-recovery; then
+  if ! resolve_current_recovery apply-recovery; then
     STATE_ERROR="Cannot prepare a verified rollback APK for ${STATE_CURRENT_VERSION}: ${STATE_ERROR}"
     set_state error false 100 '' "$STATE_ERROR"
     return 1
   fi
-  save_bundle_values RECOVERY
 
   target_cache_file="${STAGING_DIR}/${TARGET_ASSET_NAME}"
   recovery_cache_file="${ROLLBACK_DIR}/${RECOVERY_ASSET_NAME}"
@@ -1743,7 +1802,7 @@ apply_worker() {
     }
   fi
   if ! verify_cached_apk "$recovery_cache_file" "$RECOVERY_ASSET_SIZE" "$RECOVERY_ASSET_SHA256"; then
-    download_verified_file "$RECOVERY_ASSET_URL" "$recovery_cache_file" "$RECOVERY_ASSET_SIZE" "$RECOVERY_ASSET_SHA256" 1200 || {
+    retain_current_recovery "$recovery_cache_file" || {
       set_state error false 100 '' "$STATE_ERROR"
       return 1
     }
@@ -1789,12 +1848,11 @@ rollback_worker() {
     return 1
   fi
 
-  if ! resolve_release_bundle "tags/${STATE_CURRENT_VERSION}" "$STATE_CURRENT_VERSION" rollback-recovery; then
+  if ! resolve_current_recovery rollback-recovery; then
     STATE_ERROR="Cannot prepare recovery for the currently installed Release: ${STATE_ERROR}"
     set_state error false 100 '' "$STATE_ERROR"
     return 1
   fi
-  save_bundle_values RECOVERY
   recovery_cache_file="${ROLLBACK_DIR}/${RECOVERY_ASSET_NAME}"
   required_bytes=0
   verify_cached_apk "$recovery_cache_file" "$RECOVERY_ASSET_SIZE" "$RECOVERY_ASSET_SHA256" || required_bytes="$RECOVERY_ASSET_SIZE"
@@ -1808,7 +1866,7 @@ rollback_worker() {
   }
   if ! verify_cached_apk "$recovery_cache_file" "$RECOVERY_ASSET_SIZE" "$RECOVERY_ASSET_SHA256"; then
     set_state downloading true 30 'Downloading the current Release as rollback recovery.' ''
-    download_verified_file "$RECOVERY_ASSET_URL" "$recovery_cache_file" "$RECOVERY_ASSET_SIZE" "$RECOVERY_ASSET_SHA256" 1200 || {
+    retain_current_recovery "$recovery_cache_file" || {
       set_state error false 100 '' "$STATE_ERROR"
       return 1
     }
@@ -1878,7 +1936,7 @@ recover_impl() {
     set_state recovery_failed false 100 '' "$STATE_ERROR"
     return 1
   fi
-  if ! install_cached_apk "$recovery_cache_file"; then
+  if ! install_cached_apk "$recovery_cache_file" recover; then
     STATE_ERROR="Interrupted update recovery install failed: ${INSTALL_ERROR}"
     set_state recovery_failed false 100 '' "$STATE_ERROR"
     log_message crit "$STATE_ERROR"
@@ -2055,8 +2113,7 @@ daemon_loop() {
 }
 
 initialize() {
-  require_root || return 1
-  mkdir -p "$RUNTIME_DIR" "$METADATA_DIR" "$PERSIST_DIR"
+  mkdir -p "$METADATA_DIR" "$PERSIST_DIR" || return 1
   require_commands || return 1
   read_architecture || return 1
   read_proxy_mode || return 1
@@ -2066,15 +2123,18 @@ initialize() {
 }
 
 command_name="${1:-status}"
+if ! /usr/libexec/subconverter-extended-runtime-dir; then
+  printf '%s\n' '{"ok":false,"state":"error","error":"Cannot use the private runtime directory."}'
+  exit 1
+fi
 case "$command_name" in
   status)
-    if ! require_root || ! require_commands; then
+    if ! require_commands; then
       STATE_OK='false'
       STATE_NAME='error'
       STATE_ERROR='Updater runtime dependencies are unavailable.'
       write_state
     fi
-    read_architecture >/dev/null 2>&1 || :
     emit_state
     ;;
   check)
