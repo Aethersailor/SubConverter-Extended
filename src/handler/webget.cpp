@@ -1176,6 +1176,22 @@ public:
         dispatcher_.join();
     }
 
+    void resolve(std::string host, Clock::time_point deadline, RequestCancellationToken token, Completion done) {
+        auto work = [host = std::move(host), token = std::move(token), deadline, done] {
+            CURLcode code = CURLE_ABORTED_BY_CALLBACK;
+            if(!token.isCancellationRequested() && !outbound_fetch_shutdown_requested.load()) {
+                if(Clock::now() >= deadline) code = CURLE_OPERATION_TIMEDOUT;
+                else {
+                    try { code = public_dns_allowed(host) ? CURLE_OK : CURLE_REMOTE_ACCESS_DENIED; }
+                    catch(...) { code = CURLE_FAILED_INIT; }
+                }
+            }
+            done(code);
+        };
+        if(workers_.tryPost(std::move(work)) != ExecutorSubmitStatus::Accepted)
+            done(CURLE_OUT_OF_MEMORY);
+    }
+
     void check(std::string host, Clock::time_point deadline, RequestCancellationToken token, Completion done) {
         auto op = std::make_shared<Lookup>(io_, deadline, std::move(token), std::move(done));
         op->timer.async_wait([op](const boost::system::error_code &ec) {
@@ -1184,18 +1200,9 @@ public:
         op->registration = op->cancellation.registerCallback([this, weak = std::weak_ptr(op)] {
             boost::asio::post(io_, [weak] { if(auto op = weak.lock()) op->finish(CURLE_ABORTED_BY_CALLBACK); });
         });
-        auto publish = [this, op](CURLcode code) {
+        resolve(std::move(host), deadline, op->cancellation, [this, op](CURLcode code) {
             boost::asio::post(io_, [op, code] { op->finish(code); });
-        };
-        auto resolve = [host = std::move(host), op, deadline, publish] {
-            if(op->cancellation.isCancellationRequested() || Clock::now() >= deadline ||
-               outbound_fetch_shutdown_requested.load())
-                return publish(CURLE_ABORTED_BY_CALLBACK);
-            try { publish(public_dns_allowed(host) ? CURLE_OK : CURLE_REMOTE_ACCESS_DENIED); }
-            catch(...) { publish(CURLE_FAILED_INIT); }
-        };
-        if(workers_.tryPost(std::move(resolve)) != ExecutorSubmitStatus::Accepted)
-            publish(CURLE_OUT_OF_MEMORY);
+        });
     }
 };
 
@@ -1746,13 +1753,32 @@ static std::chrono::steady_clock::time_point networkFetchDeadline(
 static CURLcode waitForPublicDns(std::string host, std::chrono::steady_clock::time_point deadline,
                                 RequestCancellationToken cancellation)
 {
-    auto promise = std::make_shared<std::promise<CURLcode>>();
-    auto future = promise->get_future();
-    publicDnsResolver().check(std::move(host), deadline, std::move(cancellation),
-                             [promise](CURLcode code) { promise->set_value(code); });
+    struct Result {
+        std::mutex mutex;
+        std::condition_variable changed;
+        CURLcode code = CURLE_AGAIN;
+    };
+    auto result = std::make_shared<Result>();
+    auto registration = cancellation.registerCallback([result] {
+        std::lock_guard lock(result->mutex);
+        result->changed.notify_one();
+    });
+    publicDnsResolver().resolve(std::move(host), deadline, cancellation, [result](CURLcode code) {
+        std::lock_guard lock(result->mutex);
+        result->code = code;
+        result->changed.notify_one();
+    });
     return waitWithoutCpuPermit([&] {
-        return future.wait_until(deadline) == std::future_status::ready ?
-            future.get() : CURLE_OPERATION_TIMEDOUT;
+        std::unique_lock lock(result->mutex);
+        result->changed.wait_until(lock, deadline, [&] {
+            return result->code != CURLE_AGAIN || cancellation.isCancellationRequested();
+        });
+        if(cancellation.isCancellationRequested())
+            return cancellation.reason() == RequestCancellationReason::Deadline ?
+                CURLE_OPERATION_TIMEDOUT : CURLE_ABORTED_BY_CALLBACK;
+        if(result->code == CURLE_AGAIN || std::chrono::steady_clock::now() >= deadline)
+            return CURLE_OPERATION_TIMEDOUT;
+        return result->code;
     });
 }
 
@@ -2030,7 +2056,8 @@ std::atomic<CurlMultiEngine *> multi_engine_instance{nullptr};
 
 class CurlMultiEngine
 {
-    struct RedirectWake
+    static constexpr int dns_queued = -1, dns_waiting = -2;
+    struct DnsWake
     {
         std::mutex mutex;
         CurlMultiEngine *engine = nullptr;
@@ -2046,8 +2073,8 @@ class CurlMultiEngine
         curl_slist *header_list = nullptr;
         std::string effective_url;
         PublicFetchGuard public_guard;
-        std::shared_ptr<std::atomic<CURLcode>> redirect_dns;
-        bool between_hops = false;
+        std::shared_ptr<std::atomic<int>> dns_result;
+        bool handle_detached = false;
         curl_progress_data progress;
         RequestCancellationRegistration cancellation_registration;
         SharedAsyncFetchResult result =
@@ -2065,6 +2092,7 @@ class CurlMultiEngine
 public:
     CurlMultiEngine()
     {
+        dns_wake_->engine = this;
         if(curl_init() != CURLE_OK)
             return;
         const curl_version_info_data *version =
@@ -2204,10 +2232,9 @@ public:
     ~CurlMultiEngine()
     {
         shutdown();
-        if(redirect_wake_)
         {
-            std::lock_guard<std::mutex> lock(redirect_wake_->mutex);
-            redirect_wake_->engine = nullptr;
+            std::lock_guard<std::mutex> lock(dns_wake_->mutex);
+            dns_wake_->engine = nullptr;
         }
         if(multi_)
             curl_multi_cleanup(multi_);
@@ -2224,7 +2251,7 @@ public:
     void submit(
         AsyncFetchRequest request, ResolvedProxyRoute route,
         bool allow_insecure_tls, long size_limit,
-        AsyncFetchCompletion completion)
+        AsyncFetchCompletion completion, std::string dns_host = {})
     {
         auto transfer = std::make_shared<Transfer>();
         transfer->request = std::move(request);
@@ -2232,6 +2259,8 @@ public:
         transfer->allow_insecure_tls = allow_insecure_tls;
         transfer->size_limit = size_limit;
         transfer->completion = std::move(completion);
+        if(!dns_host.empty() && available())
+            transfer->dns_result = resolveForTransfer(std::move(dns_host), transfer->request);
         transfer->retry_jitter_seed =
             next_retry_jitter_seed_.fetch_add(1, std::memory_order_relaxed);
         transfer->cancellation_registration =
@@ -2569,9 +2598,9 @@ private:
         transfer->cancellation_registration.reset();
         if(added)
             active_count_.fetch_sub(1, std::memory_order_relaxed);
-        if(added && multi_ && transfer->easy && !transfer->between_hops)
+        if(added && multi_ && transfer->easy && !transfer->handle_detached)
             curl_multi_remove_handle(multi_, transfer->easy);
-        transfer->between_hops = false;
+        transfer->handle_detached = false;
         if(transfer->easy)
         {
             long status = 0;
@@ -2605,6 +2634,10 @@ private:
         transfer->result->transport_code = static_cast<int>(code);
         transfer->result->failure = classify_async_failure(
             code, transfer->progress);
+        if(transfer->dns_result && transfer->public_guard.hops == 0) {
+            if(code == CURLE_REMOTE_ACCESS_DENIED) transfer->result->failure = AsyncFetchFailure::None;
+            if(code == CURLE_OUT_OF_MEMORY) transfer->result->failure = AsyncFetchFailure::Capacity;
+        }
         const bool recoverable = code != CURLE_OK &&
             (transfer->request.method == HTTP_GET ||
              transfer->request.method == HTTP_HEAD) &&
@@ -2901,6 +2934,17 @@ private:
             finish(transfer, code, false);
             return;
         }
+        if(transfer->dns_result) {
+            const CURLcode policy = observeDns(transfer);
+            if(policy == CURLE_AGAIN) {
+                transfer->handle_detached = true;
+                active_[transfer->easy] = transfer;
+                active_count_.fetch_add(1, std::memory_order_relaxed);
+                return;
+            }
+            if(policy != CURLE_OK) return finish(transfer, policy, false);
+            transfer->dns_result.reset();
+        }
         const CURLMcode multi_code =
             curl_multi_add_handle(multi_, transfer->easy);
         if(multi_code != CURLM_OK)
@@ -3020,13 +3064,38 @@ private:
         runtime_limit_updates_.fetch_add(1, std::memory_order_relaxed);
     }
 
-    void resumePublicRedirect(const std::shared_ptr<Transfer> &transfer, CURLcode code)
+    std::shared_ptr<std::atomic<int>> resolveForTransfer(std::string host, const AsyncFetchRequest &request)
     {
-        if(code == CURLE_OK)
+        auto result = std::make_shared<std::atomic<int>>(dns_queued);
+        publicDnsResolver().resolve(std::move(host), request.deadline, request.cancellation,
+            [result, wake = dns_wake_](CURLcode code) {
+                // DNS can finish during curl setup. Wake the reactor only if it is already waiting.
+                if(result->exchange(code) != dns_waiting) return;
+                std::lock_guard lock(wake->mutex);
+                if(wake->engine) wake->engine->wakeWorker();
+            });
+        return result;
+    }
+
+    CURLcode observeDns(const std::shared_ptr<Transfer> &transfer)
+    {
+        int state = dns_queued;
+        if(transfer->dns_result->compare_exchange_strong(state, dns_waiting)) {
+            resolving_hosts_.emplace_back(transfer);
+            return CURLE_AGAIN;
+        }
+        return static_cast<CURLcode>(state);
+    }
+
+    void resumeCheckedTransfer(const std::shared_ptr<Transfer> &transfer, CURLcode code)
+    {
+        if(code == CURLE_OK) {
+            transfer->dns_result.reset();
             code = set_remaining_fetch_time(transfer->easy, transfer->progress);
+        }
         if(code == CURLE_OK && curl_multi_add_handle(multi_, transfer->easy) == CURLM_OK)
         {
-            transfer->between_hops = false;
+            transfer->handle_detached = false;
             return;
         }
         finish(transfer, code == CURLE_OK ? CURLE_FAILED_INIT : code, true);
@@ -3035,7 +3104,7 @@ private:
     void followPublicRedirect(const std::shared_ptr<Transfer> &transfer)
     {
         curl_multi_remove_handle(multi_, transfer->easy);
-        transfer->between_hops = true;
+        transfer->handle_detached = true;
         try
         {
             std::string host;
@@ -3043,50 +3112,35 @@ private:
                                                           transfer->header_list, transfer->route, host);
             if(code != CURLE_OK || host.empty())
             {
-                resumePublicRedirect(transfer, code);
+                resumeCheckedTransfer(transfer, code);
                 return;
             }
 
-            // Only a change of DNS name on a manually followed redirect needs
-            // a lookup. Keep it off the single curl multi thread.
-            if(!redirect_wake_)
-            {
-                redirect_wake_ = std::make_shared<RedirectWake>();
-                redirect_wake_->engine = this;
-            }
-            auto result = std::make_shared<std::atomic<CURLcode>>(CURLE_AGAIN);
-            transfer->redirect_dns = result;
-            resolving_redirects_.emplace_back(transfer);
-            auto publish = [result, wake = redirect_wake_](CURLcode validation) {
-                result->store(validation, std::memory_order_release);
-                std::lock_guard<std::mutex> lock(wake->mutex);
-                if(wake->engine)
-                    wake->engine->wakeWorker();
-            };
-            publicDnsResolver().check(std::move(host), transfer->request.deadline,
-                                     transfer->request.cancellation, std::move(publish));
+            transfer->dns_result = resolveForTransfer(std::move(host), transfer->request);
+            const CURLcode policy = observeDns(transfer);
+            if(policy != CURLE_AGAIN)
+                resumeCheckedTransfer(transfer, policy);
         }
         catch(...) { finish(transfer, CURLE_OUT_OF_MEMORY, true); }
     }
 
-    void resumeResolvedRedirects()
+    void resumeResolvedHosts()
     {
-        for(auto it = resolving_redirects_.begin(); it != resolving_redirects_.end();)
+        for(auto it = resolving_hosts_.begin(); it != resolving_hosts_.end();)
         {
             auto transfer = it->lock();
-            if(!transfer || !transfer->between_hops)
+            if(!transfer || !transfer->handle_detached)
             {
-                it = resolving_redirects_.erase(it);
+                it = resolving_hosts_.erase(it);
                 continue;
             }
-            const CURLcode code = transfer->redirect_dns->load(std::memory_order_acquire);
-            if(code == CURLE_AGAIN)
+            const int code = transfer->dns_result->load(std::memory_order_acquire);
+            if(code == dns_waiting)
                 ++it;
             else
             {
-                it = resolving_redirects_.erase(it);
-                transfer->redirect_dns.reset();
-                resumePublicRedirect(transfer, code);
+                it = resolving_hosts_.erase(it);
+                resumeCheckedTransfer(transfer, static_cast<CURLcode>(code));
             }
         }
     }
@@ -3296,7 +3350,7 @@ private:
             prunePending();
             processDelayed();
             processPending();
-            resumeResolvedRedirects();
+            resumeResolvedHosts();
             performTransfers();
             cancelExpired();
             bool stopping = false;
@@ -3345,8 +3399,8 @@ private:
     std::list<std::shared_ptr<Transfer>> pending_;
     std::deque<std::shared_ptr<Transfer>> delayed_;
     std::unordered_map<CURL *, std::shared_ptr<Transfer>> active_;
-    std::vector<std::weak_ptr<Transfer>> resolving_redirects_;
-    std::shared_ptr<RedirectWake> redirect_wake_;
+    std::vector<std::weak_ptr<Transfer>> resolving_hosts_;
+    std::shared_ptr<DnsWake> dns_wake_ = std::make_shared<DnsWake>();
     std::atomic<uint64_t> pending_count_{0};
     std::atomic<uint64_t> active_count_{0};
     std::atomic<uint64_t> running_handles_snapshot_{0};
@@ -3572,26 +3626,8 @@ void webGetAsync(AsyncFetchRequest request, AsyncFetchCompletion completion)
     const ResolvedProxyPolicy snapshot = request.proxy.snapshot();
     ResolvedProxyRoute route =
         resolveProxyRoute(snapshot, request.url, request.context);
-    if(!dns_host.empty()) {
-        const auto deadline = request.deadline;
-        const auto token = request.cancellation;
-        publicDnsResolver().check(std::move(dns_host), deadline, token,
-            [request = std::move(request), route = std::move(route), tls = settings.allowInsecureTls,
-             limit = settings.maxAllowedDownloadSize, done = std::move(completion)](CURLcode code) mutable {
-                if(code == CURLE_OK)
-                    return multiEngine().submit(std::move(request), std::move(route), tls, limit, std::move(done));
-                auto result = std::make_shared<AsyncFetchResult>();
-                result->transport_code = code;
-                result->status_code = code == CURLE_REMOTE_ACCESS_DENIED ? 403 : 0;
-                result->failure = dnsCheckFailure(code, request.cancellation);
-                done(std::move(result));
-            });
-        return;
-    }
-    multiEngine().submit(std::move(request), std::move(route),
-                         settings.allowInsecureTls,
-                         settings.maxAllowedDownloadSize,
-                         std::move(completion));
+    multiEngine().submit(std::move(request), std::move(route), settings.allowInsecureTls,
+                         settings.maxAllowedDownloadSize, std::move(completion), std::move(dns_host));
 }
 
 AsyncFetchFuture webGetAsync(AsyncFetchRequest request)
@@ -4949,11 +4985,12 @@ AsyncFetchFailure asyncOwnedCacheFailure(
 
 void publishAsyncOwnedCacheFailure(
     const std::shared_ptr<AsyncOwnedCacheFetch> &state,
-    AsyncFetchFailure failure) noexcept
+    AsyncFetchFailure failure, int status = 0) noexcept
 {
     try
     {
         auto payload = std::make_shared<CacheFetchPayload>();
+        payload->status_code = status;
         payload->failure = failure;
         publishAsyncOwnedCachePayload(state, std::move(payload));
     }
@@ -5394,10 +5431,11 @@ void completeAsyncOwnedDirectFetch(
 }
 
 void startAsyncOwnedDirectFetch(
-    const std::shared_ptr<AsyncOwnedDirectFetch> &state)
+    const std::shared_ptr<AsyncOwnedDirectFetch> &state, std::string dns_host)
 {
     AsyncFetchRequest request = makeAsyncOwnedDirectRequest(
         state, state->effective_url);
+    if(!dns_host.empty()) request.deadline = networkFetchDeadline(request.deadline);
     multiEngine().submit(
         std::move(request), state->initial_route,
         state->allow_insecure_tls, state->max_download_size,
@@ -5454,12 +5492,13 @@ void startAsyncOwnedDirectFetch(
                     {{}, AsyncFetchFailure::Transport,
                      RequestCancellationReason::None});
             }
-        });
+        }, std::move(dns_host));
 }
 } // namespace
 
-static void startOwnedAfterDns(OwnedWebGetRequest request, const SettingsSnapshot &settings_snapshot,
-                               const std::shared_ptr<OwnedWebGetAsyncConsumer> &consumer, CURLcode policy)
+static void startOwnedFetch(OwnedWebGetRequest request, const SettingsSnapshot &settings_snapshot,
+                               const std::shared_ptr<OwnedWebGetAsyncConsumer> &consumer, CURLcode policy,
+                               std::string dns_host = {})
 {
     if(consumer->completion_claimed.load(std::memory_order_acquire))
         return;
@@ -5496,7 +5535,7 @@ static void startOwnedAfterDns(OwnedWebGetRequest request, const SettingsSnapsho
                 settings_snapshot->allowInsecureTls;
             state->max_download_size =
                 settings_snapshot->maxAllowedDownloadSize;
-            startAsyncOwnedDirectFetch(state);
+            startAsyncOwnedDirectFetch(state, std::move(dns_host));
         }
         catch(...)
         {
@@ -5523,9 +5562,10 @@ static void startOwnedAfterDns(OwnedWebGetRequest request, const SettingsSnapsho
                 request.url, initial_route,
                 request.has_request_headers ? &request.request_headers : nullptr,
                 isPublicFetchRestricted(request.context));
-            const std::string registry_identity =
-                build_async_cache_identity(request, request.url,
-                                           initial_route);
+            std::string registry_identity = build_async_cache_identity(request, request.url, initial_route);
+            // Different original hosts can be rewritten to the same download URL.
+            if(source.rewritten && !dns_host.empty())
+                registry_identity += "\npublic-dns:" + dns_host;
             const std::string disk_identity =
                 build_async_disk_cache_identity(request, request.url,
                                                 initial_route);
@@ -5568,10 +5608,9 @@ static void startOwnedAfterDns(OwnedWebGetRequest request, const SettingsSnapsho
                     }
                 }
                 attach_result = operation->attachConsumer();
-                if(attach_result !=
-                       CacheFetchOperation::AttachResult::Abandoned &&
-                   attach_result !=
-                       CacheFetchOperation::AttachResult::Retired)
+                if(attach_result != CacheFetchOperation::AttachResult::Abandoned &&
+                   attach_result != CacheFetchOperation::AttachResult::Retired &&
+                   (attach_result != CacheFetchOperation::AttachResult::Completed || dns_host.empty()))
                     break;
                 std::lock_guard<std::mutex> lock(cache_fetch_mutex);
                 const auto iter = cache_fetches.find(registry_key);
@@ -5652,8 +5691,18 @@ static void startOwnedAfterDns(OwnedWebGetRequest request, const SettingsSnapsho
                 state->gated_cache_persistence =
                     gated_cache_persistence;
                 state->registry_key = registry_key;
-                state->operation = std::move(operation);
-                startAsyncOwnedCacheOwner(state);
+                state->operation = operation;
+                if(dns_host.empty()) {
+                    startAsyncOwnedCacheOwner(state);
+                } else {
+                    const auto token = state->operation->workCancellationToken();
+                    publicDnsResolver().check(std::move(dns_host), networkFetchDeadline(work_deadline), token,
+                        [state, token](CURLcode code) {
+                            if(code == CURLE_OK) return startAsyncOwnedCacheOwner(state);
+                            publishAsyncOwnedCacheFailure(state, dnsCheckFailure(code, token),
+                                                          code == CURLE_REMOTE_ACCESS_DENIED ? 403 : 0);
+                        });
+                }
             }
         }
         catch(...)
@@ -5776,17 +5825,8 @@ void webGetOwnedAsync(OwnedWebGetRequest request,
 
     std::string host;
     if(!inspectFetchUrl(request.url, request.context, host))
-        return startOwnedAfterDns(std::move(request), settings_snapshot, consumer, CURLE_REMOTE_ACCESS_DENIED);
-    if(host.empty())
-        return startOwnedAfterDns(std::move(request), settings_snapshot, consumer, CURLE_OK);
-
-    publicDnsResolver().check(std::move(host), networkFetchDeadline(consumer->context->deadline()),
-        consumer->context->cancellationToken(),
-        [request = std::move(request), settings_snapshot, consumer](CURLcode code) mutable {
-            ScopedSettingsView settings_view(settings_snapshot);
-            ScopedRequestContext request_scope(consumer->context);
-            startOwnedAfterDns(std::move(request), settings_snapshot, consumer, code);
-        });
+        return startOwnedFetch(std::move(request), settings_snapshot, consumer, CURLE_REMOTE_ACCESS_DENIED);
+    return startOwnedFetch(std::move(request), settings_snapshot, consumer, CURLE_OK, std::move(host));
 }
 
 namespace
