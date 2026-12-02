@@ -1176,20 +1176,25 @@ public:
         dispatcher_.join();
     }
 
-    void resolve(std::string host, Clock::time_point deadline, RequestCancellationToken token, Completion done) {
-        auto work = [host = std::move(host), token = std::move(token), deadline, done] {
-            CURLcode code = CURLE_ABORTED_BY_CALLBACK;
-            if(!token.isCancellationRequested() && !outbound_fetch_shutdown_requested.load()) {
-                if(Clock::now() >= deadline) code = CURLE_OPERATION_TIMEDOUT;
-                else {
-                    try { code = public_dns_allowed(host) ? CURLE_OK : CURLE_REMOTE_ACCESS_DENIED; }
-                    catch(...) { code = CURLE_FAILED_INIT; }
-                }
+    template<class Admission>
+    void dispatch(std::string host, Admission admission, Completion done) {
+        auto work = [host = std::move(host), admission = std::move(admission), done] {
+            CURLcode code = outbound_fetch_shutdown_requested.load() ? CURLE_ABORTED_BY_CALLBACK : admission();
+            if(code == CURLE_OK) {
+                try { code = public_dns_allowed(host) ? CURLE_OK : CURLE_REMOTE_ACCESS_DENIED; }
+                catch(...) { code = CURLE_FAILED_INIT; }
             }
             done(code);
         };
         if(workers_.tryPost(std::move(work)) != ExecutorSubmitStatus::Accepted)
             done(CURLE_OUT_OF_MEMORY);
+    }
+
+    void resolve(std::string host, Clock::time_point deadline, RequestCancellationToken token, Completion done) {
+        dispatch(std::move(host), [deadline, token = std::move(token)] {
+            if(token.isCancellationRequested()) return CURLE_ABORTED_BY_CALLBACK;
+            return Clock::now() >= deadline ? CURLE_OPERATION_TIMEDOUT : CURLE_OK;
+        }, std::move(done));
     }
 
     void check(std::string host, Clock::time_point deadline, RequestCancellationToken token, Completion done) {
@@ -2066,6 +2071,7 @@ class CurlMultiEngine
     {
         std::mutex mutex;
         CurlMultiEngine *engine = nullptr;
+        std::unordered_map<std::string, std::weak_ptr<std::atomic<int>>> resolving;
     };
 
     struct Transfer
@@ -2265,7 +2271,7 @@ public:
         transfer->size_limit = size_limit;
         transfer->completion = std::move(completion);
         if(!dns_host.empty() && available())
-            transfer->dns_result = resolveForTransfer(std::move(dns_host), transfer->request);
+            transfer->dns_result = resolveForTransfer(std::move(dns_host));
         transfer->retry_jitter_seed =
             next_retry_jitter_seed_.fetch_add(1, std::memory_order_relaxed);
         transfer->cancellation_registration =
@@ -3070,26 +3076,38 @@ private:
         runtime_limit_updates_.fetch_add(1, std::memory_order_relaxed);
     }
 
-    std::shared_ptr<std::atomic<int>> resolveForTransfer(std::string host, const AsyncFetchRequest &request)
+    std::shared_ptr<std::atomic<int>> resolveForTransfer(std::string host)
     {
-        auto result = std::make_shared<std::atomic<int>>(dns_queued);
-        publicDnsResolver().resolve(std::move(host), request.deadline, request.cancellation,
-            [result, wake = dns_wake_](CURLcode code) {
-                // DNS can finish during curl setup. Wake the reactor only if it is already waiting.
-                if(result->exchange(code) != dns_waiting) return;
-                std::lock_guard lock(wake->mutex);
-                if(wake->engine) {
-                    wake->engine->dns_ready_.store(true, std::memory_order_release);
-                    wake->engine->wakeWorker();
-                }
-            });
+        std::shared_ptr<std::atomic<int>> result;
+        {
+            std::lock_guard lock(dns_wake_->mutex);
+            auto &active = dns_wake_->resolving[host];
+            if(auto pending = active.lock()) return pending;
+            result = std::make_shared<std::atomic<int>>(dns_queued);
+            active = result;
+        }
+        std::weak_ptr pending(result);
+        publicDnsResolver().dispatch(host, [pending] {
+            return pending.expired() ? CURLE_ABORTED_BY_CALLBACK : CURLE_OK;
+        }, [host, pending, wake = dns_wake_](CURLcode code) {
+            std::lock_guard lock(wake->mutex);
+            // Retire this lookup before later requests can see its answer.
+            const auto it = wake->resolving.find(host);
+            if(it != wake->resolving.end() && !pending.owner_before(it->second) && !it->second.owner_before(pending))
+                wake->resolving.erase(it);
+            auto result = pending.lock();
+            if(result && result->exchange(code) == dns_waiting && wake->engine) {
+                wake->engine->dns_ready_.store(true, std::memory_order_release);
+                wake->engine->wakeWorker();
+            }
+        });
         return result;
     }
 
     CURLcode observeDns(const std::shared_ptr<Transfer> &transfer)
     {
         int state = dns_queued;
-        if(transfer->dns_result->compare_exchange_strong(state, dns_waiting)) {
+        if(transfer->dns_result->compare_exchange_strong(state, dns_waiting) || state == dns_waiting) {
             resolving_hosts_.emplace_back(transfer);
             return CURLE_AGAIN;
         }
@@ -3125,7 +3143,7 @@ private:
                 return;
             }
 
-            transfer->dns_result = resolveForTransfer(std::move(host), transfer->request);
+            transfer->dns_result = resolveForTransfer(std::move(host));
             const CURLcode policy = observeDns(transfer);
             if(policy != CURLE_AGAIN)
                 resumeCheckedTransfer(transfer, policy);
