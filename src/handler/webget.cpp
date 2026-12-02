@@ -1750,55 +1750,60 @@ static std::chrono::steady_clock::time_point networkFetchDeadline(
     return requested;
 }
 
-static CURLcode waitForPublicDns(std::string host, std::chrono::steady_clock::time_point deadline,
-                                RequestCancellationToken cancellation)
+struct PublicDnsWait {
+    std::mutex mutex;
+    std::condition_variable changed;
+    std::atomic<CURLcode> code{CURLE_AGAIN};
+};
+
+static std::shared_ptr<PublicDnsWait> beginPublicDns(std::string host,
+    std::chrono::steady_clock::time_point deadline, const RequestCancellationToken &cancellation)
 {
-    struct Result {
-        std::mutex mutex;
-        std::condition_variable changed;
-        CURLcode code = CURLE_AGAIN;
-    };
-    auto result = std::make_shared<Result>();
-    auto registration = cancellation.registerCallback([result] {
-        std::lock_guard lock(result->mutex);
-        result->changed.notify_one();
-    });
+    auto result = std::make_shared<PublicDnsWait>();
     publicDnsResolver().resolve(std::move(host), deadline, cancellation, [result](CURLcode code) {
         std::lock_guard lock(result->mutex);
-        result->code = code;
+        result->code.store(code, std::memory_order_release);
         result->changed.notify_one();
     });
-    return waitWithoutCpuPermit([&] {
-        std::unique_lock lock(result->mutex);
-        result->changed.wait_until(lock, deadline, [&] {
-            return result->code != CURLE_AGAIN || cancellation.isCancellationRequested();
-        });
-        if(cancellation.isCancellationRequested())
-            return cancellation.reason() == RequestCancellationReason::Deadline ?
-                CURLE_OPERATION_TIMEDOUT : CURLE_ABORTED_BY_CALLBACK;
-        if(result->code == CURLE_AGAIN || std::chrono::steady_clock::now() >= deadline)
-            return CURLE_OPERATION_TIMEDOUT;
-        return result->code;
-    });
+    return result;
 }
 
-static CURLcode checkFetchUrl(const std::string &url, FetchContext context,
-                             std::chrono::steady_clock::time_point &deadline,
-                             RequestCancellationToken cancellation)
+static CURLcode awaitPublicDns(const std::shared_ptr<PublicDnsWait> &result,
+    std::chrono::steady_clock::time_point deadline, const RequestCancellationToken &cancellation)
 {
-    std::string host;
-    if(!inspectFetchUrl(url, context, host)) return CURLE_REMOTE_ACCESS_DENIED;
-    if(host.empty()) return CURLE_OK;
-    auto current = captureCurrentRequestContext();
-    if(!cancellation.valid() && current) cancellation = current->cancellationToken();
-    deadline = networkFetchDeadline(deadline);
-    return waitForPublicDns(std::move(host), deadline, std::move(cancellation));
+    if(result->code.load(std::memory_order_acquire) == CURLE_AGAIN) {
+        auto registration = cancellation.registerCallback([result] {
+            std::lock_guard lock(result->mutex);
+            result->changed.notify_one();
+        });
+        waitWithoutCpuPermit([&] {
+            std::unique_lock lock(result->mutex);
+            result->changed.wait_until(lock, deadline, [&] {
+                return result->code.load(std::memory_order_relaxed) != CURLE_AGAIN || cancellation.isCancellationRequested();
+            });
+        });
+    }
+    if(cancellation.isCancellationRequested())
+        return cancellation.reason() == RequestCancellationReason::Deadline ?
+            CURLE_OPERATION_TIMEDOUT : CURLE_ABORTED_BY_CALLBACK;
+    if(std::chrono::steady_clock::now() >= deadline) return CURLE_OPERATION_TIMEDOUT;
+    return result->code.load(std::memory_order_acquire);
+}
+
+static CURLcode waitForPublicDns(std::string host, std::chrono::steady_clock::time_point deadline,
+                                const RequestCancellationToken &cancellation)
+{
+    return awaitPublicDns(beginPublicDns(std::move(host), deadline, cancellation), deadline, cancellation);
 }
 
 bool isFetchUrlAllowed(const std::string &url, FetchContext context)
 {
-    auto deadline = std::chrono::steady_clock::time_point::max();
-    return checkFetchUrl(url, context, deadline, {}) == CURLE_OK;
+    std::string host;
+    if(!inspectFetchUrl(url, context, host)) return false;
+    if(host.empty()) return true;
+    auto current = captureCurrentRequestContext();
+    return waitForPublicDns(std::move(host), networkFetchDeadline(std::chrono::steady_clock::time_point::max()),
+                            current ? current->cancellationToken() : RequestCancellationToken{}) == CURLE_OK;
 }
 
 static inline void curl_set_common_options(CURL *curl_handle, const char *url,
@@ -2298,7 +2303,7 @@ public:
 
     AsyncFetchFuture submit(
         AsyncFetchRequest request, ResolvedProxyRoute route,
-        bool allow_insecure_tls, long size_limit)
+        bool allow_insecure_tls, long size_limit, std::string dns_host = {})
     {
         auto promise =
             std::make_shared<std::promise<SharedAsyncFetchResult>>();
@@ -2313,7 +2318,7 @@ public:
                    catch(...)
                    {
                    }
-               });
+               }, std::move(dns_host));
         return future;
     }
 
@@ -4103,7 +4108,7 @@ static void applyAsyncFetchFailure(
 static int curlGet(const FetchArgument &argument,
                    const ResolvedProxyRoute &route, FetchResult &result,
                    CURLcode *return_code = nullptr,
-                   AsyncFetchFailure *return_failure = nullptr)
+                   AsyncFetchFailure *return_failure = nullptr, std::string dns_host = {})
 {
     const std::string engine = toLower(getEnv("SUBCONVERTER_FETCH_ENGINE"));
     bool use_sync = engine == "sync";
@@ -4123,6 +4128,17 @@ static int curlGet(const FetchArgument &argument,
         CURLcode sync_code = CURLE_OK;
         AsyncFetchFailure sync_failure = AsyncFetchFailure::None;
         const int status = waitWithoutCpuPermit([&] {
+            if(!dns_host.empty()) {
+                sync_code = waitForPublicDns(std::move(dns_host), networkFetchDeadline(argument.deadline),
+                                             argument.cancellation);
+                if(sync_code != CURLE_OK) {
+                    sync_failure = dnsCheckFailure(sync_code, argument.cancellation);
+                    *result.status_code = sync_code == CURLE_REMOTE_ACCESS_DENIED ? 403 : 0;
+                    if(result.content) result.content->clear();
+                    applyAsyncFetchFailure(captureCurrentRequestContext(), sync_failure, argument.cancellation);
+                    return *result.status_code;
+                }
+            }
             return curlGetSyncLegacy(argument, route, result, &sync_code,
                                      &sync_failure);
         });
@@ -4134,13 +4150,14 @@ static int curlGet(const FetchArgument &argument,
     }
 
     AsyncFetchRequest request = makeAsyncFetchRequest(argument, result);
+    const auto cancellation = request.cancellation;
     const Settings &settings = effectiveSettings();
     AsyncFetchResult fetched;
     try
     {
         AsyncFetchFuture future = multiEngine().submit(
-            request, route, settings.allowInsecureTls,
-            settings.maxAllowedDownloadSize);
+            std::move(request), route, settings.allowInsecureTls,
+            settings.maxAllowedDownloadSize, std::move(dns_host));
         if(!future.valid())
             throw std::future_error(std::future_errc::no_state);
         SharedAsyncFetchResult shared =
@@ -4171,8 +4188,7 @@ static int curlGet(const FetchArgument &argument,
                          " code=" + std::to_string(static_cast<int>(code)) +
                          "。");
     }
-    applyAsyncFetchFailure(captureCurrentRequestContext(), fetched.failure,
-                           request.cancellation);
+    applyAsyncFetchFailure(captureCurrentRequestContext(), fetched.failure, cancellation);
     if(return_failure)
         *return_failure = fetched.failure;
     const int status = fetched.status_code;
@@ -4183,13 +4199,13 @@ static int curlGet(const FetchArgument &argument,
 static int curlGetWithGitHubFallback(
     const FetchArgument &argument, const ResolvedProxyPolicy &snapshot,
     const ResolvedProxyRoute &initial_route, FetchResult &result,
-    AsyncFetchFailure *return_failure = nullptr)
+    AsyncFetchFailure *return_failure = nullptr, std::string dns_host = {})
 {
     CURLcode original_code = CURLE_OK;
     AsyncFetchFailure original_failure = AsyncFetchFailure::None;
     int original_status =
         curlGet(argument, initial_route, result, &original_code,
-                &original_failure);
+                &original_failure, std::move(dns_host));
     if(return_failure)
         *return_failure = original_failure;
 
@@ -4253,8 +4269,7 @@ static int curlGetWithGitHubFallback(
     return original_status;
 }
 
-static int executeNetworkFetch(const FetchArgument &argument,
-                               FetchResult &result)
+static int executeNetworkFetch(const FetchArgument &argument, FetchResult &result, std::string dns_host)
 {
     const auto deadline = networkFetchDeadline(argument.deadline);
     RequestCancellationToken cancellation = argument.cancellation;
@@ -4272,7 +4287,7 @@ static int executeNetworkFetch(const FetchArgument &argument,
         resolveProxyRoute(snapshot, budgeted_argument.url,
                           budgeted_argument.context);
     return curlGetWithGitHubFallback(budgeted_argument, snapshot, route,
-                                     result);
+                                     result, nullptr, std::move(dns_host));
 }
 
 // data:[<mediatype>][;base64],<data>
@@ -4377,12 +4392,13 @@ public:
 
     bool prepare()
     {
-        const auto token = request_context_ ? request_context_->cancellationToken() : RequestCancellationToken{};
-        const CURLcode policy = checkFetchUrl(request_.url, request_.context, network_deadline_, token);
-        if(policy != CURLE_OK) {
-            result_.failure = dnsCheckFailure(policy, token);
-            applyAsyncFetchFailure(request_context_, result_.failure, token);
-            return false;
+        if(!inspectFetchUrl(request_.url, request_.context, dns_host_)) return false;
+        if(!dns_host_.empty()) {
+            network_deadline_ = networkFetchDeadline(network_deadline_);
+            if(request_.cache_ttl > 0) {
+                const auto token = request_context_ ? request_context_->cancellationToken() : RequestCancellationToken{};
+                pending_dns_ = beginPublicDns(std::move(dns_host_), network_deadline_, token);
+            }
         }
         const CocrSourceResolution source = resolveCocrSourceUrl(
             request_.url,
@@ -4540,14 +4556,14 @@ public:
             ScopedRequestContext no_request_context(
                 std::shared_ptr<RequestContext>{});
             curlGetWithGitHubFallback(argument, proxy_snapshot_,
-                                      initial_route_, fetch_result, &failure);
+                                      initial_route_, fetch_result, &failure, std::move(dns_host_));
             result_.failure = failure;
             applyAsyncFetchFailure(request_context_, failure,
                                    argument.cancellation);
         }
         else
             curlGetWithGitHubFallback(argument, proxy_snapshot_,
-                                      initial_route_, fetch_result);
+                                      initial_route_, fetch_result, nullptr, std::move(dns_host_));
         if(request_.capture_response_headers &&
            result_.response_headers != request_.initial_response_headers)
             result_.response_headers_touched = true;
@@ -4589,6 +4605,15 @@ public:
             effective_url_, initial_route_, requestHeaders(), isPublicFetchRestricted(request_.context));
         const std::string path = "cache/" + cache_key;
         const std::string header_path = path + "_header";
+        if(pending_dns_) {
+            const auto token = request_context_ ? request_context_->cancellationToken() : RequestCancellationToken{};
+            const CURLcode policy = awaitPublicDns(pending_dns_, network_deadline_, token);
+            if(policy != CURLE_OK) {
+                result_.failure = dnsCheckFailure(policy, token);
+                applyAsyncFetchFailure(request_context_, result_.failure, token);
+                return;
+            }
+        }
         if(loadFreshCache(path, header_path))
             return;
         const bool cache_file_exists = fileExist(path);
@@ -4707,6 +4732,8 @@ public:
 private:
     OwnedWebGetRequest request_;
     OwnedWebGetResult result_;
+    std::string dns_host_;
+    std::shared_ptr<PublicDnsWait> pending_dns_;
     std::chrono::steady_clock::time_point network_deadline_ = std::chrono::steady_clock::time_point::max();
     std::shared_ptr<RequestContext> request_context_;
     std::string effective_url_;
@@ -6147,12 +6174,9 @@ int webPatch(const std::string &url, const std::string &data, const ProxyPolicy 
 int webGet(const FetchArgument& argument, FetchResult &result)
 {
     RequestStageTimer fetch_timer(RequestStage::Fetch);
-    auto deadline = argument.deadline;
-    const auto policy = checkFetchUrl(argument.url, argument.context, deadline, argument.cancellation);
-    if (policy != CURLE_OK) {
-        *result.status_code = policy == CURLE_REMOTE_ACCESS_DENIED ? 403 : 0;
-        applyAsyncFetchFailure(captureCurrentRequestContext(), dnsCheckFailure(policy, argument.cancellation),
-                               argument.cancellation);
+    std::string dns_host;
+    if (!inspectFetchUrl(argument.url, argument.context, dns_host)) {
+        *result.status_code = 403;
         if (result.content)
             result.content->clear();
         return *result.status_code;
@@ -6170,10 +6194,10 @@ int webGet(const FetchArgument& argument, FetchResult &result)
             result.content && !result.content->empty() ? 200 : 400;
         return *result.status_code;
     }
-    if (!source.rewritten && deadline == argument.deadline)
-        return executeNetworkFetch(argument, result);
+    if (!source.rewritten)
+        return executeNetworkFetch(argument, result, std::move(dns_host));
 
-    if(source.rewritten && shouldLog(LOG_LEVEL_VERBOSE))
+    if(shouldLog(LOG_LEVEL_VERBOSE))
         writeLog(LOG_LEVEL_VERBOSE, "COCR 服务端取源切换：" +
                         summarizeUrlForLog(argument.url) + " -> " +
                         summarizeUrlForLog(source.effective_url) + "。");
@@ -6181,6 +6205,6 @@ int webGet(const FetchArgument& argument, FetchResult &result)
         argument.method, source.effective_url, argument.proxy,
         argument.post_data, argument.request_headers, argument.cookies,
         argument.cache_ttl, argument.keep_resp_on_fail, argument.context,
-        deadline, argument.cancellation};
-    return executeNetworkFetch(effective_argument, result);
+        argument.deadline, argument.cancellation};
+    return executeNetworkFetch(effective_argument, result, std::move(dns_host));
 }
