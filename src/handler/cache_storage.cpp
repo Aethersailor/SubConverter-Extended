@@ -6,6 +6,7 @@
 #include <chrono>
 #include <cstdio>
 #include <filesystem>
+#include <mutex>
 #include <unordered_map>
 #include <vector>
 
@@ -13,12 +14,14 @@
 #include "handler/settings_view.h"
 #include "utils/file.h"
 
+std::shared_mutex cache_files_mutex;
+
 namespace {
 
 constexpr const char *cache_directory = "cache";
 
-// Both writers hold cache_rw_lock. Count new bytes conservatively between
-// inventories, so hits need no accounting and ordinary writes need no scan.
+// Writers serialize inventories and count new bytes conservatively between
+// scans. Readers only synchronize with publication or removal of a file group.
 class CacheSpace {
     using Clock = std::chrono::steady_clock;
     struct Entry {
@@ -82,6 +85,7 @@ private:
         const bool pressure = !fits();
         std::vector<decltype(entries)::const_iterator> oldest;
         auto remove_group = [&](auto entry) {
+            std::unique_lock lock(cache_files_mutex);
             for (size_t i = 0; i < suffixes.size(); ++i) {
                 if (!entry->second.present[i]) continue;
                 if (fs::remove(fs::path(cache_directory) / (entry->first + suffixes[i]), ec))
@@ -152,9 +156,12 @@ CacheUpdateResult updateCacheFiles(const std::string &body_path,
        !isPathInScope(header_path, cache_directory) ||
        !isPathInScope(invalidation_path, cache_directory))
         return CacheUpdateResult::Unchanged;
+    static std::mutex writers;
     static CacheSpace space;
+    std::lock_guard writer(writers);
     if (!space.reserve(body_path, body.size() + headers.size()))
         return CacheUpdateResult::NotStored;
+    std::unique_lock lock(cache_files_mutex);
     const bool invalidation_was_present =
         invalidationPresent(invalidation_path);
     const FileCommitResult invalidation_result = static_cast<FileCommitResult>(

@@ -45,7 +45,6 @@
 #include "utils/defer.h"
 #include "utils/file.h"
 #include "utils/md5/md5_interface.h"
-#include "utils/lock.h"
 #include "utils/logger.h"
 #include "utils/network.h"
 #include "utils/redact.h"
@@ -61,8 +60,6 @@
 #endif // _stat
 #endif // _WIN32
 
-
-RWLock cache_rw_lock;
 
 static auto user_agent_str = "clash.meta";
 
@@ -1143,20 +1140,23 @@ class PublicDnsResolver
     using Completion = std::function<void(CURLcode)>;
     struct Lookup {
         boost::asio::steady_timer timer;
+        Clock::time_point deadline;
         RequestCancellationToken cancellation;
         RequestCancellationRegistration registration;
         Completion completion;
 
-        void finish(CURLcode code) {
+        Lookup(boost::asio::io_context &io, Clock::time_point end, RequestCancellationToken token, Completion done)
+            : timer(io, end), deadline(end), cancellation(std::move(token)), completion(std::move(done)) {}
+
+        void finish(CURLcode code, bool timer_fired = false) {
             if(!completion) return;
             if(cancellation.isCancellationRequested())
                 code = cancellation.reason() == RequestCancellationReason::Deadline ?
                     CURLE_OPERATION_TIMEDOUT : CURLE_ABORTED_BY_CALLBACK;
-            else if(Clock::now() >= timer.expiry())
+            else if(Clock::now() >= deadline)
                 code = CURLE_OPERATION_TIMEDOUT;
             auto done = std::exchange(completion, {});
-            registration.reset();
-            timer.cancel();
+            if(!timer_fired) timer.cancel();
             try { done(code); }
             catch(...) { writeLog(LOG_LEVEL_ERROR, "Public DNS completion failed"); }
         }
@@ -1177,21 +1177,12 @@ public:
     }
 
     void check(std::string host, Clock::time_point deadline, RequestCancellationToken token, Completion done) {
-        auto op = std::make_shared<Lookup>(Lookup{
-            boost::asio::steady_timer(io_, deadline), std::move(token), {}, std::move(done)});
-        boost::asio::post(io_, [this, op, deadline] {
-            if(!op->completion) return;
-            if(op->cancellation.isCancellationRequested() || Clock::now() >= deadline ||
-               outbound_fetch_shutdown_requested.load()) {
-                op->finish(CURLE_ABORTED_BY_CALLBACK);
-                return;
-            }
-            op->timer.async_wait([op](const boost::system::error_code &ec) {
-                if(!ec) op->finish(CURLE_OPERATION_TIMEDOUT);
-            });
-            op->registration = op->cancellation.registerCallback([this, weak = std::weak_ptr(op)] {
-                boost::asio::post(io_, [weak] { if(auto op = weak.lock()) op->finish(CURLE_ABORTED_BY_CALLBACK); });
-            });
+        auto op = std::make_shared<Lookup>(io_, deadline, std::move(token), std::move(done));
+        op->timer.async_wait([op](const boost::system::error_code &ec) {
+            if(!ec) op->finish(CURLE_OPERATION_TIMEDOUT, true);
+        });
+        op->registration = op->cancellation.registerCallback([this, weak = std::weak_ptr(op)] {
+            boost::asio::post(io_, [weak] { if(auto op = weak.lock()) op->finish(CURLE_ABORTED_BY_CALLBACK); });
         });
         auto publish = [this, op](CURLcode code) {
             boost::asio::post(io_, [op, code] { op->finish(code); });
@@ -1203,7 +1194,7 @@ public:
             try { publish(public_dns_allowed(host) ? CURLE_OK : CURLE_REMOTE_ACCESS_DENIED); }
             catch(...) { publish(CURLE_FAILED_INIT); }
         };
-        if(workers_.trySubmit(std::move(resolve)).status != ExecutorSubmitStatus::Accepted)
+        if(workers_.tryPost(std::move(resolve)) != ExecutorSubmitStatus::Accepted)
             publish(CURLE_OUT_OF_MEMORY);
     }
 };
@@ -4400,8 +4391,7 @@ public:
             writeLog(LOG_LEVEL_VERBOSE,
                      "缓存命中：" + summarizeUrlForLog(effective_url_) +
                          "，使用本地缓存。");
-        cache_rw_lock.readLock();
-        defer(cache_rw_lock.readUnlock();)
+        std::shared_lock lock(cache_files_mutex);
         std::string cached_content = readCacheFile(path);
         if(cached_content.empty())
             return false;
@@ -4427,8 +4417,6 @@ public:
         {
             if(!owner)
                 return;
-            cache_rw_lock.writeLock();
-            defer(cache_rw_lock.writeUnlock();)
             const CacheUpdateResult cache_update = updateCacheFiles(
                 path, header_path, result_.content,
                 fetched.response_headers);
@@ -4456,8 +4444,7 @@ public:
         {
             if(shouldLog(LOG_LEVEL_VERBOSE))
                 writeLog(LOG_LEVEL_VERBOSE, "获取失败，返回缓存内容。");
-            cache_rw_lock.readLock();
-            defer(cache_rw_lock.readUnlock();)
+            std::shared_lock lock(cache_files_mutex);
             result_.retained_bytes.reset();
             result_.content = readCacheFile(path);
             if(request_.capture_response_headers)
@@ -5014,9 +5001,8 @@ bool loadFreshAsyncOwnedCache(
     auto payload = std::make_shared<CacheFetchPayload>();
     bool reserved_payload = true;
     bool cache_is_fresh = false;
-    cache_rw_lock.readLock();
     {
-        defer(cache_rw_lock.readUnlock();)
+        std::shared_lock lock(cache_files_mutex);
         struct stat body_information {};
         struct stat header_information {};
         if(stat(state->path.c_str(), &body_information) != 0 ||
@@ -5080,9 +5066,7 @@ void commitOrServeStaleAsyncOwnedCache(
            state->gated_cache_persistence &&
            !state->operation->asyncCachePersistenceRequested())
             return;
-        cache_rw_lock.writeLock();
         {
-            defer(cache_rw_lock.writeUnlock();)
             const CacheUpdateResult cache_update = updateCacheFiles(
                 state->path, state->header_path, payload->content,
                 payload->response_headers);
@@ -5113,9 +5097,8 @@ void commitOrServeStaleAsyncOwnedCache(
     std::string stale_headers;
     const int original_status = payload->status_code;
     const AsyncFetchFailure original_failure = payload->failure;
-    cache_rw_lock.readLock();
     {
-        defer(cache_rw_lock.readUnlock();)
+        std::shared_lock lock(cache_files_mutex);
         struct stat body_information {};
         struct stat header_information {};
         if(stat(state->path.c_str(), &body_information) != 0 ||
