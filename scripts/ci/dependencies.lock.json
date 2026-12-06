@@ -3,7 +3,7 @@
     "cpp_httplib": {
       "ref": "HEAD",
       "repository": "https://github.com/yhirose/cpp-httplib.git",
-      "revision": "58cd21449c2c6a20f8fb27eb101f7638049ad969"
+      "revision": "1f59c57662156cc07bd7638b68534d90b430dff1"
     },
     "inja": {
       "ref": "HEAD",
@@ -23,7 +23,7 @@
     "mihomo": {
       "ref": "refs/heads/Alpha",
       "repository": "https://github.com/MetaCubeX/mihomo.git",
-      "revision": "4ffa6eea4bcb49a4d9a08898bbded0dab703ee3b"
+      "revision": "8800161758a6203680a83c4ed96c96b17e48576a"
     },
     "nlohmann_json": {
       "ref": "latest-semver-tag",
@@ -44,7 +44,7 @@
   },
   "images": {
     "alpine_runtime": {
-      "pinned": "mirror.gcr.io/library/alpine@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf",
+      "pinned": "mirror.gcr.io/library/alpine@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc",
       "source": "mirror.gcr.io/library/alpine:latest"
     },
     "debian_builder": {
@@ -60,7 +60,7 @@
       "source": "mirror.gcr.io/library/debian:trixie-slim"
     },
     "golang": {
-      "pinned": "mirror.gcr.io/library/golang@sha256:5f1b98fa02fe396ebce2a0227a0e08309e11792915b9dd2e1f71053d7e7e6666",
+      "pinned": "mirror.gcr.io/library/golang@sha256:6c84d962396dfb090cedb41e7ec9e9f979888641bb159a317a2bcb11c4f99bd5",
       "source": "mirror.gcr.io/library/golang:latest"
     }
   },

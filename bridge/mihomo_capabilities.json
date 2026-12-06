@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "module": "github.com/metacubex/mihomo",
-  "module_version": "v1.19.35-0.20261129002152-4ffa6eea4bcb",
+  "module_version": "v1.19.35-0.20261204235112-8800161758a6",
   "schemes": [
     "hysteria",
     "hysteria2",
