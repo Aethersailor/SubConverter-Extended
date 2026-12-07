@@ -2309,7 +2309,6 @@ static void proxyToClashImpl(std::vector<Proxy> &nodes, YAML::Node &yamlnode,
       health_check["url"] = health_check_url;
       setClashInteger(health_check["interval"], 300);
 
-      // 添加 override 配置（如果用户指定了 udp 或 scv 参数）
       bool has_override = false;
       YAML::Node override_node;
 
@@ -2320,6 +2319,11 @@ static void proxyToClashImpl(std::vector<Proxy> &nodes, YAML::Node &yamlnode,
 
       if (!ext.udp.is_undef()) {
         override_node["udp"] = ext.udp.get();
+        has_override = true;
+      }
+
+      if (!p.dialer_proxy.empty()) {
+        override_node["dialer-proxy"] = buildQuotedYamlString(p.dialer_proxy);
         has_override = true;
       }
 

@@ -25,6 +25,16 @@ SubConverter-Extended 接受缺陷修复、兼容性改进、文档修正和可�
 
 仓库不再维护自动化测试或 PR 验证门禁。CodeQL 独立扫描 `dev` 的源码，不作为自动合并或发布的前置条件。构建和发布流程继续负责生成制品、记录版本身份和防止覆盖历史版本；功能与兼容性由维护者人工验证。
 
+## 逐订阅前置代理
+
+在生成 Clash/ClashR 完整配置时，HTTP(S) 订阅来源可用 `dialer-proxy:` 指定前置代理。以下示例为外层 `url` 查询参数解码后的内容。
+
+```text
+tag:Landing,provider:Landing,dialer-proxy:FrontProxy,https://landing.example/sub|tag:Front,provider:Front,https://front.example/sub
+```
+
+将整段来源字符串编码为 `url` 参数。示例在 `Landing` 的 `override.dialer-proxy` 中写入 `FrontProxy`。在 `config` 中定义 `FrontProxy`，让它只引用 `Front`，再由业务策略组引用 `Landing`。现有链接可直接用于新版。
+
 ## 逐订阅 User-Agent 的开发验证
 
 `target=clash` 的 HTTP(S) proxy-provider 来源支持可选 `ua:` 前缀，可与 `provider:`、`tag:`、`interval:`、`proxy_direct:` 组合。以下为外层 `url` 查询参数解码后的来源字符串：

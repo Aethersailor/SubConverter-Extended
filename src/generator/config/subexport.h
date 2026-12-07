@@ -31,6 +31,7 @@ struct ProxyProvider {
   std::string exclude_filter; // 排除正则
   std::string path;           // 本地缓存路径
   std::string user_agent;     // provider 更新时使用的 User-Agent
+  std::string dialer_proxy;
   std::map<std::string, std::string> headers; // 显式允许转发的请求头
   bool user_agent_explicit = false;
   int groupId;                // 所属组 ID
