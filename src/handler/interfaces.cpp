@@ -701,6 +701,8 @@ struct TaggedLink {
     DuplicateProxyDirect,
     InvalidUserAgent,
     DuplicateUserAgent,
+    InvalidDialerProxy,
+    DuplicateDialerProxy,
     InvalidNode,
   };
 
@@ -708,6 +710,7 @@ struct TaggedLink {
   std::string provider;
   std::string link;
   std::string user_agent;
+  std::string dialer_proxy;
   int interval = 0;
   bool proxy_direct = kDefaultProxyProviderDirect;
   bool has_tag = false;
@@ -831,6 +834,22 @@ static bool parseLinkPrefixes(const std::string &input, TaggedLink &result) {
       remainder = std::move(next);
       continue;
     }
+    if (remainder.find("dialer-proxy:") != std::string::npos &&
+        extractLinkPrefix(remainder, "dialer-proxy:", value, next,
+                          saw_bracketed)) {
+      parsed = true;
+      if (!result.dialer_proxy.empty()) {
+        result.error = TaggedLink::Error::DuplicateDialerProxy;
+        return true;
+      }
+      if (trimWhitespace(value, true, true).empty()) {
+        result.error = TaggedLink::Error::InvalidDialerProxy;
+        return true;
+      }
+      result.dialer_proxy = std::move(value);
+      remainder = std::move(next);
+      continue;
+    }
     break;
   }
 
@@ -856,6 +875,12 @@ static bool parseLinkPrefixes(const std::string &input, TaggedLink &result) {
     result.error = TaggedLink::Error::InvalidUserAgent;
     return true;
   }
+  if ((startsWith(lower_remainder, "dialer-proxy:") ||
+       startsWith(lower_remainder, "<dialer-proxy:")) &&
+      lower_remainder.find("%2c") == std::string::npos) {
+    result.error = TaggedLink::Error::InvalidDialerProxy;
+    return true;
+  }
 
   if (!parsed)
     return false;
@@ -877,6 +902,9 @@ static bool looksLikeEncodedLinkPrefix(const std::string &input) {
   return startsWith(lower, "tag%3a") || startsWith(lower, "provider%3a") ||
          startsWith(lower, "ua%3a") || startsWith(lower, "%3cua%3a") ||
          startsWith(lower, "%3cua:") ||
+         startsWith(lower, "dialer-proxy%3a") ||
+         startsWith(lower, "%3cdialer-proxy%3a") ||
+         startsWith(lower, "%3cdialer-proxy:") ||
          startsWith(lower, "interval%3a") ||
          startsWith(lower, "proxy_direct%3a") ||
          startsWith(lower, "node%3a") ||
@@ -896,6 +924,8 @@ static bool looksLikeEncodedLinkPrefix(const std::string &input) {
          (startsWith(lower, "proxy_direct:") &&
           lower.find("%2c") != std::string::npos) ||
          (startsWith(lower, "ua:") &&
+          lower.find("%2c") != std::string::npos) ||
+         (startsWith(lower, "dialer-proxy:") &&
           lower.find("%2c") != std::string::npos);
 }
 
@@ -922,6 +952,17 @@ static TaggedLink parseTaggedLink(const std::string &input) {
 static std::string providerLinkPrefixError(
     size_t item_index, TaggedLink::Error error) {
   const std::string item = std::to_string(item_index + 1);
+  if (error == TaggedLink::Error::DuplicateDialerProxy) {
+    return "Invalid request: dialer-proxy: is repeated for URL item #" +
+           item + ".\n"
+           "无效请求：第 " + item + " 个 url 项重复设置了 dialer-proxy: 前缀。";
+  }
+  if (error == TaggedLink::Error::InvalidDialerProxy) {
+    return "Invalid request: URL item #" + item +
+           " requires dialer-proxy:<name>, followed by a subscription URL.\n"
+           "无效请求：第 " + item +
+           " 个 url 项应使用 dialer-proxy:<名称>, 并在逗号后提供订阅链接。";
+  }
   if (error == TaggedLink::Error::DuplicateUserAgent) {
     return "Invalid request: ua: is repeated for URL item #" + item + ".\n"
            "无效请求：第 " + item + " 个 url 项重复设置了 ua: 前缀。";
@@ -974,6 +1015,16 @@ static std::string providerUserAgentScopeError(size_t item_index) {
          "无效请求：第 " + item +
          " 个 url 项的 ua: 仅支持 target=clash 且 list=false 的 "
          "HTTP(S) proxy-provider 来源。";
+}
+
+static std::string providerDialerProxyScopeError(size_t item_index) {
+  const std::string item = std::to_string(item_index + 1);
+  return "Invalid request: dialer-proxy: for URL item #" + item +
+         " requires an HTTP(S) source that generates a Clash/ClashR "
+         "proxy-provider.\n"
+         "无效请求：第 " + item +
+         " 个 url 项的 dialer-proxy: 仅适用于生成 Clash/ClashR "
+         "proxy-provider 的 HTTP(S) 订阅链接。";
 }
 
 static std::string providerIntervalScopeError(size_t item_index) {
@@ -3882,15 +3933,32 @@ static std::string parseSubRequestArguments(Request &request,
   }
 
   parsed.url = getUrlArg(argument, "url");
+  parsed.generate_node_list = getUrlArg(argument, "list");
   if (parsed.url.find("node:") != std::string::npos ||
       parsed.url.find("node%3A") != std::string::npos ||
       parsed.url.find("node%3a") != std::string::npos ||
       parsed.url.find("ua:") != std::string::npos ||
       parsed.url.find("ua%3A") != std::string::npos ||
-      parsed.url.find("ua%3a") != std::string::npos) {
+      parsed.url.find("ua%3a") != std::string::npos ||
+      parsed.url.find("dialer-proxy") != std::string::npos) {
     const string_array request_sources = split(parsed.url, "|");
     for (size_t index = 0; index < request_sources.size(); ++index) {
       const TaggedLink tagged = parseTaggedLink(regTrim(request_sources[index]));
+      if (!tagged.dialer_proxy.empty() ||
+          tagged.error == TaggedLink::Error::InvalidDialerProxy ||
+          tagged.error == TaggedLink::Error::DuplicateDialerProxy) {
+        if (tagged.error != TaggedLink::Error::None) {
+          response.status_code = 400;
+          return providerLinkPrefixError(index, tagged.error);
+        }
+        if (parsed.target_descriptor->remote_subscription_mode !=
+                RemoteSubscriptionMode::ClashProxyProvider ||
+            parsed.generate_node_list.get(false) || tagged.has_node ||
+            !mihomo::isHttpSchemeLink(tagged.link)) {
+          response.status_code = 400;
+          return providerDialerProxyScopeError(index);
+        }
+      }
       if (tagged.has_user_agent ||
           tagged.error == TaggedLink::Error::InvalidUserAgent ||
           tagged.error == TaggedLink::Error::DuplicateUserAgent) {
@@ -3937,7 +4005,6 @@ static std::string parseSubRequestArguments(Request &request,
   parsed.append_type = getUrlArg(argument, "append_type");
   parsed.tfo = getUrlArg(argument, "tfo");
   parsed.udp = getUrlArg(argument, "udp");
-  parsed.generate_node_list = getUrlArg(argument, "list");
   parsed.sort = getUrlArg(argument, "sort");
   parsed.use_sort_script = getUrlArg(argument, "sort_script");
   parsed.generate_clash_script = getUrlArg(argument, "script");
@@ -5558,6 +5625,7 @@ static SubStageResponse processSubscriptionNodes(
       std::string url;
       std::string tag;
       std::string provider;
+      std::string dialer_proxy;
       int interval = 0;
       bool proxy_direct = kDefaultProxyProviderDirect;
       bool has_interval = false;
@@ -5607,9 +5675,10 @@ static SubStageResponse processSubscriptionNodes(
         writeLog(LOG_LEVEL_INFO, "检测到订阅链接：" + summarizeUrlForLog(link) +
                         "，将创建 provider。");
         subscription_urls.push_back(
-            {link, tagged.tag, tagged.provider, tagged.interval,
-             tagged.proxy_direct, tagged.has_interval, tagged.has_proxy_direct,
-             tagged.link_decoded, tagged.user_agent, tagged.has_user_agent, source_group_id});
+            {link, tagged.tag, tagged.provider, tagged.dialer_proxy,
+             tagged.interval, tagged.proxy_direct, tagged.has_interval,
+             tagged.has_proxy_direct, tagged.link_decoded, tagged.user_agent,
+             tagged.has_user_agent, source_group_id});
         explain.subscription_url_count++;
       } else {
         if (tagged.has_interval) {
@@ -5679,6 +5748,7 @@ static SubStageResponse processSubscriptionNodes(
           base_name = default_name;
         provider.name = reserve_provider_name(base_name);
         provider.tag = item.tag;
+        provider.dialer_proxy = item.dialer_proxy;
         // Transport and prefix decoding is complete; preserve URL escapes.
         provider.url = item.url;
         provider.interval = static_cast<uint32_t>(

@@ -19,3 +19,11 @@ jobs:
     name: Tag release
     uses: ./.github/workflows/build-dockerhub.yml
     secrets: inherit
+
+  notify-feed:
+    needs: release
+    uses: Aethersailor/openwrt-package-feed/.github/workflows/notify-feed.yml@b89d3cff99cb9392f9306f9315441b25fadf0981
+    with:
+      app_client_id: ${{ vars.FEED_DISPATCH_APP_CLIENT_ID }}
+    secrets:
+      app_private_key: ${{ secrets.FEED_DISPATCH_APP_PRIVATE_KEY }}
