@@ -51,6 +51,7 @@ struct parse_settings
     std::string *sub_info = nullptr;
     bool authorized = false;
     NodeParserMode parser_mode = NodeParserMode::LegacyOnly;
+    bool surge_vless = false;
     bool force_direct_link = false;
     bool explicit_http_skip_cert_verify = false;
     NodeParserStats *parser_stats = nullptr;

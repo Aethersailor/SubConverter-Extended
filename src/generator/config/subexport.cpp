@@ -54,6 +54,7 @@ static bool parseProviderGroupIdMatcher(const std::string &rule,
 
 namespace {
 
+bool isV2RayProfileUuid(const std::string &value);
 std::vector<WireGuardPeer> wireGuardPeers(const Proxy &node);
 std::vector<std::string> wireGuardLocalAddresses(const Proxy &node);
 std::string wireGuardAddressWithoutPrefix(std::string address);
@@ -704,7 +705,7 @@ static bool quanxPlainXrayTransportIsSafe(const Proxy &proxy) {
          proxy.UnderlyingProxy.empty() && !proxy.V2rayHttpUpgrade;
 }
 
-static bool quanxRealityPublicKeyIsValid(const std::string &public_key) {
+static bool realityPublicKeyIsValid(const std::string &public_key) {
   if (public_key.size() != 43 ||
       !std::all_of(public_key.begin(), public_key.end(), [](unsigned char c) {
         return std::isalnum(c) || c == '-' || c == '_';
@@ -714,7 +715,7 @@ static bool quanxRealityPublicKeyIsValid(const std::string &public_key) {
   return decoded.size() == 32 && urlSafeBase64Encode(decoded) == public_key;
 }
 
-static bool quanxRealityShortIdIsValid(const std::string &short_id) {
+static bool realityShortIdIsValid(const std::string &short_id) {
   return short_id.empty() ||
          (short_id.size() <= 16 && short_id.size() % 2 == 0 &&
           std::all_of(short_id.begin(), short_id.end(), [](unsigned char c) {
@@ -724,8 +725,8 @@ static bool quanxRealityShortIdIsValid(const std::string &short_id) {
 
 static bool appendQuanXRealityFields(const Proxy &proxy,
                                      std::string &output) {
-  if (!quanxRealityPublicKeyIsValid(proxy.PublicKey) ||
-      !quanxRealityShortIdIsValid(proxy.ShortId))
+  if (!realityPublicKeyIsValid(proxy.PublicKey) ||
+      !realityShortIdIsValid(proxy.ShortId))
     return false;
   output += ", reality-base64-pubkey=" + proxy.PublicKey;
   if (!proxy.ShortId.empty())
@@ -4551,6 +4552,153 @@ std::string proxyToStash(std::vector<Proxy> &nodes,
   return "";
 }
 
+static bool surgeVlessScalar(const std::string &value) {
+  return trim(value) == value && std::none_of(value.begin(), value.end(),
+      [](unsigned char c) { return c < 0x20 || c == 0x7f || c == ',' || c == '"'; });
+}
+
+static bool surgeVlessSupportsTransport(const Proxy &node) {
+  const std::string &net = node.TransferProtocol;
+  const bool raw = net.empty() || net == "tcp";
+  const bool ws = net == "ws" || net == "httpupgrade";
+  const bool grpc = net == "grpc";
+  const bool xhttp = net == "xhttp";
+  const bool reality = !node.PublicKey.empty();
+  const bool tls = node.TLSSecure;
+  const bool encrypted = !node.Encryption.empty() && node.Encryption != "none";
+  if (!raw && !ws && !grpc && !xhttp)
+    return false;
+  if ((!node.FakeType.empty() && node.FakeType != "none") ||
+      (!node.PacketEncoding.empty() && node.PacketEncoding != "xudp"))
+    return false;
+  if (!node.TLSStr.empty() && node.TLSStr != "none" && node.TLSStr != "false" &&
+      node.TLSStr != "tls" && node.TLSStr != "reality")
+    return false;
+  if (reality && (ws || node.ServerName.empty() || node.ServerName == "off"))
+    return false;
+  if (!reality && (node.TLSStr == "reality" || !node.ShortId.empty() || (grpc && !tls)))
+    return false;
+  if (encrypted && !startsWith(node.Encryption, "mlkem768x25519plus."))
+    return false;
+  if (node.Flow.empty())
+    return true;
+  const bool vision = node.Flow == "xtls-rprx-vision" || node.Flow == "xtls-rprx-vision-udp443";
+  return vision && !grpc && (encrypted || (raw && (tls || reality)));
+}
+
+static bool appendSurgeVlessOption(std::string &policy, const char *key,
+                                   const std::string &value) {
+  if (!surgeVlessScalar(value))
+    return false;
+  if (!value.empty())
+    policy += ", " + std::string(key) + "=" + value;
+  return true;
+}
+
+static bool appendSurgeVlessSecurity(const Proxy &node, tribool insecure,
+                                     std::string &policy) {
+  const bool reality = !node.PublicKey.empty();
+  const bool tls = node.TLSSecure;
+  if (reality) {
+    std::string key = node.PublicKey;
+    if (key.size() == 44 && key.back() == '=')
+      key.pop_back();
+    std::replace(key.begin(), key.end(), '+', '-');
+    std::replace(key.begin(), key.end(), '/', '_');
+    if (!realityPublicKeyIsValid(key) || !realityShortIdIsValid(node.ShortId))
+      return false;
+    appendSurgeVlessOption(policy, "reality-public-key", key);
+    appendSurgeVlessOption(policy, "reality-short-id", node.ShortId);
+  } else if (tls) {
+    policy += ", tls=true";
+    if (!insecure.is_undef())
+      appendSurgeVlessOption(policy, "skip-cert-verify", insecure.get_str());
+  }
+  if ((tls || reality) && !appendSurgeVlessOption(policy, "sni", node.ServerName))
+    return false;
+  if (node.Encryption != "none" && !appendSurgeVlessOption(policy, "encryption", node.Encryption))
+    return false;
+  appendSurgeVlessOption(policy, "flow", node.Flow);
+  if ((tls || reality) && !node.AlpnList.empty()) {
+    for (const auto &alpn : node.AlpnList)
+      if (alpn.empty() || !surgeVlessScalar(alpn))
+        return false;
+    policy += ", alpn=\"" + join(node.AlpnList, ",") + "\"";
+  }
+  for (const auto &[key, value] : node.XrayLinkOptions) {
+    if (key == "spx") // Unused by Surge's REALITY client.
+      continue;
+    if (key == "authority" && node.TransferProtocol == "grpc" && appendSurgeVlessOption(policy, "grpc-authority", value))
+      continue;
+    if (key == "vcn" && tls && !reality && appendSurgeVlessOption(policy, "server-cert-verify-name", value))
+      continue;
+    if (key == "pcs" && tls && !reality) {
+      const std::string pin = replaceAllDistinct(value, ":", "");
+      if (pin.size() == 64 && std::all_of(pin.begin(), pin.end(),
+            [](unsigned char c) { return std::isxdigit(c); })) {
+        appendSurgeVlessOption(policy, "server-cert-fingerprint-sha256", pin);
+        continue;
+      }
+    }
+    return false;
+  }
+  return true;
+}
+
+static bool appendSurgeVlessTransport(const Proxy &node, std::string &policy) {
+  const auto &net = node.TransferProtocol;
+  if (net == "grpc") {
+    policy += ", grpc=true";
+    return (node.GRPCMode.empty() || node.GRPCMode == "gun" || node.GRPCMode == "multi") &&
+           appendSurgeVlessOption(policy, "grpc-mode", node.GRPCMode) &&
+           (node.GRPCServiceName == "/" || appendSurgeVlessOption(policy, "grpc-service-name", node.GRPCServiceName));
+  }
+  if (net.empty() || net == "tcp")
+    return true;
+  if (!node.Path.empty() && node.Path.front() != '/')
+    return false;
+  string_array headers = node.VlessTransportHeaders;
+  if (node.VlessHasTransportHost && node.Host.find('|') != std::string::npos)
+    return false;
+  const bool ws = net == "ws" || net == "httpupgrade";
+  if (ws) {
+    policy += ", ws=true";
+    if (net == "httpupgrade" || node.V2rayHttpUpgrade.get(false))
+      policy += ", ws-http-upgrade=true";
+    if (!appendSurgeVlessOption(policy, "ws-path", node.Path))
+      return false;
+    if (node.VlessHasTransportHost)
+      headers.emplace_back("Host:" + node.Host);
+    if (!node.Edge.empty())
+      headers.emplace_back("Edge:" + node.Edge);
+  } else {
+    policy += ", xhttp=true";
+    if ((!node.GRPCMode.empty() && node.GRPCMode != "auto" &&
+         node.GRPCMode != "stream-one" && node.GRPCMode != "stream-up" &&
+         node.GRPCMode != "packet-up") || !appendSurgeVlessOption(policy, "xhttp-mode", node.GRPCMode) ||
+        !appendSurgeVlessOption(policy, "xhttp-path", node.Path) ||
+        (node.VlessHasTransportHost && !appendSurgeVlessOption(policy, "xhttp-host", node.Host)))
+      return false;
+  }
+  for (const auto &header : headers)
+    if (header.find('|') != std::string::npos || !surgeVlessScalar(header))
+      return false;
+  return appendSurgeVlessOption(policy, ws ? "ws-headers" : "xhttp-headers", join(headers, "|"));
+}
+
+static bool surgeVlessPolicy(const Proxy &node, tribool insecure, std::string &policy) {
+  if (!node.VlessSurgeCompatible || !surgeVlessSupportsTransport(node) ||
+      node.Hostname.empty() || !node.Port || node.UserId.empty() ||
+      (node.UserId.size() > 30 && !isV2RayProfileUuid(node.UserId)) ||
+      !surgeVlessScalar(node.Hostname) || !surgeVlessScalar(node.UserId) ||
+      !surgeVlessScalar(node.UnderlyingProxy))
+    return false;
+  policy = "vless, " + node.Hostname + ", " + std::to_string(node.Port) +
+           ", username=" + node.UserId;
+  return appendSurgeVlessSecurity(node, insecure, policy) &&
+         appendSurgeVlessTransport(node, policy);
+}
+
 std::string proxyToSurge(std::vector<Proxy> &nodes,
                          const std::string &base_conf,
                          std::vector<RulesetContent> &ruleset_content_array,
@@ -4601,6 +4749,12 @@ std::string proxyToSurge(std::vector<Proxy> &nodes,
       x.Remark = "[" + type + "] " + x.Remark;
     }
 
+    if (x.Type == ProxyType::VLESS && (x.Remark.empty() ||
+        x.Remark.find_first_of("\"\r\n") != std::string::npos ||
+        x.Remark.front() == '#' || x.Remark.front() == ';')) {
+      generation_stats.unsupported_by_type[x.Type]++;
+      continue;
+    }
     processRemark(x.Remark, used_remarks);
 
     std::string &hostname = x.Hostname, &sni = x.ServerName,
@@ -4660,6 +4814,9 @@ std::string proxyToSurge(std::vector<Proxy> &nodes,
           break;
         }
       }
+      break;
+    case ProxyType::VLESS:
+      supported = surge_ver >= 6 && surgeVlessPolicy(x, scv, proxy);
       break;
     case ProxyType::VMess:
       if (surge_ver < 4 && surge_ver != -3) {

@@ -6,7 +6,7 @@ require (
 	github.com/enfein/mieru/v3 v3.40.0
 	github.com/klauspost/compress v1.20.5
 	github.com/metacubex/mihomo v1.19.35-0.20261204235112-8800161758a6
-	golang.org/x/sys v0.50.0
+	golang.org/x/sys v0.51.0
 	google.golang.org/protobuf v1.36.12
 )
 

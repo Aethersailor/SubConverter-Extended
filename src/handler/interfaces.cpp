@@ -5463,6 +5463,7 @@ static SubStageResponse processSubscriptionNodes(
   parse_set.time_rules = &time_temp;
   parse_set.sub_info = &subInfo;
   parse_set.parser_mode = parsed.target_descriptor->parser_mode;
+  parse_set.surge_vless = parsed.target == "surge" && parsed.surge_version >= 6;
   parse_set.explicit_http_skip_cert_verify =
       ext.skip_cert_verify.get(false);
   parse_set.parser_stats = &parser_stats;
@@ -6572,6 +6573,7 @@ static uint64_t forceMaxGenerationWorkingEstimate(
     add_string_array(bytes, proxy.DnsServers);
     add_string_array(bytes, proxy.WireGuardLocalAddresses);
     add_string_array(bytes, proxy.AlpnList);
+    add_string_array(bytes, proxy.VlessTransportHeaders);
     const uint64_t peer_storage = scaled(proxy.WireGuardPeers.capacity(),
                                          sizeof(WireGuardPeer));
     if (peer_storage == UINT64_MAX || bytes > UINT64_MAX - peer_storage)

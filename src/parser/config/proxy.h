@@ -180,6 +180,9 @@ struct Proxy {
   String ShortId;
   String Flow;
   String Encryption;
+  StringArray VlessTransportHeaders;
+  bool VlessHasTransportHost = false;
+  bool VlessSurgeCompatible = true;
   bool FlowShow = false;
   tribool DisableSni;
   uint32_t UpSpeed;
