@@ -1015,6 +1015,8 @@ void vlessConstruct(Proxy &node, const std::string &group, const std::string &re
     node.Edge = edge;
     node.Flow = flow;
     node.Encryption = encryption.empty() ? "none" : encryption;
+    node.VlessHasTransportHost = !host.empty();
+    node.VlessSurgeCompatible = !id.empty();
     node.FakeType = type;
     node.TLSSecure = tls == "tls" || tls == "xtls" || tls == "reality";
     node.PublicKey = pbk;
@@ -2241,7 +2243,73 @@ void explodeNetch(std::string netch, Proxy &node) {
     parseNetchNode(json, node);
 }
 
-void explodeClash(Node yamlnode, std::vector<Proxy> &nodes) {
+static void addVlessHeader(Proxy &node, const std::string &key, const std::string &value) {
+    if (key.empty() || key.find_first_of(":| \t") != std::string::npos) {
+        node.VlessSurgeCompatible = false;
+    } else if (toLower(key) == "host") {
+        node.Host = value;
+        node.VlessHasTransportHost = true;
+    } else {
+        node.VlessTransportHeaders.emplace_back(key + ":" + value);
+    }
+}
+
+static void readSurgeVlessOptions(const Node &source, Proxy &node) {
+    node.AllowInsecure = safe_as<std::string>(source["skip-cert-verify"]);
+    node.TCPFastOpen = safe_as<std::string>(source["tfo"]);
+    source["encryption"] >> node.Encryption;
+    source["dialer-proxy"] >> node.UnderlyingProxy;
+    const Node ws = source["ws-opts"];
+    const Node xhttp = source["xhttp-opts"];
+    const Node headers = node.TransferProtocol == "xhttp"
+        ? (xhttp ? xhttp["headers"] : Node())
+        : (ws ? ws["headers"] : source["ws-headers"]);
+    if (headers && headers.IsMap()) {
+        for (const auto &header : headers) {
+            if (!header.first.IsScalar() || !header.second.IsScalar()) {
+                node.VlessSurgeCompatible = false;
+                break;
+            }
+            addVlessHeader(node, header.first.Scalar(), header.second.Scalar());
+        }
+    }
+    auto remember = [&](const char *key, const Node &value) {
+        if (value && value.IsScalar() && !value.Scalar().empty())
+            node.XrayLinkOptions.emplace_back(key, value.Scalar());
+    };
+    remember("pcs", source["fingerprint"]);
+    remember("vcn", source["name-cert-verify"]);
+    if (const Node reality = source["reality-opts"]) {
+        remember("pqv", reality["mldsa65-verify"]);
+        if (node.PublicKey.empty())
+            node.VlessSurgeCompatible = false;
+    }
+    if (const Node grpc = source["grpc-opts"]) {
+        remember("authority", grpc["grpc-authority"]);
+        grpc["grpc-mode"] >> node.GRPCMode;
+        if (grpc["grpc-user-agent"])
+            node.VlessSurgeCompatible = false;
+    }
+    if (xhttp && xhttp.IsMap()) {
+        for (const auto &option : xhttp) {
+            const auto &key = option.first.Scalar();
+            if (key != "path" && key != "host" && key != "mode" && key != "headers")
+                node.VlessSurgeCompatible = false;
+        }
+    }
+    // These options change the handshake or wire format and have no
+    // equivalent in the baseline Surge 6 profile we generate.
+    if (source["certificate"] || source["private-key"] ||
+        source["jls-opts"] || source["restls-opts"] || source["shadow-tls-opts"] ||
+        (source["ech-opts"] && source["ech-opts"]["enable"].as<bool>(false)) ||
+        (source["smux"] && source["smux"]["enabled"].as<bool>(false)) ||
+        (ws && (ws["max-early-data"].as<int>(0) > 0 ||
+                ws["v2ray-http-upgrade-fast-open"].as<bool>(false))) ||
+        source["packet-addr"].as<bool>(false))
+        node.VlessSurgeCompatible = false;
+}
+
+void explodeClash(Node yamlnode, std::vector<Proxy> &nodes, bool surge_vless) {
     Node singleproxy;
     uint32_t index = nodes.size();
     const std::string section = yamlnode["proxies"].IsDefined() ? "proxies" : "Proxy";
@@ -2562,7 +2630,7 @@ void explodeClash(Node yamlnode, std::vector<Proxy> &nodes) {
                     continue;
                 break;
             }
-            case "vless"_hash:
+            case "vless"_hash: {
                 group = XRAY_DEFAULT_GROUP;
                 singleproxy["uuid"] >>= id;
                 singleproxy["alterId"] >>= aid;
@@ -2611,16 +2679,21 @@ void explodeClash(Node yamlnode, std::vector<Proxy> &nodes) {
                         singleproxy["grpc-opts"]["grpc-service-name"] >>= path;
                         edge.clear();
                         break;
+                    case "xhttp"_hash:
+                        if (!surge_vless)
+                            continue;
+                        singleproxy["xhttp-opts"]["path"] >>= path;
+                        singleproxy["xhttp-opts"]["host"] >>= host;
+                        singleproxy["xhttp-opts"]["mode"] >>= mode;
+                        break;
                     default:
                         continue;
                 }
 
                 tls = safe_as<std::string>(singleproxy["tls"]) == "true" ? "tls" : "";
                 if (singleproxy["reality-opts"].IsDefined()) {
-                    host = singleproxy["sni"].IsDefined()
-                               ? safe_as<std::string>(singleproxy["sni"])
-                               : safe_as<std::string>(singleproxy["servername"]);
-                    writeLog(LOG_LEVEL_DEBUG, "Reality 主机：" + host);
+                    if (!surge_vless)
+                        host = sni;
                     singleproxy["reality-opts"]["public-key"] >>= pbk;
                     singleproxy["reality-opts"]["short-id"] >>= sid;
                 }
@@ -2628,12 +2701,13 @@ void explodeClash(Node yamlnode, std::vector<Proxy> &nodes) {
                 singleproxy["client-fingerprint"] >>= fp;
                 singleproxy["alpn"] >>= alpnList;
                 singleproxy["packet-encoding"] >>= packet_encoding;
-                bool vless_udp;
-                singleproxy["udp"] >> vless_udp;
                 vlessConstruct(node, XRAY_DEFAULT_GROUP, ps, server, port, type, id, aid, net, "auto", flow, mode, path,
                                host, "", tls, pbk, sid, fp, sni, alpnList, packet_encoding, udp, tribool(), tribool(),
                                tribool(), "", v2ray_http_upgrade);
+                if (surge_vless)
+                    readSurgeVlessOptions(singleproxy, node);
                 break;
+            }
             case "hysteria"_hash:
                 group = HYSTERIA_DEFAULT_GROUP;
                 singleproxy["auth_str"] >> auth_str;
@@ -4897,7 +4971,7 @@ void explodeNetchConf(std::string netch, std::vector<Proxy> &nodes) {
     }
 }
 
-int explodeConfContent(const std::string &content, std::vector<Proxy> &nodes) {
+int explodeConfContent(const std::string &content, std::vector<Proxy> &nodes, bool surge_vless) {
     reserveSubscriptionParseMemory(content);
     ConfType filetype = ConfType::Unknow;
     bool looks_like_singbox = false;
@@ -5009,7 +5083,7 @@ int explodeConfContent(const std::string &content, std::vector<Proxy> &nodes) {
             break;
         default:
             //try to parse as a local subscription
-            explodeSub(content, nodes);
+            explodeSub(content, nodes, surge_vless);
     }
 
     return !nodes.empty();
@@ -5308,7 +5382,42 @@ bool explodeSingboxSnellNode(const rapidjson::Value &singboxNode,
 
 } // namespace
 
-void explodeSingbox(rapidjson::Value &outbounds, std::vector<Proxy> &nodes) {
+static void readSingboxSurgeVlessOptions(const rapidjson::Value &singboxNode, Proxy &node) {
+    node.UnderlyingProxy = GetMember(singboxNode, "detour");
+    if (singboxNode.HasMember("tls") && singboxNode["tls"].IsObject()) {
+        const auto &tls = singboxNode["tls"];
+        if (tls.HasMember("reality") && tls["reality"].IsObject()) {
+            const auto &reality = tls["reality"];
+            if (reality.HasMember("enabled") && reality["enabled"].IsFalse()) {
+                node.PublicKey.clear();
+                node.ShortId.clear();
+                node.TLSSecure = tls.HasMember("enabled") && tls["enabled"].IsTrue();
+                node.TLSStr = node.TLSSecure ? "tls" : "";
+            }
+        }
+        for (const auto &field : tls.GetObject()) {
+            const std::string_view key = field.name.GetString();
+            if (key != "enabled" && key != "server_name" && key != "insecure" &&
+                key != "alpn" && key != "reality" && key != "utls" && key != "disable_sni")
+                node.VlessSurgeCompatible = false;
+        }
+    }
+    if (singboxNode.HasMember("transport") && singboxNode["transport"].IsObject()) {
+        const auto &transport = singboxNode["transport"];
+        if (transport.HasMember("headers") && transport["headers"].IsObject()) {
+            for (const auto &header : transport["headers"].GetObject()) {
+                if (header.value.IsString())
+                    addVlessHeader(node, header.name.GetString(), header.value.GetString());
+                else
+                    node.VlessSurgeCompatible = false;
+            }
+        }
+        if (transport.HasMember("max_early_data") && GetMember(transport, "max_early_data") != "0")
+            node.VlessSurgeCompatible = false;
+    }
+}
+
+void explodeSingbox(rapidjson::Value &outbounds, std::vector<Proxy> &nodes, bool surge_vless) {
     uint32_t index = nodes.size();
     for (rapidjson::SizeType i = 0; i < outbounds.Size(); ++i) {
         if (outbounds[i].IsObject()) {
@@ -5336,7 +5445,7 @@ void explodeSingbox(rapidjson::Value &outbounds, std::vector<Proxy> &nodes) {
                 tfo = GetMember(singboxNode, "tcp_fast_open");
                 std::vector<std::string> alpnList;
                 if (singboxNode.HasMember("tls") && singboxNode["tls"].IsObject()) {
-                    rapidjson::Value tlsObj = singboxNode["tls"].GetObject();
+                    const auto &tlsObj = singboxNode["tls"];
                     if (tlsObj.HasMember("enabled") && tlsObj["enabled"].IsBool() && tlsObj["enabled"].GetBool()) {
                         tls = "tls";
                     }
@@ -5367,7 +5476,7 @@ void explodeSingbox(rapidjson::Value &outbounds, std::vector<Proxy> &nodes) {
                     }
                     if (tlsObj.HasMember("reality") && tlsObj["reality"].IsObject()) {
                         tls = "reality";
-                        rapidjson::Value reality = tlsObj["reality"].GetObject();
+                        const auto &reality = tlsObj["reality"];
                         if (reality.HasMember("server_name") && reality["server_name"].IsString()) {
                             host = reality["server_name"].GetString();
                         }
@@ -5379,7 +5488,7 @@ void explodeSingbox(rapidjson::Value &outbounds, std::vector<Proxy> &nodes) {
                         }
                     }
                     if (tlsObj.HasMember("utls") && tlsObj["utls"].IsObject()) {
-                        if (rapidjson::Value reality = tlsObj["utls"].GetObject();
+                        if (const auto &reality = tlsObj["utls"];
                             reality.HasMember("fingerprint") && reality["fingerprint"].IsString()) {
                             fingerprint = reality["fingerprint"].GetString();
                         }
@@ -5449,6 +5558,13 @@ void explodeSingbox(rapidjson::Value &outbounds, std::vector<Proxy> &nodes) {
 
                         vlessConstruct(node, group, ps, server, port, type, id, aid, net, "auto", flow, mode, path,
                                        host, "", tls, pbk, sid, fingerprint, sni, alpnList, packet_encoding, udp);
+                        if (surge_vless) {
+                            node.AllowInsecure = scv;
+                            node.TCPFastOpen = tfo;
+                            if (disableSni)
+                                node.ServerName = "off";
+                            readSingboxSurgeVlessOptions(singboxNode, node);
+                        }
                         if (net == "grpc") {
                             node.GRPCServiceName = path;
                             node.GRPCMode = "gun";
@@ -5947,7 +6063,7 @@ void explode(const std::string &link, Proxy &node) {
         explodeHTTPSub(link, node);
 }
 
-void explodeSub(std::string sub, std::vector<Proxy> &nodes) {
+void explodeSub(std::string sub, std::vector<Proxy> &nodes, bool surge_vless) {
     std::stringstream strstream;
     std::string strLink;
     bool processed = false;
@@ -5964,7 +6080,7 @@ void explodeSub(std::string sub, std::vector<Proxy> &nodes) {
             regGetMatch(sub, R"(^(?:Proxy|proxies):$\s(?:(?:^ +?.*$| *?-.*$|)\s?)+)", 1, &sub);
             Node yamlnode = Load(sub);
             if (yamlnode.size() && (yamlnode["Proxy"].IsDefined() || yamlnode["proxies"].IsDefined())) {
-                explodeClash(yamlnode, nodes);
+                explodeClash(yamlnode, nodes, surge_vless);
                 processed = true;
             }
         }
@@ -5983,7 +6099,7 @@ void explodeSub(std::string sub, std::vector<Proxy> &nodes) {
                 const size_t before = nodes.size();
                 if (document.HasMember("outbounds") &&
                     document["outbounds"].IsArray())
-                    explodeSingbox(document["outbounds"], nodes);
+                    explodeSingbox(document["outbounds"], nodes, surge_vless);
                 if (document.HasMember("endpoints") &&
                     document["endpoints"].IsArray())
                     explodeSingboxEndpoints(document["endpoints"], nodes);

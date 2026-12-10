@@ -407,7 +407,7 @@ static int addSubscriptionNodes(std::string &link, std::vector<Proxy> &allNodes,
       recordParserInvocation(parse_set);
       writeLog(LOG_LEVEL_VERBOSE,
                "NODE_PARSER_INVOKE parser=legacy branch=" + source_branch);
-      if (explodeConfContent(strSub, nodes) == 0) {
+      if (explodeConfContent(strSub, nodes, parse_set.surge_vless) == 0) {
         recordParserFailure(parse_set);
         writeLog(LOG_LEVEL_ERROR,
                  "NODE_PARSER_FAILED parser=legacy branch=" + source_branch +

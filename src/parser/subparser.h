@@ -153,10 +153,10 @@ void explode(const std::string &link, Proxy &node);
 
 void explodeSSD(std::string link, std::vector<Proxy> &nodes);
 
-void explodeSub(std::string sub, std::vector<Proxy> &nodes);
+void explodeSub(std::string sub, std::vector<Proxy> &nodes, bool surge_vless = false);
 
 int explodeConf(const std::string &filepath, std::vector<Proxy> &nodes);
 
-int explodeConfContent(const std::string &content, std::vector<Proxy> &nodes);
+int explodeConfContent(const std::string &content, std::vector<Proxy> &nodes, bool surge_vless = false);
 
 #endif // SUBPARSER_H_INCLUDED
