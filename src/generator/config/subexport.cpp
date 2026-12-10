@@ -54,6 +54,7 @@ static bool parseProviderGroupIdMatcher(const std::string &rule,
 
 namespace {
 
+bool isV2RayProfileUuid(const std::string &value);
 std::vector<WireGuardPeer> wireGuardPeers(const Proxy &node);
 std::vector<std::string> wireGuardLocalAddresses(const Proxy &node);
 std::string wireGuardAddressWithoutPrefix(std::string address);
@@ -4556,13 +4557,6 @@ static bool surgeVlessScalar(const std::string &value) {
       [](unsigned char c) { return c < 0x20 || c == 0x7f || c == ',' || c == '"'; });
 }
 
-static bool validProxyUuid(const std::string &value) {
-  static const std::string pattern =
-      "(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-"
-      "[0-9a-f]{4}-[0-9a-f]{12}$";
-  return regMatch(value, pattern);
-}
-
 static bool surgeVlessSupportsTransport(const Proxy &node) {
   const std::string &net = node.TransferProtocol;
   const bool raw = net.empty() || net == "tcp";
@@ -4572,19 +4566,24 @@ static bool surgeVlessSupportsTransport(const Proxy &node) {
   const bool reality = !node.PublicKey.empty();
   const bool tls = node.TLSSecure;
   const bool encrypted = !node.Encryption.empty() && node.Encryption != "none";
-  if ((!raw && !ws && !grpc && !xhttp) ||
-      (!node.FakeType.empty() && node.FakeType != "none") ||
-      (!node.PacketEncoding.empty() && node.PacketEncoding != "xudp") ||
-      (!node.TLSStr.empty() && node.TLSStr != "none" && node.TLSStr != "false" &&
-       node.TLSStr != "tls" && node.TLSStr != "reality") ||
-      (node.TLSStr == "reality" && !reality) || (grpc && !tls && !reality) ||
-      (reality && (ws || node.ServerName.empty() || node.ServerName == "off")) ||
-      (!reality && !node.ShortId.empty()) ||
-      (encrypted && !startsWith(node.Encryption, "mlkem768x25519plus.")) ||
-      (!node.Flow.empty() && (grpc || (!encrypted && !(raw && (tls || reality))) ||
-       (node.Flow != "xtls-rprx-vision" && node.Flow != "xtls-rprx-vision-udp443"))))
+  if (!raw && !ws && !grpc && !xhttp)
     return false;
-  return true;
+  if ((!node.FakeType.empty() && node.FakeType != "none") ||
+      (!node.PacketEncoding.empty() && node.PacketEncoding != "xudp"))
+    return false;
+  if (!node.TLSStr.empty() && node.TLSStr != "none" && node.TLSStr != "false" &&
+      node.TLSStr != "tls" && node.TLSStr != "reality")
+    return false;
+  if (reality && (ws || node.ServerName.empty() || node.ServerName == "off"))
+    return false;
+  if (!reality && (node.TLSStr == "reality" || !node.ShortId.empty() || (grpc && !tls)))
+    return false;
+  if (encrypted && !startsWith(node.Encryption, "mlkem768x25519plus."))
+    return false;
+  if (node.Flow.empty())
+    return true;
+  const bool vision = node.Flow == "xtls-rprx-vision" || node.Flow == "xtls-rprx-vision-udp443";
+  return vision && !grpc && (encrypted || (raw && (tls || reality)));
 }
 
 static bool appendSurgeVlessOption(std::string &policy, const char *key,
@@ -4690,7 +4689,7 @@ static bool appendSurgeVlessTransport(const Proxy &node, std::string &policy) {
 static bool surgeVlessPolicy(const Proxy &node, tribool insecure, std::string &policy) {
   if (!node.VlessSurgeCompatible || !surgeVlessSupportsTransport(node) ||
       node.Hostname.empty() || !node.Port || node.UserId.empty() ||
-      (node.UserId.size() > 30 && !validProxyUuid(node.UserId)) ||
+      (node.UserId.size() > 30 && !isV2RayProfileUuid(node.UserId)) ||
       !surgeVlessScalar(node.Hostname) || !surgeVlessScalar(node.UserId) ||
       !surgeVlessScalar(node.UnderlyingProxy))
     return false;
@@ -5261,6 +5260,13 @@ void writeV2RayProfileString(V2RayProfileWriter &writer, const char *key,
   writer.String(value.data(), static_cast<rapidjson::SizeType>(value.size()));
 }
 
+bool isV2RayProfileUuid(const std::string &value) {
+  static const std::string pattern =
+      "(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-"
+      "[0-9a-f]{4}-[0-9a-f]{12}$";
+  return regMatch(value, pattern);
+}
+
 bool v2rayProfileTransport(const Proxy &proxy, V2RayClientTarget target,
                            std::string &network) {
   network = toLower(trim(proxy.TransferProtocol));
@@ -5478,7 +5484,7 @@ bool writeV2RayProfilePayload(const Proxy &proxy, V2RayClientTarget target,
 
   switch (proxy.Type) {
   case ProxyType::VMess:
-    if (!validProxyUuid(proxy.UserId) ||
+    if (!isV2RayProfileUuid(proxy.UserId) ||
         (target == V2RayClientTarget::V2RayNG && proxy.AlterId != 0) ||
         !v2rayProfileVmessSecurityIsSupported(proxy) ||
         !v2rayProfileTransport(proxy, target, network) ||
@@ -5574,7 +5580,7 @@ bool writeV2RayProfilePayload(const Proxy &proxy, V2RayClientTarget target,
       const std::string congestion =
           toLower(trim(proxy.CongestionControl));
       if (target != V2RayClientTarget::V2RayN ||
-          !validProxyUuid(proxy.UserId) || proxy.Password.empty() ||
+          !isV2RayProfileUuid(proxy.UserId) || proxy.Password.empty() ||
           !proxy.token.empty() ||
           (!proxy.UdpRelayMode.empty() &&
            toLower(trim(proxy.UdpRelayMode)) != "native") ||
