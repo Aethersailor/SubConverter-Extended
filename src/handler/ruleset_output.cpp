@@ -37,11 +37,15 @@ void appendRulesetOutput(std::string &output_content, std::string converted_cont
   if (output_content.empty())
     output_content.reserve(input_size);
 
+  // A response can combine multiple rule sources. Emit a single YAML header
+  // and let finishRulesetOutput handle a payload with no eligible rules.
   if (output_content.empty() && (type == 3 || type == 4 || type == 6))
     output_content = "payload:\n";
 
   while (getline(ss, strLine, delimiter)) {
     if (native_domains) {
+      // Native domain values already encode suffix and wildcard matches.
+      // Keep that syntax intact while escaping YAML single quotes.
       output_content += "  - '";
       for (char c : strLine) {
         if (c == '\'') output_content += '\'';
@@ -120,6 +124,8 @@ void appendRulesetOutput(std::string &output_content, std::string converted_cont
       if (type == 2) {
         if (startsWith(strLine, "IP-CIDR6"))
           strLine.replace(0, 8, "IP6-CIDR");
+        // Quantumult X expects the policy group before no-resolve. Remove
+        // other trailing fields from the source rule.
         strLine += "," + group;
         if (count_least(strLine, ',', 3) &&
             regReplace(strLine, rule_match_regex, "$2") == ",no-resolve")
