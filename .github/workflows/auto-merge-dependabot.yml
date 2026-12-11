@@ -49,6 +49,28 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+
+          delete_head_branch() {
+            local pull=$1 head_ref delete_output remaining_refs
+            head_ref=$(jq -r --arg repo "$REPOSITORY" \
+              'select(.head.repo.full_name == $repo) | .head.ref' <<<"$pull")
+            [[ "$head_ref" == dependabot/* ]] || return 0
+
+            if delete_output=$(gh api --method DELETE "repos/$REPOSITORY/git/refs/heads/$head_ref" 2>&1); then
+              echo "Deleted Dependabot branch $head_ref"
+              return 0
+            fi
+
+            # GitHub may have already deleted the branch after merging.
+            if remaining_refs=$(gh api "repos/$REPOSITORY/git/matching-refs/heads/$head_ref" --jq '.[].ref') &&
+              ! grep -Fxq -- "refs/heads/$head_ref" <<<"$remaining_refs"; then
+              return 0
+            fi
+
+            echo "::warning::Could not delete Dependabot branch $head_ref: $delete_output"
+            return 1
+          }
+
           pull_numbers=$(gh api --paginate --method GET "repos/$REPOSITORY/pulls" \
             -f state=open -f base="$BASE_BRANCH" -F per_page=100 \
             --jq '.[] | select(.user.login == "dependabot[bot]") | .number')
@@ -90,6 +112,7 @@ jobs:
               merged_files=$(jq -cn --argjson previous "$merged_files" --argjson current "$files" \
                 '$previous + $current | unique')
               merged=$((merged + 1))
+              delete_head_branch "$pull" || result=1
             else
               echo "::warning::GitHub could not merge Dependabot PR #$number: $response"
               result=1
