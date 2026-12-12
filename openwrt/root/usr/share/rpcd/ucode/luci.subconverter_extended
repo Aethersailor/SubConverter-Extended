@@ -15,6 +15,8 @@ const update_lock = '/tmp/subconverter-extended/update.lock';
 const update_pending = '/etc/subconverter/update/pending.json';
 const rollback_info = '/etc/subconverter/update/rollback.json';
 const runtime_state = '/tmp/subconverter-extended/runtime.json';
+const active_revision = '/tmp/subconverter-extended/active-pref.md5';
+const preference_files = [ '/etc/subconverter/pref.toml', '/etc/subconverter/pref.yml', '/etc/subconverter/pref.ini' ];
 const service_log = '/tmp/subconverter-extended/service.log';
 const previous_service_log = '/tmp/subconverter-extended/service.log.1';
 const build_info = '/opt/subconverter-extended/BUILD-INFO.json';
@@ -88,22 +90,72 @@ function updater_status() {
 	return result;
 }
 
-function service_config() {
+function preference_path(path) {
+	return !path ? preference_files[0] : substr(path, 0, 1) == '/' ? path : '/etc/subconverter/' + path;
+}
+
+function shellquote(value) {
+	return `'${replace(value, "'", "'\\''")}'`;
+}
+
+function service_instance() {
+	const listing = ubus.call('service', 'list', { name: service_name });
+	return listing?.[service_name]?.instances?.main;
+}
+
+function pending_changes(main, file, revision) {
+	if (!main?.running)
+		return false;
+	if (file != preference_path(main.env?.PREF_PATH))
+		return true;
+	const active = trusted_runtime_dir() && readfile(active_revision);
+	if (!active)
+		return false;
+	if (!revision)
+		revision = substr(read_command(`md5sum 2>/dev/null < ${shellquote(file)}`) || '', 0, 32);
+	return substr(active, 0, 32) != revision;
+}
+
+function preferences(args, save) {
 	const uci = cursor();
-	const listen_port = +(uci.get(config_name, 'service', 'listen_port') || 0);
-	const statistics_enabled = uci.get(config_name, 'service', 'statistics_enabled');
-	const result = {
-		config_file: uci.get(config_name, 'service', 'config_file') || '/etc/subconverter/pref.toml',
-		listen_address: uci.get(config_name, 'service', 'listen_address') || null,
-		listen_port: listen_port >= 1 && listen_port <= 65535 ? listen_port : null,
-		security_profile: uci.get(config_name, 'service', 'security_profile') || null,
-		allow_public_upload: uci.get(config_name, 'service', 'allow_public_upload') || null,
-		resource_control: uci.get(config_name, 'service', 'resource_control') || null,
-		log_level: uci.get(config_name, 'service', 'log_level') || null,
-		statistics_enabled: statistics_enabled == null || statistics_enabled == '' ? null : statistics_enabled == '1'
+	const active = preference_path(uci.get(config_name, 'service', 'config_file'));
+	const file = args.file || active;
+	const context = { file, active_file: active, locked: update_in_progress() };
+	if (file != active && index(preference_files, file) < 0)
+		return { ...context, ok: false, error_code: 'unsupported_path' };
+	if (uci.get(config_name, 'service', 'config_version') != '2')
+		return { ...context, ok: false, error_code: 'migration_required' };
+
+	let command = '/usr/bin/subconverter-extended --preferences ';
+	if (save) {
+		if (context.locked)
+			return { ...context, ok: false, error_code: 'update_in_progress' };
+		if (active != args.active_file)
+			return { ...context, ok: false, error_code: 'preferences_changed' };
+		command += 'save ' + shellquote(file) + ' ' + shellquote(args.revision) +
+			' ' + shellquote(sprintf('%J', args.changes));
+	}
+	else {
+		command += 'read ' + shellquote(file);
+	}
+
+	const result = parse_json(read_command(command + ' 2>/dev/null'));
+	if (!result)
+		return { ...context, ok: false, error_code: 'editor_unavailable' };
+	if (!result.ok)
+		return { ...context, ...result };
+	if (save && file != active) {
+		if (!uci.set(config_name, 'service', 'config_file', file) || !uci.commit(config_name))
+			return { ...context, ok: false, error_code: 'selection_failed' };
+		context.active_file = file;
+	}
+	if (save && args.apply && system([ '/etc/init.d/subconverter-extended', 'reload' ]) != 0)
+		return { ...context, ok: false, error_code: 'reload_failed' };
+
+	return {
+		...context, ...result,
+		pending: file == context.active_file && pending_changes(service_instance(), file, result.revision)
 	};
-	uci.unload(config_name);
-	return result;
 }
 
 function complete_log_lines(output, limit) {
@@ -116,15 +168,13 @@ function complete_log_lines(output, limit) {
 }
 
 function status() {
-	const listing = ubus.call('service', 'list', { name: service_name });
-	const main = listing?.[service_name]?.instances?.main;
+	const main = service_instance();
 	const running = main?.running === true;
-	const config = service_config();
+	const file = preference_path(cursor().get(config_name, 'service', 'config_file'));
 	const identity = parse_json(readfile(build_info)) || {};
 	const runtime = running && trusted_runtime_dir() ? parse_json(readfile(runtime_state)) : null;
 	// A stopped or respawned instance can leave a stale runtime document.
 	const configured = runtime && runtime.pid == main.pid && +runtime.listen_port >= 1 && +runtime.listen_port <= 65535;
-	const stats = main?.env?.SUBCONVERTER_STATISTICS_ENABLED;
 
 	return {
 		ok: true,
@@ -134,11 +184,11 @@ function status() {
 			health: !running ? 'stopped' : configured ? 'configured' : 'starting'
 		},
 		config: {
-			...config,
+			config_file: file,
+			pending: pending_changes(main, file),
 			effective_listen_address: configured ? runtime.listen_address : null,
 			effective_listen_port: configured ? +runtime.listen_port : null,
-			effective_statistics_enabled: configured
-				? (runtime.statistics_enabled ?? (stats == null ? null : stats == '1')) : null
+			effective_statistics_enabled: configured ? runtime.statistics_enabled : null
 		},
 		build: {
 			version: identity.version || null,
@@ -166,6 +216,18 @@ function logs() {
 }
 
 const methods = {
+	preferences: {
+		args: { file: '' },
+		call: function(request) {
+			return preferences(request.args, false);
+		}
+	},
+	save_preferences: {
+		args: { file: '', revision: '', active_file: '', changes: {}, apply: false },
+		call: function(request) {
+			return preferences(request.args, true);
+		}
+	},
 	status: {
 		call: function() {
 			return status();

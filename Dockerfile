@@ -243,9 +243,13 @@ RUN set -xe && \
       cp -aL /etc/nsswitch.conf /runtime-libs/etc/nsswitch.conf; \
     fi
 
+FROM builder AS openwrt-preferences
+RUN ninja -j ${THREADS} subconverter-preferences && strip subconverter-preferences
+
 # Small CI-only export image. It reuses the completed builder cache without
 # loading the full compiler toolchain into the runner's Docker daemon.
 FROM scratch AS ci-export
+COPY --from=openwrt-preferences /src/subconverter-preferences /src/subconverter-preferences
 COPY --from=builder /src/subconverter /src/subconverter
 COPY --from=go-builder /build/bridge/subconverter-update /src/subconverter-update
 COPY --from=builder /runtime-libs /runtime-libs

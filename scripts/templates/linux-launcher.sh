@@ -203,8 +203,15 @@ else
 fi
 
 if [ "$CONFIG_MODE" = "openwrt" ]; then
+  if [ "${1:-}" = '--preferences' ]; then
+    shift
+    exec "$LOADER" --library-path "$LIB_PATH" "$ROOT/subconverter-preferences" "$@"
+  fi
   ensure_openwrt_resource_links
   CONF="$(resolve_openwrt_config)"
+  if [ -n "${SUBCONVERTER_RUNTIME_STATE_FILE:-}" ]; then
+    md5sum < "$CONF" > /tmp/subconverter-extended/active-pref.md5
+  fi
 else
   CONF="$(resolve_portable_config)"
 fi

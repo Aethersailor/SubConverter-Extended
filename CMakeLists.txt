@@ -60,6 +60,16 @@ int main(){std::to_string(0);}
 INCLUDE("${CMAKE_CURRENT_SOURCE_DIR}/cmake/bundled_yaml_cpp.cmake")
 SET(YAML_CPP_LIBRARY yaml-cpp::yaml-cpp)
 
+IF(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    ADD_EXECUTABLE(subconverter-preferences EXCLUDE_FROM_ALL
+        openwrt/preferences.cpp
+        src/config/preference_editor.cpp
+        src/utils/file.cpp
+        src/utils/md5/md5.cpp)
+    TARGET_INCLUDE_DIRECTORIES(subconverter-preferences PRIVATE src)
+    TARGET_LINK_LIBRARIES(subconverter-preferences PRIVATE ${YAML_CPP_LIBRARY})
+ENDIF()
+
 IF(NOT BUILD_STATIC_LIBRARY)
 
 SET(DASHBOARD_HTML_SOURCE

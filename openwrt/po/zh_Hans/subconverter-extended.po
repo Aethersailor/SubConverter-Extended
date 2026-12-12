@@ -1,7 +1,7 @@
 msgid ""
 msgstr ""
 "Project-Id-Version: SubConverter-Extended\n"
-"PO-Revision-Date: 2026-12-12 16:50+0800\n"
+"PO-Revision-Date: 2026-12-12 17:36+0800\n"
 "Last-Translator: Aethersailor\n"
 "Language-Team: Chinese (Simplified)\n"
 "Language: zh_CN\n"
@@ -9,6 +9,9 @@ msgstr ""
 "Content-Type: text/plain; charset=UTF-8\n"
 "Content-Transfer-Encoding: 8bit\n"
 "Plural-Forms: nplurals=1; plural=0;\n"
+
+msgid "A setting contains an unsupported value."
+msgstr "设置值不受支持，请检查后重试。"
 
 msgid "Adaptive"
 msgstr "自适应"
@@ -37,9 +40,6 @@ msgstr "连接模式尚未生效，请先保存并应用，或撤销修改。"
 msgid "Architecture"
 msgstr "架构"
 
-msgid "At startup, the service creates a missing file from a template. Switching formats does not convert your existing settings."
-msgstr "若文件不存在，服务启动时会按模板新建。切换文件不会转换原有配置。"
-
 msgid "Automatic mode tries public proxies before connecting directly to GitHub. Save and apply changes before checking for updates."
 msgstr "自动模式优先使用公共反向代理，失败后直连 GitHub。修改后请先保存并应用，再检查更新。"
 
@@ -58,6 +58,9 @@ msgstr "构建日期"
 msgid "Cancel"
 msgstr "取消"
 
+msgid "Cannot read the configuration file or its template."
+msgstr "无法读取配置文件或对应的模板。"
+
 msgid "Check and install automatically"
 msgstr "检查并自动安装"
 
@@ -69,6 +72,9 @@ msgstr "检查间隔"
 
 msgid "Check only"
 msgstr "仅检查"
+
+msgid "Check the configuration syntax. LuCI cannot safely read or edit this file."
+msgstr "无法安全读取或修改此文件，请检查配置语法和字段格式。"
 
 msgid "Checking"
 msgstr "正在检查"
@@ -90,6 +96,9 @@ msgstr "已复制"
 
 msgid "Copy"
 msgstr "复制地址"
+
+msgid "Could not confirm the file was saved. Check storage and reload the settings."
+msgstr "无法确认文件是否已保存。请检查存储空间并重新读取设置。"
 
 msgid "Current version"
 msgstr "当前版本"
@@ -142,6 +151,12 @@ msgstr "失败"
 msgid "Fatal"
 msgstr "严重错误"
 
+msgid "File saved, but OpenWrt could not select it for the service."
+msgstr "文件已保存，服务未能切换到此文件。"
+
+msgid "File saved, but service reload failed. Check the service log."
+msgstr "文件已保存，服务重载失败。请查看服务日志。"
+
 msgid "Filter log entries"
 msgstr "筛选日志"
 
@@ -159,9 +174,6 @@ msgstr "IPK 软件包需手动升级。下载与设备软件包架构匹配的 R
 
 msgid "Info"
 msgstr "信息"
-
-msgid "Inherit from file"
-msgstr "沿用配置文件"
 
 msgid "Inspect"
 msgstr "诊断台"
@@ -205,9 +217,6 @@ msgstr "上次更新成功版本"
 msgid "Latest version"
 msgstr "最新版本"
 
-msgid "Leave blank to inherit"
-msgstr "留空沿用配置文件"
-
 msgid "Listen address"
 msgstr "监听地址"
 
@@ -228,6 +237,9 @@ msgstr "日志"
 
 msgid "Loopback only (127.0.0.1)"
 msgstr "仅路由器本机（127.0.0.1）"
+
+msgid "LuCI can edit regular TOML, YAML and INI files directly under /etc/subconverter only."
+msgstr "LuCI 仅可编辑 /etc/subconverter 目录下的 TOML、YAML 和 INI 普通文件。"
 
 msgid "Manual rollback time"
 msgstr "手动回滚时间"
@@ -331,6 +343,15 @@ msgstr "运行中"
 msgid "Runtime details"
 msgstr "运行详情"
 
+msgid "Save or reset your changes before switching files."
+msgstr "切换文件前，请先保存或重置当前修改。"
+
+msgid "Save writes to the selected file. Save & Apply also restarts the service if it is running."
+msgstr "“保存”将修改写入所选文件。“保存并应用”还会重启正在运行的服务。"
+
+msgid "Saving selects this file for the service. Switching formats does not convert existing settings."
+msgstr "保存后服务将使用所选文件。切换文件不会转换原有配置。"
+
 msgid "Search recent service and system log entries on this device. The log refreshes every five seconds."
 msgstr "显示本服务最近的运行日志和相关系统日志，每 5 秒刷新一次。"
 
@@ -355,11 +376,8 @@ msgstr "服务状态"
 msgid "Settings"
 msgstr "设置"
 
-msgid "Settings are read-only during an update. This page will refresh when the update finishes."
-msgstr "更新期间设置为只读，完成后页面将自动刷新。"
-
-msgid "Settings here take precedence over the selected file. Applying changes restarts the service if it is running."
-msgstr "本页设置优先于所选配置文件。应用修改时，正在运行的服务会自动重启。"
+msgid "Settings are read-only during an update."
+msgstr "更新期间设置为只读。"
 
 msgid "Software update"
 msgstr "软件更新"
@@ -412,8 +430,26 @@ msgstr "技术详情"
 msgid "The LuCI host does not match the listening address family. Use the router address for the selected protocol."
 msgstr "LuCI 管理地址与服务监听的 IP 协议不同，请使用匹配的路由器地址。"
 
+msgid "The configuration changed outside LuCI. Your edits are preserved. Copy them before using Reset to load the latest settings."
+msgstr "配置文件已被其他程序修改。页面保留了你的输入，请先复制需要的内容，再点击“重置”加载新配置。"
+
+msgid "The configuration has changed. Apply the settings or restart the service to use them."
+msgstr "配置文件已修改，请应用设置或重启服务使修改生效。"
+
+msgid "The file has changed. Your edits were not saved. Reset to load the latest settings."
+msgstr "配置文件已变更，本次修改未保存。点击“重置”可读取最新配置。"
+
 msgid "The latest stable release will be checked again and installed. Service is interrupted briefly. Settings are preserved and failed validation triggers rollback."
 msgstr "安装时会重新检查并使用最新正式版。服务会短暂中断，现有配置将保留。若验证失败，更新程序会自动回滚。"
+
+msgid "The local configuration editor is unavailable. Check the installed package."
+msgstr "本地配置编辑器不可用，请检查软件包是否安装完整。"
+
+msgid "The previous OpenWrt settings have not been migrated. Check the system log before editing."
+msgstr "旧版 OpenWrt 设置尚未迁移，请先检查系统日志。"
+
+msgid "The running service still uses earlier settings. Use Save & Apply to reload it."
+msgstr "服务仍在使用之前的配置。点击“保存并应用”加载新配置。"
 
 msgid "The updater is unavailable."
 msgstr "更新程序不可用。"
@@ -421,11 +457,14 @@ msgstr "更新程序不可用。"
 msgid "This address uses the current LuCI host. Check that the client can reach the service port."
 msgstr "此地址根据当前 LuCI 管理地址推算，请确认客户端可以访问服务端口。"
 
-msgid "Unable to check update status. Settings remain read-only while retrying."
-msgstr "暂时无法获取更新状态，设置保持只读，正在重试。"
+msgid "This file is missing. Saving creates it from a template."
+msgstr "文件尚不存在，保存时将按模板创建。"
 
 msgid "Unable to load diagnostics."
 msgstr "无法获取诊断信息。"
+
+msgid "Unable to read the configuration. Correct the file or select another one."
+msgstr "无法读取此配置，请修正文件或选择其他文件。"
 
 msgid "Unable to refresh service status. Retrying automatically."
 msgstr "无法刷新服务状态，正在自动重试。"
@@ -489,3 +528,6 @@ msgstr "警告"
 
 msgid "Weekly"
 msgstr "每周"
+
+msgid "print_debug_info forces verbose logging. Changing the log level disables print_debug_info."
+msgstr "print_debug_info 已强制启用详细日志。修改日志级别会关闭此选项。"

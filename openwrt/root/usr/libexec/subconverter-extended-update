@@ -1090,7 +1090,6 @@ apply_deferred_main_reload() {
 
 runtime_port() {
   port="$(json_one "$RUNTIME_STATE_FILE" '@.listen_port' 2>/dev/null || :)"
-  [ -n "$port" ] || port="$(uci -q get subconverter-extended.service.listen_port 2>/dev/null || :)"
   case "$port" in
     ''|*[!0-9]*) port=25500 ;;
   esac

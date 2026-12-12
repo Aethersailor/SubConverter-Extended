@@ -155,8 +155,10 @@ return view.extend({
 			power.textContent = service.running ? _('Stop') : _('Start');
 			power.className = service.running ? 'btn cbi-button-negative' : 'btn cbi-button-positive';
 			toggle.textContent = service.enabled ? _('Disable start at boot') : _('Enable start at boot');
-			warning.hidden = !api.busy(update);
-			warning.textContent = _('Service controls are locked during an update.') + ' ' + api.stateLabel(update);
+			warning.hidden = !api.busy(update) && !config.pending;
+			warning.textContent = api.busy(update)
+				? _('Service controls are locked during an update.') + ' ' + api.stateLabel(update)
+				: _('The configuration has changed. Apply the settings or restart the service to use them.');
 			controls();
 		}
 

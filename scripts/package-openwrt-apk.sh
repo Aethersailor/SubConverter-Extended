@@ -122,7 +122,15 @@ Run as an OpenWrt service:
   /etc/init.d/subconverter-extended enable
   /etc/init.d/subconverter-extended start
 
-Configuration priority:
+LuCI reads and edits the selected preference file directly. Save writes the
+file. Save & Apply also restarts a running service. External edits appear on
+the settings page without a restart. Apply them there or run:
+  /etc/init.d/subconverter-extended reload
+
+The first upgrade from UCI overrides keeps a private backup before migrating
+the service settings. The update schedule stays in UCI.
+
+Configuration priority for the launcher:
   1. PREF_PATH environment variable
   2. /etc/subconverter/pref.toml
   3. /etc/subconverter/pref.yml
@@ -172,7 +180,7 @@ normalize_package_modes() {
   find "${root}" -type f -exec chmod 0644 {} +
 
   chmod 0755 \
-    "${root}${ROOT_DIR}/subconverter" \
+    "${root}${ROOT_DIR}/subconverter" "${root}${ROOT_DIR}/subconverter-preferences" \
     "${root}/usr/bin/subconverter-extended"
   find "${root}/etc/init.d" "${root}/etc/uci-defaults" \
        "${root}/usr/libexec" "${root}/usr/share/rpcd/ucode" \
@@ -244,6 +252,7 @@ for OPENWRT_ARCH in "${ARCH_ARRAY[@]}"; do
     "${PKG_ROOT}/usr/share/doc/${PACKAGE_NAME}"
 
   cp -a "${SOURCE_DIR}/." "${PKG_ROOT}${ROOT_DIR}/"
+  install -m755 build/bridge-output/subconverter-preferences "${PKG_ROOT}${ROOT_DIR}/subconverter-preferences"
   rm -f \
     "${PKG_ROOT}${ROOT_DIR}/start.sh" \
     "${PKG_ROOT}${ROOT_DIR}/subconverter-update" \

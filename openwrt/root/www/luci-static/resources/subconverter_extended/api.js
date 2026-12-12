@@ -9,6 +9,8 @@ function declare(method, params) {
 }
 
 const calls = {
+	preferences: declare('preferences', [ 'file' ]),
+	savePreferences: declare('save_preferences', [ 'file', 'revision', 'active_file', 'changes', 'apply' ]),
 	status: declare('status'),
 	updateStatus: declare('update_status'),
 	logs: declare('logs'),
@@ -61,6 +63,16 @@ async function checked(promise) {
 	const result = await promise;
 	if (!result || result.ok !== true) {
 		const messages = {
+			unsupported_path: _('LuCI can edit regular TOML, YAML and INI files directly under /etc/subconverter only.'),
+			editor_unavailable: _('The local configuration editor is unavailable. Check the installed package.'),
+			migration_required: _('The previous OpenWrt settings have not been migrated. Check the system log before editing.'),
+			preferences_changed: _('The file has changed. Your edits were not saved. Reset to load the latest settings.'),
+			read_failed: _('Cannot read the configuration file or its template.'),
+			invalid_preferences: _('Check the configuration syntax. LuCI cannot safely read or edit this file.'),
+			invalid_setting: _('A setting contains an unsupported value.'),
+			write_failed: _('Could not confirm the file was saved. Check storage and reload the settings.'),
+			selection_failed: _('File saved, but OpenWrt could not select it for the service.'),
+			reload_failed: _('File saved, but service reload failed. Check the service log.'),
 			update_in_progress: _('An update is in progress. Try again when it finishes.'),
 			service_action_failed: _('Service action failed. Check the service log.'),
 			updater_missing: _('The updater is unavailable.'),
@@ -68,6 +80,8 @@ async function checked(promise) {
 		};
 		const error = new Error(messages[result?.error_code] || _('Operation failed'));
 		error.detail = result?.error;
+		error.file = result?.file;
+		error.active_file = result?.active_file;
 		throw error;
 	}
 	return result;
@@ -113,6 +127,10 @@ return baseclass.extend({
 	detailNode,
 	notifyError,
 	canWrite: function() { return L.hasViewPermission() === true; },
+	preferences: function(file) { return checked(calls.preferences(file)); },
+	savePreferences: function(file, revision, active, changes, apply) {
+		return checked(calls.savePreferences(file, revision, active, changes, apply));
+	},
 	status: function() { return checked(calls.status()); },
 	logs: function() { return checked(calls.logs()); },
 	serviceAction: function(action) { return checked(calls.serviceAction(action)); },
