@@ -1,10 +1,12 @@
 #include "preference_editor.h"
+#include "utils/string.h"
 
 #include <toml.hpp>
 #include <yaml-cpp/yaml.h>
 
 #include <algorithm>
 #include <cctype>
+#include <iomanip>
 #include <sstream>
 #include <stdexcept>
 #include <string_view>
@@ -13,7 +15,7 @@
 namespace preference_editor {
 namespace {
 
-enum class Type { String, Port, Boolean };
+enum class Type { String, Integer, Boolean };
 
 struct Field {
     const char *name;
@@ -21,17 +23,48 @@ struct Field {
     const char *key;
     const char *fallback;
     Type type;
+    const char *subsection = nullptr;
+
+    std::string path(bool ini = false) const {
+        if (subsection && !ini)
+            return std::string(section) + "." + subsection;
+        return section;
+    }
+
+    const char *iniKey() const { return subsection ? name : key; }
 };
 
 constexpr Field fields[] = {
     {"listen_address", "server", "listen", "127.0.0.1", Type::String},
-    {"listen_port", "server", "port", "25500", Type::Port},
+    {"listen_port", "server", "port", "25500", Type::Integer},
     {"security_profile", "security", "profile", "lan", Type::String},
     {"allow_public_upload", "security", "allow_public_upload", "0", Type::Boolean},
     {"resource_control", "advanced", "resource_control", "compat", Type::String},
     {"log_level", "advanced", "log_level", "info", Type::String},
-    {"statistics_enabled", "statistics", "enabled", "0", Type::Boolean},
     {"print_debug_info", "advanced", "print_debug_info", "0", Type::Boolean},
+    {"default_external_config", "common", "default_external_config", "", Type::String},
+    {"fallback_to_default_external_config", "common", "fallback_to_default_external_config", "0", Type::Boolean},
+    {"skip_failed_links", "advanced", "skip_failed_links", "0", Type::Boolean},
+    {"managed_config_prefix", "managed_config", "managed_config_prefix", "", Type::String},
+    {"proxy_config", "common", "proxy_config", "", Type::String},
+    {"proxy_ruleset", "common", "proxy_ruleset", "", Type::String},
+    {"proxy_subscription", "common", "proxy_subscription", "", Type::String},
+    {"proxy_bypass", "common", "proxy_bypass", "PRIVATE", Type::String},
+    {"enable_cache", "advanced", "enable_cache", "1", Type::Boolean},
+    {"cache_subscription", "advanced", "cache_subscription", "60", Type::Integer},
+    {"cache_config", "advanced", "cache_config", "300", Type::Integer},
+    {"cache_ruleset", "advanced", "cache_ruleset", "21600", Type::Integer},
+    {"serve_cache_on_fetch_fail", "advanced", "serve_cache_on_fetch_fail", "0", Type::Boolean},
+    {"request_deadline_ms", "advanced", "request_deadline_ms", "15000", Type::Integer},
+    {"max_allowed_download_size", "advanced", "max_allowed_download_size", "1048576", Type::Integer},
+    {"max_allowed_rulesets", "advanced", "max_allowed_rulesets", "256", Type::Integer},
+    {"async_fetch_ruleset", "advanced", "async_fetch_ruleset", "0", Type::Boolean},
+    {"enable_request_coalescing", "advanced", "enable_request_coalescing", "1", Type::Boolean},
+    {"statistics_enabled", "statistics", "enabled", "0", Type::Boolean},
+    {"statistics_flush_interval", "statistics", "flush_interval", "5", Type::Integer},
+    {"dashboard_auth_enabled", "statistics", "enabled", "0", Type::Boolean, "dashboard_auth"},
+    {"dashboard_auth_username", "statistics", "username", "", Type::String, "dashboard_auth"},
+    {"dashboard_auth_password", "statistics", "password", "", Type::String, "dashboard_auth"},
 };
 
 struct Span {
@@ -90,17 +123,27 @@ void parseToml(const std::string &text, Layout &layout) {
     for (const auto &field : fields) {
         if (!root.contains(field.section))
             continue;
-        const auto &table = root.at(field.section);
+        const auto &parent = root.at(field.section);
+        if (field.subsection && !parent.contains(field.subsection))
+            continue;
+        const auto &table = field.subsection ? parent.at(field.subsection) : parent;
+        const auto path = field.path();
         const auto format = table.as_table_fmt().fmt;
         const size_t header = offset(table.location());
         if (format == toml::table_format::multiline)
-            layout.sections[field.section] = {lineEnd(text, header), ""};
-        else if (format == toml::table_format::dotted)
-            layout.sections[field.section] = {lineEnd(text, header), std::string(field.section) + "."};
-        else if (format == toml::table_format::oneline)
-            layout.sections[field.section] = {header + 1, "", true, table.size() == 0};
+            layout.sections[path] = {lineEnd(text, header), ""};
+        else if (format == toml::table_format::dotted) {
+            if (field.subsection) {
+                auto section = layout.sections.at(field.section);
+                section.prefix += std::string(field.subsection) + ".";
+                layout.sections[path] = section;
+            } else {
+                layout.sections[path] = {lineEnd(text, header), path + "."};
+            }
+        } else if (format == toml::table_format::oneline)
+            layout.sections[path] = {header + 1, "", true, table.size() == 0};
         else if (format != toml::table_format::implicit)
-            layout.sections[field.section] = {npos, ""};
+            layout.sections[path] = {npos, ""};
 
         if (!table.contains(field.key))
             continue;
@@ -109,8 +152,8 @@ void parseToml(const std::string &text, Layout &layout) {
         std::string value;
         if (field.type == Type::Boolean)
             value = node.as_boolean() ? "1" : "0";
-        else if (field.type == Type::Port)
-            value = std::to_string(toml::get<int>(node));
+        else if (field.type == Type::Integer)
+            value = std::to_string(node.as_integer());
         else
             value = node.as_string();
         layout.record(field, value, {offset(loc), loc.length()});
@@ -131,16 +174,42 @@ YAML::Node yamlMember(const YAML::Node &map, const char *key, YAML::Mark *mark =
     return found;
 }
 
-// yaml-cpp reports only a start mark. Edit a scalar only if its spelling
-// matches the decoded value. Anchors, tags and folded text must stay intact.
-Span yamlSpan(const std::string &text, const YAML::Node &node) {
+// yaml-cpp reports only a start mark. Quoted scalars can be longer than
+// their decoded values, and a missing value points at the next token.
+Span yamlSpan(const std::string &text, const YAML::Node &node, YAML::Mark key) {
+    if (node.IsNull()) {
+        const size_t start = bomSize(text) + key.pos;
+        const size_t colon = text.find(':', start);
+        const size_t end = lineEnd(text, start);
+        if (colon < end) {
+            const size_t pos = text.find_first_not_of(" \t", colon + 1);
+            if (pos >= end || text[pos] == '#' || text[pos] == ',' || text[pos] == '}')
+                return {colon + 1, 0};
+            if (pos == bomSize(text) + node.Mark().pos) {
+                if (text[pos] == '~')
+                    return {pos, 1};
+                if (text.compare(pos, 4, "null") == 0 || text.compare(pos, 4, "Null") == 0 ||
+                    text.compare(pos, 4, "NULL") == 0)
+                    return {pos, 4};
+            }
+        }
+        return {npos, 0};
+    }
     const size_t pos = bomSize(text) + node.Mark().pos;
     const auto &value = node.Scalar();
     const char quote = text.at(pos);
     if (quote == '"' || quote == '\'') {
-        if (text.compare(pos, value.size() + 2, quote + value + quote) == 0)
-            return {pos, value.size() + 2};
-    } else if (!value.empty() && text.compare(pos, value.size(), value) == 0) {
+        const size_t end = lineEnd(text, pos);
+        for (size_t i = pos + 1; i < end; ++i) {
+            if (quote == '"' && text[i] == '\\')
+                ++i;
+            else if (quote == '\'' && text[i] == '\'' && text[i + 1] == '\'')
+                ++i;
+            else if (text[i] == quote)
+                return {pos, i - pos + 1};
+        }
+    } else if (quote != '&' && quote != '!' && quote != '|' && quote != '>' &&
+               !value.empty() && text.compare(pos, value.size(), value) == 0) {
         return {pos, value.size()};
     }
     return {npos, 0};
@@ -154,12 +223,15 @@ void parseYaml(const std::string &text, Layout &layout) {
     const auto &root = documents.front();
     for (const auto &field : fields) {
         YAML::Mark key;
-        const auto section = yamlMember(root, field.section, &key);
+        auto section = yamlMember(root, field.section, &key);
+        if (section && field.subsection)
+            section.reset(yamlMember(section, field.subsection, &key));
         if (!section)
             continue;
+        const auto path = field.path();
         const auto header = lineEnd(text, bomSize(text) + key.pos);
         if (section.IsNull()) {
-            layout.sections[field.section] = {header, std::string(key.column + 2, ' ')};
+            layout.sections[path] = {header, std::string(key.column + 2, ' ')};
             continue;
         }
         if (!section.IsMap())
@@ -168,25 +240,27 @@ void parseYaml(const std::string &text, Layout &layout) {
         if (text.at(start) == '&' || text.at(start) == '!')
             throw std::runtime_error("Anchored or tagged YAML preference section");
         if (section.Style() == YAML::EmitterStyle::Flow) {
-            layout.sections[field.section] = {start + 1, "", true, section.size() == 0};
+            layout.sections[path] = {start + 1, "", true, section.size() == 0};
         } else {
-            layout.sections[field.section] = {header, std::string(section.Mark().column, ' ')};
+            layout.sections[path] = {header, std::string(section.Mark().column, ' ')};
         }
-        const auto node = yamlMember(section, field.key);
+        const auto node = yamlMember(section, field.key, &key);
         if (!node)
             continue;
         if (node.IsNull()) {
-            layout.spans[field.name] = {npos, 0};
+            if (std::string_view(field.name) == "enable_cache")
+                layout.document.values[field.name] = "0";
+            layout.spans[field.name] = yamlSpan(text, node, key);
             continue;
         }
         std::string value;
         if (field.type == Type::Boolean)
             value = node.as<bool>() ? "1" : "0";
-        else if (field.type == Type::Port)
-            value = std::to_string(node.as<int>());
+        else if (field.type == Type::Integer)
+            value = std::to_string(node.as<long long>());
         else
             value = node.as<std::string>();
-        layout.record(field, value, yamlSpan(text, node));
+        layout.record(field, value, yamlSpan(text, node, key));
     }
 }
 
@@ -223,22 +297,27 @@ void parseIni(const std::string &text, Layout &layout) {
             throw std::runtime_error("INI preference outside section");
         const auto key = trim(line.substr(0, equal), " ");
         for (const auto &field : fields) {
-            if (field.section != section || field.key != key)
+            if (field.section != section || field.iniKey() != key)
                 continue;
             const size_t pos = std::min(line.size(), line.find_first_not_of(' ', equal + 1));
             std::string value(line.substr(pos));
             Span span{offset + pos, value.size()};
-            if (value.find('\\') != npos)
-                throw std::runtime_error("Unsupported escaped INI preference");
-            if (value.find_first_of(";#") != npos || value.find("//") != npos)
+            processEscapeChar(value);
+            if (field.type != Type::String &&
+                (value.find_first_of(";#") != npos || value.find("//") != npos))
                 span.start = npos;
-            if (field.type == Type::Boolean)
-                value = value == "true" ? "1" : "0";
-            else if (field.type == Type::Port) {
-                std::istringstream stream(value);
-                int port;
-                char extra;
-                value = (stream >> port && !(stream >> extra)) ? std::to_string(port) : field.fallback;
+            if (field.type == Type::Boolean) {
+                if (value.empty() && key != "enable_cache")
+                    value = field.fallback;
+                else
+                    value = value == "true" ? "1" : "0";
+            } else if (field.type == Type::Integer) {
+                if (key == "max_allowed_download_size")
+                    value = std::to_string(to_number<long>(value, std::stol(field.fallback)));
+                else if (key == "max_allowed_rulesets")
+                    value = std::to_string(to_number<size_t>(value, std::stoul(field.fallback)));
+                else
+                    value = std::to_string(to_number<int>(value, std::stoi(field.fallback)));
             }
             layout.record(field, value, span);
         }
@@ -284,13 +363,13 @@ std::string render(const Field &field, const std::string &value,
                    const std::string &extension, char original) {
     if (field.type == Type::Boolean)
         return value == "1" ? "true" : "false";
-    if (field.type == Type::Port || extension == ".ini")
+    if (field.type == Type::Integer || extension == ".ini")
         return value;
-    if (original == '\'')
+    if (original == '\'' && value.find('\'') == npos)
         return "'" + value + "'";
-    if (extension == ".toml" || original == '"' || value.find(':') != npos)
-        return "\"" + value + "\"";
-    return value;
+    std::ostringstream quoted;
+    quoted << std::quoted(value);
+    return quoted.str();
 }
 
 struct Edit {
@@ -308,15 +387,40 @@ std::string patch(const std::string &content, const std::string &extension,
                   const Values &changes) {
     const auto layout = parse(content, extension);
     const bool yaml = extension == ".yml" || extension == ".yaml";
-    const std::string separator = yaml ? ": " : extension == ".ini" ? "=" : " = ";
+    const bool ini = extension == ".ini";
+    const std::string separator = yaml ? ": " : ini ? "=" : " = ";
     std::string newline = content.find("\r\n") != npos ? "\r\n" : "\n";
     if (content.find('\n') == npos && content.find('\r') != npos)
         newline = "\r";
     std::map<size_t, Edit, std::greater<>> edits;
     std::map<std::string, std::string> additions;
+    auto insertEntry = [&](const std::string &path, const std::string &entry) {
+        if (!layout.sections.contains(path)) {
+            additions[path] += newline + (yaml ? "  " : "") + entry;
+            return;
+        }
+        const auto &section = layout.sections.at(path);
+        if (section.start == npos)
+            throw std::runtime_error("Unsupported preference section");
+        auto &insert = edits[section.start].replacement;
+        if (section.inline_map) {
+            if (!insert.empty() && section.empty)
+                insert += ", ";
+            insert += section.prefix + entry + (section.empty ? "" : ", ");
+        } else {
+            insert += newline + section.prefix + entry;
+        }
+    };
+
+    std::vector<std::string> authEntries;
     Values requested = changes;
     if (changes.contains("log_level") && layout.document.debug_forced)
         requested["print_debug_info"] = "0";
+    // INI and YAML only load cache options when enable_cache is present.
+    if ((ini || yaml) && !layout.spans.contains("enable_cache") &&
+        (changes.contains("cache_subscription") || changes.contains("cache_config") ||
+         changes.contains("cache_ruleset") || changes.contains("serve_cache_on_fetch_fail")))
+        requested.try_emplace("enable_cache", "1");
 
     for (const auto &field : fields) {
         if (!requested.contains(field.name))
@@ -326,26 +430,34 @@ std::string patch(const std::string &content, const std::string &extension,
             const auto span = layout.spans.at(field.name);
             if (span.start == npos)
                 throw std::runtime_error("Ambiguous preference value");
-            edits[span.start] = {span.length, render(field, value, extension, content[span.start])};
+            auto replacement = render(field, value, extension, content[span.start]);
+            if (yaml && span.length == 0)
+                replacement.insert(0, " ");
+            edits[span.start] = {span.length, std::move(replacement)};
             continue;
         }
 
-        const auto entry = field.key + separator + render(field, value, extension, 0);
-        if (!layout.sections.contains(field.section)) {
-            additions[field.section] += newline + (yaml ? "  " : "") + entry;
-            continue;
-        }
-        const auto &section = layout.sections.at(field.section);
-        if (section.start == npos)
-            throw std::runtime_error("Unsupported preference section");
-        auto &insert = edits[section.start].replacement;
-        if (section.inline_map) {
-            if (!insert.empty() && section.empty)
-                insert += ", ";
-            insert += entry + (section.empty ? "" : ", ");
+        const auto entry = (ini ? field.iniKey() : field.key) + separator +
+                           render(field, value, extension, 0);
+        const auto path = field.path(ini);
+        if (field.subsection && !ini && !layout.sections.contains(path)) {
+            if (yaml)
+                authEntries.push_back(entry);
+            else if (layout.sections.contains(field.section))
+                insertEntry(field.section, std::string(field.subsection) + "." + entry);
+            else
+                insertEntry(path, entry);
         } else {
-            insert += newline + section.prefix + entry;
+            insertEntry(path, entry);
         }
+    }
+    if (!authEntries.empty()) {
+        const auto stats = layout.sections.find("statistics");
+        const bool flow = stats != layout.sections.end() && stats->second.inline_map;
+        const std::string indent = stats == layout.sections.end() ? "  " : stats->second.prefix;
+        const std::string prefix = newline + indent + "  ";
+        insertEntry("statistics", flow ? "dashboard_auth: {" + join(authEntries, ", ") + "}"
+                                       : "dashboard_auth:" + prefix + join(authEntries, prefix));
     }
     std::string result = content;
     // Apply from the end so earlier offsets still refer to the input.

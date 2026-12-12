@@ -448,6 +448,8 @@ cache_subscription = 60
 cache_config = 300
 # 规则集下载缓存有效期，单位秒；0 表示不缓存。
 cache_ruleset = 21600
+# 下载失败时允许使用仍保留的旧缓存，可能返回过期的节点或规则。
+serve_cache_on_fetch_fail = false
 # 每次执行后是否清理脚本上下文；更隔离但可能失去跨请求脚本状态。
 script_clean_context = true
 # 是否并行抓取多个规则集；可降低生成延迟，但会增加瞬时连接与资源占用。

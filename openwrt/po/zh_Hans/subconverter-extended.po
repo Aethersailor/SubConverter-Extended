@@ -1,7 +1,7 @@
 msgid ""
 msgstr ""
 "Project-Id-Version: SubConverter-Extended\n"
-"PO-Revision-Date: 2026-12-12 17:36+0800\n"
+"PO-Revision-Date: 2026-12-12 18:30+0800\n"
 "Last-Translator: Aethersailor\n"
 "Language-Team: Chinese (Simplified)\n"
 "Language: zh_CN\n"
@@ -9,6 +9,9 @@ msgstr ""
 "Content-Type: text/plain; charset=UTF-8\n"
 "Content-Transfer-Encoding: 8bit\n"
 "Plural-Forms: nplurals=1; plural=0;\n"
+
+msgid "0 allows any number of rulesets."
+msgstr "设为 0 时不限制规则集数量。"
 
 msgid "A setting contains an unsupported value."
 msgstr "设置值不受支持，请检查后重试。"
@@ -34,6 +37,9 @@ msgstr "正在更新，请在更新完成后重试。"
 msgid "Application pages"
 msgstr "应用页面"
 
+msgid "Applies to custom proxies. Separate rules with commas, for example LAN,CGNAT,DOMAIN:example.org,CIDR:10.0.0.0/8. Public requests in Public or Strict public mode ignore these rules."
+msgstr "适用于自定义代理。多条规则用英文逗号分隔，如 LAN,CGNAT,DOMAIN:example.org,CIDR:10.0.0.0/8。公网和严格公网模式下的公开请求会忽略这些规则。"
+
 msgid "Apply or discard your proxy changes before starting an update task."
 msgstr "连接模式尚未生效，请先保存并应用，或撤销修改。"
 
@@ -55,11 +61,20 @@ msgstr "基本设置"
 msgid "Build date"
 msgstr "构建日期"
 
+msgid "Cache settings"
+msgstr "缓存设置"
+
+msgid "Cached nodes and rules may be out of date."
+msgstr "旧缓存中的节点和规则可能已过期。"
+
 msgid "Cancel"
 msgstr "取消"
 
 msgid "Cannot read the configuration file or its template."
 msgstr "无法读取配置文件或对应的模板。"
+
+msgid "Cannot store credentials. Check that the file is owned by root and has private permissions."
+msgstr "无法写入凭据，请确认文件归 root 所有，且仅限所有者读写。"
 
 msgid "Check and install automatically"
 msgstr "检查并自动安装"
@@ -76,8 +91,23 @@ msgstr "仅检查"
 msgid "Check the configuration syntax. LuCI cannot safely read or edit this file."
 msgstr "无法安全读取或修改此文件，请检查配置语法和字段格式。"
 
+msgid "Check the proxy bypass presets, domains and CIDR ranges."
+msgstr "请检查代理绕过规则中的预设名称、域名和 CIDR 网段。"
+
+msgid "Check the proxy protocol, address and port."
+msgstr "请检查代理协议、地址和端口。"
+
 msgid "Checking"
 msgstr "正在检查"
+
+msgid "Choose a preset or enter bytes. 0 removes the fixed limit. Hardware-based limits may still apply."
+msgstr "可选预设值或输入字节数。设为 0 时不设固定上限，资源控制仍可能按硬件条件限制下载大小。"
+
+msgid "Clear the stored prefix"
+msgstr "清除已保存的地址前缀"
+
+msgid "Combine identical concurrent conversion requests"
+msgstr "合并相同的并发转换请求"
 
 msgid "Compatibility"
 msgstr "兼容模式"
@@ -88,8 +118,20 @@ msgstr "已完成"
 msgid "Configuration file"
 msgstr "配置文件"
 
+msgid "Configuration lifetime (seconds)"
+msgstr "配置缓存时间（秒）"
+
+msgid "Configuration proxy"
+msgstr "配置下载代理"
+
+msgid "Continue converting the remaining subscriptions if one fails."
+msgstr "合并多个订阅时，单个订阅加载失败仍继续转换其余订阅。"
+
 msgid "Conversion addresses"
 msgstr "转换地址"
+
+msgid "Conversion settings"
+msgstr "转换设置"
 
 msgid "Copied"
 msgstr "已复制"
@@ -103,14 +145,32 @@ msgstr "无法确认文件是否已保存。请检查存储空间并重新读取
 msgid "Current version"
 msgstr "当前版本"
 
+msgid "Custom proxy"
+msgstr "自定义代理"
+
 msgid "Daily"
 msgstr "每天"
 
 msgid "Dashboard"
 msgstr "统计面板"
 
+msgid "Dashboard authentication"
+msgstr "统计面板认证"
+
+msgid "Dashboard password"
+msgstr "面板密码"
+
+msgid "Dashboard username"
+msgstr "面板用户名"
+
 msgid "Debug"
 msgstr "调试"
+
+msgid "Default external configuration"
+msgstr "默认转换模板"
+
+msgid "Direct"
+msgstr "直连"
 
 msgid "Direct GitHub"
 msgstr "直连 GitHub"
@@ -120,6 +180,12 @@ msgstr "禁用开机启动"
 
 msgid "Disabled"
 msgstr "已禁用"
+
+msgid "Disk cache"
+msgstr "下载缓存"
+
+msgid "Download rulesets in parallel"
+msgstr "并行下载规则集"
 
 msgid "Download source"
 msgstr "下载来源"
@@ -133,8 +199,23 @@ msgstr "启用开机启动"
 msgid "Enabled"
 msgstr "已启用"
 
+msgid "Enter 0.1 to 300 seconds, with up to three decimal places."
+msgstr "整个请求的超时时间，可设为 0.1 至 300 秒，最多保留三位小数。"
+
 msgid "Enter a time in 24-hour HH:MM format."
 msgstr "请输入 24 小时制时间，格式为 HH:MM。"
+
+msgid "Enter a username and password for dashboard authentication."
+msgstr "启用统计面板认证时，请填写用户名和密码。"
+
+msgid "Enter a valid proxy URL."
+msgstr "请输入有效的代理地址。"
+
+msgid "Enter an HTTP(S) URL or a local template path. Leave blank to use the program default."
+msgstr "填写 HTTP(S) 地址或本地模板路径，留空使用程序默认模板。"
+
+msgid "Enter an HTTP(S) URL."
+msgstr "请输入 HTTP 或 HTTPS 地址。"
 
 msgid "Error"
 msgstr "错误"
@@ -147,6 +228,9 @@ msgstr "每 6 小时"
 
 msgid "Failed"
 msgstr "失败"
+
+msgid "Fall back to the default configuration"
+msgstr "失败时使用默认模板"
 
 msgid "Fatal"
 msgstr "严重错误"
@@ -217,6 +301,9 @@ msgstr "上次更新成功版本"
 msgid "Latest version"
 msgstr "最新版本"
 
+msgid "Leave blank to keep the stored value."
+msgstr "留空保留已保存的值。"
+
 msgid "Listen address"
 msgstr "监听地址"
 
@@ -241,14 +328,29 @@ msgstr "仅路由器本机（127.0.0.1）"
 msgid "LuCI can edit regular TOML, YAML and INI files directly under /etc/subconverter only."
 msgstr "LuCI 仅可编辑 /etc/subconverter 目录下的 TOML、YAML 和 INI 普通文件。"
 
+msgid "Managed configuration prefix"
+msgstr "托管配置地址前缀"
+
 msgid "Manual rollback time"
 msgstr "手动回滚时间"
 
 msgid "Manual update (IPK)"
 msgstr "手动更新（IPK）"
 
+msgid "Maximum download size"
+msgstr "单次下载大小上限"
+
+msgid "Maximum rulesets per conversion"
+msgstr "单次转换的规则集上限"
+
 msgid "Metadata source"
 msgstr "元数据来源"
+
+msgid "Network settings"
+msgstr "网络设置"
+
+msgid "No fixed limit"
+msgstr "不设固定上限"
 
 msgid "No matching log entries."
 msgstr "没有匹配的日志记录。"
@@ -277,6 +379,9 @@ msgstr "操作失败"
 msgid "Operation failed. Previous version restored."
 msgstr "操作失败，已恢复原版本"
 
+msgid "Optional HTTP(S) prefix for generated URLs."
+msgstr "生成远程资源链接时使用的 HTTP(S) 地址前缀，可留空。"
+
 msgid "Other devices"
 msgstr "其他设备"
 
@@ -291,6 +396,12 @@ msgstr "正在准备"
 
 msgid "Progress"
 msgstr "进度"
+
+msgid "Proxy URL"
+msgstr "代理地址"
+
+msgid "Proxy bypass"
+msgstr "代理绕过规则"
 
 msgid "Proxy mode"
 msgstr "连接模式"
@@ -313,6 +424,9 @@ msgstr "正在恢复"
 msgid "Recovery failed"
 msgstr "恢复失败"
 
+msgid "Request deadline (seconds)"
+msgstr "请求超时（秒）"
+
 msgid "Request failed. Check your connection and permissions."
 msgstr "请求失败，请检查网络连接和操作权限。"
 
@@ -321,6 +435,9 @@ msgstr "资源控制"
 
 msgid "Restart"
 msgstr "重启"
+
+msgid "Restore the default configuration URL"
+msgstr "恢复程序默认模板"
 
 msgid "Revision"
 msgstr "修订"
@@ -336,6 +453,12 @@ msgstr "已回滚"
 
 msgid "Rolling back"
 msgstr "正在回滚"
+
+msgid "Ruleset lifetime (seconds)"
+msgstr "规则集缓存时间（秒）"
+
+msgid "Ruleset proxy"
+msgstr "规则集下载代理"
 
 msgid "Running"
 msgstr "运行中"
@@ -373,11 +496,17 @@ msgstr "服务日志"
 msgid "Service status"
 msgstr "服务状态"
 
+msgid "Set a lifetime to 0 to disable caching for that resource."
+msgstr "某项缓存时间设为 0 时，不缓存该类资源。"
+
 msgid "Settings"
 msgstr "设置"
 
 msgid "Settings are read-only during an update."
 msgstr "更新期间设置为只读。"
+
+msgid "Skip failed subscription links"
+msgstr "跳过加载失败的订阅"
 
 msgid "Software update"
 msgstr "软件更新"
@@ -400,6 +529,9 @@ msgstr "状态"
 msgid "Statistics"
 msgstr "运行统计"
 
+msgid "Statistics write interval (seconds)"
+msgstr "统计写入间隔（秒）"
+
 msgid "Status and update diagnostics"
 msgstr "状态与更新诊断"
 
@@ -415,11 +547,23 @@ msgstr "已停止"
 msgid "Stopping service"
 msgstr "正在停止服务"
 
+msgid "Stored"
+msgstr "已设置"
+
 msgid "Strict public"
 msgstr "严格公网"
 
 msgid "SubConverter-Extended"
 msgstr "SubConverter-Extended"
+
+msgid "Subscription lifetime (seconds)"
+msgstr "订阅缓存时间（秒）"
+
+msgid "Subscription proxy"
+msgstr "订阅下载代理"
+
+msgid "System proxy"
+msgstr "系统代理"
 
 msgid "Target version"
 msgstr "目标版本"
@@ -435,6 +579,9 @@ msgstr "配置文件已被其他程序修改。页面保留了你的输入，请
 
 msgid "The configuration has changed. Apply the settings or restart the service to use them."
 msgstr "配置文件已修改，请应用设置或重启服务使修改生效。"
+
+msgid "The dashboard username cannot contain a colon. The username and password may total at most 761 UTF-8 bytes."
+msgstr "面板用户名不能包含英文冒号，用户名与密码合计不能超过 761 个 UTF-8 字节。"
 
 msgid "The file has changed. Your edits were not saved. Reset to load the latest settings."
 msgstr "配置文件已变更，本次修改未保存。点击“重置”可读取最新配置。"
@@ -453,6 +600,9 @@ msgstr "服务仍在使用之前的配置。点击“保存并应用”加载新
 
 msgid "The updater is unavailable."
 msgstr "更新程序不可用。"
+
+msgid "The username cannot contain a colon."
+msgstr "用户名不能包含英文冒号。"
 
 msgid "This address uses the current LuCI host. Check that the client can reach the service port."
 msgstr "此地址根据当前 LuCI 管理地址推算，请确认客户端可以访问服务端口。"
@@ -496,11 +646,29 @@ msgstr "更新状态"
 msgid "Update status is unavailable."
 msgstr "无法获取更新状态。"
 
+msgid "Use HTTPS to protect HTTP Basic credentials in transit."
+msgstr "面板使用 HTTP Basic 认证，请通过 HTTPS 访问，避免明文传输凭据。"
+
 msgid "Use Public or Strict public when the service is reachable outside a trusted LAN."
 msgstr "如果可信局域网以外的设备也能访问本服务，请选择“公网”或“严格公网”。"
 
+msgid "Use an HTTP(S) or SOCKS URL with a port, or a cors: relay URL."
+msgstr "填写包含端口的 HTTP(S) 或 SOCKS 代理地址，也可使用 cors: 中继地址。"
+
+msgid "Use an HTTP(S) prefix without credentials, a query or a fragment."
+msgstr "请使用不含账号密码、查询参数或片段标识的 HTTP(S) 地址前缀。"
+
+msgid "Use at most three decimal places."
+msgstr "最多保留三位小数。"
+
 msgid "Use router local time. The window can cross midnight. Equal start and end times allow installation all day."
 msgstr "按路由器本地时间执行，可跨午夜。起止时间相同表示全天允许安装。"
+
+msgid "Use stale cache if a download fails"
+msgstr "下载失败时使用旧缓存"
+
+msgid "Use the default when the requested configuration cannot be loaded."
+msgstr "无法加载请求指定的模板时，改用默认转换模板。"
 
 msgid "Validating"
 msgstr "正在验证"

@@ -2,7 +2,7 @@
 
 'use strict';
 
-import { access, lstat, popen, readfile } from 'fs';
+import { access, lstat, mkstemp, popen, readfile, readlink } from 'fs';
 import { cursor } from 'uci';
 import { connect } from 'ubus';
 import { init_enabled } from 'luci.sys';
@@ -116,6 +116,21 @@ function pending_changes(main, file, revision) {
 	return substr(active, 0, 32) != revision;
 }
 
+function save_preferences(file, args) {
+	// Pass passwords via an anonymous file descriptor, never in process arguments.
+	const input = mkstemp();
+	if (!input)
+		return null;
+	const changes = sprintf('%J', args.changes);
+	let output = null;
+	if (input.write(changes) == length(changes) && input.flush()) {
+		const fd = `/proc/${readlink('/proc/self')}/fd/${input.fileno()}`;
+		output = read_command(`/usr/bin/subconverter-extended --preferences save ${shellquote(file)} ${shellquote(args.revision)} < ${fd} 2>/dev/null`);
+	}
+	input.close();
+	return parse_json(output);
+}
+
 function preferences(args, save) {
 	const uci = cursor();
 	const active = preference_path(uci.get(config_name, 'service', 'config_file'));
@@ -126,20 +141,18 @@ function preferences(args, save) {
 	if (uci.get(config_name, 'service', 'config_version') != '2')
 		return { ...context, ok: false, error_code: 'migration_required' };
 
-	let command = '/usr/bin/subconverter-extended --preferences ';
+	let result;
 	if (save) {
 		if (context.locked)
 			return { ...context, ok: false, error_code: 'update_in_progress' };
 		if (active != args.active_file)
 			return { ...context, ok: false, error_code: 'preferences_changed' };
-		command += 'save ' + shellquote(file) + ' ' + shellquote(args.revision) +
-			' ' + shellquote(sprintf('%J', args.changes));
+		result = save_preferences(file, args);
 	}
 	else {
-		command += 'read ' + shellquote(file);
+		result = parse_json(read_command(`/usr/bin/subconverter-extended --preferences read ${shellquote(file)} 2>/dev/null`));
 	}
 
-	const result = parse_json(read_command(command + ' 2>/dev/null'));
 	if (!result)
 		return { ...context, ok: false, error_code: 'editor_unavailable' };
 	if (!result.ok)
