@@ -13,6 +13,7 @@ const updater = '/usr/libexec/subconverter-extended-update';
 const update_state = '/tmp/subconverter-extended/update-state.json';
 const update_lock = '/tmp/subconverter-extended/update.lock';
 const update_pending = '/etc/subconverter/update/pending.json';
+const rollback_info = '/etc/subconverter/update/rollback.json';
 const runtime_state = '/tmp/subconverter-extended/runtime.json';
 const service_log = '/tmp/subconverter-extended/service.log';
 const previous_service_log = '/tmp/subconverter-extended/service.log.1';
@@ -49,23 +50,30 @@ function trusted_runtime_dir() {
 	return dir?.type == 'directory' && dir.uid == 0 && !dir.perm.group_write && !dir.perm.other_write;
 }
 
+function update_in_progress() {
+	if (manual_updates())
+		return false;
+	return !!(access(update_pending) || (trusted_runtime_dir() && access(update_lock)));
+}
+
 function updater_status() {
 	if (manual_updates()) {
 		const identity = parse_json(readfile(build_info)) || {};
-		return { ok: true, state: 'manual', current_version: identity.version || null, available: false };
+		return { ok: true, state: 'manual', current_version: identity.version || null, available: false, locked: false };
 	}
 	let result = null;
 
-	if (access(updater))
-		result = parse_json(read_command(`${updater} status 2>/dev/null`));
-
-	if (!result && trusted_runtime_dir())
+	if (trusted_runtime_dir())
 		result = parse_json(readfile(update_state));
+
+	if (!result && access(updater))
+		result = parse_json(read_command(`${updater} status 2>/dev/null`));
 
 	if (!result) {
 		return {
 			ok: false,
 			state: 'unavailable',
+			locked: update_in_progress(),
 			error_code: 'update_status_unavailable',
 			error: 'The updater did not return a valid status document'
 		};
@@ -74,24 +82,10 @@ function updater_status() {
 	if (result.ok == null)
 		result.ok = true;
 
+	result.locked = update_in_progress();
+	if (result.rollback_available)
+		result.rollback_version = parse_json(readfile(rollback_info))?.version;
 	return result;
-}
-
-function service_running() {
-	const listing = ubus.call('service', 'list', { name: service_name }) || {};
-	const instances = listing?.[service_name]?.instances || {};
-
-	for (let name, instance in instances)
-		if (instance?.running === true)
-			return true;
-
-	return false;
-}
-
-function update_in_progress() {
-	if (manual_updates())
-		return false;
-	return access(update_pending) || (trusted_runtime_dir() && access(update_lock));
 }
 
 function service_config() {
@@ -121,31 +115,30 @@ function complete_log_lines(output, limit) {
 	return newline >= 0 ? substr(output, newline + 1) : '';
 }
 
-function health_status(running, runtime) {
-	if (!running)
-		return 'stopped';
-	return +runtime.pid > 0 && +runtime.listen_port > 0 ? 'configured' : 'starting';
-}
-
 function status() {
-	const running = service_running();
+	const listing = ubus.call('service', 'list', { name: service_name });
+	const main = listing?.[service_name]?.instances?.main;
+	const running = main?.running === true;
 	const config = service_config();
 	const identity = parse_json(readfile(build_info)) || {};
-	const runtime = (trusted_runtime_dir() ? parse_json(readfile(runtime_state)) : null) || {};
-	const effective_port = +runtime.listen_port >= 1 && +runtime.listen_port <= 65535
-		? +runtime.listen_port : (config.listen_port || 25500);
+	const runtime = running && trusted_runtime_dir() ? parse_json(readfile(runtime_state)) : null;
+	// A stopped or respawned instance can leave a stale runtime document.
+	const configured = runtime && runtime.pid == main.pid && +runtime.listen_port >= 1 && +runtime.listen_port <= 65535;
+	const stats = main?.env?.SUBCONVERTER_STATISTICS_ENABLED;
 
 	return {
 		ok: true,
 		service: {
 			running,
 			enabled: init_enabled(service_name),
-			health: health_status(running, runtime)
+			health: !running ? 'stopped' : configured ? 'configured' : 'starting'
 		},
 		config: {
 			...config,
-			effective_listen_address: runtime.listen_address || null,
-			effective_listen_port: effective_port
+			effective_listen_address: configured ? runtime.listen_address : null,
+			effective_listen_port: configured ? +runtime.listen_port : null,
+			effective_statistics_enabled: configured
+				? (runtime.statistics_enabled ?? (stats == null ? null : stats == '1')) : null
 		},
 		build: {
 			version: identity.version || null,

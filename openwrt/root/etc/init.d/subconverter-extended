@@ -7,6 +7,7 @@ STOP=10
 PROG=/usr/bin/subconverter-extended
 UPDATER=/usr/libexec/subconverter-extended-update
 SERVICE_LOG=/tmp/subconverter-extended/service.log
+ACTIVE_CONFIG=/tmp/subconverter-extended/service.uci
 
 append_env_override() {
 	local name="$1"
@@ -74,11 +75,17 @@ start_service() {
 	procd_set_param respawn 3600 5 5
 	procd_set_param term_timeout 30
 	procd_close_instance
+	uci -q show subconverter-extended.service > "$ACTIVE_CONFIG"
 	rm -f /tmp/subconverter-extended/deferred-main-reload
 }
 
 reload_service() {
 	/usr/libexec/subconverter-extended-runtime-dir || return 1
+	# Both daemons share one UCI package. An explicit reload still rereads pref.*.
+	if [ "$1" = config ] && [ -f "$ACTIVE_CONFIG" ] &&
+	   [ "$(uci -q show subconverter-extended.service)" = "$(cat "$ACTIVE_CONFIG")" ]; then
+		return 0
+	fi
 	if [ "$(cat /usr/share/subconverter-extended/package-manager 2>/dev/null)" != ipk ] && \
 	   [ "${SUBCONVERTER_UPDATE_TRANSACTION:-0}" != '1' ] && \
 	   [ -s /etc/subconverter/update/pending.json ]; then
@@ -105,5 +112,5 @@ reload_service() {
 }
 
 service_triggers() {
-	procd_add_reload_trigger 'subconverter-extended'
+	procd_add_config_trigger 'config.change' 'subconverter-extended' /etc/init.d/subconverter-extended reload config
 }
