@@ -167,6 +167,20 @@ FIND_PACKAGE(Threads REQUIRED)
 TARGET_LINK_LIBRARIES(${BUILD_TARGET_NAME} ${CMAKE_THREAD_LIBS_INIT})
 
 FIND_PACKAGE(CURL 7.80.0 REQUIRED)
+IF(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    ADD_EXECUTABLE(subconverter-preferences EXCLUDE_FROM_ALL
+        openwrt/preferences.cpp
+        src/config/preference_editor.cpp
+        src/handler/proxy_policy.cpp
+        src/server/client_ip.cpp
+        src/utils/file.cpp
+        src/utils/md5/md5.cpp
+        src/utils/string.cpp
+        src/utils/system.cpp)
+    TARGET_INCLUDE_DIRECTORIES(subconverter-preferences PRIVATE src)
+    TARGET_LINK_LIBRARIES(subconverter-preferences PRIVATE ${YAML_CPP_LIBRARY} CURL::libcurl)
+ENDIF()
+
 TARGET_LINK_DIRECTORIES(${BUILD_TARGET_NAME} PRIVATE ${CURL_LIBRARY_DIRS})
 TARGET_INCLUDE_DIRECTORIES(${BUILD_TARGET_NAME} SYSTEM PRIVATE ${CURL_INCLUDE_DIRS})
 TARGET_LINK_LIBRARIES(${BUILD_TARGET_NAME} CURL::libcurl)

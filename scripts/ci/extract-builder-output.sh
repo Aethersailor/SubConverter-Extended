@@ -26,6 +26,7 @@ chmod +x ./subconverter-update
 
 rm -rf build/bridge-output
 mkdir -p build/bridge-output
+docker cp "${CID}:/src/subconverter-preferences" build/bridge-output/subconverter-preferences
 
 case "${MODE}" in
   shared)

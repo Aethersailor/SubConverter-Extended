@@ -1,7 +1,7 @@
 msgid ""
 msgstr ""
 "Project-Id-Version: SubConverter-Extended\n"
-"PO-Revision-Date: 2026-08-24 15:00+0800\n"
+"PO-Revision-Date: 2026-12-12 18:30+0800\n"
 "Last-Translator: Aethersailor\n"
 "Language-Team: Chinese (Simplified)\n"
 "Language: zh_CN\n"
@@ -10,26 +10,50 @@ msgstr ""
 "Content-Transfer-Encoding: 8bit\n"
 "Plural-Forms: nplurals=1; plural=0;\n"
 
+msgid "0 allows any number of rulesets."
+msgstr "设为 0 时不限制规则集数量。"
+
+msgid "A setting contains an unsupported value."
+msgstr "设置值不受支持，请检查后重试。"
+
 msgid "Adaptive"
 msgstr "自适应"
+
+msgid "Address selected. Copy it manually."
+msgstr "已选中地址，请手动复制。"
+
+msgid "Advanced settings"
+msgstr "高级设置"
 
 msgid "All IPv4 interfaces (0.0.0.0)"
 msgstr "所有 IPv4 接口（0.0.0.0）"
 
 msgid "All IPv6 and supported dual-stack interfaces (::)"
-msgstr "所有 IPv6 及支持的双栈接口（::）"
+msgstr "所有 IPv6 接口（::），双栈视系统支持而定"
+
+msgid "An update is in progress. Try again when it finishes."
+msgstr "正在更新，请在更新完成后重试。"
 
 msgid "Application pages"
 msgstr "应用页面"
 
+msgid "Applies to custom proxies. Separate rules with commas, for example LAN,CGNAT,DOMAIN:example.org,CIDR:10.0.0.0/8. Public requests in Public or Strict public mode ignore these rules."
+msgstr "适用于自定义代理。多条规则用英文逗号分隔，如 LAN,CGNAT,DOMAIN:example.org,CIDR:10.0.0.0/8。公网和严格公网模式下的公开请求会忽略这些规则。"
+
+msgid "Apply or discard your proxy changes before starting an update task."
+msgstr "连接模式尚未生效，请先保存并应用，或撤销修改。"
+
 msgid "Architecture"
 msgstr "架构"
+
+msgid "Automatic mode tries public proxies before connecting directly to GitHub. Save and apply changes before checking for updates."
+msgstr "自动模式优先使用公共反向代理，失败后直连 GitHub。修改后请先保存并应用，再检查更新。"
 
 msgid "Automatic proxy pool"
 msgstr "自动反向代理池"
 
-msgid "Automatic update settings"
-msgstr "自动升级设置"
+msgid "Automatic updates"
+msgstr "自动更新"
 
 msgid "Basic settings"
 msgstr "基本设置"
@@ -37,11 +61,23 @@ msgstr "基本设置"
 msgid "Build date"
 msgstr "构建日期"
 
+msgid "Cache settings"
+msgstr "缓存设置"
+
+msgid "Cached nodes and rules may be out of date."
+msgstr "旧缓存中的节点和规则可能已过期。"
+
 msgid "Cancel"
 msgstr "取消"
 
-msgid "Check automatically"
-msgstr "自动检查"
+msgid "Cannot read the configuration file or its template."
+msgstr "无法读取配置文件或对应的模板。"
+
+msgid "Cannot store credentials. Check that the file is owned by root and has private permissions."
+msgstr "无法写入凭据，请确认文件归 root 所有，且仅限所有者读写。"
+
+msgid "Check and install automatically"
+msgstr "检查并自动安装"
 
 msgid "Check for updates"
 msgstr "检查更新"
@@ -49,8 +85,29 @@ msgstr "检查更新"
 msgid "Check interval"
 msgstr "检查间隔"
 
+msgid "Check only"
+msgstr "仅检查"
+
+msgid "Check the configuration syntax. LuCI cannot safely read or edit this file."
+msgstr "无法安全读取或修改此文件，请检查配置语法和字段格式。"
+
+msgid "Check the proxy bypass presets, domains and CIDR ranges."
+msgstr "请检查代理绕过规则中的预设名称、域名和 CIDR 网段。"
+
+msgid "Check the proxy protocol, address and port."
+msgstr "请检查代理协议、地址和端口。"
+
 msgid "Checking"
 msgstr "正在检查"
+
+msgid "Choose a preset or enter bytes. 0 removes the fixed limit. Hardware-based limits may still apply."
+msgstr "可选预设值或输入字节数。设为 0 时不设固定上限，资源控制仍可能按硬件条件限制下载大小。"
+
+msgid "Clear the stored prefix"
+msgstr "清除已保存的地址前缀"
+
+msgid "Combine identical concurrent conversion requests"
+msgstr "合并相同的并发转换请求"
 
 msgid "Compatibility"
 msgstr "兼容模式"
@@ -61,17 +118,59 @@ msgstr "已完成"
 msgid "Configuration file"
 msgstr "配置文件"
 
+msgid "Configuration lifetime (seconds)"
+msgstr "配置缓存时间（秒）"
+
+msgid "Configuration proxy"
+msgstr "配置下载代理"
+
+msgid "Continue converting the remaining subscriptions if one fails."
+msgstr "合并多个订阅时，单个订阅加载失败仍继续转换其余订阅。"
+
+msgid "Conversion addresses"
+msgstr "转换地址"
+
+msgid "Conversion settings"
+msgstr "转换设置"
+
+msgid "Copied"
+msgstr "已复制"
+
+msgid "Copy"
+msgstr "复制地址"
+
+msgid "Could not confirm the file was saved. Check storage and reload the settings."
+msgstr "无法确认文件是否已保存。请检查存储空间并重新读取设置。"
+
 msgid "Current version"
 msgstr "当前版本"
+
+msgid "Custom proxy"
+msgstr "自定义代理"
 
 msgid "Daily"
 msgstr "每天"
 
 msgid "Dashboard"
-msgstr "仪表盘"
+msgstr "统计面板"
+
+msgid "Dashboard authentication"
+msgstr "统计面板认证"
+
+msgid "Dashboard password"
+msgstr "面板密码"
+
+msgid "Dashboard username"
+msgstr "面板用户名"
 
 msgid "Debug"
 msgstr "调试"
+
+msgid "Default external configuration"
+msgstr "默认转换模板"
+
+msgid "Direct"
+msgstr "直连"
 
 msgid "Direct GitHub"
 msgstr "直连 GitHub"
@@ -82,29 +181,41 @@ msgstr "禁用开机启动"
 msgid "Disabled"
 msgstr "已禁用"
 
+msgid "Disk cache"
+msgstr "下载缓存"
+
+msgid "Download rulesets in parallel"
+msgstr "并行下载规则集"
+
 msgid "Download source"
 msgstr "下载来源"
 
 msgid "Downloading"
 msgstr "正在下载"
 
-msgid "Effective listen address"
-msgstr "实际监听地址"
-
-msgid "Effective listen port"
-msgstr "实际监听端口"
-
 msgid "Enable start at boot"
 msgstr "启用开机启动"
-
-msgid "Enable the update system"
-msgstr "启用升级系统"
 
 msgid "Enabled"
 msgstr "已启用"
 
+msgid "Enter 0.1 to 300 seconds, with up to three decimal places."
+msgstr "整个请求的超时时间，可设为 0.1 至 300 秒，最多保留三位小数。"
+
 msgid "Enter a time in 24-hour HH:MM format."
 msgstr "请输入 24 小时制时间，格式为 HH:MM。"
+
+msgid "Enter a username and password for dashboard authentication."
+msgstr "启用统计面板认证时，请填写用户名和密码。"
+
+msgid "Enter a valid proxy URL."
+msgstr "请输入有效的代理地址。"
+
+msgid "Enter an HTTP(S) URL or a local template path. Leave blank to use the program default."
+msgstr "填写 HTTP(S) 地址或本地模板路径，留空使用程序默认模板。"
+
+msgid "Enter an HTTP(S) URL."
+msgstr "请输入 HTTP 或 HTTPS 地址。"
 
 msgid "Error"
 msgstr "错误"
@@ -118,92 +229,128 @@ msgstr "每 6 小时"
 msgid "Failed"
 msgstr "失败"
 
+msgid "Fall back to the default configuration"
+msgstr "失败时使用默认模板"
+
 msgid "Fatal"
 msgstr "严重错误"
 
-msgid "Hardware-aware maximum"
-msgstr "硬件感知最大性能"
+msgid "File saved, but OpenWrt could not select it for the service."
+msgstr "文件已保存，服务未能切换到此文件。"
 
-msgid "Idle"
-msgstr "空闲"
+msgid "File saved, but service reload failed. Check the service log."
+msgstr "文件已保存，服务重载失败。请查看服务日志。"
+
+msgid "Filter log entries"
+msgstr "筛选日志"
+
+msgid "Follow latest entries"
+msgstr "跟随最新日志"
+
+msgid "Grant access to fixed SubConverter-Extended management actions"
+msgstr "允许管理 SubConverter-Extended 服务和软件更新"
+
+msgid "Hardware-aware maximum"
+msgstr "最大性能（按硬件调整）"
+
+msgid "IPK packages are updated manually. Download the Release IPK matching the device package architecture, then install it with opkg."
+msgstr "IPK 软件包需手动升级。下载与设备软件包架构匹配的 Release IPK，再使用 opkg 安装。"
 
 msgid "Info"
 msgstr "信息"
 
-msgid "Inherit from pref.toml"
-msgstr "继承 pref.toml"
-
-msgid "Inherited from pref.toml"
-msgstr "已继承 pref.toml"
-
 msgid "Inspect"
 msgstr "诊断台"
-
-msgid "Install automatically"
-msgstr "自动安装"
 
 msgid "Install update"
 msgstr "安装更新"
 
 msgid "Installation window ends"
-msgstr "安装时间窗口结束"
+msgstr "安装结束时间"
 
 msgid "Installation window starts"
-msgstr "安装时间窗口开始"
+msgstr "安装开始时间"
 
 msgid "Installed; configuration reload failed"
-msgstr "已安装；配置重载失败"
+msgstr "已安装，重新加载配置失败"
 
 msgid "Installed; updater reload failed"
-msgstr "已安装；更新器重载失败"
+msgstr "已安装，重新加载更新程序失败"
 
 msgid "Installing"
 msgstr "正在安装"
+
+msgid "Keyword or request ID"
+msgstr "关键词或请求 ID"
 
 msgid "LAN compatibility"
 msgstr "局域网兼容"
 
 msgid "Last failed update"
-msgstr "上次升级失败时间"
+msgstr "上次更新失败时间"
 
 msgid "Last failed version"
-msgstr "上次升级失败版本"
+msgstr "上次更新失败版本"
 
 msgid "Last successful update"
-msgstr "上次升级成功时间"
+msgstr "上次更新成功时间"
 
 msgid "Last successful version"
-msgstr "上次升级成功版本"
+msgstr "上次更新成功版本"
 
 msgid "Latest version"
 msgstr "最新版本"
 
-msgid "Links use the router address currently open in your browser and the effective runtime port reported by the service."
-msgstr "链接使用浏览器当前打开的路由器地址，以及服务报告的实际运行端口。"
+msgid "Leave blank to keep the stored value."
+msgstr "留空保留已保存的值。"
 
-msgid "Listen address override"
-msgstr "监听地址覆盖"
+msgid "Listen address"
+msgstr "监听地址"
 
-msgid "Listen port override"
-msgstr "监听端口覆盖"
+msgid "Listen port"
+msgstr "监听端口"
+
+msgid "Loading…"
+msgstr "正在加载…"
 
 msgid "Local build is newer"
 msgstr "本地版本较新"
 
-msgid "Log level override"
-msgstr "日志级别覆盖"
+msgid "Log level"
+msgstr "日志级别"
 
 msgid "Logs"
 msgstr "日志"
 
 msgid "Loopback only (127.0.0.1)"
-msgstr "仅本机回环（127.0.0.1）"
+msgstr "仅路由器本机（127.0.0.1）"
+
+msgid "LuCI can edit regular TOML, YAML and INI files directly under /etc/subconverter only."
+msgstr "LuCI 仅可编辑 /etc/subconverter 目录下的 TOML、YAML 和 INI 普通文件。"
+
+msgid "Managed configuration prefix"
+msgstr "托管配置地址前缀"
+
+msgid "Manual rollback time"
+msgstr "手动回滚时间"
+
+msgid "Manual update (IPK)"
+msgstr "手动更新（IPK）"
+
+msgid "Maximum download size"
+msgstr "单次下载大小上限"
+
+msgid "Maximum rulesets per conversion"
+msgstr "单次转换的规则集上限"
 
 msgid "Metadata source"
 msgstr "元数据来源"
 
-msgid "No"
-msgstr "否"
+msgid "Network settings"
+msgstr "网络设置"
+
+msgid "No fixed limit"
+msgstr "不设固定上限"
 
 msgid "No matching log entries."
 msgstr "没有匹配的日志记录。"
@@ -217,17 +364,32 @@ msgstr "尚无记录"
 msgid "Not selected"
 msgstr "尚未选择"
 
-msgid "Only affects the public security profile. The strict profile always rejects public uploads."
-msgstr "仅影响 public 安全档位。strict 档位始终拒绝公网上传。"
+msgid "On this router (OpenClash)"
+msgstr "路由器本机（OpenClash）"
 
-msgid "Only the fixed service log filter and sanitized status documents are exposed to LuCI."
-msgstr "LuCI 仅显示固定过滤后的服务日志和已脱敏的状态信息。"
+msgid "Only applications on this router can connect."
+msgstr "仅限路由器本机的应用访问。"
+
+msgid "Only applies to the Public profile. LAN compatibility always allows uploads and Strict public always blocks them."
+msgstr "仅在公网模式下生效。局域网兼容模式允许上传，严格公网模式禁止上传。"
 
 msgid "Operation failed"
 msgstr "操作失败"
 
+msgid "Operation failed. Previous version restored."
+msgstr "操作失败，已恢复原版本"
+
+msgid "Optional HTTP(S) prefix for generated URLs."
+msgstr "生成远程资源链接时使用的 HTTP(S) 地址前缀，可留空。"
+
+msgid "Other devices"
+msgstr "其他设备"
+
 msgid "Overview"
 msgstr "概览"
+
+msgid "Pause log refresh"
+msgstr "暂停刷新"
 
 msgid "Preparing"
 msgstr "正在准备"
@@ -235,14 +397,20 @@ msgstr "正在准备"
 msgid "Progress"
 msgstr "进度"
 
+msgid "Proxy URL"
+msgstr "代理地址"
+
+msgid "Proxy bypass"
+msgstr "代理绕过规则"
+
 msgid "Proxy mode"
 msgstr "连接模式"
 
 msgid "Public"
 msgstr "公网"
 
-msgid "Public upload override"
-msgstr "公网上传覆盖"
+msgid "Public uploads"
+msgstr "允许公网上传"
 
 msgid "Queued"
 msgstr "已进入队列"
@@ -256,20 +424,20 @@ msgstr "正在恢复"
 msgid "Recovery failed"
 msgstr "恢复失败"
 
-msgid "Release metadata and packages may be fetched through trusted public reverse proxies. Repository identity, stable version selection and exact architecture matching remain fixed by the updater."
-msgstr "Release 元数据和软件包可以通过可信公共反向代理获取。更新器始终固定仓库身份、稳定版本选择和精确架构匹配。"
+msgid "Request deadline (seconds)"
+msgstr "请求超时（秒）"
 
-msgid "Resource control override"
-msgstr "资源控制覆盖"
+msgid "Request failed. Check your connection and permissions."
+msgstr "请求失败，请检查网络连接和操作权限。"
 
-msgid "Resource profile override"
-msgstr "资源档位覆盖"
+msgid "Resource control"
+msgstr "资源控制"
 
 msgid "Restart"
 msgstr "重启"
 
-msgid "Restore the last retained package and validate the service again. Current persistent configuration is not deleted."
-msgstr "恢复上一个保留的软件包并重新验证服务。当前持久化配置不会被删除。"
+msgid "Restore the default configuration URL"
+msgstr "恢复程序默认模板"
 
 msgid "Revision"
 msgstr "修订"
@@ -277,38 +445,50 @@ msgstr "修订"
 msgid "Roll back"
 msgstr "回滚"
 
+msgid "Rollback briefly interrupts the service. The updater keeps your configuration, restores the retained package and validates the service."
+msgstr "回滚期间服务会短暂中断。更新程序会保留现有配置，安装已备份的软件包并重新验证服务。"
+
 msgid "Rolled back"
 msgstr "已回滚"
 
 msgid "Rolling back"
 msgstr "正在回滚"
 
+msgid "Ruleset lifetime (seconds)"
+msgstr "规则集缓存时间（秒）"
+
+msgid "Ruleset proxy"
+msgstr "规则集下载代理"
+
 msgid "Running"
 msgstr "运行中"
 
-msgid "Running; runtime endpoint configured"
-msgstr "运行中；运行端点已配置"
+msgid "Runtime details"
+msgstr "运行详情"
 
-msgid "Runtime state and start-at-boot are controlled independently."
-msgstr "运行状态与开机启动分别控制。"
+msgid "Save or reset your changes before switching files."
+msgstr "切换文件前，请先保存或重置当前修改。"
 
-msgid "Runtime status"
-msgstr "运行状态"
+msgid "Save writes to the selected file. Save & Apply also restarts the service if it is running."
+msgstr "“保存”将修改写入所选文件。“保存并应用”还会重启正在运行的服务。"
 
-msgid "Schedule and source"
-msgstr "计划与来源"
+msgid "Saving selects this file for the service. Switching formats does not convert existing settings."
+msgstr "保存后服务将使用所选文件。切换文件不会转换原有配置。"
 
-msgid "Security profile override"
-msgstr "安全档位覆盖"
+msgid "Search recent service and system log entries on this device. The log refreshes every five seconds."
+msgstr "显示本服务最近的运行日志和相关系统日志，每 5 秒刷新一次。"
 
-msgid "Select the persistent user configuration read by the service. Package defaults remain read-only under /opt/subconverter-extended."
-msgstr "选择服务读取的持久化用户配置。软件包默认文件在 /opt/subconverter-extended 下保持只读。"
+msgid "Security profile"
+msgstr "安全模式"
 
-msgid "Service action completed."
-msgstr "服务操作已完成。"
+msgid "Select a preset or enter 3600 to 604800 seconds."
+msgstr "选择预设间隔，或输入 3600 至 604800 之间的秒数。"
 
-msgid "Service controls"
-msgstr "服务控制"
+msgid "Service action failed. Check the service log."
+msgstr "服务操作失败，请查看服务日志。"
+
+msgid "Service controls are locked during an update."
+msgstr "更新期间暂时不能操作服务。"
 
 msgid "Service log"
 msgstr "服务日志"
@@ -316,11 +496,23 @@ msgstr "服务日志"
 msgid "Service status"
 msgstr "服务状态"
 
+msgid "Set a lifetime to 0 to disable caching for that resource."
+msgstr "某项缓存时间设为 0 时，不缓存该类资源。"
+
 msgid "Settings"
 msgstr "设置"
 
+msgid "Settings are read-only during an update."
+msgstr "更新期间设置为只读。"
+
+msgid "Skip failed subscription links"
+msgstr "跳过加载失败的订阅"
+
 msgid "Software update"
 msgstr "软件更新"
+
+msgid "Sources, history and rollback"
+msgstr "更新来源、历史记录与回滚"
 
 msgid "Start"
 msgstr "启动"
@@ -334,11 +526,14 @@ msgstr "正在启动"
 msgid "State"
 msgstr "状态"
 
-msgid "Statistics override"
-msgstr "统计功能覆盖"
+msgid "Statistics"
+msgstr "运行统计"
+
+msgid "Statistics write interval (seconds)"
+msgstr "统计写入间隔（秒）"
 
 msgid "Status and update diagnostics"
-msgstr "状态与升级诊断"
+msgstr "状态与更新诊断"
 
 msgid "Status updated"
 msgstr "状态更新时间"
@@ -352,35 +547,83 @@ msgstr "已停止"
 msgid "Stopping service"
 msgstr "正在停止服务"
 
+msgid "Stored"
+msgstr "已设置"
+
 msgid "Strict public"
 msgstr "严格公网"
 
-msgid "SubConverter-Extended - Logs"
-msgstr "SubConverter-Extended - 日志"
+msgid "SubConverter-Extended"
+msgstr "SubConverter-Extended"
 
-msgid "SubConverter-Extended - Overview"
-msgstr "SubConverter-Extended - 概览"
+msgid "Subscription lifetime (seconds)"
+msgstr "订阅缓存时间（秒）"
 
-msgid "SubConverter-Extended - Settings"
-msgstr "SubConverter-Extended - 设置"
+msgid "Subscription proxy"
+msgstr "订阅下载代理"
 
-msgid "SubConverter-Extended - Software update"
-msgstr "SubConverter-Extended - 软件更新"
+msgid "System proxy"
+msgstr "系统代理"
+
+msgid "Target version"
+msgstr "目标版本"
 
 msgid "Technical details"
 msgstr "技术详情"
 
-msgid "The backend returned no usable result."
-msgstr "后端没有返回可用结果。"
+msgid "The LuCI host does not match the listening address family. Use the router address for the selected protocol."
+msgstr "LuCI 管理地址与服务监听的 IP 协议不同，请使用匹配的路由器地址。"
 
-msgid "The service and LuCI integration will be replaced as one package. Persistent configuration is preserved, and failed validation triggers rollback."
-msgstr "核心服务和 LuCI 将作为一个软件包整体替换。持久化配置会被保留，验证失败时会自动回滚。"
+msgid "The configuration changed outside LuCI. Your edits are preserved. Copy them before using Reset to load the latest settings."
+msgstr "配置文件已被其他程序修改。页面保留了你的输入，请先复制需要的内容，再点击“重置”加载新配置。"
 
-msgid "The trusted source is always this project's latest stable GitHub Release. Auto mode tries the built-in public proxy pool before direct GitHub access."
-msgstr "可信来源始终为本项目最新稳定 GitHub Release。自动模式会先尝试内置公共反向代理池，再尝试直连 GitHub。"
+msgid "The configuration has changed. Apply the settings or restart the service to use them."
+msgstr "配置文件已修改，请应用设置或重启服务使修改生效。"
 
-msgid "These OpenWrt settings override the corresponding values in pref.toml. Options not shown here remain managed by pref.toml. Restart the service after changing runtime settings."
-msgstr "这些 OpenWrt 设置会覆盖 pref.toml 中的对应值。未在本页显示的选项仍由 pref.toml 管理。修改运行设置后请重启服务。"
+msgid "The dashboard username cannot contain a colon. The username and password may total at most 761 UTF-8 bytes."
+msgstr "面板用户名不能包含英文冒号，用户名与密码合计不能超过 761 个 UTF-8 字节。"
+
+msgid "The file has changed. Your edits were not saved. Reset to load the latest settings."
+msgstr "配置文件已变更，本次修改未保存。点击“重置”可读取最新配置。"
+
+msgid "The latest stable release will be checked again and installed. Service is interrupted briefly. Settings are preserved and failed validation triggers rollback."
+msgstr "安装时会重新检查并使用最新正式版。服务会短暂中断，现有配置将保留。若验证失败，更新程序会自动回滚。"
+
+msgid "The local configuration editor is unavailable. Check the installed package."
+msgstr "本地配置编辑器不可用，请检查软件包是否安装完整。"
+
+msgid "The previous OpenWrt settings have not been migrated. Check the system log before editing."
+msgstr "旧版 OpenWrt 设置尚未迁移，请先检查系统日志。"
+
+msgid "The running service still uses earlier settings. Use Save & Apply to reload it."
+msgstr "服务仍在使用之前的配置。点击“保存并应用”加载新配置。"
+
+msgid "The updater is unavailable."
+msgstr "更新程序不可用。"
+
+msgid "The username cannot contain a colon."
+msgstr "用户名不能包含英文冒号。"
+
+msgid "This address uses the current LuCI host. Check that the client can reach the service port."
+msgstr "此地址根据当前 LuCI 管理地址推算，请确认客户端可以访问服务端口。"
+
+msgid "This file is missing. Saving creates it from a template."
+msgstr "文件尚不存在，保存时将按模板创建。"
+
+msgid "Unable to load diagnostics."
+msgstr "无法获取诊断信息。"
+
+msgid "Unable to read the configuration. Correct the file or select another one."
+msgstr "无法读取此配置，请修正文件或选择其他文件。"
+
+msgid "Unable to refresh service status. Retrying automatically."
+msgstr "无法刷新服务状态，正在自动重试。"
+
+msgid "Unable to refresh the log. Retrying automatically."
+msgstr "无法刷新日志，正在自动重试。"
+
+msgid "Unable to start the updater."
+msgstr "无法启动更新程序。"
 
 msgid "Unavailable"
 msgstr "不可用"
@@ -392,19 +635,40 @@ msgid "Update available"
 msgstr "有可用更新"
 
 msgid "Update error"
-msgstr "升级错误"
+msgstr "更新错误"
+
+msgid "Update settings"
+msgstr "更新设置"
 
 msgid "Update status"
-msgstr "升级状态"
+msgstr "更新状态"
 
-msgid "Update task accepted. Progress will refresh automatically."
-msgstr "升级任务已接受，进度将自动刷新。"
+msgid "Update status is unavailable."
+msgstr "无法获取更新状态。"
 
-msgid "Update transaction is active."
-msgstr "升级事务正在进行。"
+msgid "Use HTTPS to protect HTTP Basic credentials in transit."
+msgstr "面板使用 HTTP Basic 认证，请通过 HTTPS 访问，避免明文传输凭据。"
 
-msgid "Use public or strict when the service is reachable beyond a trusted LAN."
-msgstr "服务可从可信局域网外访问时，请使用 public 或 strict 安全档位。"
+msgid "Use Public or Strict public when the service is reachable outside a trusted LAN."
+msgstr "如果可信局域网以外的设备也能访问本服务，请选择“公网”或“严格公网”。"
+
+msgid "Use an HTTP(S) or SOCKS URL with a port, or a cors: relay URL."
+msgstr "填写包含端口的 HTTP(S) 或 SOCKS 代理地址，也可使用 cors: 中继地址。"
+
+msgid "Use an HTTP(S) prefix without credentials, a query or a fragment."
+msgstr "请使用不含账号密码、查询参数或片段标识的 HTTP(S) 地址前缀。"
+
+msgid "Use at most three decimal places."
+msgstr "最多保留三位小数。"
+
+msgid "Use router local time. The window can cross midnight. Equal start and end times allow installation all day."
+msgstr "按路由器本地时间执行，可跨午夜。起止时间相同表示全天允许安装。"
+
+msgid "Use stale cache if a download fails"
+msgstr "下载失败时使用旧缓存"
+
+msgid "Use the default when the requested configuration cannot be loaded."
+msgstr "无法加载请求指定的模板时，改用默认转换模板。"
 
 msgid "Validating"
 msgstr "正在验证"
@@ -418,14 +682,14 @@ msgstr "已验证"
 msgid "Verifying"
 msgstr "正在校验"
 
-msgid "Version"
-msgstr "版本"
+msgid "Version at last check"
+msgstr "上次检查发现的版本"
 
-msgid "Wait for it to finish before changing automatic update settings."
-msgstr "请等待升级事务完成后再修改自动升级设置。"
+msgid "Version before manual rollback"
+msgstr "手动回滚前的版本"
 
-msgid "Wait for it to finish before changing runtime settings."
-msgstr "请等待升级事务完成后再修改运行设置。"
+msgid "Version information"
+msgstr "版本信息"
 
 msgid "Warning"
 msgstr "警告"
@@ -433,95 +697,5 @@ msgstr "警告"
 msgid "Weekly"
 msgstr "每周"
 
-msgid "When disabled, automatic checks only report that an update is available."
-msgstr "禁用后，自动检查只会报告有可用更新，不会自动安装。"
-
-msgid "Yes"
-msgstr "是"
-
-msgid "An update is available."
-msgstr "有可用更新。"
-
-msgid "Checking the latest stable GitHub Release."
-msgstr "正在检查最新稳定版 GitHub Release。"
-
-msgid "Downloading verified update packages into persistent cache."
-msgstr "正在将已验证的更新包下载到持久化缓存。"
-
-msgid "Installing the update package."
-msgstr "正在安装更新包。"
-
-msgid "Installing version %s."
-msgstr "正在安装版本 %s。"
-
-msgid "Installed version %s is newer than the latest stable Release."
-msgstr "已安装版本 %s 高于最新稳定版 Release。"
-
-msgid "Preparing the update transaction."
-msgstr "正在准备更新事务。"
-
-msgid "Recovering an interrupted update transaction."
-msgstr "正在恢复中断的更新事务。"
-
-msgid "Refreshing LuCI and validating the installed version."
-msgstr "正在刷新 LuCI 并验证已安装版本。"
-
-msgid "Release metadata and package integrity are verified."
-msgstr "Release 元数据和安装包完整性已验证。"
-
-msgid "Stopping the service gracefully."
-msgstr "正在安全停止服务。"
-
-msgid "The installed version is current."
-msgstr "当前已安装版本已是最新版本。"
-
-msgid "The installed version is newer than the latest stable Release."
-msgstr "已安装版本高于最新稳定版 Release。"
-
-msgid "The interrupted update transaction was recovered."
-msgstr "中断的更新事务已恢复。"
-
-msgid "The package is installed; retry the updater service reload."
-msgstr "安装包已完成安装；请重试重新加载自动更新服务。"
-
-msgid "The package is installed; review the saved runtime settings."
-msgstr "安装包已完成安装；请检查已保存的运行设置。"
-
-msgid "The previous package was restored and validated."
-msgstr "上一版本安装包已恢复并通过验证。"
-
-msgid "The update is installed, validated and rollback-ready."
-msgstr "更新已安装并通过验证，且已准备好回滚。"
-
-msgid "The update task is queued."
-msgstr "更新任务已进入队列。"
-
-msgid "The update transaction could not be recovered."
-msgstr "无法恢复更新事务。"
-
-msgid "The update transaction failed."
-msgstr "更新事务失败。"
-
-msgid "The updater is idle."
-msgstr "自动更新程序处于空闲状态。"
-
-msgid "Update status is unavailable."
-msgstr "无法获取更新状态。"
-
-msgid "Validation failed; restoring the previous package."
-msgstr "验证失败；正在恢复上一版本安装包。"
-
-msgid "Verifying Release metadata and package integrity."
-msgstr "正在验证 Release 元数据和安装包完整性。"
-
-msgid "Version %s is available."
-msgstr "版本 %s 可用。"
-
-msgid "Version %s is current."
-msgstr "版本 %s 已是最新版本。"
-
-msgid "Version %s is installed, validated and rollback-ready."
-msgstr "版本 %s 已安装并通过验证，且已准备好回滚。"
-
-msgid "IPK packages are updated manually. Download the Release IPK matching the device package architecture, then install it with opkg."
-msgstr "IPK 软件包需手动升级。下载与设备软件包架构匹配的 Release IPK，再使用 opkg 安装。"
+msgid "print_debug_info forces verbose logging. Changing the log level disables print_debug_info."
+msgstr "print_debug_info 已强制启用详细日志。修改日志级别会关闭此选项。"

@@ -3,13 +3,13 @@
 		"description": "Grant access to fixed SubConverter-Extended management actions",
 		"read": {
 			"ubus": {
-				"luci.subconverter_extended": [ "status", "update_status", "logs" ]
+				"luci.subconverter_extended": [ "status", "update_status", "logs", "preferences" ]
 			},
 			"uci": [ "subconverter-extended" ]
 		},
 		"write": {
 			"ubus": {
-				"luci.subconverter_extended": [ "service_action", "update_action" ]
+				"luci.subconverter_extended": [ "service_action", "update_action", "save_preferences" ]
 			},
 			"uci": [ "subconverter-extended" ]
 		}

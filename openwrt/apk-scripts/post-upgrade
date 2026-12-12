@@ -93,7 +93,12 @@ fi
 
 if [ -z "$root" ]; then
 	[ "$was_enabled" = 'true' ] || /etc/init.d/subconverter-extended disable >/dev/null 2>&1 || result=1
-	[ "$was_running" = 'true' ] || /etc/init.d/subconverter-extended stop >/dev/null 2>&1 || result=1
+	if [ "$was_running" != 'true' ]; then
+		/etc/init.d/subconverter-extended stop >/dev/null 2>&1 || result=1
+	elif [ "$was_enabled" != 'true' ] && [ "$result" -eq 0 ]; then
+		# default_postinst skips services without a boot link during upgrades.
+		/etc/init.d/subconverter-extended start >/dev/null 2>&1 || result=1
+	fi
 	[ "$updater_running" = 'true' ] || /etc/init.d/subconverter-extended-updater stop >/dev/null 2>&1 || result=1
 	rm -f "$state_file"
 fi

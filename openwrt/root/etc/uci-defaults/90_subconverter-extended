@@ -21,7 +21,6 @@ ensure_option() {
 }
 
 ensure_section service service || exit 1
-ensure_option service config_version 1 || exit 1
 ensure_option service config_file /etc/subconverter/pref.toml || exit 1
 
 ensure_section update update || exit 1
@@ -39,10 +38,36 @@ if [ "$package_manager" = ipk ]; then
 	uci set "$PACKAGE.update.auto_check=0" || exit 1
 fi
 
-uci commit "$PACKAGE" || exit 1
-
 /usr/libexec/subconverter-extended-runtime-dir || exit 1
 mkdir -p /etc/subconverter/update /tmp/subconverter-extended/cache || exit 1
+
+# A rollback to an earlier LuCI can create overrides even with a v2 config.
+keys='listen_address listen_port security_profile allow_public_upload resource_control log_level statistics_enabled'
+overrides="$(ucode -e '
+	import { cursor } from "uci";
+	const settings = cursor().get_all("subconverter-extended", "service");
+	const changes = {};
+	for (let key in ARGV)
+		if (length(settings[key]))
+			changes[key] = settings[key];
+	if (length(changes))
+		printf("%J", changes);
+' -- $keys)" || exit 1
+if [ -n "$overrides" ]; then
+	file="$(uci -q get "$PACKAGE.service.config_file")" || exit 1
+	case "$file" in /*) ;; *) file="/etc/subconverter/$file" ;; esac
+	if ! /usr/bin/subconverter-extended --preferences migrate "$file" "$overrides" >/dev/null; then
+		uci set "$PACKAGE.service.config_version=1"
+		uci commit "$PACKAGE"
+		logger -t "$PACKAGE" 'Cannot migrate service preferences. Original UCI settings retained.'
+		exit 1
+	fi
+fi
+for key in $keys; do
+	uci -q delete "$PACKAGE.service.$key" || :
+done
+uci set "$PACKAGE.service.config_version=2" || exit 1
+uci commit "$PACKAGE" || exit 1
 
 if [ ! -e /etc/subconverter/base ] && [ ! -L /etc/subconverter/base ]; then
 	ln -s /opt/subconverter-extended/base/base /etc/subconverter/base || exit 1

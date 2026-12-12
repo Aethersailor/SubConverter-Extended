@@ -236,6 +236,8 @@ std::string publishRuntimeState() {
   writer.String(global.listenAddress.c_str());
   writer.Key("listen_port");
   writer.Int(global.listenPort);
+  writer.Key("statistics_enabled");
+  writer.Bool(global.statisticsEnabled);
   writer.Key("version");
   writer.String(VERSION);
   writer.Key("build_id");

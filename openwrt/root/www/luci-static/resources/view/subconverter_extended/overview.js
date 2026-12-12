@@ -4,174 +4,206 @@
 'require ui';
 'require subconverter_extended.api as api';
 
-function text(value, fallback) {
-	return value === undefined || value === null || value === '' ? fallback : String(value);
-}
-
-function yesNo(value) {
-	return value ? _('Yes') : _('No');
-}
-
-function serviceState(status) {
-	if (!status.service || status.service.running !== true)
+function serviceState(service) {
+	if (!service.running)
 		return _('Stopped');
-
-	const labels = {
-		configured: _('Running; runtime endpoint configured'),
-		starting: _('Starting'),
-		stopped: _('Stopped')
-	};
-	return labels[status.service.health] || _('Running');
+	return service.health === 'starting' ? _('Starting') : _('Running');
 }
 
-function updateState(status) {
-	const labels = {
-		idle: _('Idle'),
-		queued: _('Queued'),
-		preparing: _('Preparing'),
-		checking: _('Checking'),
-		available: _('Update available'),
-		up_to_date: _('Up to date'),
-		downloading: _('Downloading'),
-		verifying: _('Verifying'),
-		verified: _('Verified'),
-		stopping: _('Stopping service'),
-		installing: _('Installing'),
-		validating: _('Validating'),
-		completed: _('Completed'),
-		rolling_back: _('Rolling back'),
-		rolled_back: _('Rolled back'),
-		success: _('Completed'),
-		error: _('Failed'),
-		recovering: _('Recovering'),
-		recovered: _('Recovered'),
-		recovery_failed: _('Recovery failed'),
-		configuration_error: _('Installed; configuration reload failed'),
-		updater_error: _('Installed; updater reload failed'),
-		newer_local: _('Local build is newer'),
-		unavailable: _('Unavailable')
-	};
-	return labels[status && status.state] || text(status && status.state, _('Not checked'));
+function row(title, ...values) {
+	return E('div', { class: 'cbi-value' }, [
+		E('label', { class: 'cbi-value-title' }, [ title ]),
+		E('div', { class: 'cbi-value-field', style: 'display:flex; flex-wrap:wrap; align-items:center; gap:.5em' }, values)
+	]);
 }
 
-function updateBusy(status) {
-	return [ 'queued', 'preparing', 'checking', 'downloading', 'verified',
-		'stopping', 'installing', 'validating', 'rolling_back', 'recovering' ]
-		.indexOf(status && status.state) >= 0;
-}
-
-function endpoint(port, path) {
-	let host = window.location.hostname;
-	if (host.indexOf(':') >= 0 && host.charAt(0) !== '[')
-		host = '[' + host + ']';
-	return 'http://' + host + ':' + port + path;
-}
-
-function actionButton(label, action, status, updater, primary) {
-	const running = status.service && status.service.running === true;
-	let disabled = updateBusy(updater);
-	if (action === 'start')
-		disabled = disabled || running;
-	else if (action === 'stop' || action === 'restart')
-		disabled = disabled || !running;
-
-	return E('button', {
-		class: primary ? 'btn cbi-button-positive' : 'btn cbi-button-action',
-		disabled: disabled ? '' : null,
-		click: function(event) {
-			const button = event.currentTarget;
-			button.disabled = true;
-			return api.serviceAction(action).then(function() {
-				ui.addNotification(null, E('p', {}, [ _('Service action completed.') ]), 'info');
-				window.setTimeout(function() { window.location.reload(); }, 500);
-			}).catch(function(error) {
-				button.disabled = disabled;
-				api.notifyError(error);
-			});
+function addressRow(title, base) {
+	const input = E('input', {
+		type: 'text', class: 'cbi-input-text', readonly: '', 'aria-label': title,
+		value: base + '/sub', click: ev => ev.target.select()
+	});
+	const button = E('button', {
+		class: 'btn cbi-button-action',
+		click: async function() {
+			input.select();
+			try {
+				if (navigator.clipboard)
+					await navigator.clipboard.writeText(input.value);
+				else if (!document.execCommand('copy'))
+					throw new Error();
+				button.textContent = _('Copied');
+				window.setTimeout(() => { button.textContent = _('Copy'); }, 1600);
+			}
+			catch (e) {
+				input.focus();
+				input.select();
+				ui.addNotification(null, E('p', {}, [ _('Address selected. Copy it manually.') ]), 'info');
+			}
 		}
-	}, [ label ]);
+	}, [ _('Copy') ]);
+
+	return row(title, input, button);
 }
 
-function renderStatus(status, updater) {
-	const config = status.config || {};
-	const build = status.build || {};
-	const service = status.service || {};
-	const port = config.listen_port || 25500;
-	const effectivePort = config.effective_listen_port || port;
-	const revision = build.revision ? String(build.revision).slice(0, 12) : null;
-	const inherited = _('Inherited from pref.toml');
+function renderAddresses(config) {
+	const address = config.effective_listen_address;
+	const port = config.effective_listen_port;
+	const router = window.location.hostname;
+	const rows = [];
+	const v6 = address.includes(':');
+	const loopback = v6 ? '[::1]' : address.startsWith('127.') ? address : '127.0.0.1';
+	const local = address === 'localhost' || address === '::1' || address.startsWith('127.');
+	const wildcard = address === '0.0.0.0' || address === '::' || address === '*';
+
+	if (local || wildcard)
+		rows.push(addressRow(_('On this router (OpenClash)'), 'http://' + loopback + ':' + port));
+
+	if (local)
+		rows.push(E('p', {}, [ _('Only applications on this router can connect.') ]));
+	else if (wildcard && v6 !== router.includes(':'))
+		rows.push(E('p', {}, [ _('The LuCI host does not match the listening address family. Use the router address for the selected protocol.') ]));
+	else {
+		const host = wildcard ? router : v6 ? '[' + address + ']' : address;
+		const base = 'http://' + host + ':' + port;
+		rows.push(addressRow(_('Other devices'), base));
+		if (wildcard)
+			rows.push(E('div', { class: 'cbi-section-descr' }, [
+				_('This address uses the current LuCI host. Check that the client can reach the service port.')
+			]));
+
+		const links = [ [ '/inspect', _('Inspect') ], [ '/version', _('Version information') ] ];
+		if (config.effective_statistics_enabled)
+			links.push([ '/dashboard', _('Dashboard') ]);
+		rows.push(row(_('Application pages'), ...links.map(([ path, label ]) =>
+			E('a', { class: 'btn cbi-button-action', href: base + path, target: '_blank',
+				rel: 'noopener noreferrer' }, [ label ])
+		)));
+	}
+	return E('div', { class: 'cbi-section' }, [
+		E('h3', {}, [ _('Conversion addresses') ]),
+		E('div', { class: 'cbi-section-node', style: 'padding-block:.75em' }, rows)
+	]);
+}
+
+function renderDetails(status, updater) {
+	const { build, config } = status;
+	const stats = config.effective_statistics_enabled;
+	const unavailable = _('Unavailable');
+	const buildTime = Date.parse(build.build_date);
 	const rows = [
-		[ _('Service status'), serviceState(status) ],
-		[ _('Start at boot'), yesNo(service.enabled === true) ],
-		[ _('Version'), text(build.version, _('Unavailable')) ],
-		[ _('Revision'), text(revision, _('Unavailable')) ],
-		[ _('Build date'), text(build.build_date, _('Unavailable')) ],
-		[ _('Configuration file'), text(config.config_file, '/etc/subconverter/pref.toml') ],
-		[ _('Listen address override'), text(config.listen_address, inherited) ],
-		[ _('Listen port override'), text(config.listen_port, inherited) ],
-		[ _('Effective listen address'), text(config.effective_listen_address, _('Unavailable')) ],
-		[ _('Effective listen port'), text(effectivePort, _('Unavailable')) ],
-		[ _('Security profile override'), text(config.security_profile, inherited) ],
-		[ _('Public upload override'), text(config.allow_public_upload, inherited) ],
-		[ _('Resource profile override'), text(config.resource_control, inherited) ],
-		[ _('Log level override'), text(config.log_level, inherited) ],
-		[ _('Statistics override'), config.statistics_enabled === null || config.statistics_enabled === undefined ? inherited : (config.statistics_enabled ? _('Enabled') : _('Disabled')) ],
-		[ _('Update status'), updateState(updater) ]
+		[ _('Configuration file'), config.config_file ],
+		[ _('Listen address'), config.effective_listen_address ],
+		[ _('Listen port'), config.effective_listen_port ],
+		[ _('Statistics'), stats == null ? unavailable : stats ? _('Enabled') : _('Disabled') ],
+		[ _('Revision'), build.revision?.slice(0, 12) ],
+		[ _('Build date'), Number.isFinite(buildTime) ? new Date(buildTime).toLocaleString() : build.build_date ],
+		[ _('Update status'), api.stateLabel(updater) ]
 	];
 
-	return E('div', { class: 'cbi-section' }, [
-		E('h3', {}, _('Runtime status')),
-		E('table', { class: 'table' }, rows.map(function(row) {
-			return E('tr', { class: 'tr' }, [
-				E('td', { class: 'td left', width: '35%' }, [ row[0] ]),
-				E('td', { class: 'td left' }, [ row[1] ])
-			]);
-		}))
-	]);
+	return E('table', { class: 'table' }, rows.map(([ title, value ]) =>
+		E('tr', { class: 'tr' }, [
+			E('td', { class: 'td left', width: '35%' }, [ title ]),
+			E('td', { class: 'td left' }, [ value || unavailable ])
+		])
+	));
 }
 
-function renderControls(status, updater) {
-	const service = status.service || {};
-	const config = status.config || {};
-	const port = config.effective_listen_port || config.listen_port || 25500;
-	return E('div', { class: 'cbi-section' }, [
-		E('h3', {}, _('Service controls')),
-		E('p', {}, _('Runtime state and start-at-boot are controlled independently.')),
-		E('div', { class: 'cbi-page-actions' }, [
-			actionButton(_('Start'), 'start', status, updater, true), ' ',
-			actionButton(_('Stop'), 'stop', status, updater, false), ' ',
-			actionButton(_('Restart'), 'restart', status, updater, false), ' ',
-			actionButton(service.enabled ? _('Disable start at boot') : _('Enable start at boot'), service.enabled ? 'disable' : 'enable', status, updater, false)
-		]),
-		E('h3', {}, _('Application pages')),
-		E('p', {}, _('Links use the router address currently open in your browser and the effective runtime port reported by the service.')),
-		E('div', { class: 'cbi-page-actions' }, [
-			E('a', { class: 'btn cbi-button-action', href: endpoint(port, '/version'), target: '_blank', rel: 'noopener noreferrer' }, [ _('Version') ]), ' ',
-			E('a', { class: 'btn cbi-button-action', href: endpoint(port, '/inspect'), target: '_blank', rel: 'noopener noreferrer' }, [ _('Inspect') ]), ' ',
-			E('a', { class: 'btn cbi-button-action', href: endpoint(port, '/dashboard'), target: '_blank', rel: 'noopener noreferrer' }, [ _('Dashboard') ])
-		])
-	]);
+function loadStatus() {
+	return Promise.all([ api.status(), api.updateStatus() ]);
 }
 
 return view.extend({
-	load: function() {
-		return Promise.all([ api.status(), api.updateStatus() ]);
-	},
+	load: loadStatus,
 
-	render: function(data) {
-		const status = data[0];
-		const updater = data[1];
-		const live = E('div', {}, [ renderStatus(status, updater), renderControls(status, updater) ]);
+	render: function(initial) {
+		const state = E('strong', { 'aria-live': 'polite' });
+		const boot = E('span');
+		const version = E('span');
+		const addresses = E('div');
+		const details = E('div');
+		const warning = E('div', { class: 'alert-message warning', hidden: '' });
+		const power = E('button', { class: 'btn', click: () => act(status.service.running ? 'stop' : 'start') });
+		const restart = E('button', { class: 'btn cbi-button-action', click: () => act('restart') }, [ _('Restart') ]);
+		const toggle = E('button', { class: 'btn cbi-button-action', click: () => act(status.service.enabled ? 'disable' : 'enable') });
+		let status, updater, pending = false;
 
-		poll.add(function() {
-			return Promise.all([ api.status(), api.updateStatus() ]).then(function(fresh) {
-				live.replaceChildren(renderStatus(fresh[0], fresh[1]), renderControls(fresh[0], fresh[1]));
-			}).catch(api.notifyError);
+		function controls() {
+			const locked = pending || !api.canWrite() || api.busy(updater);
+			power.disabled = toggle.disabled = locked;
+			restart.disabled = locked || !status.service.running;
+		}
+
+		function refresh([ next, update ]) {
+			const { service, config } = next;
+			const changed = !status || service.running !== status.service.running ||
+				config.effective_listen_address !== status.config.effective_listen_address ||
+				config.effective_listen_port !== status.config.effective_listen_port ||
+				config.effective_statistics_enabled !== status.config.effective_statistics_enabled;
+			if (changed) {
+				addresses.replaceChildren();
+				if (service.running && config.effective_listen_address && config.effective_listen_port)
+					addresses.appendChild(renderAddresses(config));
+			}
+			if (changed || next.build.revision !== status.build.revision ||
+			    config.config_file !== status.config.config_file || api.stateLabel(updater) !== api.stateLabel(update))
+				details.replaceChildren(renderDetails(next, update));
+			status = next;
+			updater = update;
+			state.textContent = serviceState(service);
+			boot.textContent = service.enabled ? _('Enabled') : _('Disabled');
+			version.textContent = next.build.version || _('Unavailable');
+			power.textContent = service.running ? _('Stop') : _('Start');
+			power.className = service.running ? 'btn cbi-button-negative' : 'btn cbi-button-positive';
+			toggle.textContent = service.enabled ? _('Disable start at boot') : _('Enable start at boot');
+			warning.hidden = !api.busy(update) && !config.pending;
+			warning.textContent = api.busy(update)
+				? _('Service controls are locked during an update.') + ' ' + api.stateLabel(update)
+				: _('The configuration has changed. Apply the settings or restart the service to use them.');
+			controls();
+		}
+
+		async function act(action) {
+			pending = true;
+			controls();
+			try {
+				await api.serviceAction(action);
+				refresh(await loadStatus());
+			}
+			catch (e) {
+				api.notifyError(e);
+			}
+			finally {
+				pending = false;
+				controls();
+			}
+		}
+
+		refresh(initial);
+		poll.add(async function() {
+			if (pending)
+				return;
+			try {
+				const data = await loadStatus();
+				if (!pending)
+					refresh(data);
+			}
+			catch (e) {
+				warning.textContent = _('Unable to refresh service status. Retrying automatically.');
+				warning.hidden = false;
+			}
 		}, 5);
 
 		return E('div', {}, [
-			E('h2', {}, _('SubConverter-Extended - Overview')),
-			live
+			E('h2', {}, [ _('SubConverter-Extended') ]),
+			warning,
+			E('div', { class: 'cbi-section cbi-section-node', style: 'padding-block:1em' }, [
+				row(_('Service status'), state, version, restart, power),
+				row(_('Start at boot'), boot, toggle)
+			]),
+			addresses,
+			E('div', { class: 'cbi-section', style: 'padding:1em' }, [
+				E('details', {}, [ E('summary', {}, [ _('Runtime details') ]), details ])
+			])
 		]);
 	},
 

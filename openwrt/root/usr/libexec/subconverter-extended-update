@@ -40,6 +40,7 @@ PENDING_FILE="${PERSIST_DIR}/pending.json"
 LAST_GOOD_FILE="${PERSIST_DIR}/last-good.json"
 ROLLBACK_FILE="${PERSIST_DIR}/rollback.json"
 LAST_FAILURE_FILE="${PERSIST_DIR}/last-failure.json"
+MANUAL_ROLLBACK_REASON='Manual rollback cooldown prevents immediate automatic reinstall.'
 
 UPDATE_ROOT='/opt/subconverter-extended-update'
 DEFAULT_APK_CACHE="${UPDATE_ROOT}/apk-cache"
@@ -126,7 +127,7 @@ write_state() {
   refresh_persistent_summary
   state_tmp="${STATE_FILE}.$$"
   cat > "$state_tmp" <<EOF
-{"ok":${STATE_OK},"state":"$(json_escape "$STATE_NAME")","current_version":"$(json_escape "$STATE_CURRENT_VERSION")","latest_version":"$(json_escape "$STATE_LATEST_VERSION")","architecture":"$(json_escape "$ARCH")","available":${STATE_AVAILABLE},"updated_at":$(now_epoch),"source":"$(json_escape "$STATE_SOURCE")","api_source":"$(json_escape "$STATE_API_SOURCE")","download_source":"$(json_escape "$STATE_DOWNLOAD_SOURCE")","operation":"$(json_escape "$STATE_OPERATION")","message":"$(json_escape "$STATE_MESSAGE")","error":"$(json_escape "$STATE_ERROR")","progress":${STATE_PROGRESS},"rollback_available":${STATE_ROLLBACK_AVAILABLE},"last_good_version":"$(json_escape "$STATE_LAST_GOOD_VERSION")","last_good_at":"$(json_escape "$STATE_LAST_GOOD_AT")","last_failure_version":"$(json_escape "$STATE_LAST_FAILURE_VERSION")","last_failure_at":"$(json_escape "$STATE_LAST_FAILURE_AT")"}
+{"ok":${STATE_OK},"state":"$(json_escape "$STATE_NAME")","current_version":"$(json_escape "$STATE_CURRENT_VERSION")","latest_version":"$(json_escape "$STATE_LATEST_VERSION")","architecture":"$(json_escape "$ARCH")","available":${STATE_AVAILABLE},"updated_at":$(now_epoch),"source":"$(json_escape "$STATE_SOURCE")","api_source":"$(json_escape "$STATE_API_SOURCE")","download_source":"$(json_escape "$STATE_DOWNLOAD_SOURCE")","operation":"$(json_escape "$STATE_OPERATION")","message":"$(json_escape "$STATE_MESSAGE")","error":"$(json_escape "$STATE_ERROR")","progress":${STATE_PROGRESS},"rollback_available":${STATE_ROLLBACK_AVAILABLE},"last_good_version":"$(json_escape "$STATE_LAST_GOOD_VERSION")","last_good_at":"$(json_escape "$STATE_LAST_GOOD_AT")","last_failure_version":"$(json_escape "$STATE_LAST_FAILURE_VERSION")","last_failure_at":"$(json_escape "$STATE_LAST_FAILURE_AT")","manual_rollback_cooldown":${STATE_MANUAL_ROLLBACK_COOLDOWN}}
 EOF
   mv -f "$state_tmp" "$STATE_FILE"
 }
@@ -136,6 +137,11 @@ refresh_persistent_summary() {
   STATE_LAST_GOOD_AT="$(json_one "$LAST_GOOD_FILE" '@.installed_at' 2>/dev/null || :)"
   STATE_LAST_FAILURE_VERSION="$(json_one "$LAST_FAILURE_FILE" '@.version' 2>/dev/null || :)"
   STATE_LAST_FAILURE_AT="$(json_one "$LAST_FAILURE_FILE" '@.failed_at' 2>/dev/null || :)"
+  STATE_MANUAL_ROLLBACK_COOLDOWN='false'
+  if [ -n "$STATE_LAST_FAILURE_VERSION" ] && \
+     [ "$(json_one "$LAST_FAILURE_FILE" '@.reason' 2>/dev/null || :)" = "$MANUAL_ROLLBACK_REASON" ]; then
+    STATE_MANUAL_ROLLBACK_COOLDOWN='true'
+  fi
 }
 
 set_state() {
@@ -1084,7 +1090,6 @@ apply_deferred_main_reload() {
 
 runtime_port() {
   port="$(json_one "$RUNTIME_STATE_FILE" '@.listen_port' 2>/dev/null || :)"
-  [ -n "$port" ] || port="$(uci -q get subconverter-extended.service.listen_port 2>/dev/null || :)"
   case "$port" in
     ''|*[!0-9]*) port=25500 ;;
   esac
@@ -1370,14 +1375,14 @@ rollback_transaction() {
   fi
   if ! verify_cached_apk "$recovery_cache_file" "$recovery_size" "$recovery_sha"; then
     STATE_ERROR="Rollback package integrity check failed after update failure: ${failure_reason}"
-    write_last_failure "$STATE_LATEST_VERSION" "$STATE_ERROR"
-    write_state
+    write_last_failure "$target_version" "$STATE_ERROR"
+    set_state recovery_failed false 100 '' "$STATE_ERROR"
     return 1
   fi
   if ! install_cached_apk "$recovery_cache_file" recover; then
     STATE_ERROR="Rollback APK installation failed after update failure: ${INSTALL_ERROR}"
-    write_last_failure "$STATE_LATEST_VERSION" "$STATE_ERROR"
-    write_state
+    write_last_failure "$target_version" "$STATE_ERROR"
+    set_state recovery_failed false 100 '' "$STATE_ERROR"
     return 1
   fi
   if ! restore_enable_state "$was_enabled" || ! refresh_luci_rpcd; then
@@ -1388,8 +1393,8 @@ rollback_transaction() {
   if ! start_for_validation || \
      ! verify_installed_release "$recovery_version" "$recovery_revision" "$recovery_build_date" "$recovery_cache_file" "$recovery_size" "$recovery_sha"; then
     STATE_ERROR="Rollback package did not pass acceptance: ${VERIFY_ERROR:-unknown rollback error}."
-    write_last_failure "$STATE_LATEST_VERSION" "$STATE_ERROR"
-    write_state
+    write_last_failure "$target_version" "$STATE_ERROR"
+    set_state recovery_failed false 100 '' "$STATE_ERROR"
     return 1
   fi
   if ! restore_running_state_after_success "$was_running" || \
@@ -1407,11 +1412,11 @@ rollback_transaction() {
   canonical_recovery="$(matching_cached_package_copy "$recovery_sha" 2>/dev/null || :)"
   [ -n "$canonical_recovery" ] || {
     STATE_ERROR='Rollback succeeded but its canonical reboot cache entry is missing.'
-    write_state
+    set_state recovery_failed false 100 '' "$STATE_ERROR"
     return 1
   }
   if ! write_last_good "$recovery_version" "$canonical_recovery" "$recovery_size" "$recovery_sha" "$recovery_revision" "$recovery_build_date" || \
-     ! write_last_failure "$STATE_LATEST_VERSION" "$failure_reason"; then
+     ! write_last_failure "$target_version" "$failure_reason"; then
     STATE_ERROR='Rollback passed, but its persistent recovery metadata could not be committed.'
     set_state recovery_failed false 100 '' "$STATE_ERROR"
     return 1
@@ -1440,7 +1445,9 @@ rollback_transaction() {
   refresh_current_version
   STATE_NAME='rolled_back'
   STATE_OK='false'
-  STATE_AVAILABLE='true'
+  if [ "$STATE_OPERATION" = 'apply' ]; then
+    STATE_AVAILABLE='true'
+  fi
   STATE_PROGRESS='100'
   STATE_MESSAGE='The previous package was restored and validated.'
   STATE_ERROR="$failure_reason"
@@ -1594,7 +1601,7 @@ perform_transaction() {
     return $?
   fi
   if [ "$operation" = 'rollback' ]; then
-    if ! write_last_failure "$recovery_version" 'Manual rollback cooldown prevents immediate automatic reinstall.'; then
+    if ! write_last_failure "$recovery_version" "$MANUAL_ROLLBACK_REASON"; then
       rollback_transaction "$recovery_cache_file" "$recovery_size" "$recovery_sha" \
         "$recovery_version" "$recovery_revision" "$recovery_build_date" \
         "$was_running" "$was_enabled" 'Unable to persist manual rollback cooldown.'
@@ -1622,9 +1629,9 @@ perform_transaction() {
       "$was_running" "$was_enabled" 'Unable to commit the completed transaction.'
     return $?
   fi
+  refresh_current_version
+  STATE_AVAILABLE='false'
   if ! apply_deferred_main_reload "$target_version" "$was_running"; then
-    STATE_LATEST_VERSION="$target_version"
-    STATE_AVAILABLE='false'
     STATE_ERROR='The package update committed, but a deferred configuration reload failed.'
     set_state configuration_error false 100 \
       "${target_version} is installed and rollback-ready; review the saved runtime settings." "$STATE_ERROR"
@@ -1632,16 +1639,11 @@ perform_transaction() {
     return 1
   fi
   if ! reload_updater_daemon; then
-    STATE_LATEST_VERSION="$target_version"
-    STATE_AVAILABLE='false'
     STATE_ERROR='The package update committed, but the automatic update daemon did not reload.'
     set_state updater_error false 100 \
       "${target_version} is installed and rollback-ready; retry the updater service reload." "$STATE_ERROR"
     return 1
   fi
-  refresh_current_version
-  STATE_LATEST_VERSION="$target_version"
-  STATE_AVAILABLE='false'
   STATE_ERROR=''
   set_state success true 100 "${target_version} is installed, validated and rollback-ready." ''
   log_message info "${operation} transaction completed successfully at ${target_version}."
@@ -1872,7 +1874,6 @@ rollback_worker() {
     }
   fi
 
-  STATE_LATEST_VERSION="$rollback_version"
   set_state verified true 45 'Rollback and recovery APKs are both verified.' ''
   perform_transaction rollback \
     "$rollback_version" "$rollback_cache_file" "$rollback_size" "$rollback_sha" "$rollback_revision" "$rollback_build_date" \

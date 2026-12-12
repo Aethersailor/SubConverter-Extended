@@ -7,29 +7,16 @@ STOP=10
 PROG=/usr/bin/subconverter-extended
 UPDATER=/usr/libexec/subconverter-extended-update
 SERVICE_LOG=/tmp/subconverter-extended/service.log
-
-append_env_override() {
-	local name="$1"
-	local value="$2"
-
-	[ -n "$value" ] && procd_append_param env "$name=$value"
-}
+ACTIVE_CONFIG=/tmp/subconverter-extended/service.uci
 
 start_service() {
-	local config_file listen_address listen_port security_profile
-	local allow_public_upload resource_control log_level statistics_enabled
+	local config_file config_version
 
 	config_load 'subconverter-extended'
 	config_get config_file service config_file '/etc/subconverter/pref.toml'
-	config_get listen_address service listen_address
-	config_get listen_port service listen_port
-	config_get security_profile service security_profile
-	config_get allow_public_upload service allow_public_upload
-	config_get resource_control service resource_control
-	config_get log_level service log_level
-	config_get statistics_enabled service statistics_enabled
+	config_get config_version service config_version 1
 	/usr/libexec/subconverter-extended-runtime-dir || return 1
-	rm -f /tmp/subconverter-extended/runtime.json || return 1
+	rm -f /tmp/subconverter-extended/runtime.json /tmp/subconverter-extended/active-pref.md5 || return 1
 	if [ -s "$SERVICE_LOG" ]; then
 		tail -c 262144 "$SERVICE_LOG" > "${SERVICE_LOG}.1.tmp" || return 1
 		mv -f "${SERVICE_LOG}.1.tmp" "${SERVICE_LOG}.1" || return 1
@@ -64,21 +51,28 @@ start_service() {
 	procd_set_param env "PREF_PATH=$config_file"
 	procd_append_param env 'SUBCONVERTER_RUNTIME_STATE_FILE=/tmp/subconverter-extended/runtime.json'
 	procd_append_param env 'SUBCONVERTER_LOG_FILE_MAX_BYTES=262144'
-	append_env_override SUBCONVERTER_LISTEN_ADDRESS "$listen_address"
-	append_env_override SUBCONVERTER_LISTEN_PORT "$listen_port"
-	append_env_override SUBCONVERTER_SECURITY_PROFILE "$security_profile"
-	append_env_override SUBCONVERTER_ALLOW_PUBLIC_UPLOAD "$allow_public_upload"
-	append_env_override SUBCONVERTER_RESOURCE_CONTROL "$resource_control"
-	append_env_override SUBCONVERTER_LOG_LEVEL "$log_level"
-	append_env_override SUBCONVERTER_STATISTICS_ENABLED "$statistics_enabled"
+	# A failed migration must not silently widen the listener or change the security profile.
+	if [ "$config_version" = 1 ]; then
+		local key value
+		for key in listen_address listen_port security_profile allow_public_upload resource_control log_level statistics_enabled; do
+			config_get value service "$key"
+			[ -z "$value" ] || procd_append_param env "SUBCONVERTER_$(echo "$key" | tr a-z A-Z)=$value"
+		done
+	fi
 	procd_set_param respawn 3600 5 5
 	procd_set_param term_timeout 30
 	procd_close_instance
+	uci -q show subconverter-extended.service > "$ACTIVE_CONFIG"
 	rm -f /tmp/subconverter-extended/deferred-main-reload
 }
 
 reload_service() {
 	/usr/libexec/subconverter-extended-runtime-dir || return 1
+	# Both daemons share one UCI package. An explicit reload still rereads pref.*.
+	if [ "$1" = config ] && [ -f "$ACTIVE_CONFIG" ] &&
+	   [ "$(uci -q show subconverter-extended.service)" = "$(cat "$ACTIVE_CONFIG")" ]; then
+		return 0
+	fi
 	if [ "$(cat /usr/share/subconverter-extended/package-manager 2>/dev/null)" != ipk ] && \
 	   [ "${SUBCONVERTER_UPDATE_TRANSACTION:-0}" != '1' ] && \
 	   [ -s /etc/subconverter/update/pending.json ]; then
@@ -105,5 +99,5 @@ reload_service() {
 }
 
 service_triggers() {
-	procd_add_reload_trigger 'subconverter-extended'
+	procd_add_config_trigger 'config.change' 'subconverter-extended' /etc/init.d/subconverter-extended reload config
 }

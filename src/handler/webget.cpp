@@ -1232,7 +1232,8 @@ static bool inspectFetchUrl(const std::string &url, FetchContext context, std::s
         return false;
     }
 
-    if(curl_strnequal(url.c_str(), "data:", 5))
+    // Match the inline decoder's scheme check before allowing a non-HTTP URL.
+    if(startsWith(url, "data:"))
         return true;
     if(!curl_strnequal(url.c_str(), "http://", 7) && !curl_strnequal(url.c_str(), "https://", 8))
     {
@@ -2106,6 +2107,8 @@ public:
         dns_wake_->engine = this;
         if(curl_init() != CURLE_OK)
             return;
+        // A blocking DNS lookup would stall the shared curl worker and
+        // delay unrelated transfers.
         const curl_version_info_data *version =
             curl_version_info(CURLVERSION_NOW);
         if(version == nullptr ||
@@ -2145,6 +2148,9 @@ public:
         uint64_t open_connections = deterministic_force_max
                                         ? force_max.outbound_open
                                         : active_limit;
+        // Performance mode can keep extra idle connections for reuse across
+        // bursts, within the descriptor and memory budgets. force_max already
+        // supplies explicit limits for both active and cached connections.
         if(performance_mode_ && !deterministic_force_max)
         {
             const RequestAdmissionSnapshot admission =
@@ -2607,6 +2613,8 @@ private:
         code = public_fetch_result(code, transfer->public_guard);
         clearFetchMemoryWaiter(transfer, false);
         transfer->cancellation_registration.reset();
+        // A transfer waiting for DNS can hold an active slot while its easy
+        // handle is detached from the multi handle.
         if(added)
             active_count_.fetch_sub(1, std::memory_order_relaxed);
         if(added && multi_ && transfer->easy && !transfer->handle_detached)
@@ -2662,6 +2670,8 @@ private:
                       transfer->request.url, transfer->retry_attempts,
                       transfer->retry_jitter_seed, performance_retry)
                         : std::chrono::milliseconds(0);
+        // Backoff counts against the original request deadline. A retry still
+        // belongs to the same caller and observes its cancellation token.
         const bool retry = recoverable &&
             transfer->retry_attempts < retry_limit &&
             !stopping_.load(std::memory_order_acquire) &&
@@ -5569,6 +5579,8 @@ static void startOwnedFetch(OwnedWebGetRequest request, const SettingsSnapshot &
         settings_snapshot->customOpenClashRulesSourceSwitch);
     request.url = source.effective_url;
     request.retention = OwnedWebGetRequest::RetentionPolicy::Result;
+    // An uncached transfer uses its own consumer's deadline and cancellation.
+    // Cacheable transfers can share work across consumers.
     if(!startsWith(request.url, "data:") && request.cache_ttl == 0)
     {
         try
@@ -5658,6 +5670,9 @@ static void startOwnedFetch(OwnedWebGetRequest request, const SettingsSnapshot &
                         owner = false;
                     }
                 }
+                // The operation can become unusable after the registry lookup.
+                // Reuse a completed result only when this request has no DNS
+                // check pending.
                 attach_result = operation->attachConsumer();
                 if(attach_result != CacheFetchOperation::AttachResult::Abandoned &&
                    attach_result != CacheFetchOperation::AttachResult::Retired &&
@@ -5746,6 +5761,8 @@ static void startOwnedFetch(OwnedWebGetRequest request, const SettingsSnapshot &
                 if(dns_host.empty()) {
                     startAsyncOwnedCacheOwner(state);
                 } else {
+                    // Use the shared operation's token so one consumer leaving
+                    // does not stop DNS while other consumers are still attached.
                     const auto token = state->operation->workCancellationToken();
                     publicDnsResolver().check(std::move(dns_host), networkFetchDeadline(work_deadline), token,
                         [state, token](CURLcode code) {

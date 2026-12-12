@@ -273,9 +273,13 @@ RUN set -xe && \
       rmdir /runtime-root/lib 2>/dev/null || true; \
     fi
 
+FROM builder AS openwrt-preferences
+RUN ninja -j ${THREADS} subconverter-preferences && ${ARM_TRIPLET}-strip subconverter-preferences
+
 # Small CI-only export image. It reuses the completed builder cache without
 # loading the full compiler toolchain into the runner's Docker daemon.
 FROM scratch AS ci-export
+COPY --from=openwrt-preferences /src/subconverter-preferences /src/subconverter-preferences
 COPY --from=builder /src/subconverter /src/subconverter
 COPY --from=go-builder /build/bridge/subconverter-update /src/subconverter-update
 COPY --from=builder /runtime-root /runtime-root
