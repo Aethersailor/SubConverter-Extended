@@ -6,6 +6,7 @@
 #include <stdexcept>
 #include <utility>
 #include <cstring>
+#include "parser/config/canonical_proxy.h"
 #include "parser/config/proxy_utils.h"
 #include "utils/parser_memory.h"
 #include "utils/string.h"
@@ -66,95 +67,111 @@ private:
   size_t subscription_size_;
 };
 
-// Extract the fields used by filters, scripts and target overrides while the
-// bridge JSON is already parsed. Keep the complete mapping for Clash output.
-void projectProxyOptions(const nlohmann::json &canonical, Proxy &node) {
+using Value = CanonicalProxy::Value;
+
+const Value *field(const Value &object, const char *key) {
+  const auto it = object.FindMember(key);
+  return it == object.MemberEnd() ? nullptr : &it->value;
+}
+
+const Value *objectField(const Value &object, const char *key) {
+  const auto *value = field(object, key);
+  return value && value->IsObject() ? value : nullptr;
+}
+
+std::string stringField(const Value &object, const char *key,
+                        std::string fallback = {}) {
+  const auto *value = field(object, key);
+  if (!value)
+    return fallback;
+  if (!value->IsString())
+    throw std::runtime_error(std::string("Invalid Mihomo string field: ") + key);
+  return std::string(CanonicalProxy::text(*value));
+}
+
+std::string scalarText(const Value &value) {
+  if (value.IsString())
+    return std::string(CanonicalProxy::text(value));
+  if (value.IsBool())
+    return value.GetBool() ? "true" : "false";
+  if (value.IsUint64())
+    return std::to_string(value.GetUint64());
+  if (value.IsInt64())
+    return std::to_string(value.GetInt64());
+  return nlohmann::json(value.GetDouble()).dump();
+}
+
+void projectProxyOptions(const Value &canonical, Proxy &node) {
   const bool is_vless = node.Type == ProxyType::VLESS;
   const bool is_hysteria2 = node.Type == ProxyType::Hysteria2;
 
-  for (auto it = canonical.begin(); it != canonical.end(); ++it) {
-    const std::string &key = it.key();
-    if (!it->is_string() && !it->is_boolean() && !it->is_number())
+  for (const auto &item : canonical.GetObject()) {
+    const auto key = CanonicalProxy::text(item.name);
+    const auto &value = item.value;
+    if (!value.IsString() && !value.IsBool() && !value.IsNumber())
       continue;
-
-    std::string value;
-    if (it->is_string())
-      value = it->get<std::string>();
-    else if (it->is_boolean())
-      value = it->get<bool>() ? "true" : "false";
-    else
-      value = it->dump();
-
     if (key == "password")
-      node.Password = value;
+      node.Password = scalarText(value);
     else if (key == "cipher" || key == "method")
-      node.EncryptMethod = value;
+      node.EncryptMethod = scalarText(value);
     else if (key == "uuid")
-      node.UserId = value;
+      node.UserId = scalarText(value);
     else if (key == "alterId")
-      node.AlterId = std::stoi(value);
+      node.AlterId = std::stoi(scalarText(value));
     else if (key == "udp") {
-      // The Go bridge also accepts 0/1 and strconv.ParseBool spellings.
-      node.UDP = value == "true" || value == "1" || value == "True" ||
-                 value == "TRUE" || value == "t" || value == "T";
+      const auto flag = scalarText(value);
+      node.UDP = flag == "true" || flag == "1" || flag == "True" ||
+                 flag == "TRUE" || flag == "t" || flag == "T";
     } else if (is_hysteria2 && key == "skip-cert-verify")
-      node.AllowInsecure = (value == "true");
-    else if (key == "tls")
-      node.TLSStr = is_vless && value == "true" ? "tls" : value;
-    else if (key == "sni" || key == "servername")
-      node.ServerName = value;
+      node.AllowInsecure = scalarText(value) == "true";
+    else if (key == "tls") {
+      node.TLSStr = scalarText(value);
+      if (is_vless && node.TLSStr == "true")
+        node.TLSStr = "tls";
+    } else if (key == "sni" || key == "servername")
+      node.ServerName = scalarText(value);
     else if (key == "network")
-      node.TransferProtocol = value;
+      node.TransferProtocol = scalarText(value);
     else if (is_vless && key == "flow")
-      node.Flow = value;
-    else if (is_vless &&
-             (key == "client-fingerprint" || key == "fingerprint"))
-      node.Fingerprint = value;
+      node.Flow = scalarText(value);
+    else if (is_vless && (key == "client-fingerprint" || key == "fingerprint"))
+      node.Fingerprint = scalarText(value);
     else if (is_vless && key == "packet-encoding")
-      node.PacketEncoding = value;
+      node.PacketEncoding = scalarText(value);
     else if (is_hysteria2 && key == "obfs")
-      node.OBFSParam = value;
+      node.OBFSParam = scalarText(value);
     else if (is_hysteria2 && key == "obfs-password")
-      node.OBFSPassword = value;
+      node.OBFSPassword = scalarText(value);
     else if (is_hysteria2 && key == "ports")
-      node.Ports = value;
+      node.Ports = scalarText(value);
   }
 
   if (!is_vless)
     return;
-
-  if (const auto ws = canonical.find("ws-opts");
-      ws != canonical.end() && ws->is_object()) {
-    node.Path = ws->value("path", std::string());
-    if (const auto headers = ws->find("headers");
-        headers != ws->end() && headers->is_object()) {
-      node.Host = headers->value("Host", headers->value("host", std::string()));
-      node.Edge = headers->value("Edge", headers->value("edge", std::string()));
+  if (const auto *ws = objectField(canonical, "ws-opts")) {
+    node.Path = stringField(*ws, "path");
+    if (const auto *headers = objectField(*ws, "headers")) {
+      node.Host = stringField(*headers, "Host", stringField(*headers, "host"));
+      node.Edge = stringField(*headers, "Edge", stringField(*headers, "edge"));
     }
   }
-
-  if (const auto grpc = canonical.find("grpc-opts");
-      grpc != canonical.end() && grpc->is_object() && !grpc->empty()) {
-    node.GRPCServiceName = grpc->value("grpc-service-name", std::string());
+  if (const auto *grpc = objectField(canonical, "grpc-opts");
+      grpc && grpc->MemberCount()) {
+    node.GRPCServiceName = stringField(*grpc, "grpc-service-name");
     node.Path = node.GRPCServiceName;
-    node.GRPCMode = grpc->value("grpc-mode", std::string());
+    node.GRPCMode = stringField(*grpc, "grpc-mode");
   }
-
-  if (const auto reality = canonical.find("reality-opts");
-      reality != canonical.end() && reality->is_object()) {
-    node.PublicKey = reality->value("public-key", std::string());
-    node.ShortId = reality->value("short-id", std::string());
+  if (const auto *reality = objectField(canonical, "reality-opts")) {
+    node.PublicKey = stringField(*reality, "public-key");
+    node.ShortId = stringField(*reality, "short-id");
   }
-
-  auto alpn = canonical.find("alpn");
-  if (alpn != canonical.end()) {
-    if (alpn->is_array()) {
-      for (const auto &value : *alpn) {
-        if (value.is_string())
-          node.AlpnList.emplace_back(value.get<std::string>());
-      }
-    } else if (alpn->is_string()) {
-      node.AlpnList.emplace_back(alpn->get<std::string>());
+  if (const auto *alpn = field(canonical, "alpn")) {
+    if (alpn->IsArray()) {
+      for (const auto &item : alpn->GetArray())
+        if (item.IsString())
+          node.AlpnList.emplace_back(CanonicalProxy::text(item));
+    } else if (alpn->IsString()) {
+      node.AlpnList.emplace_back(CanonicalProxy::text(*alpn));
     }
   }
 }
@@ -209,36 +226,35 @@ std::vector<Proxy> parseSubscription(const std::string &subscription) {
   if (json_bytes > UINT64_MAX / 4) throw BoundedOutputExceeded();
   reserveBoundedOutputBytes(json_bytes * 4);
 
-  // Parse JSON result
-  try {
-    auto json_result = nlohmann::json::parse(result.get());
-    result.reset();
+  // Go marshals maps in sorted key order. Move each independently owned
+  // mapping into the node instead of serializing it again for the exporter.
+  CanonicalProxy::Document document;
+  document.Parse<rapidjson::kParseFullPrecisionFlag |
+                 rapidjson::kParseValidateEncodingFlag>(result.get(), json_bytes);
+  result.reset();
+  if (document.HasParseError())
+    throw std::runtime_error("Invalid Mihomo JSON result");
+  if (document.IsObject() && document.HasMember("error"))
+    throw std::runtime_error("Mihomo 解析器错误：" + stringField(document, "error"));
+  if (!document.IsArray())
+    throw std::runtime_error("Expected a Mihomo proxy array");
 
-    // Check for error
-    if (json_result.contains("error")) {
-      std::string error = json_result["error"];
-      throw std::runtime_error("Mihomo 解析器错误：" + error);
+  nodes.reserve(document.Size());
+  for (auto &item : document.GetArray()) {
+    if (!item.IsObject())
+      throw std::runtime_error("Expected a Mihomo proxy mapping");
+    auto &node = nodes.emplace_back();
+    node.Remark = stringField(item, "name");
+    node.Type = getProxyTypeFromString(stringField(item, "type"));
+    node.Hostname = stringField(item, "server");
+    if (const auto *port = field(item, "port")) {
+      if (port->IsNumber())
+        node.Port = static_cast<uint16_t>(port->GetDouble());
+      else if (port->IsString())
+        node.Port = to_int(port->GetString(), 0);
     }
-
-    nodes.reserve(json_result.size());
-    for (auto &item : json_result) {
-      auto &node = nodes.emplace_back();
-      node.Remark = item.value("name", "");
-      node.Type = getProxyTypeFromString(item.value("type", ""));
-      node.Hostname = item.value("server", "");
-      if (const auto port = item.find("port"); port != item.end()) {
-        if (port->is_number())
-          node.Port = port->get<int>();
-        else if (port->is_string())
-          node.Port = to_int(port->get_ref<const std::string &>(), 0);
-      }
-      node.CanonicalProxyJson = item.dump();
-      projectProxyOptions(item, node);
-      // Release each mapping as its compact representation takes ownership.
-      item = nullptr;
-    }
-  } catch (const nlohmann::json::exception &e) {
-    throw std::runtime_error(std::string("JSON 解析错误：") + e.what());
+    projectProxyOptions(item, node);
+    node.Canonical = std::make_shared<const CanonicalProxy>(std::move(item));
   }
 
   return nodes;

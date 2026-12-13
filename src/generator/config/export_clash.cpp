@@ -489,7 +489,7 @@ static void proxyToClashImpl(std::vector<Proxy> &nodes, YAML::Node &yamlnode,
     // Mihomo-produced nodes keep one complete typed mapping. Clash output is
     // derived from that canonical document, while legacy target generators
     // continue to use the compatibility projection in Proxy.
-    if (!x.CanonicalProxyJson.empty()) {
+    if (x.Canonical) {
       try {
         singleproxy = buildCanonicalClashProxy(
             x, ClashProxyOverlay{udp, scv, tfo, xudp});

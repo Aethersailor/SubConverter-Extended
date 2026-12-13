@@ -1,6 +1,7 @@
 #ifndef PROXY_H_INCLUDED
 #define PROXY_H_INCLUDED
 
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
@@ -78,6 +79,8 @@ inline String getProxyTypeName(ProxyType type) {
     return "Unknown";
   }
 }
+
+struct CanonicalProxy;
 
 struct Proxy {
   ProxyType Type = ProxyType::Unknown;
@@ -216,10 +219,9 @@ struct Proxy {
   // coupling the generic proxy model to every Xray release.
   std::vector<std::pair<String, String>> XrayLinkOptions;
 
-  // Complete type-preserving mapping returned by Mihomo. Clash output treats
-  // this JSON document as the canonical representation; the fields above are
-  // a compatibility projection for legacy target generators and scripts.
-  String CanonicalProxyJson;
+  // The typed bridge result is immutable. Sorting, filtering and scripts
+  // work on the projected fields above without retaining other proxies.
+  std::shared_ptr<const CanonicalProxy> Canonical;
 };
 
 #define SS_DEFAULT_GROUP "SSProvider"

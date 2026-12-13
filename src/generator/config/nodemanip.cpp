@@ -4,8 +4,6 @@
 #include <utility>
 #include <vector>
 
-#include <nlohmann/json.hpp>
-
 #include "handler/settings.h"
 #include "handler/settings_view.h"
 #include "handler/webget.h"
@@ -293,12 +291,8 @@ int addNodes(std::string link, std::vector<Proxy> &allNodes, int groupID,
       }
       for (auto &node : parsed_nodes) {
         if (explicit_http_node) {
-          auto canonical = nlohmann::json::parse(node.CanonicalProxyJson);
-          if (canonical.value("type", std::string()) != "http")
+          if (node.Type != ProxyType::HTTP)
             return -1;
-          canonical["skip-cert-verify"] =
-              parse_set.explicit_http_skip_cert_verify;
-          node.CanonicalProxyJson = canonical.dump();
           node.AllowInsecure = parse_set.explicit_http_skip_cert_verify;
         }
         node.GroupId = groupID;

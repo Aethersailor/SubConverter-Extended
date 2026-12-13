@@ -8,6 +8,7 @@
 #include <rapidjson/stringbuffer.h>
 #include <yaml-cpp/yaml.h>
 #include "generator/config/clash_proxy.h"
+#include "parser/config/canonical_proxy.h"
 #include "generator/config/ruleconvert.h"
 #include "handler/multithread.h"
 #include "handler/upload.h"
@@ -372,7 +373,9 @@ uint64_t forceMaxGenerationWorkingEstimate(
         &proxy.token, &proxy.UnderlyingProxy, &proxy.PacketEncoding,
         &proxy.Multiplexing, &proxy.MieruProfile, &proxy.MieruSourceId,
         &proxy.MieruSourceRemark, &proxy.MieruHandshakeMode,
-        &proxy.MieruTrafficPattern, &proxy.CanonicalProxyJson};
+        &proxy.MieruTrafficPattern};
+    if (proxy.Canonical)
+      (void)add_to(bytes, proxy.Canonical->retainedBytes());
     for (const std::string *field : fields) {
       const uint64_t retained = string_bytes(*field);
       if (bytes > UINT64_MAX - retained) {

@@ -5,11 +5,11 @@
 #include <string>
 #include <unordered_set>
 
-#include <nlohmann/json.hpp>
 #include <yaml-cpp/emitter.h>
 #include <yaml-cpp/emitfromevents.h>
 #include "nodeevents.h"
 
+#include "parser/config/canonical_proxy.h"
 #include "parser/param_compat.h"
 #include "utils/bounded_output.h"
 
@@ -154,41 +154,39 @@ YAML::Node stringToYaml(const std::string &value, bool force_quoted = false) {
   return result;
 }
 
-YAML::Node jsonToYaml(const nlohmann::json &value, bool reality_options = false) {
-  if (value.is_null())
+YAML::Node jsonToYaml(const CanonicalProxy::Value &value,
+                      bool reality_options = false) {
+  if (value.IsNull())
     return YAML::Node(YAML::NodeType::Null);
-  if (value.is_boolean())
-    return YAML::Node(value.get<bool>());
-  if (value.is_number_unsigned())
-    return YAML::Node(value.get<std::uint64_t>());
-  if (value.is_number_integer())
-    return YAML::Node(value.get<std::int64_t>());
-  if (value.is_number_float())
-    return YAML::Node(value.get<double>());
-  if (value.is_string())
-    return stringToYaml(value.get_ref<const std::string &>());
+  if (value.IsBool())
+    return YAML::Node(value.GetBool());
+  if (value.IsUint64())
+    return YAML::Node(value.GetUint64());
+  if (value.IsInt64())
+    return YAML::Node(value.GetInt64());
+  if (value.IsDouble())
+    return YAML::Node(value.GetDouble());
+  if (value.IsString())
+    return stringToYaml(std::string(CanonicalProxy::text(value)));
 
-  if (value.is_array()) {
+  if (value.IsArray()) {
     YAML::Node result(YAML::NodeType::Sequence);
-    for (const auto &item : value)
+    for (const auto &item : value.GetArray())
       result.push_back(jsonToYaml(item));
     return result;
   }
 
-  if (value.is_object()) {
-    YAML::Node result(YAML::NodeType::Map);
-    for (auto item = value.begin(); item != value.end(); ++item) {
-      // Reality short IDs must remain quoted, including numeric-looking IDs.
-      const bool quote_id = reality_options && item.key() == "short-id" &&
-                            item->is_string();
-      result.force_insert(stringToYaml(item.key()),
-                          quote_id ? stringToYaml(item->get_ref<const std::string &>(), true)
-                                   : jsonToYaml(item.value()));
-    }
-    return result;
+  YAML::Node result(YAML::NodeType::Map);
+  for (const auto &item : value.GetObject()) {
+    const std::string key(CanonicalProxy::text(item.name));
+    const bool quote_id = reality_options && key == "short-id" &&
+                          item.value.IsString();
+    result.force_insert(
+        stringToYaml(key),
+        quote_id ? stringToYaml(std::string(CanonicalProxy::text(item.value)), true)
+                 : jsonToYaml(item.value));
   }
-
-  throw std::runtime_error("unsupported canonical proxy JSON value");
+  return result;
 }
 
 void applyBooleanOverlay(YAML::Node &mapping, const std::string &protocol,
@@ -241,27 +239,33 @@ YAML::Node buildQuotedYamlString(const std::string &value) {
 
 YAML::Node buildCanonicalClashProxy(const Proxy &proxy,
                                     const ClashProxyOverlay &overlay) {
-  const nlohmann::json canonical =
-      nlohmann::json::parse(proxy.CanonicalProxyJson);
-  if (!canonical.is_object())
-    throw std::runtime_error("canonical proxy must be a JSON object");
-
+  const auto &canonical = proxy.Canonical->mapping;
   YAML::Node result(YAML::NodeType::Map);
   result["name"] = stringToYaml(proxy.Remark);
   result["server"] = stringToYaml(proxy.Hostname);
-  if (canonical.contains("port"))
+  if (canonical.HasMember("port"))
     result["port"] = proxy.Port;
 
-  for (auto item = canonical.begin(); item != canonical.end(); ++item) {
-    const std::string &key = item.key();
+  const std::string protocol(CanonicalProxy::text(canonical["type"]));
+  // Explicit node:http links carry a request override even though the
+  // compatibility table treats HTTP certificate verification as hardcoded.
+  bool insert_http_flag = protocol == "http" && !proxy.AllowInsecure.is_undef();
+  for (const auto &item : canonical.GetObject()) {
+    const std::string key(CanonicalProxy::text(item.name));
     if (key == "name" || key == "server" || key == "port")
       continue;
-    // JSON object keys are unique. Avoid scanning the growing YAML mapping.
+    if (insert_http_flag && key >= "skip-cert-verify") {
+      result["skip-cert-verify"] = proxy.AllowInsecure.get();
+      insert_http_flag = false;
+      if (key == "skip-cert-verify")
+        continue;
+    }
     result.force_insert(stringToYaml(key),
-                        jsonToYaml(item.value(), key == "reality-opts"));
+                        jsonToYaml(item.value, key == "reality-opts"));
   }
+  if (insert_http_flag)
+    result["skip-cert-verify"] = proxy.AllowInsecure.get();
 
-  const std::string protocol = canonical.value("type", std::string());
   applyBooleanOverlay(result, protocol, "udp", overlay.udp);
   applyBooleanOverlay(result, protocol, "skip-cert-verify",
                       overlay.skip_cert_verify);
