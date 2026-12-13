@@ -112,10 +112,8 @@ std::string geoCode(GeoId id);
 
 class Core {
 public:
-  Core();
-
   void startEmpty(int64_t now_seconds);
-  void startFromImage(const PersistentImage &image, int64_t now_seconds);
+  void startFromImage(PersistentImage image, int64_t now_seconds);
   void restoreStartupHistory(PersistentImage history, int64_t now_seconds);
   void record(int64_t now_seconds, GeoId country, GeoId china_region,
               uint64_t rule_conversions);
@@ -149,7 +147,7 @@ private:
   };
 
   void resetTransient();
-  void activateLatestBuckets(const PersistentImage &image);
+  void activateLatestBuckets();
   void rebuildAggregates(int64_t now_seconds);
   void advanceTo(int64_t now_seconds);
   void advanceMinutes(int64_t target_minute);
@@ -212,15 +210,10 @@ public:
   StoreLoadResult load();
   bool appendPatch(const DirtyPatch &patch);
   bool writeCheckpoint(const PersistentImage &image);
-  bool ensureInitialCheckpoint(const PersistentImage &image);
-  bool compactIfNeeded(const PersistentImage &image);
   bool needsCompaction() const;
   bool cleanupLegacyFile();
 
   uint64_t generation() const { return generation_; }
-  uint64_t sequence() const { return sequence_; }
-  std::size_t walBytes() const { return wal_bytes_; }
-  std::size_t walRecords() const { return wal_records_; }
   const std::string &lastError() const { return last_error_; }
 
   static bool inspectCheckpoint(const std::string &path,

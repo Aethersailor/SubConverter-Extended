@@ -29,7 +29,7 @@ bool validBasicAuth(const Request &request, const Settings &settings) {
       headerValue(request, "Authorization"), settings);
 }
 
-void applyNoStoreHeaders(Response &response) {
+void applyDashboardHeaders(Response &response) {
   response.headers["Cache-Control"] =
       "no-store, no-cache, must-revalidate, proxy-revalidate, max-age=0, "
       "s-maxage=0";
@@ -37,16 +37,15 @@ void applyNoStoreHeaders(Response &response) {
   response.headers["Expires"] = "0";
   response.headers["Surrogate-Control"] = "no-store";
   response.headers["X-Accel-Expires"] = "0";
+  response.headers["X-Robots-Tag"] =
+      "noindex, nofollow, noarchive, nosnippet, noimageindex";
 }
 
 std::string unauthorized(Response &response) {
   response.status_code = 401;
   response.content_type = "text/plain; charset=utf-8";
-  applyNoStoreHeaders(response);
   response.headers["WWW-Authenticate"] =
       "Basic realm=\"SubConverter-Extended Dashboard\", charset=\"UTF-8\"";
-  response.headers["X-Robots-Tag"] =
-      "noindex, nofollow, noarchive, nosnippet, noimageindex";
   return "Unauthorized: missing or invalid dashboard credentials.\n"
          "未授权：Dashboard 用户名或密码缺失或无效。\n";
 }
@@ -54,11 +53,8 @@ std::string unauthorized(Response &response) {
 std::string locked(Response &response, int64_t retry_after) {
   response.status_code = 429;
   response.content_type = "text/plain; charset=utf-8";
-  applyNoStoreHeaders(response);
   response.headers["Retry-After"] = std::to_string(std::max<int64_t>(
       1, retry_after));
-  response.headers["X-Robots-Tag"] =
-      "noindex, nofollow, noarchive, nosnippet, noimageindex";
   return "Too many failed dashboard login attempts. Try again later.\n"
          "Dashboard 登录失败次数过多，请稍后再试。\n";
 }
@@ -71,14 +67,12 @@ std::string misconfigured(Response &response) {
   }
   response.status_code = 503;
   response.content_type = "text/plain; charset=utf-8";
-  applyNoStoreHeaders(response);
-  response.headers["X-Robots-Tag"] =
-      "noindex, nofollow, noarchive, nosnippet, noimageindex";
   return "Dashboard authentication is enabled but not configured.\n"
          "Dashboard 认证已启用，但用户名或密码未配置。\n";
 }
 
 bool authorize(Request &request, Response &response, std::string &body) {
+  applyDashboardHeaders(response);
   const SettingsSnapshot settings_snapshot =
       captureEffectiveSettingsSnapshot();
   if (!settings_snapshot) {

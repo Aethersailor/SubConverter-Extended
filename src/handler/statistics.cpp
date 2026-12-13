@@ -248,7 +248,7 @@ void persistenceWorker(bool needs_history) {
           image = g_engine.core.checkpointImage(
               nowSeconds(), stopping, dirty_version);
         }
-        if (!g_engine.store->ensureInitialCheckpoint(image)) {
+        if (!g_engine.store->writeCheckpoint(image)) {
           logPersistenceError(g_engine.store->lastError(), last_error_log);
           g_engine.store->close();
           next_retry = steady_now + retry_delay;
@@ -352,19 +352,6 @@ void persistenceWorker(bool needs_history) {
       g_engine.store->close();
   } catch (...) {
   }
-}
-
-void cacheHeaders(Response &response) {
-  response.headers["Cache-Control"] =
-      "no-store, no-cache, must-revalidate, proxy-revalidate, max-age=0, "
-      "s-maxage=0";
-  response.headers["Pragma"] = "no-cache";
-  response.headers["Expires"] = "0";
-  response.headers["Surrogate-Control"] = "no-store";
-  response.headers["X-Accel-Expires"] = "0";
-  response.headers["X-Robots-Tag"] =
-      "noindex, nofollow, noarchive, nosnippet, noimageindex";
-  response.content_type = "application/json; charset=utf-8";
 }
 
 template <typename Writer>
@@ -1339,10 +1326,10 @@ void initialize() {
   std::chrono::steady_clock::time_point initialization_error_log{};
   try {
     if (g_engine.store->open() == statistics_v2::StoreStatus::Ready) {
-      const statistics_v2::StoreLoadResult recovered = g_engine.store->load();
+      auto recovered = g_engine.store->load();
       if (recovered.has_image && g_engine.store->ready()) {
         std::lock_guard<std::mutex> lock(g_engine.mutex);
-        g_engine.core.startFromImage(recovered.image, nowSeconds());
+        g_engine.core.startFromImage(std::move(recovered.image), nowSeconds());
         loaded = true;
       }
     }
@@ -1388,11 +1375,6 @@ void shutdown() {
   g_engine.initialized = false;
 }
 
-void tick() {
-  // Statistics v2 owns its steady-clock persistence schedule. The retained
-  // entry point keeps the existing main-loop contract unchanged.
-}
-
 void recordSubscriptionConversion(const Request &request,
                                   uint64_t rule_conversions) {
   recordSubscriptionConversion(prepareSubscriptionConversionMetadata(request),
@@ -1426,7 +1408,7 @@ void recordSubscriptionConversion(
 }
 
 std::string dashboardData(RESPONSE_CALLBACK_ARGS) {
-  cacheHeaders(response);
+  response.content_type = "application/json; charset=utf-8";
   std::lock_guard<std::mutex> cache_lock(g_cache_mutex);
   const auto steady_now = std::chrono::steady_clock::now();
   if (!g_cached_dashboard.empty() &&

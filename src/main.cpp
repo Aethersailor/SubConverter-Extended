@@ -196,8 +196,6 @@ void cron_tick_caller() {
     return;
   }
   cron_tick();
-  if (global.statisticsEnabled)
-    statistics::tick();
 }
 
 void begin_runtime_shutdown();

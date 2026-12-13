@@ -8,6 +8,7 @@
 #include <filesystem>
 #include <limits>
 #include <system_error>
+#include <utility>
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -762,8 +763,6 @@ std::string geoCode(GeoId id) {
   return "";
 }
 
-Core::Core() : minutes_(kMinuteBucketCount), days_(kDailyBucketCount) {}
-
 void Core::resetTransient() {
   startup_ = Counters{};
   clearCounters(startup_geo_);
@@ -792,8 +791,8 @@ void Core::startEmpty(int64_t now_seconds) {
   started_at_ = now_seconds;
   lifetime_ = Counters{};
   clearCounters(lifetime_geo_);
-  std::fill(minutes_.begin(), minutes_.end(), BucketRecord{});
-  std::fill(days_.begin(), days_.end(), BucketRecord{});
+  minutes_.assign(kMinuteBucketCount, BucketRecord{});
+  days_.assign(kDailyBucketCount, BucketRecord{});
   current_minute_ = DenseBucket{};
   current_minute_.stamp = now_seconds / 60;
   current_day_ = DenseBucket{};
@@ -804,9 +803,7 @@ void Core::startEmpty(int64_t now_seconds) {
   revision_ = 1;
 }
 
-void Core::activateLatestBuckets(const PersistentImage &image) {
-  minutes_ = image.minutes;
-  days_ = image.days;
+void Core::activateLatestBuckets() {
   int64_t latest_minute = 0;
   std::size_t latest_minute_index = 0;
   for (std::size_t i = 0; i < minutes_.size(); ++i) {
@@ -844,7 +841,7 @@ void Core::activateLatestBuckets(const PersistentImage &image) {
   }
 }
 
-void Core::startFromImage(const PersistentImage &image, int64_t now_seconds) {
+void Core::startFromImage(PersistentImage image, int64_t now_seconds) {
   runtime_ = image.runtime;
   if (runtime_.first_started_at <= 0)
     runtime_.first_started_at = now_seconds;
@@ -855,10 +852,12 @@ void Core::startFromImage(const PersistentImage &image, int64_t now_seconds) {
   started_at_ = now_seconds;
   lifetime_ = image.lifetime;
   lifetime_geo_ = image.lifetime_geo;
+  minutes_ = std::move(image.minutes);
+  days_ = std::move(image.days);
   current_minute_ = DenseBucket{};
   current_day_ = DenseBucket{};
   resetTransient();
-  activateLatestBuckets(image);
+  activateLatestBuckets();
   if (current_minute_.stamp <= 0)
     current_minute_.stamp = now_seconds / 60;
   if (current_day_.stamp <= 0)
@@ -896,7 +895,7 @@ void Core::restoreStartupHistory(PersistentImage history, int64_t now_seconds) {
     add(history.lifetime_geo[i], startup_geo_[i]);
 
   auto restored = std::make_unique<Core>();
-  restored->startFromImage(history, now_seconds);
+  restored->startFromImage(std::move(history), now_seconds);
   restored->started_at_ = started_at_;
   restored->startup_ = startup_;
   restored->startup_geo_ = startup_geo_;
@@ -1723,18 +1722,6 @@ bool Store::writeCheckpoint(const PersistentImage &image) {
     return false;
   last_checkpoint_ = std::chrono::steady_clock::now();
   return true;
-}
-
-bool Store::ensureInitialCheckpoint(const PersistentImage &image) {
-  if (generation_ != 0)
-    return true;
-  return writeCheckpoint(image);
-}
-
-bool Store::compactIfNeeded(const PersistentImage &image) {
-  if (!needsCompaction())
-    return true;
-  return writeCheckpoint(image);
 }
 
 bool Store::needsCompaction() const {
