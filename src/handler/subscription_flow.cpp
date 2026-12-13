@@ -6,14 +6,16 @@
 #include <exception>
 #include <optional>
 #include <stdexcept>
-#include <unordered_set>
+#include <string_view>
 #include <utility>
 
 #include "conversion_stages.h"
 #include "handler/webget.h"
+#include "import_lines.h"
 #include "runtime/runtime_coordinator.h"
 #include "script/script_quickjs.h"
 #include "utils/bounded_output.h"
+#include "utils/defer.h"
 #include "utils/logger.h"
 #include "utils/redact.h"
 #include "utils/regexp.h"
@@ -272,45 +274,74 @@ private:
     return false;
   }
 
-  void collectImportSources(const std::string &value,
-                            FetchContext context) {
-    for (const std::string &item : split(value, "|")) {
-      const size_t marker = item.find("!!import:");
-      if (marker == std::string::npos)
-        continue;
-      // Preserve importItems' historical path extraction (the text after the
-      // first colon), including its treatment of tagged request entries.
-      const size_t colon = item.find(':');
-      if (colon == std::string::npos || colon + 1 >= item.size())
-        continue;
-      const std::string path = item.substr(colon + 1);
-      if (std::find_if(planned_imports_.begin(), planned_imports_.end(),
-                       [&](const UnresolvedImportSource &source) {
-                         return source.path == path &&
-                                source.context == context;
-                       }) == planned_imports_.end())
-        planned_imports_.push_back({path, context});
+  bool planImportSource(ConversionFlow &flow, std::string_view path,
+                        FetchContext context) {
+    if (path.empty()) {
+      response_.status_code = 400;
+      finishRawBody(flow, "Invalid request: missing subscription import path.\n"
+                          "无效请求：订阅导入路径不能为空。");
+      return false;
     }
+    if (std::any_of(planned_imports_.begin(), planned_imports_.end(),
+                    [&](const UnresolvedImportSource &source) {
+                      return source.path == path && source.context == context;
+                    }))
+      return true;
+    if (settings_->maxAllowedRulesets != 0 &&
+        planned_imports_.size() >= settings_->maxAllowedRulesets) {
+      response_.status_code = 400;
+      finishRawBody(flow,
+                    "Invalid request: subscription import fan-out exceeds "
+                    "the configured resource limit.\n"
+                    "无效请求：订阅导入扇出数量超过配置的资源限制。");
+      return false;
+    }
+    planned_imports_.push_back({std::string(path), context});
+    return true;
   }
 
-  void planRequestImports() {
+  bool collectImportSources(ConversionFlow &flow, const std::string &value,
+                            FetchContext context) {
+    if (!import_lines::hasMarker(value))
+      return true;
+    for (const auto item : split(value, '|')) {
+      const auto path = import_lines::path(item);
+      if (path && !planImportSource(flow, *path, context))
+        return false;
+    }
+    return true;
+  }
+
+  bool planRequestImports(ConversionFlow &flow) {
     planned_imports_.clear();
-    collectImportSources(parsed_->url, FetchContext::PublicRequest);
-    if (parsed_->enable_insert.get(false))
-      collectImportSources(settings_->insertUrls,
-                           FetchContext::TrustedConfig);
+    if (!collectImportSources(flow, parsed_->url, FetchContext::PublicRequest))
+      return false;
+    if (parsed_->enable_insert.get(false) &&
+        !collectImportSources(flow, settings_->insertUrls,
+                              FetchContext::TrustedConfig))
+      return false;
+    appendImportRequests(dependency_requests_, planned_imports_);
+    return true;
+  }
+
+  void appendImportRequests(
+      std::vector<AsyncConversionResourceRequest> &requests,
+      const std::vector<UnresolvedImportSource> &sources) const {
+    if (sources.empty())
+      return;
     const ProxyPolicy proxy =
         parseProxy(settings_->proxyConfig, settings_->proxyBypass);
-    for (size_t index = 0; index < planned_imports_.size(); ++index) {
+    requests.reserve(requests.size() + sources.size());
+    for (size_t index = 0; index < sources.size(); ++index) {
       AsyncConversionResourceRequest request;
       request.kind = ConversionResourceKind::SubscriptionImport;
       request.source_index = index;
-      request.url = planned_imports_[index].path;
+      request.url = sources[index].path;
       request.proxy = proxy;
       request.cache_ttl = static_cast<unsigned int>(
           std::max(0, settings_->cacheConfig));
-      request.context = planned_imports_[index].context;
-      dependency_requests_.emplace_back(std::move(request));
+      request.context = sources[index].context;
+      requests.emplace_back(std::move(request));
     }
   }
 
@@ -349,9 +380,16 @@ private:
   }
 
   void resolveMissingImports(ConversionFlow &flow) {
-    if (missing_imports_.empty())
-      return;
-    if (++import_resolution_rounds_ > 8) {
+    const size_t scan_from = planned_imports_.size();
+    for (const auto &source : missing_imports_)
+      if (!planImportSource(flow, source.path, source.context))
+        return;
+    missing_imports_.clear();
+    resolveImportBatch(flow, scan_from);
+  }
+
+  void resolveImportBatch(ConversionFlow &flow, size_t scan_from) {
+    if (++import_resolution_rounds_ > import_lines::maxNestedDepth) {
       response_.status_code = 400;
       finishRawBody(flow,
                     "Invalid request: nested subscription imports exceed "
@@ -359,27 +397,14 @@ private:
                     "无效请求：订阅导入嵌套超过支持的解析深度。");
       return;
     }
-    std::vector<UnresolvedImportSource> sources;
-    sources.swap(missing_imports_);
-    const ProxyPolicy proxy =
-        parseProxy(settings_->proxyConfig, settings_->proxyBypass);
+    std::vector<UnresolvedImportSource> sources(
+        planned_imports_.begin() + scan_from, planned_imports_.end());
     std::vector<AsyncConversionResourceRequest> requests;
-    requests.reserve(sources.size());
-    for (size_t index = 0; index < sources.size(); ++index) {
-      AsyncConversionResourceRequest request;
-      request.kind = ConversionResourceKind::SubscriptionImport;
-      request.source_index = index;
-      request.url = sources[index].path;
-      request.proxy = proxy;
-      request.cache_ttl = static_cast<unsigned int>(
-          std::max(0, settings_->cacheConfig));
-      request.context = sources[index].context;
-      requests.emplace_back(std::move(request));
-    }
+    appendImportRequests(requests, sources);
     auto self = shared_from_this();
     if (!resolveConversionResourcesOnFlow(
             flow, std::move(requests), settings_, request_.context,
-            [self, sources = std::move(sources)](
+            [self, scan_from, sources = std::move(sources)](
                 ConversionFlow &resumed,
                 AsyncConversionResourceBatchResult result) mutable {
               if (self->handleAsyncFetchTerminal(
@@ -401,57 +426,27 @@ private:
                 self->finishRawBody(resumed, std::move(error));
                 return;
               }
-              self->ensureImportClosure(resumed);
+              self->ensureImportClosure(resumed, scan_from);
             }))
       throw std::runtime_error("failed to resolve subscription imports");
   }
 
-  void ensureImportClosure(ConversionFlow &flow) {
-    missing_imports_.clear();
-    std::vector<UnresolvedImportSource> frontier = planned_imports_;
-    for (size_t index = 0; index < frontier.size(); ++index) {
-      const UnresolvedImportSource &source = frontier[index];
-      const auto resolved = resolved_imports_.find(
-          resolvedImportKey(source.path, source.context));
-      if (resolved == resolved_imports_.end()) {
-        missing_imports_.push_back(source);
-        continue;
-      }
-      std::string normalized =
-          replaceAllDistinct(resolved->second, "\r\n", "\n");
-      normalized = replaceAllDistinct(normalized, "\r", "\n");
-      for (const std::string &line : split(normalized, "\n")) {
-        const std::string item = regTrim(line);
-        if (item.empty() || startsWith(item, "#") ||
-            startsWith(item, ";") || startsWith(item, "//"))
-          continue;
-        const size_t marker = item.find("!!import:");
-        const size_t colon = item.find(':');
-        if (marker == std::string::npos || colon == std::string::npos ||
-            colon + 1 >= item.size())
-          continue;
-        UnresolvedImportSource nested{item.substr(colon + 1),
-                                      source.context};
-        if (std::find_if(frontier.begin(), frontier.end(),
-                         [&](const UnresolvedImportSource &candidate) {
-                           return candidate.path == nested.path &&
-                                  candidate.context == nested.context;
-                         }) == frontier.end())
-          frontier.emplace_back(std::move(nested));
+  void ensureImportClosure(ConversionFlow &flow, size_t scan_from = 0) {
+    // collectResolvedImports validated this batch. Appending its children can
+    // reallocate planned_imports_, so retain only the context and map view.
+    const size_t batch_end = planned_imports_.size();
+    for (size_t index = scan_from; index < batch_end; ++index) {
+      const auto context = planned_imports_[index].context;
+      const auto key = resolvedImportKey(planned_imports_[index].path, context);
+      import_lines::Lines lines(resolved_imports_.at(key), true);
+      while (const auto line = lines.next()) {
+        const auto path = import_lines::path(*line);
+        if (path && !planImportSource(flow, *path, context))
+          return;
       }
     }
-    planned_imports_ = std::move(frontier);
-    if (settings_->maxAllowedRulesets != 0 &&
-        planned_imports_.size() > settings_->maxAllowedRulesets) {
-      response_.status_code = 400;
-      finishRawBody(flow,
-                    "Invalid request: subscription import fan-out exceeds "
-                    "the configured resource limit.\n"
-                    "无效请求：订阅导入扇出数量超过配置的资源限制。");
-      return;
-    }
-    if (!missing_imports_.empty()) {
-      resolveMissingImports(flow);
+    if (batch_end < planned_imports_.size()) {
+      resolveImportBatch(flow, batch_end);
       return;
     }
     // A previous discovery pass may have partially populated node/generator
@@ -651,6 +646,7 @@ private:
     extra_settings &generator = policy_->generator;
     generator.js_runtime = nullptr;
     generator.js_context = &context;
+    defer(generator.js_context = nullptr;)
     try {
       missing_subscriptions_.clear();
       missing_imports_.clear();
@@ -668,39 +664,26 @@ private:
           request_, response_, *lane_snapshot, *parsed_, *policy_,
           *subscription_, &resolution);
       quickjs_generated_ = false;
-      if (!missing_imports_.empty() || quickjs_stage_.complete) {
-        generator.js_context = nullptr;
+      if (!missing_imports_.empty() || quickjs_stage_.complete)
         return;
-      }
       pending_uploads_.clear();
       if (!prepareGenerationWorkingBudget()) {
         quickjs_capacity_exceeded_ = true;
-        generator.js_context = nullptr;
         return;
       }
-      try {
-        const SubStageResponse generated = dispatchTargetGenerator(
-            request_, response_, *lane_snapshot, *parsed_, *policy_,
-            *fetch_plan_, *subscription_, *generation_,
-            fetch_plan_->base_path.empty() ? nullptr
-                                           : &resolved_base_content_,
-            &pending_uploads_, remainingOutputBytes());
-        quickjs_stage_ = generated;
-        if (generated.complete) {
-          generator.js_context = nullptr;
-          return;
-        }
+      quickjs_stage_ = dispatchTargetGenerator(
+          request_, response_, *lane_snapshot, *parsed_, *policy_,
+          *fetch_plan_, *subscription_, *generation_,
+          fetch_plan_->base_path.empty() ? nullptr : &resolved_base_content_,
+          &pending_uploads_, remainingOutputBytes());
+      if (!quickjs_stage_.complete) {
         quickjs_body_ = assembleSubResponse(
             request_, response_, *lane_snapshot, *parsed_, *policy_,
             *fetch_plan_, *generation_, remainingOutputBytes());
         quickjs_generated_ = true;
-      } catch (const BoundedOutputExceeded &) {
-        quickjs_capacity_exceeded_ = true;
       }
-      generator.js_context = nullptr;
-    } catch (...) {
-      generator.js_context = nullptr;
-      throw;
+    } catch (const BoundedOutputExceeded &) {
+      quickjs_capacity_exceeded_ = true;
     }
   }
 
@@ -749,14 +732,14 @@ private:
       }
       throw std::runtime_error("force max QuickJS pass failed");
     }
-    if (!missing_imports_.empty())
-      throw std::runtime_error(
-          "QuickJS transaction discovered an unresolved import");
     if (quickjs_capacity_exceeded_) {
       working_capacity_exceeded_ = true;
       finishWorkingCapacity(flow);
       return;
     }
+    if (!missing_imports_.empty())
+      throw std::runtime_error(
+          "QuickJS transaction discovered an unresolved import");
     if (quickjs_stage_.complete) {
       finishRawBody(flow, std::move(quickjs_stage_.body));
       return;
@@ -915,7 +898,8 @@ private:
           return;
         }
       }
-      planRequestImports();
+      if (!planRequestImports(flow))
+        return;
       if (!flow.setPhase(ConversionFlowPhase::FetchingRulesets))
         throw std::runtime_error("failed to enter dependency phase");
       if (dependency_requests_.empty()) {
@@ -1238,6 +1222,11 @@ private:
     }
   }
 
+  bool hasRequestImports() const {
+    return parsed_ && (import_lines::hasMarker(parsed_->url) ||
+                       import_lines::hasMarker(settings_->insertUrls));
+  }
+
   bool retrySafe() const {
     if (working_capacity_exceeded_ || retry_attempted_ || !prepared_->coalesce ||
         !settings_->coalesceRetryOn5xx || !parsed_)
@@ -1246,10 +1235,7 @@ private:
       return false;
     // Imported content can legitimately introduce a script source. Avoid a
     // speculative replay even when the initial request text itself is pure.
-    if (parsed_->url.find("!!import:") != std::string::npos ||
-        settings_->insertUrls.find("!!import:") != std::string::npos)
-      return false;
-    return true;
+    return !hasRequestImports();
   }
 
   void requestRetry(ConversionFlow &flow, std::string body) {
@@ -1290,13 +1276,7 @@ private:
                    std::string(parsed_ && requiresQuickJsLane()
                                    ? "true" : "false") +
                    " import=" +
-                   std::string(parsed_ &&
-                                       (parsed_->url.find("!!import:") !=
-                                            std::string::npos ||
-                                        settings_->insertUrls.find(
-                                            "!!import:") !=
-                                            std::string::npos)
-                                   ? "true" : "false"));
+                   std::string(hasRequestImports() ? "true" : "false"));
     }
     if (retry_attempted_ && response_.status_code >= 500 &&
         first_failure_) {

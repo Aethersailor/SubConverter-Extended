@@ -6,17 +6,20 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <type_traits>
 #include <utility>
 
 #include "config/binding.h"
 #include "handler/webget.h"
+#include "import_lines.h"
 #include "interfaces.h"
 #include "multithread.h"
 #include "script/cron.h"
 #include "server/request_context.h"
 #include "settings.h"
 #include "settings_view.h"
+#include "utils/bounded_output.h"
 #include "utils/logger.h"
 #include "utils/concurrent_lru_cache.h"
 #include "utils/md5/md5_interface.h"
@@ -566,18 +569,32 @@ struct ResolvedImportView {
 
 thread_local ResolvedImportView resolved_import_view;
 
-bool readImportSource(const std::string &path, bool scope_limit,
-                      FetchContext context, const ProxyPolicy &proxy,
-                      unsigned int cache_ttl, std::string &content) {
+class ImportReader {
+public:
+  // Borrow the resolved payload or the synchronous buffer until the next read.
+  const std::string *read(const std::string &path, bool scope_limit,
+                          FetchContext context);
+
+private:
+  std::string storage;
+  std::optional<ProxyPolicy> proxy;
+};
+
+const std::string *ImportReader::read(const std::string &path, bool scope_limit,
+                                      FetchContext context) {
   if (!resolved_import_view.active) {
-    if (readImportLocalPath(path, scope_limit, context, content))
-      return true;
-    if (!isLink(path)) {
-      writeLog(LOG_LEVEL_ERROR, "文件不存在或不是有效 URL：" + path);
-      return false;
+    if (!readImportLocalPath(path, scope_limit, context, storage)) {
+      if (!isLink(path)) {
+        writeLog(LOG_LEVEL_ERROR, "文件不存在或不是有效 URL：" + path);
+        return nullptr;
+      }
+      const Settings &settings = effectiveSettings();
+      if (!proxy)
+        proxy = parseProxy(settings.proxyConfig, settings.proxyBypass);
+      storage = webGet(path, *proxy, settings.cacheConfig, nullptr, nullptr,
+                       context);
     }
-    content = webGet(path, proxy, cache_ttl, nullptr, nullptr, context);
-    return !content.empty();
+    return storage.empty() ? nullptr : &storage;
   }
 
   if (resolved_import_view.resolved) {
@@ -585,10 +602,8 @@ bool readImportSource(const std::string &path, bool scope_limit,
                                 ? resolvedImportKey(path, context)
                                 : path;
     const auto found = resolved_import_view.resolved->find(key);
-    if (found != resolved_import_view.resolved->end()) {
-      content = found->second;
-      return !content.empty();
-    }
+    if (found != resolved_import_view.resolved->end())
+      return found->second.empty() ? nullptr : &found->second;
   }
   if (resolved_import_view.flow_missing) {
     auto &missing = *resolved_import_view.flow_missing;
@@ -598,14 +613,37 @@ bool readImportSource(const std::string &path, bool scope_limit,
                               source.context == context;
                      }) == missing.end())
       missing.push_back({path, context});
-    return false;
+    return nullptr;
   }
   if (resolved_import_view.missing &&
       std::find(resolved_import_view.missing->begin(),
                 resolved_import_view.missing->end(), path) ==
           resolved_import_view.missing->end())
     resolved_import_view.missing->push_back(path);
-  return false;
+  return nullptr;
+}
+
+bool visitImportLevel(const string_array &target, bool scope_limit,
+                      FetchContext context, bool log, auto emit) {
+  ImportReader reader;
+  for (const auto &item : target) {
+    const auto source = import_lines::path(item);
+    if (!source) {
+      emit(item, false);
+      continue;
+    }
+    const std::string path(*source);
+    if (log)
+      writeLog(LOG_LEVEL_VERBOSE, "正在导入项目：" + path);
+    const auto *content = reader.read(path, scope_limit, context);
+    if (!content)
+      return false;
+    import_lines::Lines lines(*content,
+                              resolved_import_view.flow_missing != nullptr);
+    while (const auto line = lines.next())
+      emit(*line, true);
+  }
+  return true;
 }
 
 } // namespace
@@ -642,60 +680,54 @@ std::string resolvedImportKey(const std::string &path,
 }
 
 int importItems(string_array &target, bool scope_limit, FetchContext context) {
-  static thread_local unsigned int flow_import_depth = 0;
-  string_array result;
-  std::stringstream ss;
-  std::string path, content, strLine;
-  unsigned int itemCount = 0;
-  for (std::string &x : target) {
-    if (x.find("!!import:") == std::string::npos) {
-      result.emplace_back(x);
-      continue;
+  if (std::none_of(target.begin(), target.end(), import_lines::hasMarker))
+    return 0;
+  const bool flow = resolved_import_view.flow_missing != nullptr;
+  const bool preflight = flow && bounded_output_reservation;
+  for (unsigned int depth = 0; depth <= import_lines::maxNestedDepth; ++depth) {
+    string_array result;
+    if (preflight) {
+      // A payload is fetched once but can expand many times. Only the flow's
+      // read-only map can be visited twice without repeating I/O.
+      size_t items = 0;
+      uint64_t bytes = 0;
+      const auto measure = [&](std::string_view line, bool) {
+        ++items;
+        bytes += sizeof(std::string);
+        if (line.size() > std::string().capacity())
+          bytes += line.size() + 1;
+        // Stop large expansions early without resizing the lease per line.
+        if (bytes >= 64 * 1024) {
+          reserveBoundedOutputBytes(bytes);
+          bytes = 0;
+        }
+      };
+      if (!visitImportLevel(target, scope_limit, context, true, measure))
+        return -1;
+      if (bytes)
+        reserveBoundedOutputBytes(bytes);
+      result.reserve(items);
     }
-    path = x.substr(x.find(":") + 1);
-    writeLog(LOG_LEVEL_VERBOSE, "正在导入项目：" + path);
-    content.clear();
 
-    const Settings &settings = effectiveSettings();
-    ProxyPolicy proxy = parseProxy(settings.proxyConfig, settings.proxyBypass);
-
-    (void)readImportSource(path, scope_limit, context, proxy,
-                           settings.cacheConfig, content);
-    if (content.empty())
+    size_t count = 0;
+    bool nested = false;
+    const auto append = [&](std::string_view line, bool imported) {
+      result.emplace_back(line);
+      if (imported) {
+        ++count;
+        if (flow && !nested)
+          nested = import_lines::hasMarker(line);
+      }
+    };
+    if (!visitImportLevel(target, scope_limit, context, !preflight, append))
       return -1;
-
-    ss << content;
-    char delimiter = getLineBreak(content);
-    std::string::size_type lineSize;
-    while (getline(ss, strLine, delimiter)) {
-      lineSize = strLine.size();
-      if (lineSize && strLine[lineSize - 1] == '\r') // remove line break
-        strLine.erase(--lineSize);
-      if (!lineSize || strLine[0] == ';' || strLine[0] == '#' ||
-          (lineSize >= 2 && strLine[0] == '/' &&
-           strLine[1] == '/')) // empty lines and comments are ignored
-        continue;
-      result.emplace_back(std::move(strLine));
-      itemCount++;
-    }
-    ss.clear();
+    target.swap(result);
+    writeLog(LOG_LEVEL_VERBOSE,
+             "已导入 " + std::to_string(count) + " 个项目。");
+    if (!nested)
+      return 0;
   }
-  target.swap(result);
-  if (resolved_import_view.flow_missing &&
-      std::any_of(target.begin(), target.end(), [](const std::string &item) {
-        return item.find("!!import:") != std::string::npos;
-      })) {
-    if (flow_import_depth >= 8)
-      return -1;
-    ++flow_import_depth;
-    const int nested = importItems(target, scope_limit, context);
-    --flow_import_depth;
-    if (nested != 0)
-      return nested;
-  }
-  writeLog(LOG_LEVEL_VERBOSE,
-           "已导入 " + std::to_string(itemCount) + " 个项目。");
-  return 0;
+  return -1;
 }
 
 toml::value parseToml(const std::string &content, const std::string &fname) {
@@ -706,14 +738,12 @@ toml::value parseToml(const std::string &content, const std::string &fname) {
 int importItems(std::vector<toml::value> &root, const std::string &import_key,
                 bool scope_limit = true,
                 FetchContext context = FetchContext::TrustedConfig) {
-  std::string content;
+  ImportReader reader;
   std::vector<toml::value> newRoot;
   auto iter = root.begin();
   size_t count = 0;
   bool failed = false;
 
-  const Settings &settings = effectiveSettings();
-  ProxyPolicy proxy = parseProxy(settings.proxyConfig, settings.proxyBypass);
   while (iter != root.end()) {
     auto &table = iter->as_table();
     if (table.find("import") == table.end())
@@ -721,14 +751,12 @@ int importItems(std::vector<toml::value> &root, const std::string &import_key,
     else {
       const std::string &path = toml::get<std::string>(table.at("import"));
       writeLog(LOG_LEVEL_VERBOSE, "正在导入项目：" + path);
-      content.clear();
-      (void)readImportSource(path, scope_limit, context, proxy,
-                             settings.cacheConfig, content);
-      if (content.empty()) {
+      const auto *content = reader.read(path, scope_limit, context);
+      if (!content) {
         failed = true;
       } else {
         try {
-          auto items = parseToml(content, path);
+          auto items = parseToml(*content, path);
           auto list = toml::find<std::vector<toml::value>>(items, import_key);
           count += list.size();
           std::move(list.begin(), list.end(), std::back_inserter(newRoot));
