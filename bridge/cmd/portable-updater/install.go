@@ -23,6 +23,8 @@ const (
 
 var errSwapIncomplete = errors.New("portable root exchange requires recovery; pending data was retained")
 
+var portablePreferenceNames = [...]string{"pref.toml", "pref.yml", "pref.ini"}
+
 type runtimeIdentity struct {
 	PID int `json:"pid"`
 }
@@ -144,7 +146,7 @@ func (u *updater) apply() (int, error) {
 	state.Message = fmt.Sprintf("Installed stable Release %s.", candidate.Version)
 	state.RestartRequired = u.applicationRunning()
 	if err := u.emitState(state); err != nil {
-		return 1, err
+		return updaterExitChanged, err
 	}
 	u.logf("installed %s revision %s", candidate.Version, candidate.Revision)
 	return updaterExitChanged, nil
@@ -190,11 +192,19 @@ func (u *updater) rollback() (int, error) {
 	if err != nil {
 		return 1, errors.New("no validated rollback root is available")
 	}
+	for _, dir := range []string{filepath.Dir(rollbackRoot), rollbackRoot, filepath.Join(rollbackRoot, "base")} {
+		if info, err := os.Lstat(dir); err != nil || !info.IsDir() {
+			return 1, fmt.Errorf("rollback requires a real directory: %s", dir)
+		}
+	}
 	if err := u.preserveMutableFiles(u.root, rollbackRoot); err != nil {
 		return 1, err
 	}
 	if err := u.validateRuntime(rollbackRoot, rollbackInfo, true); err != nil {
 		return 1, fmt.Errorf("rollback root validation failed before exchange: %w", err)
+	}
+	if err := u.setAsideShadowingPreferences(); err != nil {
+		return 1, fmt.Errorf("preserve active preferences during rollback: %w", err)
 	}
 	pending := pendingTransaction{
 		Schema:        stateSchema,
@@ -233,10 +243,55 @@ func (u *updater) rollback() (int, error) {
 	state.Message = fmt.Sprintf("Rolled back to %s.", rollbackInfo.Version)
 	state.RestartRequired = u.applicationRunning()
 	if err := u.emitState(state); err != nil {
-		return 1, err
+		return updaterExitChanged, err
 	}
 	u.logf("rolled back from %s to %s", current.Version, rollbackInfo.Version)
 	return updaterExitChanged, nil
+}
+
+// Only the Windows launchers select the first existing preference by format.
+// Keep superseded files beside the old defaults, outside the launcher's search.
+func (u *updater) setAsideShadowingPreferences() error {
+	if u.platform != "windows" || os.Getenv("PREF_PATH") != "" {
+		return nil
+	}
+	base := filepath.Join(u.rollbackRoot(), "base")
+	var stale []string
+	for _, name := range portablePreferenceNames {
+		_, err := os.Lstat(filepath.Join(u.root, "base", name))
+		if errors.Is(err, os.ErrNotExist) {
+			target := filepath.Join(base, name)
+			info, err := os.Lstat(target)
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			if !info.Mode().IsRegular() && info.Mode()&os.ModeSymlink == 0 {
+				return fmt.Errorf("unexpected preference path: %s", name)
+			}
+			stale = append(stale, target)
+			continue
+		}
+		if err != nil || len(stale) == 0 {
+			return err
+		}
+		if info, err := os.Stat(filepath.Join(base, name)); err != nil || !info.Mode().IsRegular() {
+			return fmt.Errorf("missing or invalid copied preference file: %s", name)
+		}
+		saved, err := os.MkdirTemp(base, "previous-preferences-")
+		if err != nil {
+			return err
+		}
+		for _, path := range stale {
+			if err := os.Rename(path, filepath.Join(saved, filepath.Base(path))); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	return nil
 }
 
 func (u *updater) recover() (int, error) {
@@ -317,7 +372,7 @@ func (u *updater) recover() (int, error) {
 	state.LatestVersion = pending.New.Version
 	state.Message = fmt.Sprintf("Recovered and validated portable Release %s.", pending.New.Version)
 	if err := u.emitState(state); err != nil {
-		return 1, err
+		return updaterExitChanged, err
 	}
 	u.logf("recovered pending transaction to %s", pending.New.Version)
 	return updaterExitChanged, nil

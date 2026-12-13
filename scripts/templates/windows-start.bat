@@ -19,7 +19,13 @@ if "%SUBCONVERTER_SKIP_AUTO_UPDATE%"=="1" goto after_updates
 call "%ROOT%\update.bat" auto
 set "UPDATE_RESULT=%ERRORLEVEL%"
 if "%UPDATE_RESULT%"=="10" goto reenter
-if not "%UPDATE_RESULT%"=="0" echo Automatic update failed; starting the currently validated portable version.
+if not "%UPDATE_RESULT%"=="0" (
+  if exist "%STATE_ROOT%\pending.json" (
+    set "SUBCONVERTER_SKIP_AUTO_UPDATE=1"
+    goto reenter
+  )
+  echo Automatic update failed; starting the currently validated portable version.
+)
 goto after_updates
 
 :reenter

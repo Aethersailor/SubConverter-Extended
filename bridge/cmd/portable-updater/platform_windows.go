@@ -57,7 +57,7 @@ func validationCommand(root, pref string) (*exec.Cmd, error) {
 		return command, nil
 	}
 	if pref == "" {
-		for _, name := range []string{"pref.toml", "pref.yml", "pref.ini"} {
+		for _, name := range portablePreferenceNames {
 			candidate := filepath.Join(root, "base", name)
 			if info, err := os.Stat(candidate); err == nil && info.Mode().IsRegular() {
 				pref = candidate

@@ -13,12 +13,8 @@ if (-not $env:SUBCONVERTER_RUNTIME_STATE_FILE) {
 function Invoke-UpdateCommand([string]$Command) {
   $ShellPath = [System.Diagnostics.Process]::GetCurrentProcess().MainModule.FileName
   Set-Location -LiteralPath (Split-Path -Parent $Root)
-  $Output = & $ShellPath -NoProfile -ExecutionPolicy Bypass -File (Join-Path $Root "update.ps1") $Command 2>&1
-  $Result = $LASTEXITCODE
-  if ($Output) {
-    $Output | ForEach-Object { Write-Host $_ }
-  }
-  return [int]$Result
+  & $ShellPath -NoProfile -ExecutionPolicy Bypass -File (Join-Path $Root "update.ps1") $Command | Out-Host
+  return [int]$LASTEXITCODE
 }
 
 function Enter-CurrentLauncher {
@@ -28,7 +24,7 @@ function Enter-CurrentLauncher {
   exit $LASTEXITCODE
 }
 
-if ($env:SUBCONVERTER_UPDATE_VALIDATION -ne "1") {
+function Invoke-UpdateRecovery {
   $RecoveryResult = Invoke-UpdateCommand "recover"
   if ($RecoveryResult -eq 10) {
     Enter-CurrentLauncher
@@ -36,13 +32,19 @@ if ($env:SUBCONVERTER_UPDATE_VALIDATION -ne "1") {
   if ($RecoveryResult -ne 0) {
     throw "Portable update recovery failed; refusing to start from an uncertain root."
   }
+}
 
+if ($env:SUBCONVERTER_UPDATE_VALIDATION -ne "1") {
+  Invoke-UpdateRecovery
   if ($env:SUBCONVERTER_SKIP_AUTO_UPDATE -ne "1") {
     $AutomaticResult = Invoke-UpdateCommand "auto"
     if ($AutomaticResult -eq 10) {
       Enter-CurrentLauncher
     }
     if ($AutomaticResult -ne 0) {
+      if (Test-Path -LiteralPath (Join-Path $StateRoot "pending.json")) {
+        Invoke-UpdateRecovery
+      }
       Write-Warning "Automatic update failed; starting the currently validated portable version."
     }
   }
