@@ -84,9 +84,11 @@ static void appendMihomoNodes(std::vector<mihomo::ProxyNode> &source,
         node.UserId = value;
       else if (key == "alterId")
         node.AlterId = std::stoi(value);
-      else if (key == "udp")
-        node.UDP = (value == "true");
-      else if (is_hysteria2 && key == "skip-cert-verify")
+      else if (key == "udp") {
+        // The Go bridge also accepts 0/1 and strconv.ParseBool spellings.
+        node.UDP = value == "true" || value == "1" || value == "True" ||
+                   value == "TRUE" || value == "t" || value == "T";
+      } else if (is_hysteria2 && key == "skip-cert-verify")
         node.AllowInsecure = (value == "true");
       else if (key == "tls")
         node.TLSStr = is_vless && value == "true" ? "tls" : value;

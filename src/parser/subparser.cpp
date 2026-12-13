@@ -2328,8 +2328,6 @@ void explodeClash(Node yamlnode, std::vector<Proxy> &nodes, bool surge_vless) {
         std::string obfsPassword, certificate_fingerprint; //hysteria2
         std::string congestion_control, udp_relay_mode, token; // tuic
         string_array dns_server;
-        std::vector<String> alpns;
-        String alpn2;
         std::string fingerprint, snell_fingerprint, multiplexing,
                     transfer_protocol, v2ray_http_upgrade,
                     mieru_handshake_mode, mieru_traffic_pattern;
@@ -2351,6 +2349,14 @@ void explodeClash(Node yamlnode, std::vector<Proxy> &nodes, bool surge_vless) {
                 continue;
         udp = safe_as<std::string>(singleproxy["udp"]);
         scv = safe_as<std::string>(singleproxy["skip-cert-verify"]);
+        if (const auto protocols = singleproxy["alpn"]; protocols.IsSequence()) {
+            for (const auto &protocol : protocols) {
+                if (protocol.IsScalar() && !protocol.Scalar().empty())
+                    alpnList.push_back(protocol.Scalar());
+            }
+            if (!alpnList.empty())
+                alpn = alpnList.front();
+        }
         switch (hash_(proxytype)) {
             case "vmess"_hash:
                 singleproxy["uuid"] >>= id;
@@ -2399,7 +2405,6 @@ void explodeClash(Node yamlnode, std::vector<Proxy> &nodes, bool surge_vless) {
                         break;
                 }
                 tls = safe_as<std::string>(singleproxy["tls"]) == "true" ? "tls" : "";
-                singleproxy["alpn"] >>= alpnList;
                 vmessConstruct(node, group, ps, server, port, "", id, aid, net, cipher, path, host, edge, tls, sni,
                                alpnList, udp,
                                tfo, scv);
@@ -2520,7 +2525,6 @@ void explodeClash(Node yamlnode, std::vector<Proxy> &nodes, bool surge_vless) {
                         path.clear();
                         break;
                 }
-                singleproxy["alpn"] >>= alpnList;
 
                 trojanConstruct(node, group, ps, server, port, password, net, host, path, fp, sni, alpnList, true, udp,
                                 tfo, scv);
@@ -2699,7 +2703,6 @@ void explodeClash(Node yamlnode, std::vector<Proxy> &nodes, bool surge_vless) {
                 }
                 singleproxy["flow"] >>= flow;
                 singleproxy["client-fingerprint"] >>= fp;
-                singleproxy["alpn"] >>= alpnList;
                 singleproxy["packet-encoding"] >>= packet_encoding;
                 vlessConstruct(node, XRAY_DEFAULT_GROUP, ps, server, port, type, id, aid, net, "auto", flow, mode, path,
                                host, "", tls, pbk, sid, fp, sni, alpnList, packet_encoding, udp, tribool(), tribool(),
@@ -2731,8 +2734,6 @@ void explodeClash(Node yamlnode, std::vector<Proxy> &nodes, bool surge_vless) {
                 singleproxy["sni"] >> sni;
                 if (sni.empty())
                     singleproxy["server-name"] >> sni;
-                singleproxy["alpn"][0] >> alpn;
-                singleproxy["alpn"] >> alpnList;
                 singleproxy["skip-cert-verify"] >> insecure;
                 singleproxy["ports"] >> ports;
                 if (!ports.empty()) {
@@ -2753,7 +2754,7 @@ void explodeClash(Node yamlnode, std::vector<Proxy> &nodes, bool surge_vless) {
                 hysteriaConstruct(node, group, ps, server, port, type, auth, auth_str, sni, up, down, alpn, obfsParam,
                                   insecure, ports, sni,
                                   udp, tfo, scv);
-                node.AlpnList = alpnList;
+                node.AlpnList = std::move(alpnList);
                 node.HysteriaHopInterval = hop_interval;
                 node.TLSSecure = true;
                 break;
@@ -2784,11 +2785,11 @@ void explodeClash(Node yamlnode, std::vector<Proxy> &nodes, bool surge_vless) {
                 singleproxy["obfs-password"] >>= obfsPassword;
                 singleproxy["sni"] >>= host;
                 singleproxy["fingerprint"] >>= certificate_fingerprint;
-                singleproxy["alpn"][0] >>= alpn;
                 singleproxy["ports"] >> ports;
                 sni = host;
                 hysteria2Construct(node, group, ps, server, port, password, host, up, down, alpn, obfsParam,
                                    obfsPassword, sni, public_key, ports, udp, tfo, scv);
+                node.AlpnList = std::move(alpnList);
                 node.Fingerprint = certificate_fingerprint;
                 break;
             case "tuic"_hash:
@@ -2798,9 +2799,6 @@ void explodeClash(Node yamlnode, std::vector<Proxy> &nodes, bool surge_vless) {
                 singleproxy["congestion-controller"] >>= congestion_control;
                 singleproxy["udp-relay-mode"] >>= udp_relay_mode;
                 singleproxy["sni"] >>= sni;
-                if (!singleproxy["alpn"].IsNull()) {
-                    singleproxy["alpn"][0] >>= alpn;
-                }
                 singleproxy["disable-sni"] >>= disableSni;
                 singleproxy["reduce-rtt"] >>= reduceRtt;
                 singleproxy["token"] >>= token;
@@ -2809,21 +2807,12 @@ void explodeClash(Node yamlnode, std::vector<Proxy> &nodes, bool surge_vless) {
                               udp_relay_mode, token,
                               tribool(),
                               tribool(), scv, reduceRtt, disableSni, request_timeout);
-
+                node.AlpnList = std::move(alpnList);
                 break;
             case "anytls"_hash:
                 group = ANYTLS_DEFAULT_GROUP;
                 singleproxy["password"] >>= password;
                 singleproxy["sni"] >>= sni;
-
-                if (!singleproxy["alpn"].IsNull() && singleproxy["alpn"].size() >= 1) {
-                    singleproxy["alpn"][0] >>= alpn;
-                    alpns.push_back(alpn);
-                    if (singleproxy["alpn"].size() >= 2 && !singleproxy["alpn"][1].IsNull()) {
-                        singleproxy["alpn"][1] >>= alpn2;
-                        alpns.push_back(alpn2);
-                    }
-                }
                 singleproxy["client-fingerprint"] >>= fingerprint;
                 idle_check = parseUint16Option(
                     safe_as<std::string>(singleproxy["idle-session-check-interval"]), 30, true);
@@ -2831,7 +2820,7 @@ void explodeClash(Node yamlnode, std::vector<Proxy> &nodes, bool surge_vless) {
                     safe_as<std::string>(singleproxy["idle-session-timeout"]), 30, true);
                 min_idle = parseUint16Option(
                     safe_as<std::string>(singleproxy["min-idle-session"]), 0);
-                anyTlSConstruct(node, ANYTLS_DEFAULT_GROUP, ps, port, password, server, alpns, fingerprint, sni,
+                anyTlSConstruct(node, ANYTLS_DEFAULT_GROUP, ps, port, password, server, alpnList, fingerprint, sni,
                                 udp,
                                 tribool(), scv, tribool(), "", idle_check, idle_timeout, min_idle);
                 break;
@@ -5780,6 +5769,7 @@ void explodeSingbox(rapidjson::Value &outbounds, std::vector<Proxy> &nodes, bool
                         }
                         hysteria2Construct(node, group, ps, server, port, password, host, up, down, alpn, obfsParam,
                                            obfsPassword, sni, public_key, ports, udp, tfo, scv);
+                        node.AlpnList = std::move(alpnList);
                         break;
                     case "tuic"_hash:
                         group = TUIC_DEFAULT_GROUP;
@@ -5794,6 +5784,7 @@ void explodeSingbox(rapidjson::Value &outbounds, std::vector<Proxy> &nodes, bool
                                       sni, id, udp_relay_mode, "",
                                       tribool(),
                                       tribool(), scv, rrt, disableSni);
+                        node.AlpnList = std::move(alpnList);
                         node.TLSStr = tls.empty() ? "tls" : tls;
                         node.PublicKey = pbk;
                         node.ShortId = sid;

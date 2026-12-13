@@ -1638,10 +1638,8 @@ static void proxyToClashImpl(std::vector<Proxy> &nodes, YAML::Node &yamlnode,
   for (Proxy &x : nodes) {
     YAML::Node singleproxy;
 
-    std::string type = getProxyTypeName(x.Type);
-    std::string pluginopts = replaceAllDistinct(x.PluginOption, ";", "&");
     if (ext.append_proxy_type)
-      x.Remark = "[" + type + "] " + x.Remark;
+      x.Remark = "[" + getProxyTypeName(x.Type) + "] " + x.Remark;
 
     processRemark(x.Remark, used_remarks, false);
 
@@ -1653,9 +1651,6 @@ static void proxyToClashImpl(std::vector<Proxy> &nodes, YAML::Node &yamlnode,
     xudp.define(x.XUDP);
     scv.define(x.AllowInsecure);
     tfo.define(x.TCPFastOpen);
-    singleproxy["name"] = x.Remark;
-    singleproxy["server"] = x.Hostname;
-    singleproxy["port"] = x.Port;
 
     // Mihomo-produced nodes keep one complete typed mapping. Clash output is
     // derived from that canonical document, while legacy target generators
@@ -1673,14 +1668,18 @@ static void proxyToClashImpl(std::vector<Proxy> &nodes, YAML::Node &yamlnode,
       // Preserve the existing compact representation for Mihomo-parsed nodes.
       singleproxy.SetStyle(YAML::EmitterStyle::Flow);
       proxies.push_back(singleproxy);
-      nodelist.emplace_back(x);
+      if (!ext.nodelist)
+        nodelist.emplace_back(x);
       used_remarks.emplace(x.Remark);
 
       continue;
     }
 
+    singleproxy["name"] = x.Remark;
+    singleproxy["server"] = x.Hostname;
+    singleproxy["port"] = x.Port;
     switch (x.Type) {
-    case ProxyType::Shadowsocks:
+    case ProxyType::Shadowsocks: {
       // latest clash core removed support for chacha20 encryption
       if (ext.filter_deprecated && x.EncryptMethod == "chacha20")
         continue;
@@ -1690,6 +1689,7 @@ static void proxyToClashImpl(std::vector<Proxy> &nodes, YAML::Node &yamlnode,
       if (std::all_of(x.Password.begin(), x.Password.end(), ::isdigit) &&
           !x.Password.empty())
         singleproxy["password"].SetTag("str");
+      const auto pluginopts = replaceAllDistinct(x.PluginOption, ";", "&");
       switch (hash_(x.Plugin)) {
       case "simple-obfs"_hash:
       case "obfs-local"_hash:
@@ -1713,6 +1713,7 @@ static void proxyToClashImpl(std::vector<Proxy> &nodes, YAML::Node &yamlnode,
         break;
       }
       break;
+    }
     case ProxyType::VMess:
       singleproxy["type"] = "vmess";
       singleproxy["uuid"] = x.UserId;
@@ -2211,7 +2212,8 @@ static void proxyToClashImpl(std::vector<Proxy> &nodes, YAML::Node &yamlnode,
       singleproxy.SetStyle(YAML::EmitterStyle::Flow);
     proxies.push_back(singleproxy);
     used_remarks.emplace(x.Remark);
-    nodelist.emplace_back(x);
+    if (!ext.nodelist)
+      nodelist.emplace_back(x);
   }
 
   if (proxy_compact)
@@ -8319,6 +8321,15 @@ vectorToJsonArray(const std::vector<std::string> &array,
   return result;
 }
 
+static void addSingBoxAlpn(rapidjson::Value &tls, const Proxy &proxy,
+                           rapidjson::MemoryPoolAllocator<> &allocator) {
+  if (!proxy.AlpnList.empty())
+    tls.AddMember("alpn", vectorToJsonArray(proxy.AlpnList, allocator), allocator);
+  else if (!proxy.Alpn.empty())
+    tls.AddMember("alpn", stringArrayToJsonArray(proxy.Alpn, ",", allocator),
+                  allocator);
+}
+
 static rapidjson::Value wireGuardIntegerArray(
     const std::string &values, rapidjson::MemoryPoolAllocator<> &allocator) {
   rapidjson::Value result(rapidjson::kArrayType);
@@ -8607,13 +8618,7 @@ void proxyToSingBox(std::vector<Proxy> &nodes, rapidjson::Document &json,
                         allocator);
       rapidjson::Value tls(rapidjson::kObjectType);
       tls.AddMember("enabled", true, allocator);
-      if (!x.AlpnList.empty()) {
-        auto alpns = vectorToJsonArray(x.AlpnList, allocator);
-        tls.AddMember("alpn", alpns, allocator);
-      } else if (!x.Alpn.empty()) {
-        auto alpns = stringArrayToJsonArray(x.Alpn, ",", allocator);
-        tls.AddMember("alpn", alpns, allocator);
-      }
+      addSingBoxAlpn(tls, x, allocator);
       if (!x.ServerName.empty())
         tls.AddMember("server_name",
                       rapidjson::StringRef(x.ServerName.c_str()), allocator);
@@ -8648,10 +8653,7 @@ void proxyToSingBox(std::vector<Proxy> &nodes, rapidjson::Document &json,
         if (!x.ServerName.empty())
           tls.AddMember("server_name",
                         rapidjson::StringRef(x.ServerName.c_str()), allocator);
-        if (!x.Alpn.empty()) {
-          auto alpns = stringArrayToJsonArray(x.Alpn, ",", allocator);
-          tls.AddMember("alpn", alpns, allocator);
-        }
+        addSingBoxAlpn(tls, x, allocator);
         if (!x.PublicKey.empty()) {
           tls.AddMember("certificate",
                         rapidjson::StringRef(x.PublicKey.c_str()), allocator);
@@ -8697,10 +8699,7 @@ void proxyToSingBox(std::vector<Proxy> &nodes, rapidjson::Document &json,
         if (!x.ServerName.empty())
           tls.AddMember("server_name",
                         rapidjson::StringRef(x.ServerName.c_str()), allocator);
-        if (!x.Alpn.empty()) {
-          auto alpns = stringArrayToJsonArray(x.Alpn, ",", allocator);
-          tls.AddMember("alpn", alpns, allocator);
-        }
+        addSingBoxAlpn(tls, x, allocator);
         if (!x.DisableSni.is_undef()) {
           tls.AddMember("disable_sni", buildBooleanValue(x.DisableSni),
                         allocator);
@@ -8740,26 +8739,6 @@ void proxyToSingBox(std::vector<Proxy> &nodes, rapidjson::Document &json,
       }
       if (x.MinIdleSession != 0)
         proxy.AddMember("min_idle_session", x.MinIdleSession, allocator);
-      rapidjson::Value tls(rapidjson::kObjectType);
-      tls.AddMember("enabled", true, allocator);
-      if (!scv.is_undef()) {
-        tls.AddMember("insecure", buildBooleanValue(scv), allocator);
-      }
-      if (!x.SNI.empty())
-        tls.AddMember("server_name", rapidjson::StringRef(x.SNI.c_str()),
-                      allocator);
-      if (!x.AlpnList.empty()) {
-        auto alpns = vectorToJsonArray(x.AlpnList, allocator);
-        tls.AddMember("alpn", alpns, allocator);
-      }
-      if (!x.Fingerprint.empty()) {
-        rapidjson::Value utls(rapidjson::kObjectType);
-        utls.AddMember("enabled", true, allocator);
-        utls.AddMember("fingerprint",
-                       rapidjson::StringRef(x.Fingerprint.c_str()), allocator);
-        tls.AddMember("utls", utls, allocator);
-      }
-      proxy.AddMember("tls", tls, allocator);
       break;
     }
     case ProxyType::Snell: {
@@ -8837,24 +8816,20 @@ void proxyToSingBox(std::vector<Proxy> &nodes, rapidjson::Document &json,
     default:
       continue;
     }
-    // Hysteria v1 builds its mandatory TLS object in the protocol-specific
-    // branch above. Adding the generic object as well would serialize a
-    // duplicate `tls` key, leaving precedence up to the JSON consumer.
-    if (x.TLSSecure && x.Type != ProxyType::Hysteria &&
-        x.Type != ProxyType::Snell) {
+    // AnyTLS always needs TLS, even when the input format has no TLS flag.
+    // Hysteria v1 already writes its mandatory TLS object above.
+    const bool anytls = x.Type == ProxyType::AnyTLS;
+    if (anytls || (x.TLSSecure && x.Type != ProxyType::Hysteria &&
+                   x.Type != ProxyType::Snell)) {
       rapidjson::Value tls(rapidjson::kObjectType);
       tls.AddMember("enabled", true, allocator);
-      if (!x.ServerName.empty())
-        tls.AddMember("server_name", rapidjson::StringRef(x.ServerName.c_str()),
+      const auto &sni = anytls && !x.SNI.empty() ? x.SNI : x.ServerName;
+      if (!sni.empty())
+        tls.AddMember("server_name", rapidjson::StringRef(sni.c_str()),
                       allocator);
-      if (!x.AlpnList.empty()) {
-        auto alpns = vectorToJsonArray(x.AlpnList, allocator);
-        tls.AddMember("alpn", alpns, allocator);
-      } else if (!x.Alpn.empty()) {
-        auto alpns = stringArrayToJsonArray(x.Alpn, ",", allocator);
-        tls.AddMember("alpn", alpns, allocator);
-      }
-      tls.AddMember("insecure", buildBooleanValue(scv), allocator);
+      addSingBoxAlpn(tls, x, allocator);
+      if (!anytls || !scv.is_undef())
+        tls.AddMember("insecure", buildBooleanValue(scv), allocator);
       const bool has_reality = !x.PublicKey.empty() || !x.ShortId.empty();
       if (!x.Fingerprint.empty() && !has_reality) {
         rapidjson::Value utls(rapidjson::kObjectType);
