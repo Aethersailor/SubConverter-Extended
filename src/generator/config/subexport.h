@@ -286,6 +286,4 @@ std::string proxyToSingBox(std::vector<Proxy> &nodes,
                            extra_settings &ext,
                            std::size_t max_output_bytes =
                                std::numeric_limits<std::size_t>::max());
-void replaceAll(std::string &input, const std::string &search,
-                const std::string &replace);
 #endif // SUBEXPORT_H_INCLUDED

@@ -382,87 +382,6 @@ static YAML::Node buildProviderProxyNameOverride(const ProxyProvider &provider,
   return proxy_name_node;
 }
 
-// Helper function to insert proxy-providers before proxy-groups
-static void insertProxyProvidersBeforeGroups(std::string &yaml_str,
-                                             const std::string &providers_yaml,
-                                             bool new_field_name) {
-  std::string providers_content = providers_yaml;
-  if (providers_content.find("---") == 0) {
-    size_t newline_pos = providers_content.find('\n');
-    if (newline_pos != std::string::npos) {
-      providers_content = providers_content.substr(newline_pos + 1);
-    }
-  }
-
-  // 为每一行添加2个空格的缩进（YAML格式要求）
-  std::string indented_content;
-  std::istringstream stream(providers_content);
-  std::string line;
-  while (std::getline(stream, line)) {
-    if (!line.empty()) {
-      indented_content += "  " + line + "\n"; // 添加2个空格缩进
-    } else {
-      indented_content += "\n";
-    }
-  }
-
-  std::string providers_str = "proxy-providers:\n" + indented_content;
-  // 确保末尾有换行符，避免与 proxy-groups 连在一起
-  if (!providers_str.empty() && providers_str.back() != '\n') {
-    providers_str += "\n";
-  }
-  std::string groups_key = new_field_name ? "proxy-groups:" : "Proxy Group:";
-
-  size_t groups_pos = yaml_str.find(groups_key);
-  if (groups_pos != std::string::npos) {
-    yaml_str.insert(groups_pos, providers_str);
-  }
-}
-
-// Helper function to insert proxies before proxy-groups
-static void insertProxiesBeforeTarget(std::string &yaml_str,
-                                      const std::string &proxies_yaml,
-                                      bool new_field_name) {
-  std::string proxies_content = proxies_yaml;
-  // 移除 YAML 文档分隔符 "---"
-  if (proxies_content.find("---") == 0) {
-    size_t newline_pos = proxies_content.find('\n');
-    if (newline_pos != std::string::npos) {
-      proxies_content = proxies_content.substr(newline_pos + 1);
-    }
-  }
-
-  // 为每一行添加2个空格的缩进（YAML格式要求）
-  std::string indented_content;
-  std::istringstream stream(proxies_content);
-  std::string line;
-  while (std::getline(stream, line)) {
-    if (!line.empty()) {
-      indented_content += "  " + line + "\n";
-    } else {
-      indented_content += "\n";
-    }
-  }
-
-  // 构建完整的 proxies 字符串
-  std::string proxies_key = new_field_name ? "proxies" : "Proxy";
-  std::string proxies_str = proxies_key + ":\n" + indented_content;
-
-  // 确保末尾有换行符
-  if (!proxies_str.empty() && proxies_str.back() != '\n') {
-    proxies_str += "\n";
-  }
-
-  // 始终在 proxy-groups 之前插入
-  // 这样顺序是：proxy-providers → proxies → proxy-groups
-  std::string target_key = new_field_name ? "proxy-groups:" : "Proxy Group:";
-
-  size_t target_pos = yaml_str.find(target_key);
-  if (target_pos != std::string::npos) {
-    yaml_str.insert(target_pos, proxies_str);
-  }
-}
-
 const string_array clashr_protocols = {"origin",          "auth_sha1_v4",
                                        "auth_aes128_md5", "auth_aes128_sha1",
                                        "auth_chain_a",    "auth_chain_b"};
@@ -600,10 +519,7 @@ static void proxyToClashImpl(std::vector<Proxy> &nodes, YAML::Node &yamlnode,
         continue;
       singleproxy["type"] = "ss";
       singleproxy["cipher"] = x.EncryptMethod;
-      singleproxy["password"] = x.Password;
-      if (std::all_of(x.Password.begin(), x.Password.end(), ::isdigit) &&
-          !x.Password.empty())
-        singleproxy["password"].SetTag("str");
+      singleproxy["password"] = buildYamlString(x.Password);
       const auto pluginopts = replaceAllDistinct(x.PluginOption, ";", "&");
       switch (hash_(x.Plugin)) {
       case "simple-obfs"_hash:
@@ -706,10 +622,7 @@ static void proxyToClashImpl(std::vector<Proxy> &nodes, YAML::Node &yamlnode,
       singleproxy["type"] = "ssr";
       singleproxy["cipher"] =
           x.EncryptMethod == "none" ? "dummy" : x.EncryptMethod;
-      singleproxy["password"] = x.Password;
-      if (std::all_of(x.Password.begin(), x.Password.end(), ::isdigit) &&
-          !x.Password.empty())
-        singleproxy["password"].SetTag("str");
+      singleproxy["password"] = buildYamlString(x.Password);
       singleproxy["protocol"] = x.Protocol;
       singleproxy["obfs"] = x.OBFS;
       if (clashR) {
@@ -724,11 +637,8 @@ static void proxyToClashImpl(std::vector<Proxy> &nodes, YAML::Node &yamlnode,
       singleproxy["type"] = "socks5";
       if (!x.Username.empty())
         singleproxy["username"] = x.Username;
-      if (!x.Password.empty()) {
-        singleproxy["password"] = x.Password;
-        if (std::all_of(x.Password.begin(), x.Password.end(), ::isdigit))
-          singleproxy["password"].SetTag("str");
-      }
+      if (!x.Password.empty())
+        singleproxy["password"] = buildYamlString(x.Password);
       if (!scv.is_undef())
         singleproxy["skip-cert-verify"] = scv.get();
       break;
@@ -737,18 +647,15 @@ static void proxyToClashImpl(std::vector<Proxy> &nodes, YAML::Node &yamlnode,
       singleproxy["type"] = "http";
       if (!x.Username.empty())
         singleproxy["username"] = x.Username;
-      if (!x.Password.empty()) {
-        singleproxy["password"] = x.Password;
-        if (std::all_of(x.Password.begin(), x.Password.end(), ::isdigit))
-          singleproxy["password"].SetTag("str");
-      }
+      if (!x.Password.empty())
+        singleproxy["password"] = buildYamlString(x.Password);
       singleproxy["tls"] = x.TLSSecure;
       if (!scv.is_undef())
         singleproxy["skip-cert-verify"] = scv.get();
       break;
     case ProxyType::Trojan:
       singleproxy["type"] = "trojan";
-      singleproxy["password"] = x.Password;
+      singleproxy["password"] = buildYamlString(x.Password);
       if (const auto &server_name = trojanServerName(x); !server_name.empty())
         singleproxy["sni"] = server_name;
       if (!x.AlpnList.empty()) {
@@ -757,10 +664,6 @@ static void proxyToClashImpl(std::vector<Proxy> &nodes, YAML::Node &yamlnode,
         }
       } else if (!x.Alpn.empty())
         singleproxy["alpn"].push_back(x.Alpn);
-      if (std::all_of(x.Password.begin(), x.Password.end(), ::isdigit) &&
-          !x.Password.empty()) {
-        singleproxy["password"].SetTag("str");
-      }
       if (!scv.is_undef())
         singleproxy["skip-cert-verify"] = scv.get();
       switch (hash_(x.TransferProtocol)) {
@@ -787,7 +690,7 @@ static void proxyToClashImpl(std::vector<Proxy> &nodes, YAML::Node &yamlnode,
            x.SnellVersion != 5))
         continue;
       singleproxy["type"] = "snell";
-      singleproxy["psk"] = x.Password;
+      singleproxy["psk"] = buildYamlString(x.Password);
       if (x.SnellVersion != 0)
         singleproxy["version"] = x.SnellVersion;
       if (!x.SnellReuse.is_undef())
@@ -816,9 +719,6 @@ static void proxyToClashImpl(std::vector<Proxy> &nodes, YAML::Node &yamlnode,
       }
       if (!x.Fingerprint.empty())
         singleproxy["client-fingerprint"] = x.Fingerprint;
-      if (std::all_of(x.Password.begin(), x.Password.end(), ::isdigit) &&
-          !x.Password.empty())
-        singleproxy["psk"].SetTag("str");
       break;
     case ProxyType::WireGuard:
       if (!wireGuardStructuredConfigIsSafe(x))
@@ -914,7 +814,7 @@ static void proxyToClashImpl(std::vector<Proxy> &nodes, YAML::Node &yamlnode,
           !x.Hysteria2GeckoMaxPacketSize.empty())
         continue;
       singleproxy["type"] = "hysteria2";
-      singleproxy["password"] = x.Password;
+      singleproxy["password"] = buildYamlString(x.Password);
       singleproxy["auth"] = x.Password;
       if (!x.PublicKey.empty()) {
         singleproxy["ca-str"] = x.PublicKey;
@@ -942,7 +842,7 @@ static void proxyToClashImpl(std::vector<Proxy> &nodes, YAML::Node &yamlnode,
     case ProxyType::TUIC:
       singleproxy["type"] = "tuic";
       if (!x.Password.empty()) {
-        singleproxy["password"] = x.Password;
+        singleproxy["password"] = buildYamlString(x.Password);
       }
       if (!x.UserId.empty()) {
         singleproxy["uuid"] = x.UserId;
@@ -972,7 +872,7 @@ static void proxyToClashImpl(std::vector<Proxy> &nodes, YAML::Node &yamlnode,
     case ProxyType::AnyTLS:
       singleproxy["type"] = "anytls";
       if (!x.Password.empty()) {
-        singleproxy["password"] = x.Password;
+        singleproxy["password"] = buildYamlString(x.Password);
       }
       if (!x.Fingerprint.empty()) {
         singleproxy["client-fingerprint"] = x.Fingerprint;
@@ -1005,7 +905,7 @@ static void proxyToClashImpl(std::vector<Proxy> &nodes, YAML::Node &yamlnode,
         continue;
       singleproxy["type"] = "mieru";
       if (!x.Password.empty()) {
-        singleproxy["password"] = x.Password;
+        singleproxy["password"] = buildYamlString(x.Password);
       }
       if (!x.Username.empty()) {
         singleproxy["username"] = x.Username;
@@ -1460,70 +1360,40 @@ std::string proxyToClash(std::vector<Proxy> &nodes,
 
   proxyToClashImpl(nodes, yamlnode, extra_proxy_group, clashR, ext, base_conf);
 
-  // 关键修复：在所有早期返回之前提取 proxy-providers
-  // 这样所有返回路径都会使用正确的顺序
-  const bool bounded_output =
-      max_output_bytes != std::numeric_limits<size_t>::max();
-  YAML::Node proxy_providers_node;
-  bool has_proxy_providers_node = false;
-  std::string proxy_providers_yaml;
-  if (yamlnode["proxy-providers"].IsDefined()) {
-    proxy_providers_node = yamlnode["proxy-providers"];
-    has_proxy_providers_node = true;
-    if (!bounded_output)
-      proxy_providers_yaml = YAML::Dump(proxy_providers_node);
-    yamlnode.remove("proxy-providers"); // 从 yamlnode 中移除
-  }
+  const auto dump_document = [&] {
+    // Reorder whole nodes. Textual insertion can match a nested key or a
+    // string value and loses providers when a template has no groups.
+    const YAML::Node &root = yamlnode;
+    const char *proxies_key = ext.clash_new_field_name ? "proxies" : "Proxy";
+    const char *groups_key = ext.clash_new_field_name ? "proxy-groups" : "Proxy Group";
+    const auto providers = root["proxy-providers"];
+    const auto proxies = root[proxies_key];
+    if (!providers.IsDefined() && !proxies.IsDefined())
+      return dumpCanonicalClashYaml(root, max_output_bytes);
 
-  // 提取 proxies 字段，用于手动控制输出顺序
-  YAML::Node proxies_node;
-  bool has_proxies_node = false;
-  std::string proxies_yaml;
-  std::string proxies_field_name =
-      ext.clash_new_field_name ? "proxies" : "Proxy";
-  if (yamlnode[proxies_field_name].IsDefined()) {
-    proxies_node = yamlnode[proxies_field_name];
-    has_proxies_node = true;
-    if (!bounded_output)
-      proxies_yaml = dumpCanonicalClashYaml(proxies_node);
-    yamlnode.remove(proxies_field_name); // 从 yamlnode 中移除
-  }
-
-  auto dump_with_extracted_fields = [&]() {
-    if (bounded_output) {
-      YAML::Node ordered(YAML::NodeType::Map);
-      bool inserted = false;
-      const std::string groups_field_name =
-          ext.clash_new_field_name ? "proxy-groups" : "Proxy Group";
-      for (const auto &entry : yamlnode) {
-        const std::string key = entry.first.as<std::string>();
-        if (!inserted && key == groups_field_name) {
-          if (has_proxy_providers_node)
-            ordered["proxy-providers"] = proxy_providers_node;
-          if (has_proxies_node)
-            ordered[proxies_field_name] = proxies_node;
+    YAML::Node ordered(YAML::NodeType::Map);
+    const auto insert_sources = [&] {
+      if (providers.IsDefined())
+        ordered["proxy-providers"] = providers;
+      if (proxies.IsDefined())
+        ordered[proxies_key] = proxies;
+    };
+    bool inserted = false;
+    for (const auto &entry : root) {
+      if (entry.first.IsScalar()) {
+        const auto &key = entry.first.Scalar();
+        if (key == "proxy-providers" || key == proxies_key)
+          continue;
+        if (!inserted && key == groups_key) {
+          insert_sources();
           inserted = true;
         }
-        ordered[entry.first] = entry.second;
       }
-      if (!inserted) {
-        if (has_proxy_providers_node)
-          ordered["proxy-providers"] = proxy_providers_node;
-        if (has_proxies_node)
-          ordered[proxies_field_name] = proxies_node;
-      }
-      return dumpCanonicalClashYaml(ordered, max_output_bytes);
+      ordered.force_insert(entry.first, entry.second);
     }
-    std::string result = YAML::Dump(yamlnode);
-    if (!proxy_providers_yaml.empty()) {
-      insertProxyProvidersBeforeGroups(result, proxy_providers_yaml,
-                                       ext.clash_new_field_name);
-    }
-    if (!proxies_yaml.empty()) {
-      insertProxiesBeforeTarget(result, proxies_yaml,
-                                ext.clash_new_field_name);
-    }
-    return finalizeCanonicalClashYaml(result);
+    if (!inserted)
+      insert_sources();
+    return dumpCanonicalClashYaml(ordered, max_output_bytes);
   };
 
   const bool has_external_rules =
@@ -1558,23 +1428,16 @@ std::string proxyToClash(std::vector<Proxy> &nodes,
   };
 
   if (ext.nodelist) {
-    return dump_with_extracted_fields();
+    return dump_document();
   }
 
-  /*
-  if(ext.enable_rule_generator)
-      rulesetToClash(yamlnode, ruleset_content_array,
-  ext.overwrite_original_rules, ext.clash_new_field_name, ext.rule_stats);
-
-  return YAML::Dump(yamlnode);
-  */
   if (!ext.enable_rule_generator) {
     if (has_external_rules) {
       yamlnode.remove(rules_field_name);
       if (!merge_external_rules({}))
         return "";
     }
-    return dump_with_extracted_fields();
+    return dump_document();
   }
 
   if (!ext.managed_config_prefix.empty() || ext.clash_script) {
@@ -1603,7 +1466,7 @@ std::string proxyToClash(std::vector<Proxy> &nodes,
       if (!merge_external_rules(generated_rules))
         return "";
     }
-    return dump_with_extracted_fields();
+    return dump_document();
   }
 
   if (has_external_rules) {
@@ -1617,102 +1480,19 @@ std::string proxyToClash(std::vector<Proxy> &nodes,
     yamlnode.remove(rules_field_name);
     if (!merge_external_rules(generated_rules))
       return "";
-    return dump_with_extracted_fields();
+    return dump_document();
   }
 
-  if (bounded_output) {
+  if (max_output_bytes != std::numeric_limits<size_t>::max()) {
     rulesetToClash(yamlnode, ruleset_content_array,
                    ext.overwrite_original_rules, ext.clash_new_field_name,
                    ext.rule_stats, max_output_bytes);
-    return dump_with_extracted_fields();
+    return dump_document();
   }
 
-  std::string output_content =
-      rulesetToClashStr(yamlnode, ruleset_content_array,
-                        ext.overwrite_original_rules, ext.clash_new_field_name,
-                        ext.rule_stats, max_output_bytes);
-
-  // 提取 proxy-providers，手动控制输出顺序
-  // 使用之前在 998-1002 行已提取的 proxy_providers_yaml
-  std::string proxy_providers_str;
-  if (!proxy_providers_yaml.empty()) {
-    writeLog(LOG_LEVEL_INFO, "正在使用先前提取的 proxy-providers");
-
-    // proxy_providers_yaml 已经是 YAML::Dump 的结果
-    // 需要移除可能的文档分隔符 "---"
-    std::string content = proxy_providers_yaml;
-    size_t start_pos = 0;
-    if (content.find("---") == 0) {
-      size_t newline_pos = content.find('\n');
-      if (newline_pos != std::string::npos) {
-        start_pos = newline_pos + 1;
-      }
-    }
-
-    if (start_pos < content.length()) {
-      content = content.substr(start_pos);
-
-      // 为每一行添加 2 个空格的缩进（YAML 格式要求）
-      std::string indented_content;
-      std::istringstream stream(content);
-      std::string line;
-      while (std::getline(stream, line)) {
-        if (!line.empty()) {
-          indented_content += "  " + line + "\n"; // 添加 2 个空格缩进
-        } else {
-          indented_content += "\n";
-        }
-      }
-
-      proxy_providers_str = "proxy-providers:\n" + indented_content;
-
-      // 确保末尾有换行符，避免与 proxy-groups 连在一起
-      if (!proxy_providers_str.empty() && proxy_providers_str.back() != '\n') {
-        proxy_providers_str += "\n";
-      }
-
-      writeLog(LOG_LEVEL_INFO,
-               "已准备待插入的 proxy-providers，长度：" +
-                   std::to_string(proxy_providers_str.length()));
-    }
-  } else {
-    writeLog(LOG_LEVEL_INFO, "没有需要插入的 proxy-providers");
-  }
-
-  std::string yamlnode_str = YAML::Dump(yamlnode);
-
-  // 在 proxy-groups 之前插入 proxy-providers
-  if (!proxy_providers_str.empty()) {
-    writeLog(LOG_LEVEL_INFO,
-        "正在尝试将 proxy-providers 插入到 proxy-groups 前，大小：" +
-            std::to_string(proxy_providers_str.length()));
-
-    std::string proxy_groups_key =
-        ext.clash_new_field_name ? "proxy-groups:" : "Proxy Group:";
-    size_t groups_pos = yamlnode_str.find(proxy_groups_key);
-
-    if (groups_pos != std::string::npos) {
-      writeLog(LOG_LEVEL_INFO,
-               "已在位置 " + std::to_string(groups_pos) + " 找到 proxy-groups");
-      // 在 proxy-groups: 这一行之前插入
-      yamlnode_str.insert(groups_pos, proxy_providers_str);
-      writeLog(LOG_LEVEL_INFO, "已将 proxy-providers 插入到 proxy-groups 前");
-    } else {
-      writeLog(LOG_LEVEL_WARNING, "未找到 proxy-groups，将追加到末尾");
-      // 如果找不到 proxy-groups，尝试在文件末尾插入
-      yamlnode_str += proxy_providers_str;
-    }
-  } else {
-    writeLog(LOG_LEVEL_WARNING, "proxy-providers 内容为空，没有内容需要插入");
-  }
-
-  // 插入 proxies 字段（在 proxy-groups 之前）
-  if (!proxies_yaml.empty()) {
-    insertProxiesBeforeTarget(yamlnode_str, proxies_yaml,
-                              ext.clash_new_field_name);
-  }
-
-  output_content.insert(0, yamlnode_str);
-  replaceAll(output_content, "!<str> ", "");
-  return finalizeCanonicalClashYaml(output_content);
+  auto rules = rulesetToClashStr(yamlnode, ruleset_content_array,
+                                 ext.overwrite_original_rules,
+                                 ext.clash_new_field_name, ext.rule_stats,
+                                 max_output_bytes);
+  return dump_document() + rules;
 }

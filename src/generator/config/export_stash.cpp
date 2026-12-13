@@ -1070,7 +1070,6 @@ static std::string proxyToStashImpl(
                              : YAML::Node(YAML::NodeType::Map);
   if (!providers.IsMap())
     providers = YAML::Node(YAML::NodeType::Map);
-  providers.SetStyle(YAML::EmitterStyle::Block);
   std::unordered_set<std::string> provider_name_keys;
   std::unordered_set<std::string> provider_path_keys;
   for (const auto &entry : providers) {
@@ -1112,6 +1111,8 @@ static std::string proxyToStashImpl(
     }
     providers[provider.name] = item;
   }
+  providers.SetStyle(providers.size() == 0 ? YAML::EmitterStyle::Flow
+                                           : YAML::EmitterStyle::Block);
   root["proxy-providers"] = providers;
 
   YAML::Node groups(YAML::NodeType::Sequence);

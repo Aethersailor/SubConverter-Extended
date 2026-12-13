@@ -59,6 +59,11 @@ int main(){std::to_string(0);}
 INCLUDE("${CMAKE_CURRENT_SOURCE_DIR}/cmake/bundled_yaml_cpp.cmake")
 SET(YAML_CPP_LIBRARY yaml-cpp::yaml-cpp)
 
+# Both pinned yaml-cpp versions expose their alias-aware node traversal here.
+# Keep this private dependency confined to the canonical emitter.
+SET_PROPERTY(SOURCE src/generator/config/clash_proxy.cpp APPEND PROPERTY
+    INCLUDE_DIRECTORIES "${SCE_YAML_CPP_SOURCE_DIR}/src")
+
 SET(SUBCONVERTER_EXPORT_SOURCES
     src/generator/config/node_matcher.cpp
     src/generator/config/subexport.cpp
