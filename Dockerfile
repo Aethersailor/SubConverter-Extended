@@ -114,7 +114,7 @@ RUN apt-get update && \
     git g++ build-essential cmake python3 python3-pip \
     pkg-config curl \
     libcurl4-openssl-dev libpcre2-dev libboost-dev rapidjson-dev \
-    libyaml-cpp-dev ca-certificates ninja-build ccache && \
+    ca-certificates ninja-build ccache && \
     rm -rf /var/lib/apt/lists/*
 
 # quickjspp

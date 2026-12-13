@@ -40,8 +40,8 @@ for tool in gcc g++ cmake ninja pkg-config git go; do
   }
 done
 
-pkg-config --exists libcurl yaml-cpp libpcre2-8 || {
-  echo "Missing one or more pkg-config dependencies: libcurl yaml-cpp libpcre2-8" >&2
+pkg-config --exists libcurl libpcre2-8 || {
+  echo "Missing one or more pkg-config dependencies: libcurl libpcre2-8" >&2
   exit 1
 }
 
@@ -69,7 +69,10 @@ if [ "$SCX_REBUILD_LIBCRON" = "1" ] || [ ! -f /ucrt64/lib/liblibcron.a ]; then
 fi
 
 if [ "$SCX_REBUILD_BRIDGE" = "1" ] || [ ! -f bridge/libmihomo.a ] ||
-   [ -n "$(find bridge -maxdepth 1 \( -name '*.go' -o -name go.mod -o -name go.sum \) -newer bridge/libmihomo.a -print -quit)" ]; then
+   [ ! -f bridge/libmihomo.h ] || [ ! -f bridge/proxy_validation_generated.go ] ||
+   [ ! -f bridge/mihomo_capabilities.json ] || [ ! -f src/parser/mihomo_schemes.h ] ||
+   [ ! -f src/parser/param_compat.h ] ||
+   [ -n "$(find bridge scripts/generate_*.go -maxdepth 1 \( -name '*.go' -o -name go.mod -o -name go.sum \) -newer bridge/libmihomo.a -print -quit)" ]; then
   cd "$root/bridge"
   go mod download
   go run ../scripts/generate_proxy_validation.go -o proxy_validation_generated.go -manifest mihomo_capabilities.json

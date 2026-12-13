@@ -126,7 +126,7 @@ RUN dpkg --add-architecture ${ARM_DEB_ARCH} && \
       libboost-dev \
       libcurl4-openssl-dev:${ARM_DEB_ARCH} \
       libpcre2-dev:${ARM_DEB_ARCH} \
-      libyaml-cpp-dev:${ARM_DEB_ARCH} \
+      libstdc++6:${ARM_DEB_ARCH} \
       libatomic1:${ARM_DEB_ARCH} \
       rapidjson-dev && \
     rm -rf /var/lib/apt/lists/*
