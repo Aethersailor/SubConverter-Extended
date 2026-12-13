@@ -199,9 +199,6 @@ std::string proxyToClash(std::vector<Proxy> &nodes,
                          bool clashR, extra_settings &ext,
                          std::size_t max_output_bytes =
                              std::numeric_limits<std::size_t>::max());
-void proxyToClash(std::vector<Proxy> &nodes, YAML::Node &yamlnode,
-                  const ProxyGroupConfigs &extra_proxy_group, bool clashR,
-                  extra_settings &ext);
 std::string proxyToSurge(std::vector<Proxy> &nodes,
                          const std::string &base_conf,
                          std::vector<RulesetContent> &ruleset_content_array,

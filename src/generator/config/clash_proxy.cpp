@@ -220,13 +220,6 @@ private:
   YAML::Emitter &emitter_;
 };
 
-void emitCanonicalYaml(const YAML::Node &node, YAML::Emitter &emitter) {
-  CanonicalEmitter handler(emitter);
-  YAML::NodeEvents(node).Emit(handler);
-  if (!emitter.good())
-    throw std::runtime_error("YAML emission failed: " + emitter.GetLastError());
-}
-
 } // namespace
 
 YAML::Node buildYamlString(const std::string &value) {
@@ -274,17 +267,34 @@ YAML::Node buildCanonicalClashProxy(const Proxy &proxy,
   return result;
 }
 
-std::string dumpCanonicalClashYaml(const YAML::Node &node,
-                                   size_t max_output_bytes) {
+void emitCanonicalYaml(const YAML::Node &node, YAML::Emitter &emitter) {
+  CanonicalEmitter handler(emitter);
+  YAML::NodeEvents(node).Emit(handler);
+}
+
+std::string writeClashYaml(size_t max_output_bytes,
+                           const std::function<void(YAML::Emitter &)> &write) {
+  const auto render = [&](YAML::Emitter &emitter) {
+    write(emitter);
+    if (!emitter.good())
+      throw std::runtime_error("YAML emission failed: " + emitter.GetLastError());
+  };
   if (max_output_bytes == std::numeric_limits<size_t>::max()) {
     YAML::Emitter emitter;
-    emitCanonicalYaml(node, emitter);
+    render(emitter);
     return std::string(emitter.c_str(), emitter.size());
   }
 
   BoundedOutputSink sink(max_output_bytes);
   BoundedOutputStream stream(sink);
   YAML::Emitter emitter(stream);
-  emitCanonicalYaml(node, emitter);
+  render(emitter);
   return sink.release();
+}
+
+std::string dumpCanonicalClashYaml(const YAML::Node &node,
+                                   size_t max_output_bytes) {
+  return writeClashYaml(max_output_bytes, [&](YAML::Emitter &out) {
+    emitCanonicalYaml(node, out);
+  });
 }

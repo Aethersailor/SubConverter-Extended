@@ -1,6 +1,7 @@
 #include "subexport_internal.h"
 
 #include <algorithm>
+#include <functional>
 #include <limits>
 #include <type_traits>
 
@@ -434,47 +435,12 @@ void fillClashStringSequence(YAML::Node target, const string_array &values) {
     target[index] = values[index];
 }
 
-} // namespace
-
-static void proxyToClashImpl(std::vector<Proxy> &nodes, YAML::Node &yamlnode,
-                  const ProxyGroupConfigs &extra_proxy_group, bool clashR,
-                  extra_settings &ext, std::string_view base_source) {
-  const char *groups_field = ext.clash_new_field_name
-      ? "proxy-groups" : "Proxy Group";
-  const ClashHealthDefaultsByName health_defaults =
-      ext.nodelist ? ClashHealthDefaultsByName{} :
-          collectClashHealthDefaults(yamlnode, extra_proxy_group, groups_field, base_source);
-  YAML::Node proxies, original_groups;
-  const bool collect_group_nodes = !ext.nodelist && !extra_proxy_group.empty();
-  GroupNodes nodelist;
+void forEachClashProxy(
+    std::vector<Proxy> &nodes, bool clashR, const extra_settings &ext,
+    const std::function<void(const Proxy &, const YAML::Node &)> &emit) {
   RemarkSet used_remarks;
   used_remarks.reserve(nodes.size());
-  /// proxies style
-
-  bool proxy_block = false, proxy_compact = false, group_block = false,
-       group_compact = false;
-  switch (hash_(ext.clash_proxies_style)) {
-  case "block"_hash:
-    proxy_block = true;
-    break;
-  default:
-  case "flow"_hash:
-    break;
-  case "compact"_hash:
-    proxy_compact = true;
-    break;
-  }
-  switch (hash_(ext.clash_proxy_groups_style)) {
-  case "block"_hash:
-    group_block = true;
-    break;
-  default:
-  case "flow"_hash:
-    break;
-  case "compact"_hash:
-    group_compact = true;
-    break;
-  }
+  const bool proxy_block = ext.clash_proxies_style == "block";
 
   for (Proxy &x : nodes) {
     YAML::Node singleproxy;
@@ -501,11 +467,8 @@ static void proxyToClashImpl(std::vector<Proxy> &nodes, YAML::Node &yamlnode,
 
       // Preserve the existing compact representation for Mihomo-parsed nodes.
       singleproxy.SetStyle(YAML::EmitterStyle::Flow);
-      proxies.push_back(singleproxy);
-      if (collect_group_nodes)
-        nodelist.emplace_back(x);
+      emit(x, singleproxy);
       used_remarks.emplace(x.Remark);
-
       continue;
     }
 
@@ -1018,25 +981,55 @@ static void proxyToClashImpl(std::vector<Proxy> &nodes, YAML::Node &yamlnode,
     // https://dreamacro.github.io/clash/configuration/outbound.html#snell
     if (udp && x.Type != ProxyType::Snell && x.Type != ProxyType::TUIC)
       singleproxy["udp"] = true;
-    if (proxy_block)
-      singleproxy.SetStyle(YAML::EmitterStyle::Block);
-    else
-      singleproxy.SetStyle(YAML::EmitterStyle::Flow);
-    proxies.push_back(singleproxy);
+    singleproxy.SetStyle(proxy_block ? YAML::EmitterStyle::Block
+                                     : YAML::EmitterStyle::Flow);
+    emit(x, singleproxy);
     used_remarks.emplace(x.Remark);
-    if (collect_group_nodes)
-      nodelist.emplace_back(x);
   }
+}
 
-  if (proxy_compact)
+std::string dumpClashList(std::vector<Proxy> &nodes, bool clashR,
+                          const extra_settings &ext, size_t limit) {
+  // List entries are built independently, so aliases never cross entries.
+  // A full template still needs a single traversal for its shared anchors.
+  return writeClashYaml(limit, [&](YAML::Emitter &out) {
+    out << YAML::BeginMap << YAML::Key << "proxies" << YAML::Value;
+    bool started = false;
+    forEachClashProxy(nodes, clashR, ext, [&](const Proxy &, const YAML::Node &item) {
+      if (!started) {
+        if (ext.clash_proxies_style == "compact")
+          out << YAML::Flow;
+        out << YAML::BeginSeq;
+        started = true;
+      }
+      emitCanonicalYaml(item, out);
+    });
+    if (started)
+      out << YAML::EndSeq;
+    else
+      out << YAML::Null;
+    out << YAML::EndMap;
+  });
+}
+
+void populateClashConfig(std::vector<Proxy> &nodes, YAML::Node &yamlnode,
+                         const ProxyGroupConfigs &extra_proxy_group, bool clashR,
+                         extra_settings &ext, std::string_view base_source) {
+  const char *groups_field = ext.clash_new_field_name
+      ? "proxy-groups" : "Proxy Group";
+  const auto health_defaults = collectClashHealthDefaults(
+      yamlnode, extra_proxy_group, groups_field, base_source);
+  const bool group_block = ext.clash_proxy_groups_style == "block";
+  const bool group_compact = ext.clash_proxy_groups_style == "compact";
+  YAML::Node proxies, original_groups;
+  GroupNodes nodelist;
+  forEachClashProxy(nodes, clashR, ext, [&](const Proxy &proxy, const YAML::Node &item) {
+    proxies.push_back(item);
+    if (!extra_proxy_group.empty())
+      nodelist.emplace_back(proxy);
+  });
+  if (ext.clash_proxies_style == "compact")
     proxies.SetStyle(YAML::EmitterStyle::Flow);
-
-  if (ext.nodelist) {
-    YAML::Node provider;
-    provider["proxies"] = proxies;
-    yamlnode.reset(provider);
-    return;
-  }
 
   // 只有当存在节点时才写入 proxies 字段
   // 纯 proxy-provider 模式下不生成 proxies 字段（模板中已移除占位符）
@@ -1335,11 +1328,7 @@ static void proxyToClashImpl(std::vector<Proxy> &nodes, YAML::Node &yamlnode,
     yamlnode["Proxy Group"] = original_groups;
 }
 
-void proxyToClash(std::vector<Proxy> &nodes, YAML::Node &yamlnode,
-                  const ProxyGroupConfigs &extra_proxy_group, bool clashR,
-                  extra_settings &ext) {
-  proxyToClashImpl(nodes, yamlnode, extra_proxy_group, clashR, ext, {});
-}
+} // namespace
 
 std::string proxyToClash(std::vector<Proxy> &nodes,
                          const std::string &base_conf,
@@ -1347,6 +1336,9 @@ std::string proxyToClash(std::vector<Proxy> &nodes,
                          const ProxyGroupConfigs &extra_proxy_group,
                          bool clashR, extra_settings &ext,
                          size_t max_output_bytes) {
+  if (ext.nodelist)
+    return dumpClashList(nodes, clashR, ext, max_output_bytes);
+
   const size_t max_allowed_rules = effectiveSettings().maxAllowedRules;
   YAML::Node yamlnode;
 
@@ -1358,7 +1350,7 @@ std::string proxyToClash(std::vector<Proxy> &nodes,
     return "";
   }
 
-  proxyToClashImpl(nodes, yamlnode, extra_proxy_group, clashR, ext, base_conf);
+  populateClashConfig(nodes, yamlnode, extra_proxy_group, clashR, ext, base_conf);
 
   const auto dump_document = [&] {
     // Reorder whole nodes. Textual insertion can match a nested key or a
@@ -1426,10 +1418,6 @@ std::string proxyToClash(std::vector<Proxy> &nodes,
     yamlnode[rules_field_name] = std::move(merged);
     return true;
   };
-
-  if (ext.nodelist) {
-    return dump_document();
-  }
 
   if (!ext.enable_rule_generator) {
     if (has_external_rules) {

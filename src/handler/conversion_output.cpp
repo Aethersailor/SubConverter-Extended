@@ -6,8 +6,6 @@
 #include <unordered_set>
 #include <rapidjson/writer.h>
 #include <rapidjson/stringbuffer.h>
-#include <yaml-cpp/yaml.h>
-#include "generator/config/clash_proxy.h"
 #include "parser/config/canonical_proxy.h"
 #include "generator/config/ruleconvert.h"
 #include "handler/multithread.h"
@@ -22,7 +20,6 @@
 #include "utils/stl_extra.h"
 #include "utils/string_hash.h"
 #include "utils/urlencode.h"
-#include "utils/yamlcpp_extra.h"
 
 namespace subscription {
 
@@ -526,18 +523,14 @@ SubStageResponse dispatchTargetGenerator(
     writeLog(LOG_LEVEL_INFO, target == "clashr" ? "生成目标：ClashR" : "生成目标：Clash");
     response.headers["profile-update-interval"] =
         std::to_string(policy.update_interval / 3600);
-    if (ext.nodelist) {
-      YAML::Node yamlnode;
-      proxyToClash(nodes, yamlnode, dummy_group, target == "clashr", ext);
-      output = dumpCanonicalClashYaml(yamlnode, max_output_bytes);
-    } else {
-      if (renderBase(policy.clash_base) != 0) {
-        *status_code = 400;
-        return {true, base_content};
-      }
-      output = proxyToClash(nodes, base_content, ruleset_content,
-                            policy.custom_proxy_groups, target == "clashr",
-                            ext, max_output_bytes);
+    if (!ext.nodelist && renderBase(policy.clash_base) != 0) {
+      *status_code = 400;
+      return {true, base_content};
+    }
+    output = proxyToClash(nodes, base_content, ruleset_content,
+                          policy.custom_proxy_groups, target == "clashr",
+                          ext, max_output_bytes);
+    if (!ext.nodelist) {
       if (parsed.explain_mode) {
         for (size_t i = 0; i < ext.providers.size(); ++i)
           if (!parsed.explain.providers[i].name_generated)
