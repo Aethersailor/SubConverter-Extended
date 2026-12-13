@@ -393,12 +393,6 @@ static void finalizePerformanceSettings() {
     global.maxConcurThreads =
         to_int(max_concurrent_threads, global.maxConcurThreads);
 
-  std::string max_server_threads =
-      getEnv("SUBCONVERTER_MAX_SERVER_THREADS");
-  if (!max_server_threads.empty())
-    global.maxServerThreads =
-        to_int(max_server_threads, global.maxServerThreads);
-
   std::string request_deadline_ms =
       getEnv("SUBCONVERTER_REQUEST_DEADLINE_MS");
   if (!request_deadline_ms.empty())
@@ -426,8 +420,6 @@ static void finalizePerformanceSettings() {
     global.responseCacheTtl = 0;
   if (global.maxConcurThreads < 1)
     global.maxConcurThreads = 1;
-  if (global.maxServerThreads < global.maxConcurThreads)
-    global.maxServerThreads = global.maxConcurThreads;
   global.requestDeadlineMs =
       std::clamp(global.requestDeadlineMs, 100, 300000);
   configureResourceControl(global);
@@ -1272,7 +1264,6 @@ void readYAMLConf(YAML::Node &node,
         global.forceMaxCurveFingerprint;
     node["advanced"]["max_pending_connections"] >> global.maxPendingConns;
     node["advanced"]["max_concurrent_threads"] >> global.maxConcurThreads;
-    node["advanced"]["max_server_threads"] >> global.maxServerThreads;
     node["advanced"]["request_deadline_ms"] >> global.requestDeadlineMs;
     node["advanced"]["max_allowed_rulesets"] >> global.maxAllowedRulesets;
     node["advanced"]["max_allowed_rules"] >> global.maxAllowedRules;
@@ -1583,9 +1574,9 @@ void readTOMLConf(toml::value &root,
   find_if_exist(
       section_advanced, "max_pending_connections", global.maxPendingConns,
       "max_concurrent_threads", global.maxConcurThreads,
-      "max_server_threads", global.maxServerThreads, "request_deadline_ms",
-      global.requestDeadlineMs, "max_allowed_rulesets",
-      global.maxAllowedRulesets, "max_allowed_rules", global.maxAllowedRules,
+      "request_deadline_ms", global.requestDeadlineMs,
+      "max_allowed_rulesets", global.maxAllowedRulesets,
+      "max_allowed_rules", global.maxAllowedRules,
       "max_allowed_download_size", global.maxAllowedDownloadSize,
       "enable_cache", enable_cache, "cache_subscription", cache_subscription,
       "cache_config", cache_config, "cache_ruleset", cache_ruleset,
@@ -2061,7 +2052,6 @@ bool readConf() {
                    global.forceMaxCurveFingerprint);
   ini.get_int_if_exist("max_pending_connections", global.maxPendingConns);
   ini.get_int_if_exist("max_concurrent_threads", global.maxConcurThreads);
-  ini.get_int_if_exist("max_server_threads", global.maxServerThreads);
   ini.get_int_if_exist("request_deadline_ms", global.requestDeadlineMs);
   ini.get_number_if_exist("max_allowed_rulesets", global.maxAllowedRulesets);
   ini.get_number_if_exist("max_allowed_rules", global.maxAllowedRules);

@@ -49,7 +49,6 @@ if [ "${EXTRACT_GENERATED}" = "true" ]; then
   docker cp "${CID}:/src/src/parser/mihomo_schemes.h" src/parser/mihomo_schemes.h
   docker cp "${CID}:/src/src/parser/param_compat.h" src/parser/param_compat.h
 
-  docker cp "${CID}:/src/include/httplib.h" include/httplib.h
   docker cp "${CID}:/src/include/nlohmann/json.hpp" include/nlohmann/json.hpp
   docker cp "${CID}:/src/include/inja.hpp" include/inja.hpp
   docker cp "${CID}:/src/include/jpcre2.hpp" include/jpcre2.hpp

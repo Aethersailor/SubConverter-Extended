@@ -47,7 +47,6 @@ ELSE()
     ADD_COMPILE_OPTIONS(/W4)
 ENDIF()
 
-OPTION(USING_MALLOC_TRIM "Call malloc_trim after processing request to lower memory usage (Your system must support malloc_trim)." OFF)
 OPTION(BUILD_STATIC_LIBRARY "Build a static library containing only the essential part." OFF)
 
 INCLUDE(CheckCXXSourceCompiles)
@@ -135,8 +134,8 @@ SET(SUBCONVERTER_RUNTIME_SOURCES
     src/script/cron.cpp
     src/script/script_quickjs.cpp
     src/server/client_ip.cpp
+    src/server/webserver.cpp
     src/server/webserver_beast.cpp
-    src/server/webserver_httplib.cpp
     src/utils/base64/base64.cpp
     src/utils/codepage.cpp
     src/utils/file.cpp
@@ -321,8 +320,4 @@ ENDIF() #BUILD_STATIC_LIBRARY
 
 IF(HAVE_TO_STRING)
     TARGET_COMPILE_DEFINITIONS(${BUILD_TARGET_NAME} PRIVATE HAVE_TO_STRING)
-ENDIF()
-
-IF(USING_MALLOC_TRIM)
-    TARGET_COMPILE_DEFINITIONS(${BUILD_TARGET_NAME} PRIVATE MALLOC_TRIM)
 ENDIF()

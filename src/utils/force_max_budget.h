@@ -19,7 +19,6 @@ struct ForceMaxBudget {
   uint64_t compute_workers = 0;
   uint64_t compute_permits = 0;
   uint64_t io_runners = 0;
-  uint64_t handler_permits = 0;
   uint64_t active_owners = 0;
   uint64_t active_flows = 0;
   uint64_t inbound_connections = 0;
@@ -63,7 +62,6 @@ struct ForceMaxBudget {
   uint64_t fixed_threads = 0;
   uint64_t resolver_thread_budget = 0;
   uint64_t thread_budget_total = 0;
-  uint64_t handler_stack_bytes = 0;
   uint64_t reserved_memory_bytes = 0;
 
   bool operator==(const ForceMaxBudget &) const = default;

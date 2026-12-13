@@ -162,8 +162,6 @@ COPY --from=go-builder /build/bridge/param_compat.h /src/src/parser/param_compat
 
 RUN set -xe && \
     if [ "${REFRESH_HEADERS}" = "true" ]; then \
-      echo "Downloading latest cpp-httplib..." && \
-      curl --retry 5 --retry-all-errors --retry-delay 5 -fsSL https://raw.githubusercontent.com/yhirose/cpp-httplib/master/httplib.h -o include/httplib.h && \
       echo "Downloading latest nlohmann/json..." && \
       curl --retry 5 --retry-all-errors --retry-delay 5 -fsSL https://github.com/nlohmann/json/releases/latest/download/json.hpp -o include/nlohmann/json.hpp && \
       echo "Downloading latest inja..." && \
@@ -175,8 +173,6 @@ RUN set -xe && \
     else \
       echo "Using committed header-only libraries"; \
     fi
-
-RUN python3 scripts/ci/patch_cpp_httplib_force_max.py include/httplib.h
 
 RUN set -xe && \
     BUILD_ID="$(printf '%.7s' "${SHA}")" && \

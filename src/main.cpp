@@ -317,9 +317,8 @@ int main(int argc, char *argv[]) {
   if (!readConf())
     return 1;
   writeLog(LOG_LEVEL_INFO,
-      "并发运行参数：HTTP base/max threads=" +
-          std::to_string(global.maxConcurThreads) + "/" +
-          std::to_string(global.maxServerThreads) +
+      "并发运行参数：HTTP handler threads=" +
+          std::to_string(global.maxConcurThreads) +
           ", ruleset executor workers/queue=" +
           std::to_string(rulesetExecutorWorkerCount()) + "/" +
           std::to_string(rulesetExecutorQueueCapacity()) +
@@ -407,25 +406,14 @@ int main(int argc, char *argv[]) {
                               return "ok\n";
                             });
 
-  if (global.resourceControlEffective == "compat") {
-    webServer.append_response(
-        "GET", "/sub", "text/plain;charset=utf-8",
-        global.statisticsEnabled ? subconverterTracked : subconverter);
-    webServer.append_response(
-        "HEAD", "/sub", "text/plain",
-        global.statisticsEnabled ? subconverterTracked : subconverter);
-  } else {
-    webServer.append_async_response(
-        "GET", "/sub", "text/plain;charset=utf-8",
-        global.statisticsEnabled ? subconverterTracked : subconverter,
-        global.statisticsEnabled ? subconverterTrackedAsync
-                                 : subconverterAsync);
-    webServer.append_async_response(
-        "HEAD", "/sub", "text/plain",
-        global.statisticsEnabled ? subconverterTracked : subconverter,
-        global.statisticsEnabled ? subconverterTrackedAsync
-                                 : subconverterAsync);
-  }
+  const auto convert = global.statisticsEnabled ? subconverterTracked : subconverter;
+  async_response_callback convert_async;
+  if (global.resourceControlEffective != "compat")
+    convert_async = global.statisticsEnabled ? subconverterTrackedAsync
+                                             : subconverterAsync;
+  webServer.append_response("GET", "/sub", "text/plain;charset=utf-8",
+                            convert, convert_async);
+  webServer.append_response("HEAD", "/sub", "text/plain", convert, convert_async);
 
   webServer.append_response("GET", "/getruleset", "text/plain;charset=utf-8",
                             getRuleset);
@@ -457,9 +445,7 @@ int main(int argc, char *argv[]) {
     const ForceMaxBudget &budget =
         listener_resources.calculated_force_max_budget;
     request_body_limit = forceMaxRequestBodyLimit(
-        budget.transport_active_bytes,
-        1,
-        request_body_limit);
+        budget.transport_active_bytes, request_body_limit);
   }
   listener_args args = {
       global.listenAddress,
@@ -486,6 +472,5 @@ int main(int argc, char *argv[]) {
   writeLog(LOG_LEVEL_INFO,
            "正在启动 HTTP 服务：http://" + global.listenAddress + ":" +
                std::to_string(global.listenPort));
-  int ret = webServer.start_web_server_multi(&args);
-  return ret;
+  return webServer.start_web_server(&args);
 }

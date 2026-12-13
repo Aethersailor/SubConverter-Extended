@@ -106,7 +106,6 @@ ARG SOURCE_DEPS_CACHE_BUST=stable
 ARG QUICKJSPP_REF
 ARG LIBCRON_REF
 ARG TOML11_REF
-ARG CPP_HTTPLIB_REF
 ARG NLOHMANN_JSON_REF
 ARG INJA_REF
 ARG JPCRE2_REF
@@ -190,8 +189,6 @@ COPY --from=go-builder /build/bridge/param_compat.h /src/src/parser/param_compat
 
 RUN set -xe && \
     if [ "${REFRESH_HEADERS}" = "true" ]; then \
-      echo "Downloading pinned cpp-httplib..." && \
-      curl --retry 5 --retry-all-errors --retry-delay 5 -fsSL "https://raw.githubusercontent.com/yhirose/cpp-httplib/${CPP_HTTPLIB_REF}/httplib.h" -o include/httplib.h && \
       echo "Downloading pinned nlohmann/json..." && \
       curl --retry 5 --retry-all-errors --retry-delay 5 -fsSL "https://raw.githubusercontent.com/nlohmann/json/${NLOHMANN_JSON_REF}/single_include/nlohmann/json.hpp" -o include/nlohmann/json.hpp && \
       echo "Downloading pinned inja..." && \
@@ -211,8 +208,6 @@ RUN set -xe && \
     else \
       echo "Using committed header libraries"; \
     fi
-
-RUN python3 scripts/ci/patch_cpp_httplib_force_max.py include/httplib.h
 
 RUN set -xe && \
     BUILD_ID="$(printf '%.7s' "${SHA}")" && \

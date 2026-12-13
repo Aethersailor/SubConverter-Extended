@@ -181,6 +181,8 @@ The `proxy-providers` path reduces access problems that arise when the conversio
 > [!TIP]
 > SubConverter-Extended handles high concurrency on public instances with bounded admission, cooperative asynchronous conversion, request coalescing, connection reuse, response microcaching, and execution resource isolation. Operators of public instances can also enable `force_max` to maximize throughput within the resource limits detected by the application. This mode can substantially increase CPU, memory, thread, and connection usage. It is generally discouraged for personal deployments. See [`force_max` Performance Mode](https://github.com/Aethersailor/SubConverter-Extended/wiki/Force-Max-Mode) in the Wiki for use cases, configuration, runtime effects, and deployment requirements.
 
+All HTTP requests now use Boost.Beast. You can remove `max_server_threads`, `SUBCONVERTER_MAX_SERVER_THREADS` and `SUBCONVERTER_HTTP_BACKEND` from existing deployments. Set `max_concurrent_threads` to size the HTTP worker pool in `compat` and `adaptive` modes. In `force_max` mode, the server sizes the pool automatically. With statistics enabled, check `beast_connections.handler_threads` in `/dashboard/data` for the running pool size.
+
 See [Upstream Relationship and Support Scope](https://github.com/Aethersailor/SubConverter-Extended/wiki/Support-and-License) for the full list of differences, limitations, and compatibility behavior.
 
 ### 🧰 Extended Parameter Examples

@@ -21,7 +21,7 @@
 #include <boost/asio.hpp>
 #include <boost/beast/core.hpp>
 #include <boost/beast/http.hpp>
-#include <boost/beast/version.hpp>
+#include <curl/curlver.h>
 
 #include "handler/settings.h"
 #include "runtime/transport_admission.h"
@@ -33,6 +33,7 @@
 #include "utils/redact.h"
 #include "utils/string.h"
 #include "utils/urlencode.h"
+#include "version.h"
 
 namespace asio = boost::asio;
 namespace beast = boost::beast;
@@ -41,6 +42,7 @@ using tcp = asio::ip::tcp;
 
 namespace {
 
+constexpr char kServerHeader[] = "SubConverter-Extended/" VERSION " cURL/" LIBCURL_VERSION;
 constexpr std::size_t kMaxHeaderBytes = 819200;
 constexpr std::size_t kMaxFormBytes = 819200;
 constexpr std::size_t kMaxRequestBodyBytes = 100 * 1024 * 1024;
@@ -217,18 +219,19 @@ public:
   BeastServerState(WebServer &server, listener_args *args)
       : server(server), args(args), context(1),
         work_guard(asio::make_work_guard(context)), acceptor(context),
-        handlers(static_cast<std::size_t>(
-            std::max(args->max_workers, 1))),
+        handler_threads(std::max(args->max_workers, 1)),
+        handlers(handler_threads),
         wait_on_connection_capacity(args->wait_on_connection_capacity),
         connection_limit(acceptedConnectionLimit(*args)),
         overload_limit(static_cast<std::size_t>(
-            std::max(1, std::max(args->max_workers, 1) / 2))),
+            std::max(1, handler_threads / 2))),
         request_body_limit(std::max<std::size_t>(1,
                                                 args->request_body_limit)) {}
 
   BeastConnectionSnapshot snapshot() const noexcept {
     BeastConnectionSnapshot result;
     result.running = true;
+    result.handler_threads = handler_threads;
     result.wait_on_connection_capacity = wait_on_connection_capacity;
     result.accept_paused = accept_paused.load(std::memory_order_relaxed);
     result.active_sessions =
@@ -335,8 +338,7 @@ public:
         std::make_shared<http::response<http::string_body>>(
             http::status::service_unavailable, 11);
     response->keep_alive(false);
-    response->set(http::field::server,
-                  "SubConverter-Extended/" VERSION " cURL/" LIBCURL_VERSION);
+    response->set(http::field::server, kServerHeader);
     response->set(http::field::content_type,
                   "text/plain; charset=utf-8");
     response->set(http::field::cache_control, "private, no-store");
@@ -452,6 +454,7 @@ public:
   asio::io_context context;
   asio::executor_work_guard<asio::io_context::executor_type> work_guard;
   tcp::acceptor acceptor;
+  const int handler_threads;
   asio::thread_pool handlers;
   const bool wait_on_connection_capacity;
   const std::size_t connection_limit;
@@ -765,8 +768,7 @@ void BeastSession::writeHealthResponse() {
                                              incoming.version()};
   response.keep_alive(!overload_slot_ && incoming.keep_alive() &&
                       !state_->stopping.load());
-  response.set(http::field::server,
-               "SubConverter-Extended/" VERSION " cURL/" LIBCURL_VERSION);
+  response.set(http::field::server, kServerHeader);
   response.set(http::field::content_type, "text/plain; charset=utf-8");
   response.set(http::field::access_control_allow_origin, "*");
   response.set("X-Request-ID", request_id_);
@@ -808,8 +810,7 @@ void BeastSession::process() {
   http::response<http::string_body> outgoing{http::status::ok,
                                              incoming.version()};
   outgoing.keep_alive(incoming.keep_alive() && !state_->stopping.load());
-  outgoing.set(http::field::server,
-               "SubConverter-Extended/" VERSION " cURL/" LIBCURL_VERSION);
+  outgoing.set(http::field::server, kServerHeader);
   outgoing.set(http::field::access_control_allow_origin, "*");
   if (incoming.find(http::field::access_control_request_headers) !=
       incoming.end())
@@ -823,8 +824,8 @@ void BeastSession::process() {
     ::Request request;
     Response response;
     request.method = incoming.method_string();
-    parseHttpTarget(std::string(incoming.target()), request.url,
-                    request.argument);
+    parseHttpTarget({incoming.target().data(), incoming.target().size()},
+                    request.url, request.argument);
     explain_request = isExplainRequest(request.argument);
     const tcp::endpoint peer = stream_.socket().remote_endpoint();
     request.remote_addr = peer.address().to_string();
@@ -1210,8 +1211,7 @@ void BeastSession::completeAsyncResponse(Response response,
       shared_body ? shared_body->content.size() : body.size();
   auto configure_outgoing = [&](auto &outgoing) {
     outgoing.keep_alive(incoming.keep_alive() && !state_->stopping.load());
-    outgoing.set(http::field::server,
-                 "SubConverter-Extended/" VERSION " cURL/" LIBCURL_VERSION);
+    outgoing.set(http::field::server, kServerHeader);
     outgoing.set(http::field::access_control_allow_origin, "*");
     if (incoming.find(http::field::access_control_request_headers) !=
         incoming.end())
@@ -1411,8 +1411,8 @@ BeastConnectionSnapshot beastConnectionSnapshot() noexcept {
   return {};
 }
 
-int startBeastWebServer(WebServer &server, listener_args *args) {
-  auto state = std::make_shared<BeastServerState>(server, args);
+int WebServer::start_web_server(listener_args *args) {
+  auto state = std::make_shared<BeastServerState>(*this, args);
   if (!state->bind()) {
     writeLog(LOG_LEVEL_FATAL,
              "无法绑定 Beast HTTP 服务地址：" + args->listen_address + ":" +
@@ -1421,7 +1421,7 @@ int startBeastWebServer(WebServer &server, listener_args *args) {
   }
   writeLog(LOG_LEVEL_INFO,
            "HTTP_BACKEND_ACTIVE backend=beast io_threads=1 handler_threads=" +
-                std::to_string(std::max(args->max_workers, 1)) +
+                std::to_string(state->handler_threads) +
                 " accepted_connections=" +
                 std::to_string(state->connection_limit) +
                 " capacity_wait=" +
@@ -1434,10 +1434,10 @@ int startBeastWebServer(WebServer &server, listener_args *args) {
   std::thread io_thread([state] { state->context.run(); });
   if (args->runtime_ready_callback)
     args->runtime_ready_callback();
-  while (!server.SERVER_EXIT_FLAG) {
+  while (!SERVER_EXIT_FLAG) {
     if (args->looper_callback)
       args->looper_callback();
-    if (!server.SERVER_EXIT_FLAG)
+    if (!SERVER_EXIT_FLAG)
       std::this_thread::sleep_for(
           std::chrono::milliseconds(args->looper_interval));
   }
