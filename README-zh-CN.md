@@ -181,8 +181,6 @@ subconverter 的节点解析器需要人工跟进协议、传输方式和参数�
 > [!TIP]
 > SubConverter-Extended 针对公共实例的高并发负载，提供有界准入、协作式异步转换、请求合并、连接复用、响应微缓存和执行资源隔离等优化。公共服务部署者还可启用 `force_max` 模式，在程序探测到的资源边界内尽量提高吞吐；该模式也可能显著提高 CPU、内存、线程和连接占用。个人私有部署通常不建议开启。用途、配置方法、运行效果和部署要求见 Wiki 的 [`force_max` 性能模式](https://github.com/Aethersailor/SubConverter-Extended/wiki/Force-Max-Mode)。
 
-HTTP 服务统一使用 Boost.Beast。升级后可删除旧配置中的 `max_server_threads` 和环境变量 `SUBCONVERTER_MAX_SERVER_THREADS`、`SUBCONVERTER_HTTP_BACKEND`。普通模式通过 `max_concurrent_threads` 设置 HTTP 工作线程数，`force_max` 按可用资源自动计算。启用统计后，可在 `/dashboard/data` 的 `beast_connections.handler_threads` 查看实际线程池大小。
-
 完整差异、限制和兼容语义见[上游关系与支持边界](https://github.com/Aethersailor/SubConverter-Extended/wiki/Support-and-License)。
 
 ### 🧰 特色参数示例
