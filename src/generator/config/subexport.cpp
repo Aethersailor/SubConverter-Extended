@@ -69,6 +69,13 @@ tribool resolveNodeOption(tribool target_override, tribool source) {
   return target_override.define(source);
 }
 
+// A WebSocket Host header is independent of the TLS server name.
+const std::string &trojanServerName(const Proxy &node) {
+  return node.ServerName.empty() && node.TransferProtocol != "ws"
+             ? node.Host
+             : node.ServerName;
+}
+
 class TargetNodeGenerationTracker {
 public:
   TargetNodeGenerationTracker(TargetGenerationStats &stats, ProxyType type)
@@ -1108,12 +1115,9 @@ std::string vmessLinkConstruct(const Proxy &proxy) {
     writer.Key("sid");
     writer.String(proxy.ShortId.data());
   }
-  for (const char *key : {"authority", "extra", "fm"}) {
-    const std::string value = xrayLinkOption(proxy, key);
-    if (!value.empty()) {
-      writer.Key(key);
-      writer.String(value.data());
-    }
+  for (const auto &[key, value] : proxy.XrayLinkOptions) {
+    writer.Key(key.data());
+    writer.String(value.data());
   }
   writer.EndObject();
   return sb.GetString();
@@ -1834,11 +1838,8 @@ static void proxyToClashImpl(std::vector<Proxy> &nodes, YAML::Node &yamlnode,
     case ProxyType::Trojan:
       singleproxy["type"] = "trojan";
       singleproxy["password"] = x.Password;
-      if (!x.ServerName.empty())
-        singleproxy["sni"] = x.ServerName;
-      else if (!x.Host.empty()) {
-        singleproxy["sni"] = x.Host;
-      }
+      if (const auto &server_name = trojanServerName(x); !server_name.empty())
+        singleproxy["sni"] = server_name;
       if (!x.AlpnList.empty()) {
         for (auto &item : x.AlpnList) {
           singleproxy["alpn"].push_back(item);
@@ -4899,11 +4900,8 @@ std::string proxyToSurge(std::vector<Proxy> &nodes,
       proxy = "trojan, " + hostname + ", " + port + ", password=" + password;
       if (x.SnellVersion != 0)
         proxy += ", version=" + std::to_string(x.SnellVersion);
-      if (!sni.empty()) {
-        proxy += ", sni=" + sni;
-      } else if (!host.empty()) {
-        proxy += ", sni=" + host;
-      }
+      if (const auto &server_name = trojanServerName(x); !server_name.empty())
+        proxy += ", sni=" + server_name;
       if (!scv.is_undef())
         proxy += ", skip-cert-verify=" + scv.get_str();
       break;
@@ -6261,7 +6259,7 @@ static std::string proxyToSingleProfile(const std::vector<Proxy> &nodes,
           break;
         case "quic"_hash:
           appendShareQuery(query, "headerType", fake_type);
-          appendShareQuery(query, "quicSecurity", host.empty() ? sni : host);
+          appendShareQuery(query, "quicSecurity", x.QUICSecure);
           appendShareQuery(query, "key", x.QUICSecret);
           break;
         default:
@@ -6285,7 +6283,7 @@ static std::string proxyToSingleProfile(const std::vector<Proxy> &nodes,
                          x.AllowInsecure.get() ? "1" : "0");
         if (x.AllowInsecure.get())
           appendShareQuery(query, "insecure", "1");
-        appendShareQuery(query, "sni", !sni.empty() ? sni : host);
+        appendShareQuery(query, "sni", trojanServerName(x));
         appendShareQuery(query, "fp", fp);
         appendShareQuery(query, "pbk", x.PublicKey);
         appendShareQuery(query, "sid", x.ShortId);
@@ -8346,19 +8344,20 @@ void proxyToSingBox(std::vector<Proxy> &nodes, rapidjson::Document &json,
   TargetGenerationStats &generation_stats = ext.target_generation_stats;
   generation_stats = TargetGenerationStats{};
   generation_stats.input_nodes = nodes.size();
-  const bool add_clash_modes = effectiveSettings().singBoxAddClashModes;
+  const bool collect_group_nodes = !ext.nodelist && !extra_proxy_group.empty();
+  const bool add_clash_modes =
+      !ext.nodelist && effectiveSettings().singBoxAddClashModes;
   const bool wireguard_endpoint = effectiveSettings().singBoxWireGuardEndpoint;
   const bool snell_outbound = effectiveSettings().singBoxSnellOutbound;
   using namespace rapidjson_ext;
   rapidjson::Document::AllocatorType &allocator = json.GetAllocator();
-  rapidjson::Value outbounds(rapidjson::kArrayType),
-      route(rapidjson::kArrayType);
+  rapidjson::Value outbounds(rapidjson::kArrayType);
+  rapidjson::Value global_outbounds(rapidjson::kArrayType);
   rapidjson::Value endpoints(rapidjson::kArrayType);
   if (wireguard_endpoint && json.IsObject() && json.HasMember("endpoints") &&
       json["endpoints"].IsArray())
     endpoints.CopyFrom(json["endpoints"], allocator);
   std::vector<Proxy> nodelist;
-  string_array remarks_list;
   size_t wireguard_nodes_emitted = 0;
   size_t wireguard_peers_emitted = 0;
   size_t snell_nodes_input = 0;
@@ -8372,12 +8371,22 @@ void proxyToSingBox(std::vector<Proxy> &nodes, rapidjson::Document &json,
     outbounds.PushBack(direct, allocator);
     // REJECT 和 dns-out 不在这里生成出站。
   }
+  if (add_clash_modes)
+    global_outbounds.PushBack("DIRECT", allocator);
+
+  const auto record_node = [&](const Proxy &node) {
+    used_remarks.emplace(node.Remark);
+    if (collect_group_nodes)
+      nodelist.push_back(node);
+    if (add_clash_modes)
+      global_outbounds.PushBack(rapidjson::StringRef(node.Remark.c_str()),
+                                allocator);
+  };
 
   for (Proxy &x : nodes) {
     TargetNodeGenerationTracker generation_tracker(generation_stats, x.Type);
-    std::string type = getProxyTypeName(x.Type);
     if (ext.append_proxy_type)
-      x.Remark = "[" + type + "] " + x.Remark;
+      x.Remark = "[" + getProxyTypeName(x.Type) + "] " + x.Remark;
 
     processRemark(x.Remark, used_remarks, false);
 
@@ -8500,9 +8509,7 @@ void proxyToSingBox(std::vector<Proxy> &nodes, rapidjson::Document &json,
         if (x.WireGuardWorkers > 0)
           endpoint.AddMember("workers", x.WireGuardWorkers, allocator);
         endpoints.PushBack(endpoint, allocator);
-        nodelist.push_back(x);
-        remarks_list.emplace_back(x.Remark);
-        used_remarks.emplace(x.Remark);
+        record_node(x);
         generation_tracker.markEmitted();
         continue;
       }
@@ -8843,9 +8850,7 @@ void proxyToSingBox(std::vector<Proxy> &nodes, rapidjson::Document &json,
     if (!tfo.is_undef() && x.Type != ProxyType::AnyTLS) {
       proxy.AddMember("tcp_fast_open", buildBooleanValue(tfo), allocator);
     }
-    nodelist.push_back(x);
-    remarks_list.emplace_back(x.Remark);
-    used_remarks.emplace(x.Remark);
+    record_node(x);
     outbounds.PushBack(proxy, allocator);
     generation_tracker.markEmitted();
   }
@@ -8930,13 +8935,7 @@ void proxyToSingBox(std::vector<Proxy> &nodes, rapidjson::Document &json,
     auto global_group = rapidjson::Value(rapidjson::kObjectType);
     global_group.AddMember("type", "selector", allocator);
     global_group.AddMember("tag", "GLOBAL", allocator);
-    global_group.AddMember("outbounds", rapidjson::Value(rapidjson::kArrayType),
-                           allocator);
-    global_group["outbounds"].PushBack("DIRECT", allocator);
-    for (auto &x : remarks_list) {
-      global_group["outbounds"].PushBack(rapidjson::Value(x.c_str(), allocator),
-                                         allocator);
-    }
+    global_group.AddMember("outbounds", global_outbounds, allocator);
     outbounds.PushBack(global_group, allocator);
   }
 

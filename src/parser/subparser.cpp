@@ -508,19 +508,9 @@ std::string normalizeXrayTransport(std::string network) {
     return network;
 }
 
-void rememberXrayLinkOption(Proxy &node, const std::string &query, const std::string &key) {
-    std::string value = decodedUrlArg(query, key);
-    if (!value.empty())
-        node.XrayLinkOptions.emplace_back(key, std::move(value));
-}
-
-void rememberXrayLinkOptions(Proxy &node, const std::string &query) {
-    static const string_array keys = {
-        "authority", "extra", "fm", "ech", "pcs", "vcn", "pqv", "spx"
-    };
-    for (const std::string &key : keys)
-        rememberXrayLinkOption(node, query, key);
-}
+const string_array xrayLinkOptionKeys = {
+    "authority", "extra", "fm", "ech", "pcs", "vcn", "pqv", "spx"
+};
 
 bool parseXrayTransport(const std::string &query, Proxy &node, std::string &network,
                         std::string &header_type, std::string &path, std::string &host,
@@ -559,7 +549,11 @@ bool parseXrayTransport(const std::string &query, Proxy &node, std::string &netw
         default:
             return false;
     }
-    rememberXrayLinkOptions(node, query);
+    for (const auto &key : xrayLinkOptionKeys) {
+        std::string value = decodedUrlArg(query, key);
+        if (!value.empty())
+            node.XrayLinkOptions.emplace_back(key, std::move(value));
+    }
     return true;
 }
 
@@ -1015,7 +1009,7 @@ void vlessConstruct(Proxy &node, const std::string &group, const std::string &re
     node.Edge = edge;
     node.Flow = flow;
     node.Encryption = encryption.empty() ? "none" : encryption;
-    node.VlessHasTransportHost = !host.empty();
+    node.VlessHasTransportHost = !host.empty() && node.TransferProtocol != "quic";
     node.VlessSurgeCompatible = !id.empty();
     node.FakeType = type;
     node.TLSSecure = tls == "tls" || tls == "xtls" || tls == "reality";
@@ -1035,8 +1029,8 @@ void vlessConstruct(Proxy &node, const std::string &group, const std::string &re
             node.GRPCServiceName = path.empty() ? "/" : trim(path);
             break;
         case "quic"_hash:
-            node.Host = host;
-            node.QUICSecret = path.empty() ? "/" : trim(path);
+            node.QUICSecure = host;
+            node.QUICSecret = path;
             break;
         default:
             node.Host = (host.empty() && !isIPv4(add) && !isIPv6(add)) ? add.data() : trim(host);
@@ -1165,9 +1159,11 @@ void explodeVmess(std::string vmess, Proxy &node) {
     vmessConstruct(node, V2RAY_DEFAULT_GROUP, ps, add, port, type, id, aid, net, cipher, path, host, "", tls, sni,
                    alpn_list);
     node.Fingerprint = fp;
+    node.PublicKey = GetMember(jsondata, "pbk");
+    node.ShortId = GetMember(jsondata, "sid");
     if (net == "grpc" || net == "xhttp")
         node.GRPCMode = type;
-    for (const char *key : {"authority", "extra", "fm", "ech", "pcs", "vcn"}) {
+    for (const auto &key : xrayLinkOptionKeys) {
         std::string value = GetMember(jsondata, key);
         if (!value.empty())
             node.XrayLinkOptions.emplace_back(key, std::move(value));
@@ -1900,8 +1896,10 @@ void explodeTrojan(std::string trojan, Proxy &node) {
     sni = decodedUrlArg(parsed.query, "sni");
     if (host.empty())
         host = sni;
-    if (host.empty())
-        host = decodedUrlArg(parsed.query, "peer");
+    if (host.empty()) {
+        sni = decodedUrlArg(parsed.query, "peer");
+        host = sni;
+    }
     tfo = getUrlArg(parsed.query, "tfo");
     fp = decodedUrlArg(parsed.query, "fp");
     scv = getXrayAllowInsecure(parsed.query);
@@ -2104,14 +2102,8 @@ bool parseNetchNode(const rapidjson::Value &json, Proxy &node) {
         std::string transport = normalizeXrayTransport(
             GetMember(json, "TransferProtocol"));
         const std::string fake_type = GetMember(json, "FakeType");
-        const std::string regular_host = GetMember(json, "Host");
-        const std::string regular_path = GetMember(json, "Path");
-        const std::string quic_security = GetMember(json, "QUICSecure");
-        const std::string quic_secret = GetMember(json, "QUICSecret");
-        const std::string transport_host =
-            transport == "quic" ? quic_security : regular_host;
-        const std::string transport_path =
-            transport == "quic" ? quic_secret : regular_path;
+        const std::string transport_host = GetMember(json, transport == "quic" ? "QUICSecure" : "Host");
+        const std::string transport_path = GetMember(json, transport == "quic" ? "QUICSecret" : "Path");
         const std::string tls = normalizeNetchTLS(json, "none");
         const std::string user_id = GetMember(json, "UserID");
         const std::string alter_id = GetMember(json, "AlterID");
@@ -2145,10 +2137,7 @@ bool parseNetchNode(const rapidjson::Value &json, Proxy &node) {
         node.Fingerprint = fingerprint;
         if (transport == "grpc") {
             node.GRPCMode = fake_type.empty() ? "gun" : fake_type;
-            node.GRPCServiceName = regular_path;
-        } else if (transport == "quic") {
-            node.QUICSecure = quic_security;
-            node.QUICSecret = quic_secret;
+            node.GRPCServiceName = transport_path;
         }
     } else if (type == "socks" || type == "socks5") {
         const std::string version = GetMember(json, "Version");
@@ -2510,8 +2499,8 @@ void explodeClash(Node yamlnode, std::vector<Proxy> &nodes, bool surge_vless) {
             case "trojan"_hash:
                 group = TROJAN_DEFAULT_GROUP;
                 singleproxy["password"] >>= password;
-                singleproxy["sni"] >>= host;
                 singleproxy["sni"] >>= sni;
+                singleproxy["client-fingerprint"] >> fp;
                 singleproxy["network"] >>= net;
                 switch (hash_(net)) {
                     case "grpc"_hash:
@@ -2519,6 +2508,9 @@ void explodeClash(Node yamlnode, std::vector<Proxy> &nodes, bool surge_vless) {
                         break;
                     case "ws"_hash:
                         singleproxy["ws-opts"]["path"] >>= path;
+                        singleproxy["ws-opts"]["headers"]["Host"] >>= host;
+                        if (host.empty())
+                            singleproxy["ws-opts"]["headers"]["host"] >>= host;
                         break;
                     default:
                         net = "tcp";
@@ -2526,6 +2518,8 @@ void explodeClash(Node yamlnode, std::vector<Proxy> &nodes, bool surge_vless) {
                         break;
                 }
 
+                if (host.empty())
+                    host = sni;
                 trojanConstruct(node, group, ps, server, port, password, net, host, path, fp, sni, alpnList, true, udp,
                                 tfo, scv);
                 break;
@@ -3192,8 +3186,9 @@ void explodeStdVless(std::string vless, Proxy &node) {
                    getXrayAllowInsecure(parsed.query), tribool(), "",
                    tribool(), encryption);
     // Decode only share-URI fields, preserving the constructor's trim order.
-    if (!path.empty() && net != "quic") {
-        std::string &transport_path = net == "grpc" ? node.GRPCServiceName : node.Path;
+    if (!path.empty()) {
+        std::string &transport_path = net == "grpc" ? node.GRPCServiceName :
+                                      net == "quic" ? node.QUICSecret : node.Path;
         transport_path = urlDecode(transport_path);
     }
     return;
