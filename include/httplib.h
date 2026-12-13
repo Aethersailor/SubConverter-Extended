@@ -3607,7 +3607,7 @@ private:
   size_t handshakes_in_progress_ = 0;
   size_t updates_pending_ = 0;
 
-  int last_ssl_error_ = 0;
+  std::atomic<int> last_ssl_error_{0};
 };
 
 class SSLClient final : public ClientImpl {
@@ -3924,7 +3924,7 @@ std::string make_host_and_port_string(const std::string &host, int port,
                                       bool is_ssl);
 
 template <typename T>
-bool check_and_write_headers(Stream &strm, Headers &headers, T header_writer,
+bool check_and_write_headers(Stream &strm, Request &req, T header_writer,
                              Error &error);
 
 bool write_data(Stream &strm, const char *d, size_t l);
@@ -4166,6 +4166,7 @@ public:
   typedef std::function<bool(const char *data, size_t data_len)> Callback;
   virtual bool decompress(const char *data, size_t data_length,
                           Callback callback) = 0;
+  virtual bool is_finished() const = 0;
 };
 
 class nocompressor final : public compressor {
@@ -4196,6 +4197,7 @@ public:
   ~gzip_decompressor() override;
 
   bool is_valid() const override;
+  bool is_finished() const override;
 
   bool decompress(const char *data, size_t data_length,
                   Callback callback) override;
@@ -4229,6 +4231,7 @@ public:
   ~brotli_decompressor();
 
   bool is_valid() const override;
+  bool is_finished() const override;
 
   bool decompress(const char *data, size_t data_length,
                   Callback callback) override;
@@ -4258,12 +4261,14 @@ public:
   ~zstd_decompressor();
 
   bool is_valid() const override;
+  bool is_finished() const override;
 
   bool decompress(const char *data, size_t data_length,
                   Callback callback) override;
 
 private:
   ZSTD_DCtx *ctx_ = nullptr;
+  bool is_finished_ = false;
 };
 #endif
 
@@ -4719,7 +4724,7 @@ namespace sse {
 struct SSEMessage {
   std::string event; // Event type (default: "message")
   std::string data;  // Event payload
-  std::string id;    // Event ID for Last-Event-ID header
+  std::string id;    // Last event ID, kept until the server sets another
 
   SSEMessage();
   void clear();
@@ -4806,7 +4811,9 @@ public:
   using IdHandler = std::function<void(const std::string &id)>;
   using RetryHandler = std::function<void(int retry_ms)>;
 
-  SSEParser(EventHandler on_event, IdHandler on_id, RetryHandler on_retry,
+  // last_event_id carries the ID over from the previous connection
+  SSEParser(std::string last_event_id, EventHandler on_event, IdHandler on_id,
+            RetryHandler on_retry,
             size_t max_event_length = CPPHTTPLIB_SSE_MAX_EVENT_LENGTH);
 
   // Returns false once the line and the event still waiting for their end
@@ -5360,10 +5367,13 @@ inline std::string Result::read_all() {
 
 namespace detail {
 
-inline SSEParser::SSEParser(EventHandler on_event, IdHandler on_id,
-                            RetryHandler on_retry, size_t max_event_length)
+inline SSEParser::SSEParser(std::string last_event_id, EventHandler on_event,
+                            IdHandler on_id, RetryHandler on_retry,
+                            size_t max_event_length)
     : on_event_(std::move(on_event)), on_id_(std::move(on_id)),
-      on_retry_(std::move(on_retry)), max_event_length_(max_event_length) {}
+      on_retry_(std::move(on_retry)), max_event_length_(max_event_length) {
+  msg_.id = std::move(last_event_id);
+}
 
 inline bool SSEParser::parse(const char *buf, size_t n) {
   // What is left in the buffer has no line ending
@@ -5411,7 +5421,9 @@ inline void SSEParser::parse_line(const std::string &line) {
     // An event without a data field is not dispatched
     if (has_data_ && on_event_) { on_event_(msg_); }
 
-    msg_.clear();
+    // The last event ID stays for the events that follow
+    msg_.event = "message";
+    msg_.data.clear();
     has_data_ = false;
     has_id_ = false;
     return;
@@ -5604,7 +5616,7 @@ inline void SSEClient::run_event_loop() {
 
     // Event receiving loop
     detail::SSEParser parser(
-        [this](const SSEMessage &msg) { dispatch_event(msg); },
+        last_event_id(), [this](const SSEMessage &msg) { dispatch_event(msg); },
         [this](const std::string &id) {
           std::lock_guard<std::mutex> lock(last_event_id_mutex_);
           last_event_id_ = id;
@@ -5871,8 +5883,15 @@ inline std::string compute_etag(const FileStat &fs,
 
 // Format time_t as HTTP-date (RFC 9110 Section 5.6.7): "Sun, 06 Nov 1994
 // 08:49:37 GMT" This implementation is defensive: it validates `mtime`, checks
-// return values from `gmtime_r`/`gmtime_s`, and ensures `strftime` succeeds.
+// return values from `gmtime_r`/`gmtime_s`, and bounds-checks the result.
 inline std::string file_mtime_to_http_date(time_t mtime) {
+  // Not strftime: %a and %b follow LC_TIME.
+  static const char *const day_names[] = {"Sun", "Mon", "Tue", "Wed",
+                                          "Thu", "Fri", "Sat"};
+  static const char *const month_names[] = {"Jan", "Feb", "Mar", "Apr",
+                                            "May", "Jun", "Jul", "Aug",
+                                            "Sep", "Oct", "Nov", "Dec"};
+
   if (mtime < 0) { return std::string(); }
 
   struct tm tm_buf;
@@ -5881,12 +5900,23 @@ inline std::string file_mtime_to_http_date(time_t mtime) {
 #else
   if (gmtime_r(&mtime, &tm_buf) == nullptr) { return std::string(); }
 #endif
-  char buf[64];
-  if (strftime(buf, sizeof(buf), "%a, %d %b %Y %H:%M:%S GMT", &tm_buf) == 0) {
+
+  if (tm_buf.tm_wday < 0 || tm_buf.tm_wday > 6 || tm_buf.tm_mon < 0 ||
+      tm_buf.tm_mon > 11) {
     return std::string();
   }
 
-  return std::string(buf);
+  char buf[64];
+  auto len = snprintf(buf, sizeof(buf), "%s, %02d %s %04lld %02d:%02d:%02d GMT",
+                      day_names[tm_buf.tm_wday], tm_buf.tm_mday,
+                      month_names[tm_buf.tm_mon],
+                      static_cast<long long>(tm_buf.tm_year) + 1900,
+                      tm_buf.tm_hour, tm_buf.tm_min, tm_buf.tm_sec);
+  if (len <= 0 || static_cast<size_t>(len) >= sizeof(buf)) {
+    return std::string();
+  }
+
+  return std::string(buf, static_cast<size_t>(len));
 }
 
 // Parse HTTP-date (RFC 9110 Section 5.6.7) to time_t. Returns -1 on failure.
@@ -8904,6 +8934,11 @@ inline gzip_decompressor::~gzip_decompressor() { inflateEnd(&strm_); }
 
 inline bool gzip_decompressor::is_valid() const { return is_valid_; }
 
+inline bool gzip_decompressor::is_finished() const {
+  // A lone ID1 byte can still be the start of an incomplete next member.
+  return state_ == State::MemberEnded || state_ == State::Ignoring;
+}
+
 inline bool gzip_decompressor::decompress(const char *data, size_t data_length,
                                           Callback callback) {
   assert(is_valid_);
@@ -9039,6 +9074,10 @@ inline brotli_decompressor::~brotli_decompressor() {
 
 inline bool brotli_decompressor::is_valid() const { return decoder_s; }
 
+inline bool brotli_decompressor::is_finished() const {
+  return decoder_r == BROTLI_DECODER_RESULT_SUCCESS;
+}
+
 inline bool brotli_decompressor::decompress(const char *data,
                                             size_t data_length,
                                             Callback callback) {
@@ -9109,6 +9148,8 @@ inline zstd_decompressor::~zstd_decompressor() { ZSTD_freeDCtx(ctx_); }
 
 inline bool zstd_decompressor::is_valid() const { return ctx_ != nullptr; }
 
+inline bool zstd_decompressor::is_finished() const { return is_finished_; }
+
 inline bool zstd_decompressor::decompress(const char *data, size_t data_length,
                                           Callback callback) {
   std::array<char, CPPHTTPLIB_COMPRESSION_BUFSIZ> buff{};
@@ -9119,6 +9160,7 @@ inline bool zstd_decompressor::decompress(const char *data, size_t data_length,
     size_t const remaining = ZSTD_decompressStream(ctx_, &output, &input);
 
     if (ZSTD_isError(remaining)) { return false; }
+    is_finished_ = remaining == 0;
 
     if (!callback(buff.data(), output.pos)) { return false; }
   }
@@ -9130,8 +9172,11 @@ inline bool zstd_decompressor::decompress(const char *data, size_t data_length,
 // Content codings are case-insensitive (RFC 9110 8.4.1). Matching them
 // case-sensitively would make a response labeled e.g. "GZIP" look like an
 // unknown coding, and its payload would be handed back still compressed.
+// "x-gzip" is the same coding under its older name, which a recipient should
+// treat as "gzip" (RFC 9110 8.4.1.3).
 inline bool is_zlib_encoding(const std::string &encoding) {
   return case_ignore::equal(encoding, "gzip") ||
+         case_ignore::equal(encoding, "x-gzip") ||
          case_ignore::equal(encoding, "deflate");
 }
 
@@ -9647,8 +9692,10 @@ bool prepare_content_receiver(T &x, int &status,
     if (decompressor) {
       if (decompressor->is_valid()) {
         size_t decompressed_size = 0;
+        auto received = false;
         ContentReceiverWithProgress out = [&](const char *buf, size_t n,
                                               size_t off, size_t len) {
+          if (n > 0) { received = true; }
           return decompressor->decompress(
               buf, n, [&](const char *buf2, size_t n2) {
                 // Guard against zip-bomb: check
@@ -9663,7 +9710,12 @@ bool prepare_content_receiver(T &x, int &status,
                 return receiver(buf2, n2, off, len);
               });
         };
-        return callback(std::move(out));
+        if (!callback(std::move(out))) { return false; }
+        if (received && !decompressor->is_finished()) {
+          status = StatusCode::BadRequest_400;
+          return false;
+        }
+        return true;
       } else {
         status = StatusCode::InternalServerError_500;
         return false;
@@ -11392,6 +11444,29 @@ inline bool is_host(const std::string &s) {
 
 } // namespace fields
 
+// Sets the Content-Length or Transfer-Encoding framing the body a client
+// writes after the head of `req`. Only the library sets them: one from the
+// caller or the default headers could describe some other body.
+inline void set_request_framing_headers(Request &req) {
+  // A request without a body may still say that it has none.
+  auto wants_length = req.has_header("Content-Length");
+  req.headers.erase("Content-Length");
+  req.headers.erase("Transfer-Encoding");
+
+  if (!req.body.empty()) {
+    req.set_header("Content-Length", std::to_string(req.body.size()));
+  } else if (req.content_provider_) {
+    if (req.is_chunked_content_provider_) {
+      req.set_header("Transfer-Encoding", "chunked");
+    } else {
+      req.set_header("Content-Length", std::to_string(req.content_length_));
+    }
+  } else if (wants_length || req.method == "POST" || req.method == "PUT" ||
+             req.method == "PATCH") {
+    req.set_header("Content-Length", "0");
+  }
+}
+
 // Built in memory first, like ClientImpl::write_request, so a rejected header
 // never leaves a partial request on the wire.
 inline bool write_request_head(Stream &strm, Request &req, Error &error) {
@@ -11400,7 +11475,7 @@ inline bool write_request_head(Stream &strm, Request &req, Error &error) {
     error = Error::Write;
     return false;
   }
-  if (!check_and_write_headers(bstrm, req.headers, write_headers, error)) {
+  if (!check_and_write_headers(bstrm, req, write_headers, error)) {
     return false;
   }
   const auto &data = bstrm.get_buffer();
@@ -14155,15 +14230,17 @@ inline bool host_matches_no_proxy(const NormalizedTarget &target,
 }
 
 template <typename T>
-inline bool check_and_write_headers(Stream &strm, Headers &headers,
-                                    T header_writer, Error &error) {
-  for (const auto &h : headers) {
+inline bool check_and_write_headers(Stream &strm, Request &req, T header_writer,
+                                    Error &error) {
+  for (const auto &h : req.headers) {
     if (!detail::fields::is_field_valid(h.first, h.second)) {
       error = Error::InvalidHeaders;
       return false;
     }
   }
-  if (header_writer(strm, headers) <= 0) {
+  // After the check, so that an invalid value is rejected, not replaced
+  set_request_framing_headers(req);
+  if (header_writer(strm, req.headers) <= 0) {
     error = Error::Write;
     return false;
   }
@@ -15681,18 +15758,23 @@ inline bool Server::check_if_not_modified(const Request &req, Response &res,
       auto val =
           detail::get_combined_header_value(req.headers, "If-None-Match");
 
-      // NOTE: We use exact string matching here. This works correctly
-      // because our server always generates weak ETags (W/"..."), and
-      // clients typically send back the same ETag they received.
-      // RFC 9110 Section 8.8.3.2 allows weak comparison for
-      // If-None-Match, where W/"x" and "x" would match, but this
-      // simplified implementation requires exact matches.
+      // RFC 9110 Section 13.1.2 requires the weak comparison function
+      // (Section 8.8.3.2) for If-None-Match: the W/ prefix is ignored on
+      // both sides, so "x" matches W/"x".
+      auto opaque_begin = [](const char *b, const char *e) {
+        return (e - b >= 2 && b[0] == 'W' && b[1] == '/') ? b + 2 : b;
+      };
+      auto etag_e = etag.data() + etag.size();
+      auto etag_b = opaque_begin(etag.data(), etag_e);
+
       auto ret = detail::split_find(val.data(), val.data() + val.size(), ',',
                                     [&](const char *b, const char *e) {
-                                      auto seg_len = static_cast<size_t>(e - b);
-                                      return (seg_len == 1 && *b == '*') ||
-                                             (seg_len == etag.size() &&
-                                              std::equal(b, e, etag.begin()));
+                                      if (e - b == 1 && *b == '*') {
+                                        return true;
+                                      }
+                                      b = opaque_begin(b, e);
+                                      return e - b == etag_e - etag_b &&
+                                             std::equal(b, e, etag_b);
                                     });
 
       if (ret) {
@@ -17285,13 +17367,8 @@ inline void ClientImpl::prepare_default_headers(Request &r, bool for_stream,
     detail::add_default_user_agent_header(r);
   }
 
-  if (!r.body.empty()) {
-    if (!ct.empty() && !r.has_header("Content-Type")) {
-      r.headers.emplace("Content-Type", ct);
-    }
-    if (!r.has_header("Content-Length")) {
-      r.headers.emplace("Content-Length", std::to_string(r.body.size()));
-    }
+  if (!r.body.empty() && !ct.empty() && !r.has_header("Content-Type")) {
+    r.headers.emplace("Content-Type", ct);
   }
 }
 
@@ -17385,7 +17462,7 @@ inline ClientImpl::StreamHandle ClientImpl::open_stream_(Request &req) {
       return handle;
     }
 
-    if (!detail::check_and_write_headers(bstrm, req.headers, header_writer_,
+    if (!detail::check_and_write_headers(bstrm, req, header_writer_,
                                          handle.error)) {
       handle.response.reset();
       return handle;
@@ -17512,7 +17589,14 @@ inline ssize_t ClientImpl::StreamHandle::read_with_decompression(char *buf,
     auto n = detail::read_body_content(stream_, body_reader_, compressed_buf,
                                        sizeof(compressed_buf));
 
-    if (n <= 0) { return n; }
+    if (n <= 0) {
+      if (n == 0 && body_reader_.bytes_read > 0 &&
+          !decompressor_->is_finished() && !body_reader_.has_error()) {
+        body_reader_.last_error = Error::Read;
+        return -1;
+      }
+      return n;
+    }
 
     auto exceeded = false;
     bool decompress_ok = decompressor_->decompress(
@@ -18080,22 +18164,6 @@ inline bool ClientImpl::write_request(Stream &strm, Request &req,
   }
   prepare_default_headers(req, false, ct_for_defaults);
 
-  if (req.body.empty()) {
-    if (req.content_provider_) {
-      if (!req.is_chunked_content_provider_) {
-        if (!req.has_header("Content-Length")) {
-          auto length = std::to_string(req.content_length_);
-          req.set_header("Content-Length", length);
-        }
-      }
-    } else {
-      if (req.method == "POST" || req.method == "PUT" ||
-          req.method == "PATCH") {
-        req.set_header("Content-Length", "0");
-      }
-    }
-  }
-
   add_credential_headers(req);
 
   // Request line and headers
@@ -18121,8 +18189,7 @@ inline bool ClientImpl::write_request(Stream &strm, Request &req,
       rejected_locally = true;
       return false;
     }
-    if (!detail::check_and_write_headers(bstrm, req.headers, header_writer_,
-                                         error)) {
+    if (!detail::check_and_write_headers(bstrm, req, header_writer_, error)) {
       rejected_locally = true;
       return false;
     }
@@ -18236,15 +18303,11 @@ ClientImpl::send_with_content_provider_and_receiver(
 
   if (enc.second) { req.set_header("Content-Encoding", enc.second); }
 
-  // A compressed or chunked body is framed by the library, not the caller
-  if (enc.second || content_provider_without_length) {
-    req.headers.erase("Content-Length");
-  }
-
   if (enc.first && !content_provider_without_length) {
     auto &compressor = enc.first;
 
-    if (content_provider) {
+    // An empty provider still needs a complete compressed stream.
+    if (content_provider && content_length > 0) {
       auto ok = true;
       auto finished = false;
       size_t offset = 0;
@@ -18312,7 +18375,6 @@ ClientImpl::send_with_content_provider_and_receiver(
       req.content_provider_ = detail::ContentProviderAdapter(
           std::move(content_provider_without_length));
       req.is_chunked_content_provider_ = true;
-      req.set_header("Transfer-Encoding", "chunked");
     } else {
       req.body.assign(body, content_length);
     }
