@@ -6,27 +6,8 @@
 
 #include "runtime/compute_executor.h"
 
-struct BlockingIoExecutorBudget {
-  uint64_t workers = 0;
-  uint64_t max_queue_entries = 0;
-  uint64_t max_queue_bytes = 0;
-
-  bool operator==(const BlockingIoExecutorBudget &) const = default;
-};
-
-enum class BlockingIoExecutorInitStatus : uint8_t {
-  Initialized,
-  AlreadyInitialized,
-  BudgetMismatch,
-  InvalidBudget,
-  Stopping,
-};
-
-BlockingIoExecutorInitStatus initializeBlockingIoExecutor(
-    BlockingIoExecutorBudget budget) noexcept;
 bool publishBlockingIoExecutor(
-    std::unique_ptr<ComputeExecutor> executor,
-    BlockingIoExecutorBudget budget) noexcept;
+    std::unique_ptr<ComputeExecutor> executor) noexcept;
 bool resetBlockingIoExecutor() noexcept;
 SchedulerSubmitStatus submitBlockingIo(
     ComputeTaskOptions options, std::function<void()> work,

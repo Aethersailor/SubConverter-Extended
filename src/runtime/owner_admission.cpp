@@ -49,7 +49,6 @@ std::size_t queueIndex(RequestCostClass cost) noexcept {
 struct GlobalOwnerAdmissionRuntime {
   std::mutex mutex;
   std::unique_ptr<OwnerAdmission> admission;
-  OwnerAdmissionBudget budget;
   bool stopping = false;
 };
 
@@ -738,41 +737,13 @@ OwnerAdmissionSnapshot OwnerAdmission::snapshot() const noexcept {
   return core_ ? core_->snapshot() : OwnerAdmissionSnapshot{};
 }
 
-const OwnerAdmissionBudget &OwnerAdmission::budget() const noexcept {
-  return core_->budget;
-}
-
-GlobalOwnerAdmissionInitStatus initializeGlobalOwnerAdmission(
-    OwnerAdmissionBudget budget) noexcept {
-  if (budget.max_active_entries == 0 || budget.max_active_bytes == 0 ||
-      budget.max_wait_entries == 0 || budget.max_wait_bytes == 0)
-    return GlobalOwnerAdmissionInitStatus::InvalidBudget;
-  std::lock_guard<std::mutex> lock(global_owner_admission.mutex);
-  if (global_owner_admission.stopping)
-    return GlobalOwnerAdmissionInitStatus::Stopping;
-  if (global_owner_admission.admission)
-    return global_owner_admission.budget == budget
-               ? GlobalOwnerAdmissionInitStatus::AlreadyInitialized
-               : GlobalOwnerAdmissionInitStatus::BudgetMismatch;
-  try {
-    global_owner_admission.admission =
-        std::make_unique<OwnerAdmission>(budget);
-    global_owner_admission.budget = budget;
-    return GlobalOwnerAdmissionInitStatus::Initialized;
-  } catch (...) {
-    global_owner_admission.admission.reset();
-    return GlobalOwnerAdmissionInitStatus::InvalidBudget;
-  }
-}
-
-bool publishGlobalOwnerAdmission(std::unique_ptr<OwnerAdmission> admission,
-                                 OwnerAdmissionBudget budget) noexcept {
+bool publishGlobalOwnerAdmission(
+    std::unique_ptr<OwnerAdmission> admission) noexcept {
   if (!admission || !admission->snapshot().ready)
     return false;
   std::lock_guard<std::mutex> lock(global_owner_admission.mutex);
   if (global_owner_admission.stopping || global_owner_admission.admission)
     return false;
-  global_owner_admission.budget = budget;
   global_owner_admission.admission = std::move(admission);
   return true;
 }
@@ -785,7 +756,6 @@ bool resetGlobalOwnerAdmission() noexcept {
         !global_owner_admission.admission->snapshot().stopping)
       return false;
     retired = std::move(global_owner_admission.admission);
-    global_owner_admission.budget = {};
     global_owner_admission.stopping = false;
   }
   if (retired && !retired->join())

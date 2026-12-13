@@ -179,15 +179,14 @@ void requestFlowCancellation() noexcept {
   requestAllConversionFlowsShutdown();
 }
 
-void requestExecutionShutdown(bool stop_resource_control = true) noexcept {
+void requestExecutionShutdown() noexcept {
   requestConversionSchedulerShutdown();
   requestGlobalQuickJsLaneShutdown();
   requestBlockingIoExecutorShutdown();
   requestOutboundFetchShutdown();
   requestOwnedWebGetContinuationShutdown();
   requestRulesetExecutorShutdown();
-  if (stop_resource_control)
-    shutdownResourceControlRuntime();
+  shutdownResourceControlRuntime();
 }
 
 bool joinComponents() noexcept {
@@ -429,81 +428,57 @@ bool commitRuntimeCoordinator() noexcept {
   }
 
   try {
+    const OwnedWebGetContinuationBudget continuation_budget{
+        static_cast<size_t>(coordinator.budget.compute_workers),
+        static_cast<size_t>(coordinator.budget.flow_queue_entries),
+        coordinator.budget.flow_queue_bytes};
+    auto &candidate = coordinator.candidate;
+    const bool published =
+        publishGlobalComputeExecutor(std::move(candidate->compute)) &&
+        publishOwnedWebGetContinuationRuntime(continuation_budget) &&
+        !failureInjected("publish_compute") &&
+        publishBlockingIoExecutor(std::move(candidate->blocking_io)) &&
+        publishGlobalQuickJsLane(std::move(candidate->quickjs)) &&
+        commitAsyncFetchEngineCandidate() &&
+        publishGlobalOwnerAdmission(std::move(candidate->owner)) &&
+        publishGlobalTransportAdmission(std::move(candidate->transport));
 
-  const OwnedWebGetContinuationBudget continuation_budget{
-      static_cast<size_t>(coordinator.budget.compute_workers),
-      static_cast<size_t>(coordinator.budget.flow_queue_entries),
-      coordinator.budget.flow_queue_bytes};
-  const BlockingIoExecutorBudget io_budget{
-      coordinator.budget.io_runners,
-      coordinator.budget.blocking_io_queue_entries,
-      coordinator.budget.blocking_io_queue_bytes};
-  const QuickJsLaneBudget quickjs_budget =
-      quickJsLaneBudgetFromForceMax(coordinator.budget);
-  const OwnerAdmissionBudget owner_budget =
-      ownerAdmissionBudgetFromForceMax(coordinator.budget);
-  const OwnerAdmissionBudget transport_budget{
-      coordinator.budget.active_flows,
-      coordinator.budget.transport_active_bytes,
-      coordinator.budget.transport_queue_entries,
-      coordinator.budget.transport_queue_bytes};
+    if (!published || failureInjected("publish")) {
+      const bool reset = rollbackPublishedRuntimeLocked(false);
+      noteFailureLocked("publish",
+                        reset ? "force_max_publish_failed"
+                              : "force_max_publish_rollback_failed");
+      return false;
+    }
+    candidate.reset();
 
-  bool published = publishGlobalComputeExecutor(
-      std::move(coordinator.candidate->compute),
-      {coordinator.budget.compute_workers,
-       coordinator.budget.flow_queue_entries,
-       coordinator.budget.flow_queue_bytes,
-       coordinator.budget.flow_queue_entries});
-  published = published &&
-      publishOwnedWebGetContinuationRuntime(continuation_budget);
-  if (failureInjected("publish_compute"))
-    published = false;
-  published = published && publishBlockingIoExecutor(
-      std::move(coordinator.candidate->blocking_io), io_budget);
-  published = published && publishGlobalQuickJsLane(
-      std::move(coordinator.candidate->quickjs), quickjs_budget);
-  published = published && commitAsyncFetchEngineCandidate();
-  published = published && publishGlobalOwnerAdmission(
-      std::move(coordinator.candidate->owner), owner_budget);
-  published = published && publishGlobalTransportAdmission(
-      std::move(coordinator.candidate->transport), transport_budget);
-
-  if (!published || failureInjected("publish")) {
-    const bool reset = rollbackPublishedRuntimeLocked(false);
-    noteFailureLocked("publish",
-                      reset ? "force_max_publish_failed"
-                            : "force_max_publish_rollback_failed");
-    return false;
-  }
-  coordinator.candidate.reset();
-
-  if (!force_max_memory::configure(coordinator.budget.shared_memory_bytes,
-                                   retainedResponseByteSnapshot().used)) {
-    const bool reset = rollbackPublishedRuntimeLocked(false);
-    noteFailureLocked("memory", reset ? "force_max_memory_publish_failed"
-                                       : "force_max_memory_rollback_failed");
-    return false;
-  }
-  configureForceMaxCaches(coordinator.budget);
-  force_max_memory::physical_guard.store(true);
-  force_max_memory::reclaimer.store(reclaimForceMaxCaches);
-  configureRetainedResponseByteLimit(
-      coordinator.budget.retained_response_bytes);
-  if (failureInjected("validation") ||
-      !validateAppliedRuntime(coordinator.budget)) {
-    const bool reset = rollbackPublishedRuntimeLocked(true);
-    noteFailureLocked("validation",
-                      reset ? "force_max_commit_validation_failed"
-                            : "force_max_validation_rollback_failed");
-    return false;
-  }
-  coordinator.snapshot.ready = true;
-  ++coordinator.snapshot.generation;
-  coordinator.snapshot.reason = "ready";
-  writeLog(LOG_LEVEL_INFO,
-           "FORCE_MAX_RUNTIME_READY generation=" +
-               std::to_string(coordinator.snapshot.generation));
-  return true;
+    if (!force_max_memory::configure(coordinator.budget.shared_memory_bytes,
+                                     retainedResponseByteSnapshot().used)) {
+      const bool reset = rollbackPublishedRuntimeLocked(false);
+      noteFailureLocked("memory", reset ? "force_max_memory_publish_failed"
+                                        : "force_max_memory_rollback_failed");
+      return false;
+    }
+    configureForceMaxCaches(coordinator.budget);
+    force_max_memory::physical_guard.store(true);
+    force_max_memory::reclaimer.store(reclaimForceMaxCaches);
+    configureRetainedResponseByteLimit(
+        coordinator.budget.retained_response_bytes);
+    if (failureInjected("validation") ||
+        !validateAppliedRuntime(coordinator.budget)) {
+      const bool reset = rollbackPublishedRuntimeLocked(true);
+      noteFailureLocked("validation",
+                        reset ? "force_max_commit_validation_failed"
+                              : "force_max_validation_rollback_failed");
+      return false;
+    }
+    coordinator.snapshot.ready = true;
+    ++coordinator.snapshot.generation;
+    coordinator.snapshot.reason = "ready";
+    writeLog(LOG_LEVEL_INFO,
+             "FORCE_MAX_RUNTIME_READY generation=" +
+                 std::to_string(coordinator.snapshot.generation));
+    return true;
   } catch (...) {
     const bool reset = rollbackPublishedRuntimeLocked(true);
     noteFailureLocked("exception",

@@ -3,19 +3,8 @@
 
 #include "runtime/owner_admission.h"
 
-enum class GlobalTransportAdmissionInitStatus : uint8_t {
-  Initialized,
-  AlreadyInitialized,
-  BudgetMismatch,
-  InvalidBudget,
-  Stopping,
-};
-
-GlobalTransportAdmissionInitStatus initializeGlobalTransportAdmission(
-    OwnerAdmissionBudget budget) noexcept;
 bool publishGlobalTransportAdmission(
-    std::unique_ptr<OwnerAdmission> admission,
-    OwnerAdmissionBudget budget) noexcept;
+    std::unique_ptr<OwnerAdmission> admission) noexcept;
 bool resetGlobalTransportAdmission() noexcept;
 OwnerAdmission *globalTransportAdmission() noexcept;
 OwnerAdmissionSnapshot globalTransportAdmissionSnapshot() noexcept;

@@ -29,7 +29,6 @@ namespace {
 struct GlobalQuickJsLaneRuntime {
   std::mutex mutex;
   std::unique_ptr<QuickJsLane> lane;
-  QuickJsLaneBudget budget;
   bool stopping = false;
 };
 
@@ -494,39 +493,12 @@ QuickJsLaneSnapshot QuickJsLane::snapshot() const noexcept {
   };
 }
 
-GlobalQuickJsLaneInitStatus initializeGlobalQuickJsLane(
-    QuickJsLaneBudget budget) noexcept {
-  if (budget.workers == 0 || budget.max_queue_entries == 0 ||
-      budget.max_queue_bytes == 0 ||
-      budget.heap_bytes_per_worker == 0 ||
-      budget.stack_bytes_per_worker == 0)
-    return GlobalQuickJsLaneInitStatus::InvalidBudget;
-  std::lock_guard<std::mutex> lock(global_quickjs_lane.mutex);
-  if (global_quickjs_lane.stopping)
-    return GlobalQuickJsLaneInitStatus::Stopping;
-  if (global_quickjs_lane.lane)
-    return global_quickjs_lane.budget == budget
-               ? GlobalQuickJsLaneInitStatus::AlreadyInitialized
-               : GlobalQuickJsLaneInitStatus::BudgetMismatch;
-  try {
-    global_quickjs_lane.lane =
-        std::make_unique<QuickJsLane>(budget);
-    global_quickjs_lane.budget = budget;
-    return GlobalQuickJsLaneInitStatus::Initialized;
-  } catch (...) {
-    global_quickjs_lane.lane.reset();
-    return GlobalQuickJsLaneInitStatus::InvalidBudget;
-  }
-}
-
-bool publishGlobalQuickJsLane(std::unique_ptr<QuickJsLane> lane,
-                              QuickJsLaneBudget budget) noexcept {
+bool publishGlobalQuickJsLane(std::unique_ptr<QuickJsLane> lane) noexcept {
   if (!lane || !lane->snapshot().ready)
     return false;
   std::lock_guard<std::mutex> lock(global_quickjs_lane.mutex);
   if (global_quickjs_lane.stopping || global_quickjs_lane.lane)
     return false;
-  global_quickjs_lane.budget = budget;
   global_quickjs_lane.lane = std::move(lane);
   return true;
 }
@@ -539,7 +511,6 @@ bool resetGlobalQuickJsLane() noexcept {
         !global_quickjs_lane.lane->snapshot().stopping)
       return false;
     retired = std::move(global_quickjs_lane.lane);
-    global_quickjs_lane.budget = {};
     global_quickjs_lane.stopping = false;
   }
   if (retired && !retired->join())

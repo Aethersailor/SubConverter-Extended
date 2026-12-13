@@ -10,13 +10,11 @@
 #include <deque>
 #include <exception>
 #include <functional>
-#include <future>
 #include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <thread>
-#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -28,8 +26,6 @@ struct ComputeExecutorBudget {
   uint64_t max_queue_entries = 1;
   uint64_t max_queue_bytes = 1;
   uint64_t max_control_entries = 0;
-
-  bool operator==(const ComputeExecutorBudget &) const = default;
 };
 
 struct ComputeTaskOptions {
@@ -72,11 +68,6 @@ struct ComputeExecutorSnapshot {
   std::vector<ComputeWorkerSnapshot> worker_metrics;
 };
 
-template <class Result> struct ComputeSubmission {
-  SchedulerSubmitStatus status = SchedulerSubmitStatus::Stopping;
-  std::future<Result> future;
-};
-
 class ComputeExecutor {
   using Clock = std::chrono::steady_clock;
 
@@ -93,44 +84,6 @@ class ComputeExecutor {
     std::optional<std::size_t> preferred_worker;
     bool control = false;
     force_max_memory::Lease queue_memory;
-  };
-
-  template <class Function, class Result> struct FutureTask final : TaskBase {
-    explicit FutureTask(Function &&function) : function(std::move(function)) {}
-
-    std::future<Result> getFuture() { return promise.get_future(); }
-
-    void run() noexcept override {
-      if (completed.exchange(true, std::memory_order_acq_rel))
-        return;
-      try {
-        if constexpr (std::is_void_v<Result>) {
-          function();
-          promise.set_value();
-        } else {
-          promise.set_value(function());
-        }
-      } catch (...) {
-        try {
-          promise.set_exception(std::current_exception());
-        } catch (...) {
-        }
-      }
-    }
-
-    void cancel(SchedulerSubmitStatus status) noexcept override {
-      if (completed.exchange(true, std::memory_order_acq_rel))
-        return;
-      try {
-        promise.set_exception(
-            std::make_exception_ptr(SchedulerSubmitError(status)));
-      } catch (...) {
-      }
-    }
-
-    Function function;
-    std::promise<Result> promise;
-    std::atomic<bool> completed{false};
   };
 
   struct ContinuationTask final : TaskBase {
@@ -160,21 +113,6 @@ public:
 
   ComputeExecutor(const ComputeExecutor &) = delete;
   ComputeExecutor &operator=(const ComputeExecutor &) = delete;
-
-  template <class Function>
-  auto submit(ComputeTaskOptions options, Function &&function)
-      -> ComputeSubmission<std::invoke_result_t<std::decay_t<Function>>> {
-    using StoredFunction = std::decay_t<Function>;
-    using Result = std::invoke_result_t<StoredFunction>;
-    auto task = std::make_shared<FutureTask<StoredFunction, Result>>(
-        StoredFunction(std::forward<Function>(function)));
-    std::future<Result> future = task->getFuture();
-    prepareTask(*task, std::move(options));
-    const SchedulerSubmitStatus status = enqueue(task);
-    if (status != SchedulerSubmitStatus::Accepted)
-      task->cancel(status);
-    return {status, std::move(future)};
-  }
 
   SchedulerSubmitStatus submitContinuation(
       ComputeTaskOptions options, std::function<void()> continuation,
@@ -237,20 +175,8 @@ private:
   bool stopping_ = false;
 };
 
-enum class GlobalComputeExecutorInitStatus {
-  Initialized,
-  AlreadyInitialized,
-  BudgetMismatch,
-  InvalidBudget,
-  InitializationFailed,
-  Stopping,
-};
-
-GlobalComputeExecutorInitStatus initializeGlobalComputeExecutor(
-    ComputeExecutorBudget budget) noexcept;
 bool publishGlobalComputeExecutor(
-    std::unique_ptr<ComputeExecutor> executor,
-    ComputeExecutorBudget budget) noexcept;
+    std::unique_ptr<ComputeExecutor> executor) noexcept;
 bool resetGlobalComputeExecutor() noexcept;
 ComputeExecutor *globalComputeExecutor() noexcept;
 ComputeExecutorSnapshot globalComputeExecutorSnapshot();

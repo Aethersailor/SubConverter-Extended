@@ -41,8 +41,6 @@ public:
   bool acquire(uint64_t bytes) noexcept;
   void release(uint64_t bytes) noexcept;
   void reset() noexcept;
-  uint64_t bytes() const noexcept { return bytes_; }
-  bool charged() const noexcept { return charged_; }
 
 private:
   uint64_t bytes_ = 0;
