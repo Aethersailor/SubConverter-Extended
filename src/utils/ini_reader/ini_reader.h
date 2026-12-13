@@ -7,6 +7,8 @@
 #include <numeric>
 #include <algorithm>
 #include <limits>
+#include <sstream>
+#include <utility>
 
 #include "utils/bounded_output.h"
 #include "utils/codepage.h"
@@ -28,7 +30,6 @@ class INIReader
     using ini_data_struct = std::map<std::string, std::multimap<std::string, std::string>>;
     using string_multimap = std::multimap<std::string, std::string>;
     using string_array = std::vector<std::string>;
-    using string_size = std::string::size_type;
     /**
     *  @brief A simple INI reader which utilize map and vector
     *  to store sections and items, allowing access in logarithmic time.
@@ -42,9 +43,6 @@ private:
     ini_data_struct ini_content;
     string_array exclude_sections, include_sections, direct_save_sections;
     string_array section_order;
-
-    std::string cached_section;
-    ini_data_struct::iterator cached_section_content;
 
     std::string isolated_items_section;
 
@@ -94,16 +92,74 @@ private:
         }
     }
 
-    template <typename T> inline void erase_elements(std::vector<T> &target)
+    bool store_section(const std::string &section, string_multimap &items,
+                       string_array &read_sections, bool allow_duplicate)
     {
-        target.clear();
-        target.shrink_to_fit();
+        if(section.empty() || (!keep_empty_section && items.empty()))
+            return true;
+
+        auto [it, inserted] = ini_content.try_emplace(section, std::move(items));
+        if(inserted)
+        {
+            section_order.emplace_back(section);
+            if(!include_sections.empty() && !it->second.empty())
+                read_sections.emplace_back(section);
+        }
+        else
+        {
+            if(!allow_duplicate && !it->second.empty())
+                return false;
+            it->second.merge(items);
+        }
+        return true;
     }
 
-    template <typename T> inline void erase_elements(T &target)
+    const std::string *find_item(const std::string &section, const std::string &itemName,
+                                 bool prefix = false) const
     {
-        T().swap(target);
+        const auto it = ini_content.find(section);
+        if(it == ini_content.end())
+            return nullptr;
+
+        const auto &items = it->second;
+        const auto item = items.lower_bound(itemName);
+        if(item == items.end())
+            return nullptr;
+        const bool matches = prefix ? item->first.starts_with(itemName) : item->first == itemName;
+        return matches ? &item->second : nullptr;
     }
+
+    void write_to(auto &content) const
+    {
+        std::string escaped;
+        for(const auto &name : section_order)
+        {
+            content.append("[");
+            content.append(name);
+            content.append("]\n");
+            const auto &section = ini_content.at(name);
+            for(const auto &[key, value] : section)
+            {
+                if(key != "{NONAME}")
+                {
+                    content.append(key);
+                    content.append("=");
+                }
+                if(value.find_first_of("\n\r\t") == std::string::npos)
+                    content.append(value);
+                else
+                {
+                    escaped = value;
+                    processEscapeCharReverse(escaped);
+                    content.append(escaped);
+                }
+                content.append("\n");
+            }
+            if(section.empty() || !section.rbegin()->second.empty())
+                content.append("\n");
+        }
+    }
+
 public:
     /**
     *  @brief set this flag to true to do a UTF8-To-GBK conversion before parsing data. Only useful in Windows.
@@ -227,10 +283,9 @@ public:
             content.erase(0, 3);
 
         bool inExcludedSection = false, inDirectSaveSection = false, inIsolatedSection = false;
-        std::string strLine, thisSection, curSection, itemName, itemVal;
+        std::string strLine, curSection;
         string_multimap itemGroup;
         string_array read_sections;
-        std::stringstream strStrm;
         char delimiter = getLineBreak(content);
 
         erase_all(); //first erase all data
@@ -245,50 +300,32 @@ public:
             inDirectSaveSection = chk_direct_save(curSection); //check if this section requires direct-save
             inIsolatedSection = true;
         }
-        strStrm<<content;
+        std::istringstream strStrm(std::move(content));
         last_error_index = 0; //reset error index
         while(getline(strStrm, strLine, delimiter)) //get one line of content
         {
             last_error_index++;
             strLine = trimWhitespace(strLine);
-            string_size lineSize = strLine.size(), pos_equal = strLine.find('=');
-            if((!lineSize || strLine[0] == ';' || strLine[0] == '#' || (lineSize >= 2 && strLine[0] == '/' && strLine[1] == '/')) && !inDirectSaveSection) //empty lines and comments are ignored
+            if(!inDirectSaveSection && (strLine.empty() || strLine[0] == ';' || strLine[0] == '#' || strLine.starts_with("//")))
                 continue;
             processEscapeChar(strLine);
-            if(strLine[0] == '[' && strLine[lineSize - 1] == ']') //is a section title
+            const auto pos_equal = strLine.find('=');
+            if(strLine.starts_with('[') && strLine.ends_with(']'))
             {
-                thisSection = strLine.substr(1, lineSize - 2); //save section title
-                inExcludedSection = chk_ignore(thisSection); //check if this section is excluded
-                inDirectSaveSection = chk_direct_save(thisSection); //check if this section requires direct-save
-
-                if(!curSection.empty() && (keep_empty_section || !itemGroup.empty())) //just finished reading a section
-                {
-                    if(ini_content.find(curSection) != ini_content.end()) //a section with the same name has been inserted
-                    {
-                        if(allow_dup_section_titles || ini_content.at(curSection).empty())
-                        {
-                            auto &iter = ini_content.at(curSection); //get the existing section
-                            iter.merge(itemGroup); //move new items to this section
-                        }
-                        else if(!ini_content.at(curSection).empty())
-                            return save_error_and_return(INIREADER_EXCEPTION_DUPLICATE); //not allowed, stop
-                    }
-                    else if(!inIsolatedSection || isolated_items_section != thisSection)
-                    {
-                        if(!itemGroup.empty())
-                            read_sections.push_back(curSection); //add to read sections list
-                        if(std::find(section_order.cbegin(), section_order.cend(), curSection) == section_order.cend())
-                            section_order.emplace_back(curSection); //add to section order if not added before
-                        ini_content.emplace(std::move(curSection), std::move(itemGroup)); //insert previous section to content map
-                    }
-                }
+                auto thisSection = strLine.substr(1, strLine.size() - 2);
+                // An explicit first section of the same name replaces the isolated preamble.
+                if((!inIsolatedSection || curSection != thisSection) &&
+                   !store_section(curSection, itemGroup, read_sections, allow_dup_section_titles))
+                    return save_error_and_return(INIREADER_EXCEPTION_DUPLICATE);
                 inIsolatedSection = false;
-                erase_elements(itemGroup); //reset section storage
-                curSection = thisSection; //start a new section
+                itemGroup.clear();
+                curSection = std::move(thisSection);
+                inExcludedSection = chk_ignore(curSection);
+                inDirectSaveSection = chk_direct_save(curSection);
             }
             else if(((store_any_line && pos_equal == std::string::npos) || inDirectSaveSection) && !inExcludedSection && !curSection.empty()) //store a line without name
             {
-                itemGroup.emplace("{NONAME}", strLine);
+                itemGroup.emplace("{NONAME}", std::move(strLine));
             }
             else if(pos_equal != std::string::npos) //is an item
             {
@@ -296,40 +333,16 @@ public:
                     continue;
                 if(curSection.empty()) //not in any section
                     return save_error_and_return(INIREADER_EXCEPTION_OUTOFBOUND);
-                string_size pos_value = strLine.find_first_not_of(' ', pos_equal + 1);
-                itemName = trim(strLine.substr(0, pos_equal));
-                if(pos_value != std::string::npos) //not a key with empty value
-                {
-                    itemVal = strLine.substr(pos_value);
-                    itemGroup.emplace(std::move(itemName), std::move(itemVal)); //insert to current section
-                }
-                else
-                    itemGroup.emplace(std::move(itemName), "");
+                const auto pos_value = strLine.find_first_not_of(' ', pos_equal + 1);
+                itemGroup.emplace(trim(strLine.substr(0, pos_equal)),
+                                  pos_value == std::string::npos ? std::string() : strLine.substr(pos_value));
             }
             if(!include_sections.empty() && include_sections == read_sections) //all included sections has been read
                 break; //exit now
         }
-        if(!curSection.empty() && (keep_empty_section || !itemGroup.empty())) //final section
-        {
-            if(ini_content.find(curSection) != ini_content.end()) //a section with the same name has been inserted
-            {
-                if(allow_dup_section_titles || isolated_items_section == thisSection)
-                {
-                    auto &iter = ini_content.at(curSection); //get the existing section
-                    iter.merge(itemGroup); //move new items to this section
-                }
-                else if(!ini_content.at(curSection).empty())
-                    return save_error_and_return(INIREADER_EXCEPTION_DUPLICATE); //not allowed, stop
-            }
-            else if(!inIsolatedSection || isolated_items_section != thisSection)
-            {
-                if(!itemGroup.empty())
-                    read_sections.emplace_back(curSection); //add to read sections list
-                if(std::find(section_order.cbegin(), section_order.cend(), curSection) == section_order.cend())
-                    section_order.emplace_back(curSection); //add to section order if not added before
-                ini_content.emplace(std::move(curSection), std::move(itemGroup)); //insert this section to content map
-            }
-        }
+        if(!store_section(curSection, itemGroup, read_sections,
+                          allow_dup_section_titles || curSection == isolated_items_section))
+            return save_error_and_return(INIREADER_EXCEPTION_DUPLICATE);
         parsed = true;
         return save_error_and_return(INIREADER_EXCEPTION_NONE); //all done
     }
@@ -369,14 +382,13 @@ public:
     }
 
     /**
-    *  @brief Enter a section with the given name. Section name and data will be cached to speed up the following reading process.
+    *  @brief Enter an existing section with the given name.
     */
     int enter_section(const std::string &section)
     {
         if(!section_exist(section))
             return save_error_and_return(INIREADER_EXCEPTION_NOTEXIST);
-        current_section = cached_section = section;
-        cached_section_content = ini_content.find(section);
+        current_section = section;
         return save_error_and_return(INIREADER_EXCEPTION_NONE);
     }
 
@@ -393,16 +405,7 @@ public:
     */
     bool item_exist(const std::string &section, const std::string &itemName)
     {
-        if(!section_exist(section))
-            return false;
-
-        if(section != cached_section)
-        {
-            cached_section = section;
-            cached_section_content = ini_content.find(section);
-        }
-        auto &cache = cached_section_content->second;
-        return cache.find(itemName) != cache.end();
+        return find_item(section, itemName) != nullptr;
     }
 
     /**
@@ -418,20 +421,7 @@ public:
     */
     bool item_prefix_exists(const std::string &section, const std::string &itemName)
     {
-        if(!section_exist(section))
-            return false;
-
-        if(section != cached_section)
-        {
-            cached_section = section;
-            cached_section_content = ini_content.find(section);
-        }
-
-        auto &items = cached_section_content->second;
-
-        return std::any_of(items.cbegin(), items.cend(), [&](auto &x) {
-            return x.first.find(itemName) == 0;
-        });
+        return find_item(section, itemName, true) != nullptr;
     }
 
     /**
@@ -458,24 +448,16 @@ public:
     */
     void erase_all()
     {
-        erase_elements(ini_content);
-        erase_elements(section_order);
-        cached_section.clear();
-        cached_section_content = ini_content.end();
+        ini_content.clear();
+        section_order.clear();
+        section_order.shrink_to_fit();
         parsed = false;
     }
 
-    ini_data_struct::iterator get_items_ref(const std::string &section)
+    const string_multimap *section_items(const std::string &section) const
     {
-        if(!parsed || !section_exist(section))
-            return ini_content.end();
-
-        if(cached_section != section)
-        {
-            cached_section = section;
-            cached_section_content = ini_content.find(section);
-        }
-        return cached_section_content;
+        const auto it = ini_content.find(section);
+        return parsed && it != ini_content.end() ? &it->second : nullptr;
     }
 
     /**
@@ -483,11 +465,11 @@ public:
     */
     int get_items(const std::string &section, string_multimap &data)
     {
-        auto section_ref = get_items_ref(section);
-        if(section_ref == ini_content.end())
+        const auto *section_ref = section_items(section);
+        if(!section_ref)
             return save_error_and_return(INIREADER_EXCEPTION_NOTEXIST);
 
-        data = section_ref->second;
+        data = *section_ref;
         return save_error_and_return(INIREADER_EXCEPTION_NONE);
     }
 
@@ -507,15 +489,13 @@ public:
         if(!parsed)
             return save_error_and_return(INIREADER_EXCEPTION_NOTPARSED);
 
-        auto section_ref = get_items_ref(section);
-        if(section_ref == ini_content.end())
+        const auto *section_ref = section_items(section);
+        if(!section_ref)
             return save_error_and_return(INIREADER_EXCEPTION_NOTEXIST);
 
-        for(auto &x : section_ref->second)
-        {
-            if(x.first.find(itemName) == 0)
-                results.emplace_back(x.second);
-        }
+        const auto &items = *section_ref;
+        for(auto it = items.lower_bound(itemName); it != items.end() && it->first.starts_with(itemName); ++it)
+            results.emplace_back(it->second);
 
         return save_error_and_return(INIREADER_EXCEPTION_NONE);
     }
@@ -533,21 +513,8 @@ public:
     */
     std::string get(const std::string &section, const std::string &itemName) //retrieve one item with the exact same itemName
     {
-        if(!parsed || !section_exist(section))
-            return "";
-
-        if(cached_section != section)
-        {
-            cached_section = section;
-            cached_section_content = ini_content.find(section);
-        }
-
-        auto &cache = cached_section_content->second;
-        auto iter = std::find_if(cache.begin(), cache.end(), [&](auto x) { return x.first == itemName; });
-        if(iter != cache.end())
-            return iter->second;
-
-        return "";
+        const auto *value = parsed ? find_item(section, itemName) : nullptr;
+        return value ? *value : std::string();
     }
 
     /**
@@ -566,9 +533,9 @@ public:
         if(!parsed)
             return save_error_and_return(INIREADER_EXCEPTION_NOTPARSED);
 
-        if(item_exist(section, itemName))
+        if(const auto *value = find_item(section, itemName))
         {
-            target = get(section, itemName);
+            target = *value;
             return save_error_and_return(INIREADER_EXCEPTION_NONE);
         }
 
@@ -676,17 +643,12 @@ public:
     }
 
     /**
-    * @brief Retrieve the first item found in the given section.
+    * @brief Retrieve the first item matching the given prefix in the section.
     */
     std::string get_first(const std::string &section, const std::string &itemName) //return the first item value found in section
     {
-        if(!parsed)
-            return "";
-        string_array result;
-        if(get_all(section, itemName, result) != -1)
-            return result[0];
-        else
-            return "";
+        const auto *value = parsed ? find_item(section, itemName, true) : nullptr;
+        return value ? *value : std::string();
     }
 
     /**
@@ -727,21 +689,11 @@ public:
         if(section.empty())
             return save_error_and_return(INIREADER_EXCEPTION_NOTEXIST);
 
-        if(!parsed)
-            parsed = true;
-
-        if(section_exist(section))
-        {
-            string_multimap &mapTemp = ini_content.at(section);
-            mapTemp.insert(std::pair<std::string, std::string>(std::move(itemName), std::move(itemVal)));
-        }
-        else
-        {
-            string_multimap mapTemp;
-            mapTemp.insert(std::pair<std::string, std::string>(std::move(itemName), std::move(itemVal)));
-            ini_content.insert(std::pair<std::string, std::multimap<std::string, std::string>>(section, std::move(mapTemp)));
+        parsed = true;
+        auto [it, inserted] = ini_content.try_emplace(section);
+        if(inserted)
             section_order.emplace_back(section);
-        }
+        it->second.emplace(std::move(itemName), std::move(itemVal));
 
         return save_error_and_return(INIREADER_EXCEPTION_NONE);
     }
@@ -842,15 +794,11 @@ public:
     */
     int erase(const std::string &section, const std::string &itemName)
     {
-        if(!section_exist(section))
+        const auto it = ini_content.find(section);
+        if(it == ini_content.end())
             return save_error_and_return(INIREADER_EXCEPTION_NOTEXIST);
 
-        auto retVal = ini_content.at(section).erase(itemName);
-        if(retVal && cached_section == section)
-        {
-            cached_section_content = ini_content.find(section);
-        }
-        return retVal;
+        return it->second.erase(itemName);
     }
 
     /**
@@ -892,14 +840,9 @@ public:
     */
     void erase_section(const std::string &section)
     {
-        if(ini_content.find(section) == ini_content.end())
-            return;
-        erase_elements(ini_content.at(section));
-        if(cached_section == section)
-        {
-            cached_section_content = ini_content.end();
-            cached_section.erase();
-        }
+        const auto it = ini_content.find(section);
+        if(it != ini_content.end())
+            it->second.clear();
     }
 
     /**
@@ -916,14 +859,8 @@ public:
     */
     void remove_section(const std::string &section)
     {
-        if(ini_content.find(section) == ini_content.end())
+        if(!ini_content.erase(section))
             return;
-        ini_content.erase(section);
-        if(cached_section == section)
-        {
-            cached_section.clear();
-            cached_section_content = ini_content.end();
-        }
         section_order.erase(std::find(section_order.begin(), section_order.end(), section));
     }
 
@@ -942,78 +879,18 @@ public:
     std::string to_string(
         std::size_t max_output_bytes = std::numeric_limits<std::size_t>::max())
     {
+        if(!parsed)
+            return "";
+
         if(max_output_bytes == std::numeric_limits<std::size_t>::max())
         {
-            std::string content, itemVal;
-            if(!parsed)
-                return "";
-            for(auto &x : section_order)
-            {
-                string_size strsize = 0;
-                content += "[" + x + "]\n";
-                if(ini_content.find(x) != ini_content.end())
-                {
-                    auto section = ini_content.at(x);
-                    if(section.empty())
-                    {
-                        content += "\n";
-                        continue;
-                    }
-                    for(auto iter = section.begin(); iter != section.end(); iter++)
-                    {
-                        if(iter->first != "{NONAME}")
-                            content += iter->first + "=";
-                        itemVal = iter->second;
-                        processEscapeCharReverse(itemVal);
-                        content += itemVal + "\n";
-                        if(std::next(iter) == section.end())
-                            strsize = itemVal.size();
-                    }
-                }
-                if(strsize)
-                    content += "\n";
-            }
+            std::string content;
+            write_to(content);
             return content;
         }
 
         BoundedOutputSink content(max_output_bytes);
-        std::string itemVal;
-
-        if(!parsed)
-            return "";
-
-        for(auto &x : section_order)
-        {
-            string_size strsize = 0;
-            content.append("[");
-            content.append(x);
-            content.append("]\n");
-            if(ini_content.find(x) != ini_content.end())
-            {
-                auto section = ini_content.at(x);
-                if(section.empty())
-                {
-                    content.append("\n");
-                    continue;
-                }
-                for(auto iter = section.begin(); iter != section.end(); iter++)
-                {
-                    if(iter->first != "{NONAME}")
-                    {
-                        content.append(iter->first);
-                        content.append("=");
-                    }
-                    itemVal = iter->second;
-                    processEscapeCharReverse(itemVal);
-                    content.append(itemVal);
-                    content.append("\n");
-                    if(std::next(iter) == section.end())
-                        strsize = itemVal.size();
-                }
-            }
-            if(strsize)
-                content.append("\n");
-        }
+        write_to(content);
         return content.release();
     }
 
