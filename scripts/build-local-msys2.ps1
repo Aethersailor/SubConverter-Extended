@@ -68,16 +68,25 @@ if [ "$SCX_REBUILD_LIBCRON" = "1" ] || [ ! -f /ucrt64/lib/liblibcron.a ]; then
   cd "$root"
 fi
 
-if [ "$SCX_REBUILD_BRIDGE" = "1" ] || [ ! -f bridge/libmihomo.a ] ||
-   [ ! -f bridge/libmihomo.h ] || [ ! -f bridge/proxy_validation_generated.go ] ||
-   [ ! -f bridge/mihomo_capabilities.json ] || [ ! -f src/parser/mihomo_schemes.h ] ||
-   [ ! -f src/parser/param_compat.h ] ||
-   [ -n "$(find bridge scripts/generate_*.go -maxdepth 1 \( -name '*.go' -o -name go.mod -o -name go.sum \) -newer bridge/libmihomo.a -print -quit)" ]; then
+bridge_outputs="$(bash scripts/ci/generate-bridge.sh --outputs)"
+bridge_needs_rebuild() {
+  local file
+  [ -f bridge/libmihomo.a ] && [ -f bridge/libmihomo.h ] || return 0
+  while IFS= read -r file; do
+    [ -f "$file" ] || return 0
+  done <<< "$bridge_outputs"
+  for file in bridge/*.go bridge/go.mod bridge/go.sum scripts/generate_*.go scripts/ci/generate-bridge.sh; do
+    if [ "$file" -nt bridge/libmihomo.a ]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+if [ "$SCX_REBUILD_BRIDGE" = "1" ] || bridge_needs_rebuild; then
   cd "$root/bridge"
   go mod download
-  go run ../scripts/generate_proxy_validation.go -o proxy_validation_generated.go -manifest mihomo_capabilities.json
-  go run ../scripts/generate_schemes.go -manifest mihomo_capabilities.json -o ../src/parser/mihomo_schemes.h
-  go run ../scripts/generate_param_compat.go -manifest mihomo_capabilities.json -o ../src/parser/param_compat.h
+  bash ../scripts/ci/generate-bridge.sh
   CC=gcc CXX=g++ CGO_ENABLED=1 go build -trimpath -ldflags="-s -w" -buildmode=c-archive -o libmihomo.a .
   unix2dos libmihomo.h >/dev/null 2>&1 || true
   cd "$root"

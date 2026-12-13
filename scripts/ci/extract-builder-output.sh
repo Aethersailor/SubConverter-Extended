@@ -43,11 +43,10 @@ if [ "${EXTRACT_GENERATED}" = "true" ]; then
   docker cp "${CID}:/src/bridge/go.mod" bridge/go.mod
   docker cp "${CID}:/src/bridge/go.sum" bridge/go.sum
   docker cp "${CID}:/src/bridge/libmihomo.h" bridge/libmihomo.h
-  docker cp "${CID}:/src/bridge/mihomo_capabilities.json" bridge/mihomo_capabilities.json
-  docker cp "${CID}:/src/bridge/proxy_validation_generated.go" bridge/proxy_validation_generated.go
-
-  docker cp "${CID}:/src/src/parser/mihomo_schemes.h" src/parser/mihomo_schemes.h
-  docker cp "${CID}:/src/src/parser/param_compat.h" src/parser/param_compat.h
+  bridge_outputs="$(bash scripts/ci/generate-bridge.sh --outputs)"
+  while IFS= read -r path; do
+    docker cp "${CID}:/src/$path" "$path"
+  done <<< "$bridge_outputs"
 
   docker cp "${CID}:/src/include/nlohmann/json.hpp" include/nlohmann/json.hpp
   docker cp "${CID}:/src/include/inja.hpp" include/inja.hpp

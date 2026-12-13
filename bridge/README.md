@@ -84,25 +84,17 @@ go get github.com/metacubex/mihomo@<version-or-ref>
 go mod tidy
 ```
 
-Then run `bash build.sh`, or execute the equivalent generation sequence below
-before rebuilding the Docker image:
+Then run `bash build.sh` to rebuild the static library. To regenerate only the
+validation source, capability manifest, and parser headers, run the following
+from `bridge/` before rebuilding the Docker image.
 
 ```bash
-go run ../scripts/generate_proxy_validation.go \
-  -o proxy_validation_generated.go \
-  -manifest mihomo_capabilities.json
-go run ../scripts/generate_schemes.go \
-  -manifest mihomo_capabilities.json \
-  -o ../src/parser/mihomo_schemes.h
-go run ../scripts/generate_param_compat.go \
-  -manifest mihomo_capabilities.json \
-  -o ../src/parser/param_compat.h
+bash ../scripts/ci/generate-bridge.sh
 ```
 
-Run the commands in this order. The first command reads the pinned Mihomo
-source and writes the capability manifest. The remaining commands consume the
-same manifest, so parser validation, URI detection, and global parameter
-overlays cannot silently use different protocol snapshots.
+The script reads the pinned Mihomo source and writes the capability manifest
+before generating both headers from that manifest. Run it with `--outputs`
+to list the generated paths relative to the repository root.
 
 ## License
 
