@@ -9,9 +9,6 @@ struct FetchMemoryBudgetSnapshot {
   uint64_t limit = 0;
   uint64_t used = 0;
   uint64_t peak = 0;
-  uint64_t waiters = 0;
-  uint64_t wait_total = 0;
-  uint64_t resumed_total = 0;
   uint64_t capacity_generation = 0;
 };
 
@@ -20,9 +17,6 @@ struct FetchMemoryBudgetSnapshot {
 void configureGlobalFetchMemoryBudget(uint64_t limit) noexcept;
 bool resetGlobalFetchMemoryBudget() noexcept;
 FetchMemoryBudgetSnapshot globalFetchMemoryBudgetSnapshot() noexcept;
-uint64_t globalFetchMemoryCapacityGeneration() noexcept;
-void noteGlobalFetchMemoryWaiterAdded() noexcept;
-void noteGlobalFetchMemoryWaiterRemoved(bool resumed) noexcept;
 
 class FetchMemoryLease {
 public:

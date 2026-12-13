@@ -98,6 +98,11 @@ struct CacheFetchPayload : OwnedWebGetAsyncPayload
             tracked_retained_bytes_, std::memory_order_relaxed);
     }
 
+    bool succeeded() const noexcept
+    {
+        return status_code == 200 && failure == AsyncFetchFailure::None;
+    }
+
     bool retainPayloadBytes()
     {
         const uint64_t bytes = content.size() + response_headers.size();
@@ -153,6 +158,30 @@ private:
     uint64_t tracked_retained_bytes_ = 0;
 };
 
+static void storeCachePayload(const std::string &path, const std::string &header_path,
+                              const CacheFetchPayload &payload)
+{
+    const CacheUpdateResult cache_update = updateCacheFiles(
+        path, header_path, payload.content, payload.response_headers);
+    if(cache_update == CacheUpdateResult::Unchanged)
+        writeLog(LOG_LEVEL_WARNING,
+                 "CACHE_UPDATE_FAILED body=unchanged headers=unchanged; "
+                 "本次已获取内容仍将直接返回。");
+    else if(cache_update ==
+            CacheUpdateResult::UnchangedHeadersInvalidated)
+        writeLog(LOG_LEVEL_WARNING,
+                 "CACHE_UPDATE_FAILED body=unchanged "
+                 "headers=invalidated; 本次已获取内容仍将直接返回。");
+    else if(cache_update == CacheUpdateResult::BodyCommittedUnsynced)
+        writeLog(LOG_LEVEL_WARNING,
+                 "CACHE_BODY_COMMITTED durability=unconfirmed "
+                 "headers=invalidated; 本次已获取内容仍将直接返回。");
+    else if(cache_update == CacheUpdateResult::HeadersInvalidated)
+        writeLog(LOG_LEVEL_WARNING,
+                 "CACHE_BODY_COMMITTED durability=confirmed "
+                 "headers=invalidated; 本次已获取内容仍将直接返回。");
+}
+
 using SharedCacheFetchPayload = std::shared_ptr<const CacheFetchPayload>;
 
 enum class CacheFetchOwnerKind : uint8_t
@@ -187,8 +216,7 @@ public:
         {
             // A retry must not reuse a failed result while its owner is still
             // delivering callbacks and has not removed the registry entry.
-            if(error_ || !payload_ || payload_->status_code != 200 ||
-               payload_->failure != AsyncFetchFailure::None)
+            if(error_ || !payload_ || !payload_->succeeded())
                 return AttachResult::Retired;
             return AttachResult::Completed;
         }
@@ -209,6 +237,8 @@ public:
             cancel = consumers_ == 0 && !done_;
             if(cancel)
                 abandoned_ = true;
+            if(!done_)
+                condition_.notify_all();
         }
         if(cancel)
             work_cancellation_.cancel(RequestCancellationReason::NoConsumers);
@@ -224,10 +254,15 @@ public:
         return work_deadline_;
     }
 
-    SharedCacheFetchPayload wait()
+    SharedCacheFetchPayload wait(std::chrono::steady_clock::time_point deadline,
+                                 const RequestCancellationToken &cancellation)
     {
         std::unique_lock<std::mutex> lock(mutex_);
-        condition_.wait(lock, [this] { return done_; });
+        condition_.wait_until(lock, deadline, [&] {
+            return done_ || cancellation.isCancellationRequested();
+        });
+        if(!done_ || cancellation.isCancellationRequested())
+            return {};
         const std::exception_ptr error = error_;
         SharedCacheFetchPayload payload = payload_;
         lock.unlock();
@@ -842,15 +877,17 @@ public:
     CacheFetchConsumerGuard(std::shared_ptr<CacheFetchOperation> operation,
                             bool attached)
         : operation_(std::move(operation)), attached_(attached) {}
-    ~CacheFetchConsumerGuard()
+    ~CacheFetchConsumerGuard() { release(); }
+
+    void release() noexcept
     {
-        if(attached_ && operation_)
+        if(attached_.exchange(false))
             operation_->releaseConsumer();
     }
 
 private:
     std::shared_ptr<CacheFetchOperation> operation_;
-    bool attached_ = false;
+    std::atomic<bool> attached_;
 };
 
 static CURLcode curl_init()
@@ -869,7 +906,7 @@ static std::string build_cache_key(const std::string &url,
                                    bool restricted)
 {
     // Restricted callers may only reuse entries fetched under this hop policy.
-    const char *prefix = restricted ? "public-v1-" : "";
+    const char *prefix = restricted ? public_cache_prefix : "";
     if(route.proxy.mode == ProxyMode::Direct &&
        (!request_headers || request_headers->empty()))
         return prefix + getMD5(url);
@@ -2097,8 +2134,6 @@ class CurlMultiEngine
         uint64_t retry_jitter_seed = 0;
         std::chrono::steady_clock::time_point retry_at =
             std::chrono::steady_clock::time_point::max();
-        uint64_t fetch_reservation_bytes = 0;
-        bool fetch_memory_waiting = false;
     };
 
 public:
@@ -2210,8 +2245,6 @@ public:
             static_cast<uint64_t>(max_cached_connections);
         max_retries_ = performance_mode_ ? 3 : 1;
         runtime_limit_generation_ = 1;
-        last_fetch_capacity_generation_ =
-            globalFetchMemoryCapacityGeneration();
         curl_multi_setopt(multi_, CURLMOPT_MAX_TOTAL_CONNECTIONS,
                           max_open_connections);
         curl_multi_setopt(multi_, CURLMOPT_MAX_HOST_CONNECTIONS,
@@ -2597,21 +2630,10 @@ private:
         return CURLE_OK;
     }
 
-    static void clearFetchMemoryWaiter(
-        const std::shared_ptr<Transfer> &transfer, bool resumed) noexcept
-    {
-        if(transfer && transfer->fetch_memory_waiting)
-        {
-            transfer->fetch_memory_waiting = false;
-            noteGlobalFetchMemoryWaiterRemoved(resumed);
-        }
-    }
-
     void finish(std::shared_ptr<Transfer> transfer, CURLcode code,
                 bool added)
     {
         code = public_fetch_result(code, transfer->public_guard);
-        clearFetchMemoryWaiter(transfer, false);
         transfer->cancellation_registration.reset();
         // A transfer waiting for DNS can hold an active slot while its easy
         // handle is detached from the multi handle.
@@ -2853,10 +2875,6 @@ private:
             return true;
         if(handle_window_ != 0 && active_.size() >= handle_window_)
             return false;
-        if(fetch_admission_blocked_ &&
-           globalFetchMemoryCapacityGeneration() ==
-               last_fetch_capacity_generation_)
-            return false;
         {
             std::lock_guard<std::mutex> lock(mutex_);
             if(!pending_.empty())
@@ -2875,7 +2893,6 @@ private:
         for(;;)
         {
             std::shared_ptr<Transfer> transfer;
-            bool oversized = false;
             {
                 std::lock_guard<std::mutex> lock(mutex_);
                 if(pending_.empty() ||
@@ -2883,39 +2900,8 @@ private:
                     active_.size() >= handle_window_))
                     return;
                 transfer = pending_.front();
-                const FetchMemoryBudgetSnapshot fetch_budget =
-                    globalFetchMemoryBudgetSnapshot();
-                if(fetch_budget.enabled &&
-                   transfer->fetch_reservation_bytes > fetch_budget.limit)
-                {
-                    oversized = true;
-                }
-                else if(fetch_budget.enabled &&
-                        transfer->fetch_reservation_bytes != 0 &&
-                        !transfer->result->fetch_memory.acquire(
-                            transfer->fetch_reservation_bytes))
-                {
-                    if(!transfer->fetch_memory_waiting)
-                    {
-                        transfer->fetch_memory_waiting = true;
-                        noteGlobalFetchMemoryWaiterAdded();
-                    }
-                    fetch_admission_blocked_ = true;
-                    last_fetch_capacity_generation_ =
-                        globalFetchMemoryCapacityGeneration();
-                    return;
-                }
                 pending_.pop_front();
                 pending_count_.fetch_sub(1, std::memory_order_relaxed);
-            }
-            clearFetchMemoryWaiter(transfer, !oversized);
-            fetch_admission_blocked_ = false;
-            if(oversized)
-            {
-                transfer->progress.abort_reason =
-                    AsyncFetchFailure::SizeLimit;
-                finish(transfer, CURLE_FILESIZE_EXCEEDED, false);
-                continue;
             }
             startTransfer(std::move(transfer));
         }
@@ -3209,10 +3195,8 @@ private:
             std::unique_lock<std::mutex> lock(mutex_);
             const uint64_t generation =
                 wake_generation_.load(std::memory_order_acquire);
-            const uint64_t fetch_generation =
-                globalFetchMemoryCapacityGeneration();
             if(stopping_ || dns_ready_.load(std::memory_order_acquire) ||
-               (!pending_.empty() && !fetch_admission_blocked_))
+               !pending_.empty())
                 return;
             for(const auto &transfer : delayed_)
             {
@@ -3223,19 +3207,14 @@ private:
                         transfer->request.deadline))
                     return;
             }
-            const auto awakened = [this, generation, fetch_generation]() {
+            const auto awakened = [this, generation]() {
                 return stopping_ ||
-                       (!pending_.empty() && !fetch_admission_blocked_) ||
+                       !pending_.empty() ||
                        wake_generation_.load(std::memory_order_acquire) !=
-                           generation ||
-                       globalFetchMemoryCapacityGeneration() !=
-                           fetch_generation;
+                           generation;
             };
-            if(delayed_.empty() && !fetch_admission_blocked_)
+            if(delayed_.empty())
                 condition_.wait(lock, awakened);
-            else if(delayed_.empty())
-                condition_.wait_for(lock, std::chrono::milliseconds(25),
-                                    awakened);
             else
             {
                 const auto next = std::min_element(
@@ -3262,8 +3241,6 @@ private:
            curl_timeout_ms >= 0)
             timeout_ms = static_cast<int>(
                 std::clamp<long>(curl_timeout_ms, 0, timeout_ms));
-        if(fetch_admission_blocked_)
-            timeout_ms = std::min(timeout_ms, 25);
         const auto now = std::chrono::steady_clock::now();
         for(const auto &[easy, transfer] : active_)
         {
@@ -3378,13 +3355,6 @@ private:
         for(;;)
         {
             applyRequestedLimits();
-            const uint64_t fetch_generation =
-                globalFetchMemoryCapacityGeneration();
-            if(fetch_generation != last_fetch_capacity_generation_)
-            {
-                last_fetch_capacity_generation_ = fetch_generation;
-                fetch_admission_blocked_ = false;
-            }
             prunePending();
             processDelayed();
             processPending();
@@ -3462,8 +3432,6 @@ private:
     bool requested_limits_available_ = false;
     std::atomic<uint64_t> runtime_limit_generation_{0};
     std::atomic<uint64_t> runtime_limit_updates_{0};
-    uint64_t last_fetch_capacity_generation_ = 0;
-    bool fetch_admission_blocked_ = false;
     int running_handles_ = 0;
 };
 
@@ -4497,32 +4465,12 @@ public:
 
     void finalizeCached(const std::string &path,
                         const std::string &header_path,
-                        const CacheFetchPayload &fetched, bool owner)
+                        const CacheFetchPayload &fetched, bool commit_cache)
     {
-        if(result_.status_code == 200)
+        if(fetched.succeeded())
         {
-            if(!owner)
-                return;
-            const CacheUpdateResult cache_update = updateCacheFiles(
-                path, header_path, result_.content,
-                fetched.response_headers);
-            if(cache_update == CacheUpdateResult::Unchanged)
-                writeLog(LOG_LEVEL_WARNING,
-                         "CACHE_UPDATE_FAILED body=unchanged headers=unchanged; "
-                         "本次已获取内容仍将直接返回。");
-            else if(cache_update ==
-                    CacheUpdateResult::UnchangedHeadersInvalidated)
-                writeLog(LOG_LEVEL_WARNING,
-                         "CACHE_UPDATE_FAILED body=unchanged "
-                         "headers=invalidated; 本次已获取内容仍将直接返回。");
-            else if(cache_update == CacheUpdateResult::BodyCommittedUnsynced)
-                writeLog(LOG_LEVEL_WARNING,
-                         "CACHE_BODY_COMMITTED durability=unconfirmed "
-                         "headers=invalidated; 本次已获取内容仍将直接返回。");
-            else if(cache_update == CacheUpdateResult::HeadersInvalidated)
-                writeLog(LOG_LEVEL_WARNING,
-                         "CACHE_BODY_COMMITTED durability=confirmed "
-                         "headers=invalidated; 本次已获取内容仍将直接返回。");
+            if(commit_cache)
+                storeCachePayload(path, header_path, fetched);
             return;
         }
 
@@ -4564,20 +4512,20 @@ public:
                                             : nullptr;
     }
 
-    FetchArgument fetchArgument() const
+    FetchArgument fetchArgument(RequestCancellationToken cancellation) const
     {
         return FetchArgument{
             HTTP_GET, effective_url_, request_.proxy, nullptr,
             request_.has_request_headers ? &request_.request_headers : nullptr,
             nullptr, request_.cache_ttl, false, request_.context,
-            network_deadline_,
-            request_context_ ? request_context_->cancellationToken()
-                             : RequestCancellationToken{}};
+            network_deadline_, std::move(cancellation)};
     }
 
     void executeNetwork()
     {
-        FetchArgument argument = fetchArgument();
+        FetchArgument argument = fetchArgument(
+            request_context_ ? request_context_->cancellationToken()
+                             : RequestCancellationToken{});
         FetchResult fetch_result{
             &result_.status_code, &result_.content,
             request_.capture_response_headers ? &result_.response_headers
@@ -4699,48 +4647,28 @@ public:
         }
         const bool consumer_attached =
             attach_result == CacheFetchOperation::AttachResult::Attached;
-        CacheFetchConsumerGuard consumer_guard(operation, consumer_attached);
         CacheFetchOwnerCleanup owner_cleanup(owner, registry_key, operation);
-        if(owner)
-        {
-            try
-            {
-                auto fetched = std::make_shared<CacheFetchPayload>();
-                FetchArgument argument = fetchArgument();
-                FetchResult fetch_result{
-                    &fetched->status_code, &fetched->content,
-                    &fetched->response_headers, nullptr};
-                {
-                    ScopedRequestContext no_request_context(
-                        std::shared_ptr<RequestContext>{});
-                    curlGetWithGitHubFallback(argument, proxy_snapshot_,
-                                              initial_route_, fetch_result,
-                                              &fetched->failure);
-                }
-                if(!fetched->retainPayloadBytes())
-                {
-                    std::string().swap(fetched->content);
-                    std::string().swap(fetched->response_headers);
-                    fetched->status_code = 0;
-                    fetched->failure = AsyncFetchFailure::Capacity;
-                }
-                operation->publish(
-                    std::static_pointer_cast<const CacheFetchPayload>(fetched));
-            }
-            catch(...)
-            {
-                operation->publishException(std::current_exception());
-            }
-        }
-
-        SharedCacheFetchPayload fetched =
-            waitWithoutCpuPermit([&] { return operation->wait(); });
+        const auto cancellation = request_context_
+                                      ? request_context_->cancellationToken()
+                                      : RequestCancellationToken{};
+        auto consumer = std::make_shared<CacheFetchConsumerGuard>(
+            operation, consumer_attached);
+        auto registration = cancellation.registerCallback(
+            [consumer] { consumer->release(); });
+        SharedCacheFetchPayload fetched = waitWithoutCpuPermit([&] {
+            if(owner)
+                fetchAndPublish(operation);
+            return operation->wait(network_deadline_, cancellation);
+        });
         if(!fetched)
-            throw std::future_error(std::future_errc::broken_promise);
-        applyAsyncFetchFailure(request_context_, fetched->failure,
-                               request_context_
-                                   ? request_context_->cancellationToken()
-                                   : RequestCancellationToken{});
+        {
+            result_.failure = cancellation.isCancellationRequested()
+                                  ? AsyncFetchFailure::Cancelled
+                                  : AsyncFetchFailure::Deadline;
+            applyAsyncFetchFailure(request_context_, result_.failure, cancellation);
+            return;
+        }
+        applyAsyncFetchFailure(request_context_, fetched->failure, cancellation);
         result_.status_code = fetched->status_code;
         result_.failure = fetched->failure;
         result_.content = fetched->content;
@@ -4754,16 +4682,48 @@ public:
             handleRetentionFailure();
             return;
         }
-        const bool commit_cache = admission_cold_operation
-                                      ? operation->claimCachePersistence(
-                                            gated_cache_persistence
-                                                ? persist_cache
-                                                : true)
-                                      : owner;
-        finalizeCached(path, header_path, *fetched, commit_cache);
+        finalizeCached(path, header_path, *fetched,
+                       operation->claimCachePersistence(persist_cache));
     }
 
 private:
+    // Publish before reacquiring the caller's CPU permit. Its cancellation
+    // must not turn a completed shared transfer into an error for followers.
+    void fetchAndPublish(const std::shared_ptr<CacheFetchOperation> &operation)
+    {
+        try
+        {
+            auto fetched = std::make_shared<CacheFetchPayload>();
+            // The first caller supplies the hard deadline, but only the
+            // last departing consumer can cancel a shared download.
+            FetchArgument argument = fetchArgument(
+                operation->workCancellationToken());
+            FetchResult fetch_result{
+                &fetched->status_code, &fetched->content,
+                &fetched->response_headers, nullptr};
+            {
+                ScopedRequestContext no_request_context(
+                    std::shared_ptr<RequestContext>{});
+                curlGetWithGitHubFallback(argument, proxy_snapshot_,
+                                          initial_route_, fetch_result,
+                                          &fetched->failure);
+            }
+            if(!fetched->retainPayloadBytes())
+            {
+                std::string().swap(fetched->content);
+                std::string().swap(fetched->response_headers);
+                fetched->status_code = 0;
+                fetched->failure = AsyncFetchFailure::Capacity;
+            }
+            operation->publish(
+                std::static_pointer_cast<const CacheFetchPayload>(fetched));
+        }
+        catch(...)
+        {
+            operation->publishException(std::current_exception());
+        }
+    }
+
     OwnedWebGetRequest request_;
     OwnedWebGetResult result_;
     std::string dns_host_;
@@ -5157,35 +5117,13 @@ void commitOrServeStaleAsyncOwnedCache(
         payload->failure = AsyncFetchFailure::Cancelled;
         return;
     }
-    if(payload->status_code == 200 &&
-       payload->failure == AsyncFetchFailure::None)
+    if(payload->succeeded())
     {
         if(state->admission_cold_operation &&
            state->gated_cache_persistence &&
            !state->operation->asyncCachePersistenceRequested())
             return;
-        {
-            const CacheUpdateResult cache_update = updateCacheFiles(
-                state->path, state->header_path, payload->content,
-                payload->response_headers);
-            if(cache_update == CacheUpdateResult::Unchanged)
-                writeLog(LOG_LEVEL_WARNING,
-                         "CACHE_UPDATE_FAILED body=unchanged headers=unchanged; "
-                         "本次已获取内容仍将直接返回。");
-            else if(cache_update ==
-                    CacheUpdateResult::UnchangedHeadersInvalidated)
-                writeLog(LOG_LEVEL_WARNING,
-                         "CACHE_UPDATE_FAILED body=unchanged "
-                         "headers=invalidated; 本次已获取内容仍将直接返回。");
-            else if(cache_update == CacheUpdateResult::BodyCommittedUnsynced)
-                writeLog(LOG_LEVEL_WARNING,
-                         "CACHE_BODY_COMMITTED durability=unconfirmed "
-                         "headers=invalidated; 本次已获取内容仍将直接返回。");
-            else if(cache_update == CacheUpdateResult::HeadersInvalidated)
-                writeLog(LOG_LEVEL_WARNING,
-                         "CACHE_BODY_COMMITTED durability=confirmed "
-                         "headers=invalidated; 本次已获取内容仍将直接返回。");
-        }
+        storeCachePayload(state->path, state->header_path, *payload);
         return;
     }
 

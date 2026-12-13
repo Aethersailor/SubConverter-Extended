@@ -741,10 +741,14 @@ void BeastSession::armCancellationObservers() {
             observed->terminalState() == RequestTerminalState::None)
           observed->requestCancellation(RequestCancellationReason::Deadline);
       });
+  // The next readable byte may belong to a later keep-alive request.
+  // A pending socket wait must not hold the completed response's byte lease.
   stream_.socket().async_wait(
       tcp::socket::wait_read,
-      [self = shared_from_this(), observed](beast::error_code error) {
-        if (error || self->context_ != observed ||
+      [self = shared_from_this(), request = std::weak_ptr{observed}](
+          beast::error_code error) {
+        const auto observed = request.lock();
+        if (error || !observed || self->context_ != observed ||
             observed->terminalState() != RequestTerminalState::None)
           return;
         std::array<char, 1> probe{};
@@ -1093,12 +1097,12 @@ void BeastSession::armAdmissionDisconnectObserver() {
   if (!context_)
     return;
   const uint64_t generation = ++admission_observer_generation_;
-  const std::shared_ptr<RequestContext> observed = context_;
   stream_.socket().async_wait(
       tcp::socket::wait_read,
-      [self = shared_from_this(), observed,
+      [self = shared_from_this(), request = std::weak_ptr{context_},
        generation](beast::error_code error) {
-        if (error || self->context_ != observed ||
+        const auto observed = request.lock();
+        if (error || !observed || self->context_ != observed ||
             self->admission_observer_generation_ != generation ||
             observed->terminalState() != RequestTerminalState::None)
           return;

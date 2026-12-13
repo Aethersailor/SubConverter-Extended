@@ -618,12 +618,13 @@ std::string serializeDashboard(const DashboardSnapshot &snapshot) {
     writer.Uint64(fetch_memory.used);
     writer.Key("peak");
     writer.Uint64(fetch_memory.peak);
+    // Keep the historical fields. Fetch buffers are charged as they grow.
     writer.Key("waiters");
-    writer.Uint64(fetch_memory.waiters);
+    writer.Uint64(0);
     writer.Key("wait_total");
-    writer.Uint64(fetch_memory.wait_total);
+    writer.Uint64(0);
     writer.Key("resumed_total");
-    writer.Uint64(fetch_memory.resumed_total);
+    writer.Uint64(0);
     writer.Key("capacity_generation");
     writer.Uint64(fetch_memory.capacity_generation);
     writer.EndObject();
