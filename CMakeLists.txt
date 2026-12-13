@@ -72,6 +72,21 @@ SET(SUBCONVERTER_EXPORT_SOURCES
     src/generator/config/export_v2ray.cpp
     src/generator/config/export_wireguard.cpp)
 
+SET(SUBCONVERTER_PARSER_SOURCES
+    src/parser/mieru_uri.cpp
+    src/parser/subparser.cpp
+    src/parser/clash_config.cpp
+    src/parser/json_config.cpp
+    src/parser/legacy_uri.cpp
+    src/parser/proxy_construct.cpp
+    src/parser/proxy_line.cpp
+    src/parser/share_uri.cpp
+    src/parser/singbox_config.cpp
+    src/parser/surge_config.cpp
+    src/parser/transport_uri.cpp
+    src/parser/wireguard.cpp
+    src/parser/xray_uri.cpp)
+
 IF(NOT BUILD_STATIC_LIBRARY)
 
 SET(DASHBOARD_HTML_SOURCE
@@ -149,8 +164,7 @@ SET(SUBCONVERTER_RUNTIME_SOURCES
     src/handler/settings_view.cpp
     src/handler/sub_request_key.cpp
     src/parser/infoparser.cpp
-    src/parser/mieru_uri.cpp
-    src/parser/subparser.cpp
+    ${SUBCONVERTER_PARSER_SOURCES}
     src/parser/mihomo_bridge.cpp
     src/script/cron.cpp
     src/script/script_quickjs.cpp
@@ -305,8 +319,7 @@ ADD_LIBRARY(${BUILD_TARGET_NAME} STATIC
     ${SUBCONVERTER_EXPORT_SOURCES}
     src/generator/template/templates.cpp
     src/lib/wrapper.cpp
-    src/parser/mieru_uri.cpp
-    src/parser/subparser.cpp
+    ${SUBCONVERTER_PARSER_SOURCES}
     src/utils/base64/base64.cpp
     src/utils/codepage.cpp
     src/utils/logger.cpp
