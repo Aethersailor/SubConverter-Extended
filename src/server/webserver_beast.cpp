@@ -10,8 +10,11 @@
 #include <fstream>
 #include <future>
 #include <iomanip>
+#include <limits>
 #include <memory>
 #include <mutex>
+#include <new>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -112,11 +115,12 @@ void appendExposeHeader(http::response<Body> &response,
   response.set(http::field::access_control_expose_headers, current);
 }
 
-enum class StaticFileResult { NotFound, File, Redirect, Forbidden };
+enum class StaticFileResult { NotFound, File, Redirect, Forbidden, Capacity };
 
-StaticFileResult safeStaticFile(const std::string &root, const std::string &path,
-                                std::string &content,
-                                std::string &content_type) {
+StaticFileResult safeStaticFile(const std::string &root, const Request &request,
+                                Response &response,
+                                std::optional<uint64_t> &head_size) {
+  const std::string &path = request.url;
   if (root.empty() || path.empty())
     return StaticFileResult::NotFound;
   try {
@@ -137,13 +141,33 @@ StaticFileResult safeStaticFile(const std::string &root, const std::string &path
       return StaticFileResult::Redirect;
     if (!std::filesystem::is_regular_file(candidate))
       return StaticFileResult::NotFound;
-    std::ifstream file(candidate, std::ios::binary);
-    content.assign(std::istreambuf_iterator<char>(file),
-                   std::istreambuf_iterator<char>());
-    content_type = httpStaticContentType(candidate.string());
-    return static_cast<bool>(file) || file.eof()
-               ? StaticFileResult::File
-               : StaticFileResult::NotFound;
+    std::ifstream file(candidate, std::ios::binary | std::ios::ate);
+    const std::streamoff end = file.tellg();
+    if (end < 0)
+      return StaticFileResult::NotFound;
+    const auto size = static_cast<uint64_t>(end);
+    std::string content_type = httpStaticContentType(candidate.string());
+    if (request.method == "HEAD") {
+      head_size = size;
+    } else {
+      auto body = std::make_shared<ImmutableResponseBody>();
+      auto &content = body->content;
+      if (size > content.max_size() ||
+          end > std::numeric_limits<std::streamsize>::max() ||
+          !body->retained_bytes.acquire(size))
+        return StaticFileResult::Capacity;
+      content.reserve(size);
+      if (!body->retained_bytes.retain(content.capacity() - size))
+        return StaticFileResult::Capacity;
+      content.resize(size);
+      if (!file.seekg(0).read(content.data(), static_cast<std::streamsize>(size)))
+        return StaticFileResult::NotFound;
+      response.shared_body = std::move(body);
+    }
+    response.content_type = std::move(content_type);
+    return StaticFileResult::File;
+  } catch (const std::bad_alloc &) {
+    return StaticFileResult::Capacity;
   } catch (...) {
     return StaticFileResult::NotFound;
   }
@@ -791,6 +815,9 @@ void BeastSession::writeHealthResponse() {
   } else {
     response.body() = "ok";
   }
+  response.prepare_payload();
+  if (incoming.method() == http::verb::head)
+    response.body().clear();
   writeLog(response.result_int() >= 500 ? LOG_LEVEL_ERROR : LOG_LEVEL_INFO,
            "HTTP_RESPONSE_PREPARED method=" +
                std::string(incoming.method_string()) +
@@ -799,12 +826,6 @@ void BeastSession::writeHealthResponse() {
                " duration_ms=0 response_bytes=" +
                std::to_string(response.body().size()) +
                " response_bytes_known=true");
-  const std::size_t body_size = response.body().size();
-  response.prepare_payload();
-  if (incoming.method() == http::verb::head) {
-    response.body().clear();
-    response.content_length(body_size);
-  }
   writeResponse(std::move(response));
 }
 
@@ -824,6 +845,7 @@ void BeastSession::process() {
   outgoing.set("X-Request-ID", request_id_);
   appendExposeHeader(outgoing, "X-Request-ID");
   bool explain_request = false;
+  std::optional<uint64_t> static_head_size;
 
   try {
     ::Request request;
@@ -953,18 +975,6 @@ void BeastSession::process() {
           return;
         }
         outgoing.body() = invokeResponseRoute(*route, request, response);
-        if (response.shared_body) {
-          asio::post(
-              stream_.get_executor(),
-              [self = shared_from_this(), response = std::move(response),
-               body = std::move(outgoing.body()), explain_request,
-               client_address = request.remote_addr]() mutable {
-                self->completeAsyncResponse(
-                    std::move(response), std::move(body), explain_request,
-                    std::move(client_address));
-              });
-          return;
-        }
       }
       if (!routed) {
         const auto redirect = settings->aliases.find(request.url);
@@ -983,11 +993,13 @@ void BeastSession::process() {
                     incoming.method() == http::verb::head) &&
                    !settings->serveFileRoot.empty()) {
           const StaticFileResult static_result = safeStaticFile(
-              settings->serveFileRoot, request.url, outgoing.body(),
-              response.content_type);
+              settings->serveFileRoot, request, response, static_head_size);
           if (static_result == StaticFileResult::File) {
             routed = true;
             response.status_code = 200;
+          } else if (static_result == StaticFileResult::Capacity) {
+            routed = true;
+            context_->suggestFailure(RequestFailureAttribution::Capacity);
           } else if (static_result == StaticFileResult::Redirect) {
             routed = true;
             response.status_code = 301;
@@ -1000,6 +1012,18 @@ void BeastSession::process() {
       }
       if (!routed)
         response.status_code = 404;
+      if (response.shared_body) {
+        asio::post(
+            stream_.get_executor(),
+            [self = shared_from_this(), response = std::move(response),
+             body = std::move(outgoing.body()), explain_request,
+             client_address = request.remote_addr]() mutable {
+              self->completeAsyncResponse(
+                  std::move(response), std::move(body), explain_request,
+                  std::move(client_address));
+            });
+        return;
+      }
     }
 
     outgoing.result(static_cast<http::status>(response.status_code));
@@ -1050,7 +1074,9 @@ void BeastSession::process() {
       outgoing.set(name, value);
     outgoing.body() = std::move(cancellation_response.body);
   }
-  if (context_ &&
+  if (outgoing.result() != http::status::ok)
+    static_head_size.reset();
+  if (!static_head_size && context_ &&
       !context_->retainResponseBytes(outgoing.body().capacity())) {
     outgoing.result(http::status::service_unavailable);
     outgoing.set(http::field::content_type, "text/plain; charset=utf-8");
@@ -1084,7 +1110,7 @@ void BeastSession::process() {
                " response_bytes=" + std::to_string(response_bytes) +
                " response_bytes_known=true");
 
-  const std::size_t body_size = outgoing.body().size();
+  const uint64_t body_size = static_head_size.value_or(outgoing.body().size());
   outgoing.prepare_payload();
   if (parser_->get().method() == http::verb::head) {
     outgoing.body().clear();
@@ -1283,9 +1309,8 @@ void BeastSession::completeAsyncResponse(Response response,
 void BeastSession::writeImmediateError(http::status status,
                                        const std::string &body,
                                        const char *retry_after) {
-  const unsigned version = parser_->get().version() == 0
-                               ? 11
-                               : parser_->get().version();
+  const auto &incoming = parser_->get();
+  const unsigned version = incoming.version() == 0 ? 11 : incoming.version();
   http::response<http::string_body> response{status, version};
   response.keep_alive(false);
   response.set(http::field::content_type, "text/plain; charset=utf-8");
@@ -1294,15 +1319,22 @@ void BeastSession::writeImmediateError(http::status status,
   appendExposeHeader(response, "X-Request-ID");
   if (retry_after)
     response.set(http::field::retry_after, retry_after);
-  response.body() = body;
-  response.prepare_payload();
+  response.content_length(body.size());
+  if (incoming.method() != http::verb::head)
+    response.body() = body;
+  const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+      RequestContext::Clock::now() - started_at_);
   writeLog(status >= http::status::internal_server_error ? LOG_LEVEL_ERROR
                                                           : LOG_LEVEL_INFO,
-           "HTTP_RESPONSE_PREPARED method=<unavailable> path=<redacted> "
-           "status=" +
+           "HTTP_RESPONSE_PREPARED method=" +
+               (incoming.method() == http::verb::unknown
+                    ? std::string("<unavailable>")
+                    : std::string(incoming.method_string())) +
+               " path=<redacted> status=" +
                std::to_string(static_cast<unsigned>(status)) +
-               " duration_ms=0 response_bytes=" +
-               std::to_string(body.size()) + " response_bytes_known=true");
+               " duration_ms=" + std::to_string(elapsed.count()) +
+               " response_bytes=" + std::to_string(response.body().size()) +
+               " response_bytes_known=true");
   writeResponse(std::move(response));
 }
 
