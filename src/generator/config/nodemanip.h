@@ -18,6 +18,8 @@
 #include "utils/map_extra.h"
 #include "utils/string.h"
 
+struct extra_settings;
+
 enum class NodeParserMode {
     LegacyOnly,
     MihomoOnly,

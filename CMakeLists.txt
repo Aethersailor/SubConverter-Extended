@@ -107,7 +107,13 @@ SET(SUBCONVERTER_RUNTIME_SOURCES
     src/handler/dashboard_page.cpp
     src/handler/cocr_source_url.cpp
     src/handler/cache_storage.cpp
+    src/handler/conversion_output.cpp
     src/handler/conversion_pipeline.cpp
+    src/handler/conversion_plan.cpp
+    src/handler/conversion_request.cpp
+    src/handler/subscription_flow.cpp
+    src/handler/subscription_response.cpp
+    src/handler/subscription_sources.cpp
     src/handler/conversion_resource_async.cpp
     src/handler/curl_handle_pool.cpp
     src/handler/external_config_async.cpp
