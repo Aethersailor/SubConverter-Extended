@@ -15,9 +15,6 @@
 #include "webget.h"
 #include "multithread.h"
 
-//safety lock for multi-thread
-std::mutex on_emoji, on_rename, on_stream, on_time;
-
 static bool forceMaxResourceBudgetApplied()
 {
     const ResourceControlSnapshot resources = resourceControlSnapshot();
@@ -110,36 +107,6 @@ void requestRulesetExecutorShutdown()
         activeRulesetExecutor.load(std::memory_order_acquire);
     if(executor)
         executor->requestShutdown(true);
-}
-
-void safe_set_emojis(RegexMatchConfigs data)
-{
-    guarded_mutex guard(on_emoji);
-    global.emojis.swap(data);
-}
-
-void safe_set_renames(RegexMatchConfigs data)
-{
-    guarded_mutex guard(on_rename);
-    global.renames.swap(data);
-}
-
-void safe_set_streams(RegexMatchConfigs data)
-{
-    guarded_mutex guard(on_stream);
-    global.streamNodeRules.swap(data);
-}
-
-void safe_set_times(RegexMatchConfigs data)
-{
-    guarded_mutex guard(on_time);
-    global.timeNodeRules.swap(data);
-}
-
-void safe_replace_settings(Settings &&settings)
-{
-    std::scoped_lock guard(on_emoji, on_rename, on_stream, on_time);
-    global = std::move(settings);
 }
 
 static bool canReadLocalFetchPath(const std::string &path,

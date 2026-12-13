@@ -7,7 +7,6 @@
 
 #include <yaml-cpp/yaml.h>
 
-#include "config/regmatch.h"
 #include "handler/fetch_context.h"
 #include "handler/proxy_policy.h"
 #include "utils/ini_reader/ini_reader.h"
@@ -15,13 +14,6 @@
 
 using guarded_mutex = std::lock_guard<std::mutex>;
 
-struct Settings;
-
-void safe_set_emojis(RegexMatchConfigs data);
-void safe_set_renames(RegexMatchConfigs data);
-void safe_set_streams(RegexMatchConfigs data);
-void safe_set_times(RegexMatchConfigs data);
-void safe_replace_settings(Settings &&settings);
 std::shared_future<std::string> makeReadyStringFuture(std::string value);
 size_t rulesetExecutorWorkerCount();
 size_t rulesetExecutorQueueCapacity();

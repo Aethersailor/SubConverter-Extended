@@ -13,9 +13,8 @@ thread_local SettingsSnapshot request_settings;
 
 } // namespace
 
-void publishSettingsSnapshot(const Settings &settings) {
-  SettingsSnapshot next = std::make_shared<const Settings>(settings);
-  published_settings.store(std::move(next), std::memory_order_release);
+void publishSettingsSnapshot(SettingsSnapshot settings) {
+  published_settings.store(std::move(settings), std::memory_order_release);
 }
 
 SettingsSnapshot captureSettingsSnapshot() {

@@ -1,9 +1,13 @@
 #include <algorithm>
 #include <cstdint>
+#include <filesystem>
+#include <memory>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
-#include <filesystem>
+#include <type_traits>
+#include <utility>
 
 #include "config/binding.h"
 #include "handler/webget.h"
@@ -11,7 +15,6 @@
 #include "multithread.h"
 #include "script/cron.h"
 #include "server/request_context.h"
-#include "server/webserver.h"
 #include "settings.h"
 #include "settings_view.h"
 #include "utils/logger.h"
@@ -27,89 +30,80 @@ std::mutex gMutexConfigure;
 
 Settings global;
 
-extern WebServer webServer;
-
 namespace {
 
 constexpr const char *kDefaultExternalConfig =
     "https://gcore.jsdelivr.net/gh/Aethersailor/"
     "Custom_OpenClash_Rules@refs/heads/main/cfg/Custom_Clash.ini";
 
-struct CommonScalarSettings {
-  bool prependInsert;
-  std::string basePath;
-  std::string clashBase;
-  std::string surgeBase;
-  std::string surfboardBase;
-  std::string mellowBase;
-  std::string quanBase;
-  std::string quanXBase;
-  std::string loonBase;
-  std::string SSSubBase;
-  std::string singBoxBase;
-  std::string stashBase;
-  std::string defaultExtConfig;
-  bool fallbackToDefaultExternalConfig;
-  bool appendType;
-  std::string proxyConfig;
-  std::string proxyRuleset;
-  std::string proxySubscription;
-  std::string proxyBypass;
-  bool reloadConfOnRequest;
-};
+void readCommonScalars(Settings &settings, const auto &read) {
+  read("prepend_insert_url", settings.prependInsert);
+  read("base_path", settings.basePath);
+  read("clash_rule_base", settings.clashBase);
+  read("surge_rule_base", settings.surgeBase);
+  read("surfboard_rule_base", settings.surfboardBase);
+  read("mellow_rule_base", settings.mellowBase);
+  read("quan_rule_base", settings.quanBase);
+  read("quanx_rule_base", settings.quanXBase);
+  read("loon_rule_base", settings.loonBase);
+  read("sssub_rule_base", settings.SSSubBase);
+  read("singbox_rule_base", settings.singBoxBase);
+  read("stash_rule_base", settings.stashBase);
+  read("default_external_config", settings.defaultExtConfig);
+  read("fallback_to_default_external_config",
+       settings.fallbackToDefaultExternalConfig);
+  read("append_proxy_type", settings.appendType);
+  read("proxy_config", settings.proxyConfig);
+  read("proxy_ruleset", settings.proxyRuleset);
+  read("proxy_subscription", settings.proxySubscription);
+  read("proxy_bypass", settings.proxyBypass);
+  read("reload_conf_on_request", settings.reloadConfOnRequest);
 
-CommonScalarSettings captureCommonScalarSettings() {
-  return {global.prependInsert,
-          global.basePath,
-          global.clashBase,
-          global.surgeBase,
-          global.surfboardBase,
-          global.mellowBase,
-          global.quanBase,
-          global.quanXBase,
-          global.loonBase,
-          global.SSSubBase,
-          global.singBoxBase,
-          global.stashBase,
-          global.defaultExtConfig,
-          global.fallbackToDefaultExternalConfig,
-          global.appendType,
-          global.proxyConfig,
-          global.proxyRuleset,
-          global.proxySubscription,
-          global.proxyBypass,
-          global.reloadConfOnRequest};
-}
-
-void applyCommonScalarSettings(CommonScalarSettings settings) {
-  const ProxyBypassPolicy bypass =
-      ProxyBypassPolicy::parse(settings.proxyBypass);
+  const auto bypass = ProxyBypassPolicy::parse(settings.proxyBypass);
   if (!bypass.valid)
     throw std::invalid_argument("proxy_bypass 配置无效：" + bypass.error + "。");
   if (settings.defaultExtConfig.empty())
     settings.defaultExtConfig = kDefaultExternalConfig;
+}
 
-  global.prependInsert = settings.prependInsert;
-  global.basePath = std::move(settings.basePath);
-  global.clashBase = std::move(settings.clashBase);
-  global.surgeBase = std::move(settings.surgeBase);
-  global.surfboardBase = std::move(settings.surfboardBase);
-  global.mellowBase = std::move(settings.mellowBase);
-  global.quanBase = std::move(settings.quanBase);
-  global.quanXBase = std::move(settings.quanXBase);
-  global.loonBase = std::move(settings.loonBase);
-  global.SSSubBase = std::move(settings.SSSubBase);
-  global.singBoxBase = std::move(settings.singBoxBase);
-  global.stashBase = std::move(settings.stashBase);
-  global.defaultExtConfig = std::move(settings.defaultExtConfig);
-  global.fallbackToDefaultExternalConfig =
-      settings.fallbackToDefaultExternalConfig;
-  global.appendType = settings.appendType;
-  global.proxyConfig = std::move(settings.proxyConfig);
-  global.proxyRuleset = std::move(settings.proxyRuleset);
-  global.proxySubscription = std::move(settings.proxySubscription);
-  global.proxyBypass = std::move(settings.proxyBypass);
-  global.reloadConfOnRequest = settings.reloadConfOnRequest;
+struct PreferenceLoad {
+  ScopedLogLevelOverride log;
+  long download_limit;
+};
+
+void readAdvancedScalars(Settings &settings, PreferenceLoad &load,
+                         std::optional<bool> cache_enabled, const auto &read) {
+  read("force_max_curve_fingerprint", settings.forceMaxCurveFingerprint);
+  read("max_pending_connections", settings.maxPendingConns);
+  read("max_concurrent_threads", settings.maxConcurThreads);
+  read("request_deadline_ms", settings.requestDeadlineMs);
+  read("max_allowed_rulesets", settings.maxAllowedRulesets);
+  read("max_allowed_rules", settings.maxAllowedRules);
+  read("max_allowed_download_size", load.download_limit);
+  // Imports run before the new resource budget is validated. Keep the active
+  // limit (or the startup default) until then, applying tighter limits now.
+  if (load.download_limit > 0 &&
+      (settings.maxAllowedDownloadSize <= 0 ||
+       load.download_limit < settings.maxAllowedDownloadSize))
+    settings.maxAllowedDownloadSize = load.download_limit;
+  // INI and YAML historically ignore TTLs unless enable_cache is present.
+  if (cache_enabled.has_value()) {
+    if (*cache_enabled) {
+      read("cache_subscription", settings.cacheSubscription);
+      read("cache_config", settings.cacheConfig);
+      read("cache_ruleset", settings.cacheRuleset);
+      read("serve_cache_on_fetch_fail", settings.serveCacheOnFetchFail);
+    } else {
+      settings.cacheSubscription = settings.cacheConfig = settings.cacheRuleset = 0;
+    }
+  }
+  read("script_clean_context", settings.scriptCleanContext);
+  read("async_fetch_ruleset", settings.asyncFetchRuleset);
+  read("skip_failed_links", settings.skipFailedLinks);
+  read("enable_request_coalescing", settings.enableRequestCoalescing);
+  read("coalesce_retry_on_5xx", settings.coalesceRetryOn5xx);
+  read("allow_insecure_tls", settings.allowInsecureTls);
+  read("response_cache_ttl", settings.responseCacheTtl);
 }
 
 LogLevel configuredLogLevel(const std::string &value,
@@ -152,15 +146,15 @@ const char *configuredLogLevelName(LogLevel level) {
   return "info";
 }
 
-void applyConfiguredLogLevel(const std::string &value,
+void applyConfiguredLogLevel(Settings &settings, const std::string &value,
                              bool print_debug_info,
                              ScopedLogLevelOverride &log_level_scope) {
-  global.printDbgInfo = print_debug_info;
-  global.logLevel = configuredLogLevel(value, print_debug_info);
-  log_level_scope.set(global.logLevel);
+  settings.printDbgInfo = print_debug_info;
+  settings.logLevel = configuredLogLevel(value, print_debug_info);
+  log_level_scope.set(settings.logLevel);
   writeLog(LOG_LEVEL_DEBUG,
            "LOG_LEVEL_CONFIGURED level=" +
-               std::string(configuredLogLevelName(global.logLevel)) +
+               std::string(configuredLogLevelName(settings.logLevel)) +
                " print_debug_info=" +
                std::string(print_debug_info ? "true" : "false") +
                " phase=pre-import");
@@ -205,20 +199,22 @@ static int requireEnvironmentPort(const char *name, const std::string &value) {
   return static_cast<int>(parsed);
 }
 
-static void finalizeBasicEnvironmentSettings() {
+static void finalizeBasicEnvironmentSettings(Settings &settings) {
   std::string listen_address = getEnv("SUBCONVERTER_LISTEN_ADDRESS");
   if (!listen_address.empty()) {
     listen_address = trimWhitespace(listen_address, true, true);
     if (listen_address.empty())
       throw std::invalid_argument(
           "SUBCONVERTER_LISTEN_ADDRESS must not be blank");
-    global.listenAddress = listen_address;
+    settings.listenAddress = listen_address;
   }
 
   const std::string listen_port = getEnv("SUBCONVERTER_LISTEN_PORT");
   if (!listen_port.empty())
-    global.listenPort =
+    settings.listenPort =
         requireEnvironmentPort("SUBCONVERTER_LISTEN_PORT", listen_port);
+  else if (const auto port = getEnv("PORT"); !port.empty())
+    settings.listenPort = to_int(port, settings.listenPort);
 
   const std::string log_level = getEnv("SUBCONVERTER_LOG_LEVEL");
   if (!log_level.empty()) {
@@ -231,8 +227,8 @@ static void finalizeBasicEnvironmentSettings() {
           "SUBCONVERTER_LOG_LEVEL must be fatal, error, warn, info, debug, "
           "or verbose");
     }
-    global.printDbgInfo = false;
-    global.logLevel = configuredLogLevel(normalized, false);
+    settings.printDbgInfo = false;
+    settings.logLevel = configuredLogLevel(normalized, false);
   }
 
   const std::string statistics_enabled =
@@ -242,7 +238,7 @@ static void finalizeBasicEnvironmentSettings() {
       throw std::invalid_argument(
           "SUBCONVERTER_STATISTICS_ENABLED must be a boolean value");
     }
-    global.statisticsEnabled = parseBoolSetting(statistics_enabled);
+    settings.statisticsEnabled = parseBoolSetting(statistics_enabled);
   }
 }
 
@@ -264,21 +260,6 @@ static std::string securityLogValue(const std::string &value) {
   if (value.size() > limit)
     escaped += "...";
   return escaped;
-}
-
-static void beginSecuritySettingsLoad() {
-  auto &diagnostics = global.securityDiagnostics;
-  const bool first_load = global.configGeneration == 0;
-  diagnostics.profileSource =
-      first_load ? "builtin-default" : "reload-retained";
-  diagnostics.profileFileSource.clear();
-  diagnostics.profileInputValid = true;
-  diagnostics.profileUsedCompatibilityFallback = false;
-  diagnostics.uploadSource =
-      first_load ? "builtin-default" : "reload-retained";
-  diagnostics.uploadFileSource.clear();
-  diagnostics.uploadInput.clear();
-  diagnostics.uploadInputValid = true;
 }
 
 static int requireProxyProviderInterval(const std::string &value) {
@@ -316,167 +297,181 @@ static bool pathInsideRoot(const std::string &path, const std::string &root) {
   return isPathInScope(path, root);
 }
 
-static void finalizeSecuritySettings() {
+static void finalizeSecuritySettings(Settings &settings) {
   std::string profile_override = getEnv("SUBCONVERTER_SECURITY_PROFILE");
   if (!profile_override.empty()) {
-    global.securityProfile = profile_override;
-    global.securityDiagnostics.profileSource = "environment";
+    settings.securityProfile = profile_override;
+    settings.securityDiagnostics.profileSource = "environment";
   }
 
   std::string upload_override = getEnv("SUBCONVERTER_ALLOW_PUBLIC_UPLOAD");
   if (!upload_override.empty()) {
-    global.allowPublicUpload = parseBoolSetting(upload_override);
-    global.securityDiagnostics.uploadSource = "environment";
-    global.securityDiagnostics.uploadInput = upload_override;
-    global.securityDiagnostics.uploadInputValid =
+    settings.allowPublicUpload = parseBoolSetting(upload_override);
+    settings.securityDiagnostics.uploadSource = "environment";
+    settings.securityDiagnostics.uploadInput = upload_override;
+    settings.securityDiagnostics.uploadInputValid =
         isRecognizedBoolSetting(upload_override);
   }
 
-  global.securityProfile =
-      toLower(trimWhitespace(global.securityProfile, true, true));
-  if (global.securityProfile != "lan" && global.securityProfile != "public" &&
-      global.securityProfile != "strict") {
+  settings.securityProfile =
+      toLower(trimWhitespace(settings.securityProfile, true, true));
+  if (settings.securityProfile != "lan" && settings.securityProfile != "public" &&
+      settings.securityProfile != "strict") {
     writeLog(LOG_LEVEL_WARNING,
-             "security.profile 的值无效：'" + global.securityProfile +
+             "security.profile 的值无效：'" + settings.securityProfile +
                  "'，已回退为 lan。");
-    global.securityDiagnostics.profileInputValid = false;
-    global.securityDiagnostics.profileUsedCompatibilityFallback = true;
+    settings.securityDiagnostics.profileInputValid = false;
+    settings.securityDiagnostics.profileUsedCompatibilityFallback = true;
     writeLog(LOG_LEVEL_WARNING,
              "SECURITY_PROFILE_INVALID_FALLBACK source=" +
-                 global.securityDiagnostics.profileSource + " input='" +
-                 securityLogValue(global.securityProfile) +
+                 settings.securityDiagnostics.profileSource + " input='" +
+                 securityLogValue(settings.securityProfile) +
                  "' effective=lan compatibility_fallback=true；该回退仅用于"
                  "兼容，不代表实例适合公网暴露。");
-    global.securityProfile = "lan";
+    settings.securityProfile = "lan";
   }
 
-  if (!global.securityDiagnostics.uploadInputValid) {
+  if (!settings.securityDiagnostics.uploadInputValid) {
     writeLog(LOG_LEVEL_WARNING,
              "SECURITY_UPLOAD_VALUE_INVALID source=" +
-                 global.securityDiagnostics.uploadSource + " input='" +
-                 securityLogValue(global.securityDiagnostics.uploadInput) +
+                 settings.securityDiagnostics.uploadSource + " input='" +
+                 securityLogValue(settings.securityDiagnostics.uploadInput) +
                  "' effective=" +
-                 (global.allowPublicUpload ? "true" : "false") +
+                 (settings.allowPublicUpload ? "true" : "false") +
                  " compatibility_behavior=preserved。");
   }
 
-  writeLog(LOG_LEVEL_INFO, "当前安全档位：" + global.securityProfile);
+  writeLog(LOG_LEVEL_INFO, "当前安全档位：" + settings.securityProfile);
   writeLog(LOG_LEVEL_INFO,
-           "SECURITY_PROFILE_EFFECTIVE profile=" + global.securityProfile +
-               " source=" + global.securityDiagnostics.profileSource +
-               (global.securityDiagnostics.profileSource != "environment" ||
-                        global.securityDiagnostics.profileFileSource.empty()
+           "SECURITY_PROFILE_EFFECTIVE profile=" + settings.securityProfile +
+               " source=" + settings.securityDiagnostics.profileSource +
+               (settings.securityDiagnostics.profileSource != "environment" ||
+                        settings.securityDiagnostics.profileFileSource.empty()
                     ? ""
                     : " file_candidate=" +
-                          global.securityDiagnostics.profileFileSource) +
+                          settings.securityDiagnostics.profileFileSource) +
                " input_valid=" +
-               (global.securityDiagnostics.profileInputValid ? "true"
+               (settings.securityDiagnostics.profileInputValid ? "true"
                                                                : "false") +
                " compatibility_fallback=" +
-               (global.securityDiagnostics.profileUsedCompatibilityFallback
+               (settings.securityDiagnostics.profileUsedCompatibilityFallback
                     ? "true"
                     : "false"));
 }
 
-static void finalizePerformanceSettings() {
+static void finalizePerformanceSettings(Settings &settings) {
   std::string disable_coalescing = getEnv("SUBCONVERTER_DISABLE_COALESCING");
   if (!disable_coalescing.empty() && parseBoolSetting(disable_coalescing))
-    global.enableRequestCoalescing = false;
+    settings.enableRequestCoalescing = false;
 
   std::string retry_on_5xx = getEnv("SUBCONVERTER_COALESCE_RETRY_ON_5XX");
   if (!retry_on_5xx.empty())
-    global.coalesceRetryOn5xx = parseBoolSetting(retry_on_5xx);
+    settings.coalesceRetryOn5xx = parseBoolSetting(retry_on_5xx);
 
   std::string max_concurrent_threads =
       getEnv("SUBCONVERTER_MAX_CONCURRENT_THREADS");
   if (!max_concurrent_threads.empty())
-    global.maxConcurThreads =
-        to_int(max_concurrent_threads, global.maxConcurThreads);
+    settings.maxConcurThreads =
+        to_int(max_concurrent_threads, settings.maxConcurThreads);
 
   std::string request_deadline_ms =
       getEnv("SUBCONVERTER_REQUEST_DEADLINE_MS");
   if (!request_deadline_ms.empty())
-    global.requestDeadlineMs =
-        to_int(request_deadline_ms, global.requestDeadlineMs);
+    settings.requestDeadlineMs =
+        to_int(request_deadline_ms, settings.requestDeadlineMs);
 
   std::string resource_control =
       getEnv("SUBCONVERTER_RESOURCE_CONTROL");
   if (!resource_control.empty()) {
-    global.resourceControl = resource_control;
-    global.resourceControlSource = "environment";
+    settings.resourceControl = resource_control;
+    settings.resourceControlSource = "environment";
   }
 
   std::string force_max_curve_fingerprint =
       getEnv("SUBCONVERTER_FORCE_MAX_CURVE_FINGERPRINT");
   if (!force_max_curve_fingerprint.empty())
-    global.forceMaxCurveFingerprint =
+    settings.forceMaxCurveFingerprint =
         trimWhitespace(force_max_curve_fingerprint, true, true);
 
   std::string response_cache_ttl = getEnv("SUBCONVERTER_RESPONSE_CACHE_TTL");
   if (!response_cache_ttl.empty())
-    global.responseCacheTtl = to_int(response_cache_ttl, global.responseCacheTtl);
+    settings.responseCacheTtl =
+        to_int(response_cache_ttl, settings.responseCacheTtl);
 
-  if (global.responseCacheTtl < 0)
-    global.responseCacheTtl = 0;
-  if (global.maxConcurThreads < 1)
-    global.maxConcurThreads = 1;
-  global.requestDeadlineMs =
-      std::clamp(global.requestDeadlineMs, 100, 300000);
-  configureResourceControl(global);
-  if (global.responseCacheTtl > 5) {
+  if (settings.responseCacheTtl < 0)
+    settings.responseCacheTtl = 0;
+  if (settings.maxConcurThreads < 1)
+    settings.maxConcurThreads = 1;
+  settings.requestDeadlineMs =
+      std::clamp(settings.requestDeadlineMs, 100, 300000);
+  if (settings.responseCacheTtl > 5) {
     writeLog(LOG_LEVEL_WARNING,
              "response_cache_ttl 最大允许 5 秒，已自动收敛到 5。");
-    global.responseCacheTtl = 5;
+    settings.responseCacheTtl = 5;
   }
 }
 
-static void finalizeDashboardAuthSettings() {
+static void finalizeDashboardAuthSettings(Settings &settings) {
   std::string client_ip_header =
       getEnv("SUBCONVERTER_DASHBOARD_CLIENT_IP_HEADER");
   if (!client_ip_header.empty())
-    global.dashboardAuthClientIpHeader = client_ip_header;
+    settings.dashboardAuthClientIpHeader = client_ip_header;
   std::string trusted_proxy_cidrs =
       getEnv("SUBCONVERTER_DASHBOARD_TRUSTED_PROXY_CIDRS");
   if (!trusted_proxy_cidrs.empty())
-    global.dashboardAuthTrustedProxyCidrs = split(trusted_proxy_cidrs, ",");
+    settings.dashboardAuthTrustedProxyCidrs = split(trusted_proxy_cidrs, ",");
 
-  global.dashboardAuthClientIpHeader = client_ip::headerSettingName(
-      client_ip::parseHeader(global.dashboardAuthClientIpHeader));
-  for (std::string &cidr : global.dashboardAuthTrustedProxyCidrs)
+  for (std::string &cidr : settings.dashboardAuthTrustedProxyCidrs)
     cidr = trimWhitespace(cidr, true, true);
-  global.dashboardAuthTrustedProxyCidrs.erase(
-      std::remove_if(global.dashboardAuthTrustedProxyCidrs.begin(),
-                     global.dashboardAuthTrustedProxyCidrs.end(),
+  settings.dashboardAuthTrustedProxyCidrs.erase(
+      std::remove_if(settings.dashboardAuthTrustedProxyCidrs.begin(),
+                     settings.dashboardAuthTrustedProxyCidrs.end(),
                      [](const std::string &value) { return value.empty(); }),
-      global.dashboardAuthTrustedProxyCidrs.end());
-  (void)client_ip::makePolicy(global.dashboardAuthClientIpHeader,
-                              global.dashboardAuthTrustedProxyCidrs);
-  const bool header_configured =
-      client_ip::parseHeader(global.dashboardAuthClientIpHeader) !=
-      client_ip::Header::None;
-  if (header_configured != !global.dashboardAuthTrustedProxyCidrs.empty()) {
+      settings.dashboardAuthTrustedProxyCidrs.end());
+  settings.dashboardClientIpPolicy = client_ip::makePolicy(
+      settings.dashboardAuthClientIpHeader,
+      settings.dashboardAuthTrustedProxyCidrs);
+  const auto header = client_ip::parseHeader(settings.dashboardAuthClientIpHeader);
+  settings.dashboardAuthClientIpHeader = client_ip::headerSettingName(header);
+  const bool header_configured = header != client_ip::Header::None;
+  if (header_configured != !settings.dashboardAuthTrustedProxyCidrs.empty()) {
     writeLog(LOG_LEVEL_WARNING,
              "Dashboard 客户端 IP 头与 trusted proxy CIDR 必须同时配置；"
              "当前已安全降级为仅使用 socket peer。");
   }
-  if (global.dashboardAuthMaxFailures < 1)
-    global.dashboardAuthMaxFailures = 1;
-  if (global.dashboardAuthWindowSeconds < 1)
-    global.dashboardAuthWindowSeconds = 1;
-  if (global.dashboardAuthLockSeconds < 1)
-    global.dashboardAuthLockSeconds = 1;
+  if (settings.dashboardAuthMaxFailures < 1)
+    settings.dashboardAuthMaxFailures = 1;
+  if (settings.dashboardAuthWindowSeconds < 1)
+    settings.dashboardAuthWindowSeconds = 1;
+  if (settings.dashboardAuthLockSeconds < 1)
+    settings.dashboardAuthLockSeconds = 1;
 }
 
-static void finalizeRuntimeSettings() {
-  if (global.proxyProviderInterval < 0) {
-    throw std::invalid_argument(
-        "proxy_provider.interval 必须是非负整数。");
+static void finalizeManagedConfig(Settings &settings) {
+  auto normalize_managed_prefix = [](const std::string &raw_value) {
+    std::string value = trimWhitespace(raw_value, true, true);
+    while (value.size() > 1 && value.back() == '/' && !endsWith(value, "://"))
+      value.pop_back();
+    return value;
+  };
+  settings.managedConfigPrefix =
+      normalize_managed_prefix(settings.managedConfigPrefix);
+  const std::string env_managed_config_prefix =
+      normalize_managed_prefix(getEnv("MANAGED_CONFIG_PREFIX"));
+  const std::string env_managed_prefix =
+      normalize_managed_prefix(getEnv("MANAGED_PREFIX"));
+  if (settings.configGeneration == 0 && !env_managed_config_prefix.empty() &&
+      !env_managed_prefix.empty() &&
+      env_managed_config_prefix != env_managed_prefix) {
+    writeLog(LOG_LEVEL_WARNING,
+             "同时设置了 MANAGED_CONFIG_PREFIX 和 MANAGED_PREFIX，使用 "
+             "MANAGED_CONFIG_PREFIX。");
   }
-  finalizeBasicEnvironmentSettings();
-  finalizeSecuritySettings();
-  finalizePerformanceSettings();
-  finalizeDashboardAuthSettings();
-  global.configGeneration++;
+  if (!env_managed_config_prefix.empty())
+    settings.managedConfigPrefix = env_managed_config_prefix;
+  else if (!env_managed_prefix.empty())
+    settings.managedConfigPrefix = env_managed_prefix;
+  settings.templateVars["managed_config_prefix"] = settings.managedConfigPrefix;
 }
 
 bool isPublicFetchRestricted(FetchContext context) {
@@ -977,23 +972,45 @@ void refreshRulesets(RulesetConfigs &ruleset_list,
   }
 }
 
-void readYAMLConf(YAML::Node &node,
-                  ScopedLogLevelOverride &log_level_scope) {
+static void checkPreferenceImport(int result) {
+  if (result == 0)
+    return;
+  // Initial startup accepts partial legacy imports. A reload has a known-good
+  // snapshot and must not replace it with incomplete groups or rules.
+  if (effectiveSettings().configGeneration != 0)
+    throw std::invalid_argument("偏好设置导入失败。");
+  writeLog(LOG_LEVEL_WARNING, "偏好设置中的部分导入项未能加载。");
+}
+
+static void readYAMLConf(Settings &settings, YAML::Node &node,
+                         PreferenceLoad &load) {
   std::string early_log_level;
   bool early_print_debug_info = false;
   if (node["advanced"].IsDefined()) {
     node["advanced"]["log_level"] >> early_log_level;
     node["advanced"]["print_debug_info"] >> early_print_debug_info;
   }
-  applyConfiguredLogLevel(early_log_level, early_print_debug_info,
-                          log_level_scope);
+  applyConfiguredLogLevel(settings, early_log_level, early_print_debug_info,
+                          load.log);
+
+  if (node["advanced"].IsDefined()) {
+    if (node["advanced"]["resource_control"].IsDefined()) {
+      node["advanced"]["resource_control"] >> settings.resourceControl;
+      settings.resourceControlSource = "file:yaml";
+    }
+    const auto cache = node["advanced"]["enable_cache"];
+    std::optional<bool> enabled;
+    if (cache.IsDefined())
+      enabled = safe_as<bool>(cache);
+    readAdvancedScalars(settings, load, enabled, [&](const char *key, auto &value) {
+      node["advanced"][key] >> value;
+    });
+  }
 
   YAML::Node section = node["common"];
   std::string strLine;
   string_array tempArray;
-  CommonScalarSettings common = captureCommonScalarSettings();
 
-  // api_mode and api_access_token removed - hardcoded in settings.h
   if (section["default_url"].IsSequence()) {
     section["default_url"] >> tempArray;
     if (tempArray.size()) {
@@ -1001,11 +1018,11 @@ void readYAMLConf(YAML::Node &node,
                                 tempArray[0], [](std::string a, std::string b) {
                                   return std::move(a) + "|" + std::move(b);
                                 });
-      global.defaultUrls = strLine;
+      settings.defaultUrls = strLine;
       eraseElements(tempArray);
     }
   }
-  global.enableInsert = safe_as<std::string>(section["enable_insert"]);
+  settings.enableInsert = safe_as<std::string>(section["enable_insert"]);
   if (section["insert_url"].IsSequence()) {
     section["insert_url"] >> tempArray;
     if (tempArray.size()) {
@@ -1013,40 +1030,20 @@ void readYAMLConf(YAML::Node &node,
                                 tempArray[0], [](std::string a, std::string b) {
                                   return std::move(a) + "|" + std::move(b);
                                 });
-      global.insertUrls = strLine;
+      settings.insertUrls = strLine;
       eraseElements(tempArray);
     }
   }
-  section["prepend_insert_url"] >> common.prependInsert;
   if (section["exclude_remarks"].IsSequence())
-    section["exclude_remarks"] >> global.excludeRemarks;
+    section["exclude_remarks"] >> settings.excludeRemarks;
   if (section["include_remarks"].IsSequence())
-    section["include_remarks"] >> global.includeRemarks;
-  global.filterScript = safe_as<bool>(section["enable_filter"])
+    section["include_remarks"] >> settings.includeRemarks;
+  settings.filterScript = safe_as<bool>(section["enable_filter"])
                             ? safe_as<std::string>(section["filter_script"])
                             : "";
-  section["base_path"] >> common.basePath;
-  section["clash_rule_base"] >> common.clashBase;
-  section["surge_rule_base"] >> common.surgeBase;
-  section["surfboard_rule_base"] >> common.surfboardBase;
-  section["mellow_rule_base"] >> common.mellowBase;
-  section["quan_rule_base"] >> common.quanBase;
-  section["quanx_rule_base"] >> common.quanXBase;
-  section["loon_rule_base"] >> common.loonBase;
-  section["sssub_rule_base"] >> common.SSSubBase;
-  section["singbox_rule_base"] >> common.singBoxBase;
-  section["stash_rule_base"] >> common.stashBase;
-
-  section["default_external_config"] >> common.defaultExtConfig;
-  section["fallback_to_default_external_config"] >>
-      common.fallbackToDefaultExternalConfig;
-  section["append_proxy_type"] >> common.appendType;
-  section["proxy_config"] >> common.proxyConfig;
-  section["proxy_ruleset"] >> common.proxyRuleset;
-  section["proxy_subscription"] >> common.proxySubscription;
-  section["proxy_bypass"] >> common.proxyBypass;
-  section["reload_conf_on_request"] >> common.reloadConfOnRequest;
-  applyCommonScalarSettings(std::move(common));
+  readCommonScalars(settings, [&](const char *key, auto &value) {
+    section[key] >> value;
+  });
 
   YAML::Node proxy_provider = node["proxy_provider"];
   if (proxy_provider.IsDefined() && !proxy_provider.IsNull()) {
@@ -1059,7 +1056,7 @@ void readYAMLConf(YAML::Node &node,
         throw std::invalid_argument(
             "proxy_provider.interval 必须是十进制整数。");
       }
-      global.proxyProviderInterval =
+      settings.proxyProviderInterval =
           requireProxyProviderInterval(interval.as<std::string>());
     }
     YAML::Node proxy_direct = proxy_provider["proxy_direct"];
@@ -1068,7 +1065,7 @@ void readYAMLConf(YAML::Node &node,
         throw std::invalid_argument(
             "proxy_provider.proxy_direct 必须是布尔值。");
       }
-      global.proxyProviderDirect =
+      settings.proxyProviderDirect =
           requireProxyProviderDirect(proxy_direct.as<std::string>());
     }
     const YAML::Node health_check_url = proxy_provider["health_check_url"];
@@ -1077,7 +1074,7 @@ void readYAMLConf(YAML::Node &node,
         throw std::invalid_argument(
             "proxy_provider.health_check_url 必须是字符串。");
       }
-      global.proxyProviderHealthCheckUrl =
+      settings.proxyProviderHealthCheckUrl =
           readProxyProviderHealthCheckUrl(health_check_url.as<std::string>());
     }
   }
@@ -1085,91 +1082,87 @@ void readYAMLConf(YAML::Node &node,
   if (node["custom_openclash_rules"].IsDefined()) {
     section = node["custom_openclash_rules"];
     section["fallback_enabled"] >>
-        global.customOpenClashRulesSourceSwitch;
+        settings.customOpenClashRulesSourceSwitch;
   }
 
   if (node["userinfo"].IsDefined()) {
     section = node["userinfo"];
     if (section["stream_rule"].IsSequence()) {
-      readRegexMatch(section["stream_rule"], "|", tempArray, false);
-      auto configs =
+      checkPreferenceImport(readRegexMatch(section["stream_rule"], "|", tempArray, false));
+      settings.streamNodeRules =
           INIBinding::from<RegexMatchConfig>::from_ini(tempArray, "|");
-      safe_set_streams(configs);
       eraseElements(tempArray);
     }
     if (section["time_rule"].IsSequence()) {
-      readRegexMatch(section["time_rule"], "|", tempArray, false);
-      auto configs =
+      checkPreferenceImport(readRegexMatch(section["time_rule"], "|", tempArray, false));
+      settings.timeNodeRules =
           INIBinding::from<RegexMatchConfig>::from_ini(tempArray, "|");
-      safe_set_times(configs);
       eraseElements(tempArray);
     }
   }
 
   if (node["node_pref"].IsDefined()) {
     section = node["node_pref"];
-    global.UDPFlag.set(safe_as<std::string>(section["udp_flag"]));
-    global.TFOFlag.set(safe_as<std::string>(section["tcp_fast_open_flag"]));
-    global.skipCertVerify.set(
+    settings.UDPFlag.set(safe_as<std::string>(section["udp_flag"]));
+    settings.TFOFlag.set(safe_as<std::string>(section["tcp_fast_open_flag"]));
+    settings.skipCertVerify.set(
         safe_as<std::string>(section["skip_cert_verify_flag"]));
-    global.TLS13Flag.set(safe_as<std::string>(section["tls13_flag"]));
-    section["sort_flag"] >> global.enableSort;
-    section["sort_script"] >> global.sortScript;
-    section["filter_deprecated_nodes"] >> global.filterDeprecated;
-    section["append_sub_userinfo"] >> global.appendUserinfo;
-    section["clash_use_new_field_name"] >> global.clashUseNewField;
-    section["clash_proxies_style"] >> global.clashProxiesStyle;
-    section["singbox_add_clash_modes"] >> global.singBoxAddClashModes;
-  }
-
-  if (section["rename_node"].IsSequence()) {
-    readRegexMatch(section["rename_node"], "@", tempArray, false);
-    auto configs = INIBinding::from<RegexMatchConfig>::from_ini(tempArray, "@");
-    safe_set_renames(configs);
-    eraseElements(tempArray);
+    settings.TLS13Flag.set(safe_as<std::string>(section["tls13_flag"]));
+    section["sort_flag"] >> settings.enableSort;
+    section["sort_script"] >> settings.sortScript;
+    section["filter_deprecated_nodes"] >> settings.filterDeprecated;
+    section["append_sub_userinfo"] >> settings.appendUserinfo;
+    section["clash_use_new_field_name"] >> settings.clashUseNewField;
+    section["clash_proxies_style"] >> settings.clashProxiesStyle;
+    section["singbox_add_clash_modes"] >> settings.singBoxAddClashModes;
+    if (section["rename_node"].IsSequence()) {
+      checkPreferenceImport(readRegexMatch(section["rename_node"], "@", tempArray, false));
+      settings.renames =
+          INIBinding::from<RegexMatchConfig>::from_ini(tempArray, "@");
+      eraseElements(tempArray);
+    }
   }
 
   if (node["managed_config"].IsDefined()) {
     section = node["managed_config"];
-    section["write_managed_config"] >> global.writeManagedConfig;
-    section["managed_config_prefix"] >> global.managedConfigPrefix;
-    section["config_update_interval"] >> global.updateInterval;
-    section["config_update_strict"] >> global.updateStrict;
-    section["quanx_device_id"] >> global.quanXDevID;
+    section["write_managed_config"] >> settings.writeManagedConfig;
+    section["managed_config_prefix"] >> settings.managedConfigPrefix;
+    section["config_update_interval"] >> settings.updateInterval;
+    section["config_update_strict"] >> settings.updateStrict;
+    section["quanx_device_id"] >> settings.quanXDevID;
   }
 
   if (node["surge_external_proxy"].IsDefined()) {
-    node["surge_external_proxy"]["surge_ssr_path"] >> global.surgeSSRPath;
+    node["surge_external_proxy"]["surge_ssr_path"] >> settings.surgeSSRPath;
     node["surge_external_proxy"]["resolve_hostname"] >>
-        global.surgeResolveHostname;
+        settings.surgeResolveHostname;
   }
 
   if (node["remote_subscription"].IsDefined() &&
       node["remote_subscription"].IsMap()) {
     node["remote_subscription"]["surge_policy_path"] >>
-        global.surgePolicyPath;
+        settings.surgePolicyPath;
     node["remote_subscription"]["surfboard_policy_path"] >>
-        global.surfboardPolicyPath;
+        settings.surfboardPolicyPath;
     node["remote_subscription"]["loon_remote_proxy"] >>
-        global.loonRemoteProxy;
+        settings.loonRemoteProxy;
   }
 
   if (node["singbox"].IsDefined() && node["singbox"].IsMap()) {
     node["singbox"]["wireguard_endpoint"] >>
-        global.singBoxWireGuardEndpoint;
-    node["singbox"]["snell_outbound"] >> global.singBoxSnellOutbound;
+        settings.singBoxWireGuardEndpoint;
+    node["singbox"]["snell_outbound"] >> settings.singBoxSnellOutbound;
   }
 
   if (node["emojis"].IsDefined()) {
     section = node["emojis"];
-    section["enabled"] >> global.emojiEnabled;
-    section["add_emoji"] >> global.addEmoji;
-    section["remove_old_emoji"] >> global.removeEmoji;
+    section["enabled"] >> settings.emojiEnabled;
+    section["add_emoji"] >> settings.addEmoji;
+    section["remove_old_emoji"] >> settings.removeEmoji;
     if (section["rules"].IsSequence()) {
-      readEmoji(section["rules"], tempArray, false);
-      auto configs =
+      checkPreferenceImport(readEmoji(section["rules"], tempArray, false));
+      settings.emojis =
           INIBinding::from<RegexMatchConfig>::from_ini(tempArray, ",");
-      safe_set_emojis(configs);
       eraseElements(tempArray);
     }
   }
@@ -1178,20 +1171,15 @@ void readYAMLConf(YAML::Node &node,
       node["rulesets"].IsDefined() ? "rulesets" : "ruleset";
   if (node[rulesets_title].IsDefined()) {
     section = node[rulesets_title];
-    section["enabled"] >> global.enableRuleGen;
-    if (!global.enableRuleGen) {
-      global.overwriteOriginalRules = false;
-      global.updateRulesetOnRequest = false;
-    } else {
-      section["overwrite_original_rules"] >> global.overwriteOriginalRules;
-      section["update_ruleset_on_request"] >> global.updateRulesetOnRequest;
-    }
+    section["enabled"] >> settings.enableRuleGen;
+    section["overwrite_original_rules"] >> settings.overwriteOriginalRules;
+    section["update_ruleset_on_request"] >> settings.updateRulesetOnRequest;
     const char *ruleset_title =
         section["rulesets"].IsDefined() ? "rulesets" : "surge_ruleset";
     if (section[ruleset_title].IsSequence()) {
       string_array vArray;
-      readRuleset(section[ruleset_title], vArray, false);
-      global.customRulesets = INIBinding::from<RulesetConfig>::from_ini(vArray);
+      checkPreferenceImport(readRuleset(section[ruleset_title], vArray, false));
+      settings.customRulesets = INIBinding::from<RulesetConfig>::from_ini(vArray);
     }
   }
 
@@ -1200,31 +1188,29 @@ void readYAMLConf(YAML::Node &node,
   if (node[groups_title].IsDefined() &&
       node[groups_title]["custom_proxy_group"].IsDefined()) {
     string_array vArray;
-    readGroup(node[groups_title]["custom_proxy_group"], vArray, false);
-    global.customProxyGroups =
+    checkPreferenceImport(readGroup(node[groups_title]["custom_proxy_group"], vArray, false));
+    settings.customProxyGroups =
         INIBinding::from<ProxyGroupConfig>::from_ini(vArray);
   }
 
   if (node["template"].IsDefined()) {
-    node["template"]["template_path"] >> global.templatePath;
+    node["template"]["template_path"] >> settings.templatePath;
     if (node["template"]["globals"].IsSequence()) {
-      eraseElements(global.templateVars);
       for (size_t i = 0; i < node["template"]["globals"].size(); i++) {
         std::string key, value;
         node["template"]["globals"][i]["key"] >> key;
         node["template"]["globals"][i]["value"] >> value;
-        global.templateVars[key] = value;
+        settings.templateVars[key] = value;
       }
     }
   }
 
   if (node["aliases"].IsSequence()) {
-    eraseElements(global.aliases);
     for (size_t i = 0; i < node["aliases"].size(); i++) {
       std::string uri, target;
       node["aliases"][i]["uri"] >> uri;
       node["aliases"][i]["target"] >> target;
-      global.aliases[uri] = target;
+      settings.aliases[uri] = target;
     }
   }
 
@@ -1244,102 +1230,65 @@ void readYAMLConf(YAML::Node &node,
       strLine = name + "`" + exp + "`" + path + "`" + timeout;
       vArray.emplace_back(std::move(strLine));
     }
-    importItems(vArray, false);
-    global.enableCron = !vArray.empty();
-    global.cronTasks = INIBinding::from<CronTaskConfig>::from_ini(vArray);
+    checkPreferenceImport(importItems(vArray, false));
+    settings.cronTasks = INIBinding::from<CronTaskConfig>::from_ini(vArray);
   }
 
   if (node["server"].IsDefined()) {
-    node["server"]["listen"] >> global.listenAddress;
-    node["server"]["port"] >> global.listenPort;
-    node["server"]["serve_file_root"] >>= global.serveFileRoot;
+    node["server"]["listen"] >> settings.listenAddress;
+    node["server"]["port"] >> settings.listenPort;
+    node["server"]["serve_file_root"] >>= settings.serveFileRoot;
   }
 
-  if (node["advanced"].IsDefined()) {
-    if (node["advanced"]["resource_control"].IsDefined()) {
-      node["advanced"]["resource_control"] >> global.resourceControl;
-      global.resourceControlSource = "file:yaml";
-    }
-    node["advanced"]["force_max_curve_fingerprint"] >>
-        global.forceMaxCurveFingerprint;
-    node["advanced"]["max_pending_connections"] >> global.maxPendingConns;
-    node["advanced"]["max_concurrent_threads"] >> global.maxConcurThreads;
-    node["advanced"]["request_deadline_ms"] >> global.requestDeadlineMs;
-    node["advanced"]["max_allowed_rulesets"] >> global.maxAllowedRulesets;
-    node["advanced"]["max_allowed_rules"] >> global.maxAllowedRules;
-    node["advanced"]["max_allowed_download_size"] >>
-        global.maxAllowedDownloadSize;
-    if (node["advanced"]["enable_cache"].IsDefined()) {
-      if (safe_as<bool>(node["advanced"]["enable_cache"])) {
-        node["advanced"]["cache_subscription"] >> global.cacheSubscription;
-        node["advanced"]["cache_config"] >> global.cacheConfig;
-        node["advanced"]["cache_ruleset"] >> global.cacheRuleset;
-        node["advanced"]["serve_cache_on_fetch_fail"] >>
-            global.serveCacheOnFetchFail;
-      } else
-        global.cacheSubscription = global.cacheConfig = global.cacheRuleset =
-            0; // disable cache
-    }
-    node["advanced"]["script_clean_context"] >> global.scriptCleanContext;
-    node["advanced"]["async_fetch_ruleset"] >> global.asyncFetchRuleset;
-    node["advanced"]["skip_failed_links"] >> global.skipFailedLinks;
-    node["advanced"]["enable_request_coalescing"] >>
-        global.enableRequestCoalescing;
-    node["advanced"]["coalesce_retry_on_5xx"] >> global.coalesceRetryOn5xx;
-    node["advanced"]["allow_insecure_tls"] >> global.allowInsecureTls;
-    node["advanced"]["response_cache_ttl"] >> global.responseCacheTtl;
-  }
   if (node["statistics"].IsDefined()) {
     YAML::Node stats = node["statistics"];
-    stats["enabled"] >> global.statisticsEnabled;
-    stats["data_dir"] >> global.statisticsDataDir;
-    stats["flush_interval"] >> global.statisticsFlushInterval;
+    stats["enabled"] >> settings.statisticsEnabled;
+    stats["data_dir"] >> settings.statisticsDataDir;
+    stats["flush_interval"] >> settings.statisticsFlushInterval;
     if (stats["geo"].IsDefined()) {
-      stats["geo"]["provider"] >> global.statisticsGeoProvider;
+      stats["geo"]["provider"] >> settings.statisticsGeoProvider;
       if (stats["geo"]["country_headers"].IsSequence()) {
         string_array country_headers;
         stats["geo"]["country_headers"] >> country_headers;
         if (!country_headers.empty())
-          global.statisticsCountryHeaders = country_headers;
+          settings.statisticsCountryHeaders = country_headers;
       }
       if (stats["geo"]["china_region_headers"].IsSequence()) {
         string_array region_headers;
         stats["geo"]["china_region_headers"] >> region_headers;
         if (!region_headers.empty())
-          global.statisticsChinaRegionHeaders = region_headers;
+          settings.statisticsChinaRegionHeaders = region_headers;
       }
     }
     if (stats["dashboard_auth"].IsDefined()) {
       YAML::Node auth = stats["dashboard_auth"];
-      auth["enabled"] >> global.dashboardAuthEnabled;
-      auth["username"] >> global.dashboardAuthUsername;
-      auth["password"] >> global.dashboardAuthPassword;
-      auth["max_failures"] >> global.dashboardAuthMaxFailures;
-      auth["window_seconds"] >> global.dashboardAuthWindowSeconds;
-      auth["lock_seconds"] >> global.dashboardAuthLockSeconds;
+      auth["enabled"] >> settings.dashboardAuthEnabled;
+      auth["username"] >> settings.dashboardAuthUsername;
+      auth["password"] >> settings.dashboardAuthPassword;
+      auth["max_failures"] >> settings.dashboardAuthMaxFailures;
+      auth["window_seconds"] >> settings.dashboardAuthWindowSeconds;
+      auth["lock_seconds"] >> settings.dashboardAuthLockSeconds;
       if (auth["client_ip"].IsDefined()) {
         YAML::Node client_ip = auth["client_ip"];
-        client_ip["header"] >> global.dashboardAuthClientIpHeader;
+        client_ip["header"] >> settings.dashboardAuthClientIpHeader;
         if (client_ip["trusted_proxy_cidrs"].IsSequence())
           client_ip["trusted_proxy_cidrs"] >>
-              global.dashboardAuthTrustedProxyCidrs;
+              settings.dashboardAuthTrustedProxyCidrs;
       }
     }
   }
   if (node["security"].IsDefined()) {
     if (node["security"]["profile"].IsDefined()) {
-      global.securityDiagnostics.profileSource = "file:yaml";
-      global.securityDiagnostics.profileFileSource = "file:yaml";
-      node["security"]["profile"] >> global.securityProfile;
+      settings.securityDiagnostics.profileSource = "file:yaml";
+      settings.securityDiagnostics.profileFileSource = "file:yaml";
+      node["security"]["profile"] >> settings.securityProfile;
     }
     if (node["security"]["allow_public_upload"].IsDefined()) {
-      global.securityDiagnostics.uploadSource = "file:yaml";
-      global.securityDiagnostics.uploadFileSource = "file:yaml";
-      node["security"]["allow_public_upload"] >> global.allowPublicUpload;
+      settings.securityDiagnostics.uploadSource = "file:yaml";
+      settings.securityDiagnostics.uploadFileSource = "file:yaml";
+      node["security"]["allow_public_upload"] >> settings.allowPublicUpload;
     }
   }
-  finalizeRuntimeSettings();
-  writeLog(LOG_LEVEL_INFO, "已加载 YAML 格式偏好设置。");
 }
 
 template <class T, class... U>
@@ -1361,43 +1310,41 @@ void operate_toml_kv_table(
   }
 }
 
-void readTOMLConf(toml::value &root,
-                  ScopedLogLevelOverride &log_level_scope) {
-  auto section_common = toml::find(root, "common");
-  auto section_advanced = toml::find(root, "advanced");
+static void readTOMLConf(Settings &settings, const toml::value &root,
+                         PreferenceLoad &load) {
+  const auto &section_common = root.at("common");
+  const auto &section_advanced = root.at("advanced");
   applyConfiguredLogLevel(
-      toml::find_or<std::string>(section_advanced, "log_level", ""),
+      settings, toml::find_or<std::string>(section_advanced, "log_level", ""),
       toml::find_or<bool>(section_advanced, "print_debug_info", false),
-      log_level_scope);
+      load.log);
+  if (section_advanced.contains("resource_control")) {
+    settings.resourceControl =
+        toml::find<std::string>(section_advanced, "resource_control");
+    settings.resourceControlSource = "file:toml";
+  }
+
+  bool enabled = true;
+  find_if_exist(section_advanced, "enable_cache", enabled);
+  readAdvancedScalars(settings, load, enabled, [&](const char *key, auto &value) {
+    find_if_exist(section_advanced, key, value);
+  });
+
   string_array default_url, insert_url;
-  CommonScalarSettings common = captureCommonScalarSettings();
 
   find_if_exist(section_common, "default_url", default_url, "insert_url",
                 insert_url);
-  global.defaultUrls = join(default_url, "|");
-  global.insertUrls = join(insert_url, "|");
+  settings.defaultUrls = join(default_url, "|");
+  settings.insertUrls = join(insert_url, "|");
 
   bool filter = false;
-  // api_mode and api_access_token removed - hardcoded in settings.h
   find_if_exist(
-      section_common, "exclude_remarks", global.excludeRemarks,
-      "include_remarks", global.includeRemarks, "enable_insert",
-      global.enableInsert, "prepend_insert_url", common.prependInsert,
-      "enable_filter", filter, "default_external_config",
-      common.defaultExtConfig, "fallback_to_default_external_config",
-      common.fallbackToDefaultExternalConfig, "base_path", common.basePath,
-      "clash_rule_base",
-      common.clashBase, "surge_rule_base", common.surgeBase,
-      "surfboard_rule_base", common.surfboardBase, "mellow_rule_base",
-      common.mellowBase, "quan_rule_base", common.quanBase, "quanx_rule_base",
-      common.quanXBase, "loon_rule_base", common.loonBase, "sssub_rule_base",
-      common.SSSubBase, "singbox_rule_base", common.singBoxBase,
-      "stash_rule_base", common.stashBase, "proxy_config", common.proxyConfig,
-      "proxy_ruleset", common.proxyRuleset,
-      "proxy_subscription", common.proxySubscription, "proxy_bypass",
-      common.proxyBypass, "append_proxy_type",
-      common.appendType, "reload_conf_on_request", common.reloadConfOnRequest);
-  applyCommonScalarSettings(std::move(common));
+      section_common, "exclude_remarks", settings.excludeRemarks,
+      "include_remarks", settings.includeRemarks, "enable_insert",
+      settings.enableInsert, "enable_filter", filter);
+  readCommonScalars(settings, [&](const char *key, auto &value) {
+    find_if_exist(section_common, key, value);
+  });
 
   if (root.contains("proxy_provider")) {
     const auto &section_proxy_provider =
@@ -1412,7 +1359,7 @@ void readTOMLConf(toml::value &root,
         throw std::invalid_argument(
             "proxy_provider.interval 必须是 TOML 整数。");
       }
-      global.proxyProviderInterval =
+      settings.proxyProviderInterval =
           requireProxyProviderInterval(interval.as_integer());
     }
     if (section_proxy_provider.contains("proxy_direct")) {
@@ -1422,7 +1369,7 @@ void readTOMLConf(toml::value &root,
         throw std::invalid_argument(
             "proxy_provider.proxy_direct 必须是 TOML 布尔值。");
       }
-      global.proxyProviderDirect = proxy_direct.as_boolean();
+      settings.proxyProviderDirect = proxy_direct.as_boolean();
     }
     if (section_proxy_provider.contains("health_check_url")) {
       const auto &health_check_url =
@@ -1431,64 +1378,64 @@ void readTOMLConf(toml::value &root,
         throw std::invalid_argument(
             "proxy_provider.health_check_url 必须是字符串。");
       }
-      global.proxyProviderHealthCheckUrl =
+      settings.proxyProviderHealthCheckUrl =
           readProxyProviderHealthCheckUrl(health_check_url.as_string());
     }
   }
 
   if (filter)
-    find_if_exist(section_common, "filter_script", global.filterScript);
+    find_if_exist(section_common, "filter_script", settings.filterScript);
   else
-    global.filterScript.clear();
+    settings.filterScript.clear();
 
   auto section_custom_openclash =
       toml::find_or(root, "custom_openclash_rules",
                     toml::value(toml::table()));
   find_if_exist(section_custom_openclash, "fallback_enabled",
-                global.customOpenClashRulesSourceSwitch);
+                settings.customOpenClashRulesSourceSwitch);
 
-  safe_set_streams(toml::find_or<RegexMatchConfigs>(
-      root, "userinfo", "stream_rule", RegexMatchConfigs{}));
-  safe_set_times(toml::find_or<RegexMatchConfigs>(root, "userinfo", "time_rule",
-                                                  RegexMatchConfigs{}));
+  settings.streamNodeRules = toml::find_or<RegexMatchConfigs>(
+      root, "userinfo", "stream_rule", RegexMatchConfigs{});
+  settings.timeNodeRules = toml::find_or<RegexMatchConfigs>(
+      root, "userinfo", "time_rule", RegexMatchConfigs{});
 
-  auto section_node_pref = toml::find(root, "node_pref");
+  const auto &section_node_pref = root.at("node_pref");
 
   find_if_exist(
-      section_node_pref, "udp_flag", global.UDPFlag, "tcp_fast_open_flag",
-      global.TFOFlag, "skip_cert_verify_flag", global.skipCertVerify,
-      "tls13_flag", global.TLS13Flag, "sort_flag", global.enableSort,
-      "sort_script", global.sortScript, "filter_deprecated_nodes",
-      global.filterDeprecated, "append_sub_userinfo", global.appendUserinfo,
-      "clash_use_new_field_name", global.clashUseNewField,
-      "clash_proxies_style", global.clashProxiesStyle,
-      "singbox_add_clash_modes", global.singBoxAddClashModes);
+      section_node_pref, "udp_flag", settings.UDPFlag, "tcp_fast_open_flag",
+      settings.TFOFlag, "skip_cert_verify_flag", settings.skipCertVerify,
+      "tls13_flag", settings.TLS13Flag, "sort_flag", settings.enableSort,
+      "sort_script", settings.sortScript, "filter_deprecated_nodes",
+      settings.filterDeprecated, "append_sub_userinfo", settings.appendUserinfo,
+      "clash_use_new_field_name", settings.clashUseNewField,
+      "clash_proxies_style", settings.clashProxiesStyle,
+      "singbox_add_clash_modes", settings.singBoxAddClashModes);
 
   auto renameconfs = toml::find_or<std::vector<toml::value>>(section_node_pref,
                                                              "rename_node", {});
-  importItems(renameconfs, "rename_node", false);
-  safe_set_renames(toml::get<RegexMatchConfigs>(toml::value(renameconfs)));
+  checkPreferenceImport(importItems(renameconfs, "rename_node", false));
+  settings.renames = toml::get<RegexMatchConfigs>(toml::value(renameconfs));
 
-  auto section_managed = toml::find(root, "managed_config");
+  const auto &section_managed = root.at("managed_config");
 
   find_if_exist(section_managed, "write_managed_config",
-                global.writeManagedConfig, "managed_config_prefix",
-                global.managedConfigPrefix, "config_update_interval",
-                global.updateInterval, "config_update_strict",
-                global.updateStrict, "quanx_device_id", global.quanXDevID);
+                settings.writeManagedConfig, "managed_config_prefix",
+                settings.managedConfigPrefix, "config_update_interval",
+                settings.updateInterval, "config_update_strict",
+                settings.updateStrict, "quanx_device_id", settings.quanXDevID);
 
-  auto section_surge_external = toml::find(root, "surge_external_proxy");
-  find_if_exist(section_surge_external, "surge_ssr_path", global.surgeSSRPath,
-                "resolve_hostname", global.surgeResolveHostname);
+  const auto &section_surge_external = root.at("surge_external_proxy");
+  find_if_exist(section_surge_external, "surge_ssr_path", settings.surgeSSRPath,
+                "resolve_hostname", settings.surgeResolveHostname);
 
   if (root.contains("remote_subscription")) {
     const auto &section_remote_subscription =
         root.as_table().at("remote_subscription");
     if (section_remote_subscription.is_table()) {
       find_if_exist(section_remote_subscription, "surge_policy_path",
-                    global.surgePolicyPath, "surfboard_policy_path",
-                    global.surfboardPolicyPath, "loon_remote_proxy",
-                    global.loonRemoteProxy);
+                    settings.surgePolicyPath, "surfboard_policy_path",
+                    settings.surfboardPolicyPath, "loon_remote_proxy",
+                    settings.loonRemoteProxy);
     }
   }
 
@@ -1496,595 +1443,332 @@ void readTOMLConf(toml::value &root,
     const auto &section_singbox = root.as_table().at("singbox");
     if (section_singbox.is_table()) {
       find_if_exist(section_singbox, "wireguard_endpoint",
-                    global.singBoxWireGuardEndpoint, "snell_outbound",
-                    global.singBoxSnellOutbound);
+                    settings.singBoxWireGuardEndpoint, "snell_outbound",
+                    settings.singBoxSnellOutbound);
     }
   }
 
-  auto section_emojis = toml::find(root, "emojis");
+  const auto &section_emojis = root.at("emojis");
 
-  find_if_exist(section_emojis, "enabled", global.emojiEnabled,
-                "add_emoji", global.addEmoji, "remove_old_emoji",
-                global.removeEmoji);
+  find_if_exist(section_emojis, "enabled", settings.emojiEnabled,
+                "add_emoji", settings.addEmoji, "remove_old_emoji",
+                settings.removeEmoji);
 
   auto emojiconfs =
       toml::find_or<std::vector<toml::value>>(section_emojis, "emoji", {});
-  importItems(emojiconfs, "emoji", false);
-  safe_set_emojis(toml::get<RegexMatchConfigs>(toml::value(emojiconfs)));
+  checkPreferenceImport(importItems(emojiconfs, "emoji", false));
+  settings.emojis = toml::get<RegexMatchConfigs>(toml::value(emojiconfs));
 
   auto groups =
       toml::find_or<std::vector<toml::value>>(root, "custom_groups", {});
-  importItems(groups, "custom_groups", false);
-  global.customProxyGroups = toml::get<ProxyGroupConfigs>(toml::value(groups));
+  checkPreferenceImport(importItems(groups, "custom_groups", false));
+  settings.customProxyGroups = toml::get<ProxyGroupConfigs>(toml::value(groups));
 
-  auto section_ruleset = toml::find(root, "ruleset");
+  const auto &section_ruleset = root.at("ruleset");
 
-  find_if_exist(section_ruleset, "enabled", global.enableRuleGen,
-                "overwrite_original_rules", global.overwriteOriginalRules,
-                "update_ruleset_on_request", global.updateRulesetOnRequest);
+  find_if_exist(section_ruleset, "enabled", settings.enableRuleGen,
+                "overwrite_original_rules", settings.overwriteOriginalRules,
+                "update_ruleset_on_request", settings.updateRulesetOnRequest);
 
   auto rulesets = toml::find_or<std::vector<toml::value>>(root, "rulesets", {});
-  importItems(rulesets, "rulesets", false);
-  global.customRulesets = toml::get<RulesetConfigs>(toml::value(rulesets));
+  checkPreferenceImport(importItems(rulesets, "rulesets", false));
+  settings.customRulesets = toml::get<RulesetConfigs>(toml::value(rulesets));
 
-  auto section_template = toml::find(root, "template");
+  const auto &section_template = root.at("template");
 
-  global.templatePath =
-      toml::find_or(section_template, "template_path", "template");
+  settings.templatePath = toml::find_or(section_template, "template_path", "template");
 
-  eraseElements(global.templateVars);
   operate_toml_kv_table(
       toml::find_or<std::vector<toml::table>>(section_template, "globals", {}),
       "key", "value", [&](const toml::value &key, const toml::value &value) {
-        global.templateVars[key.as_string()] = value.as_string();
+        settings.templateVars[key.as_string()] = value.as_string();
       });
 
-  eraseElements(global.aliases);
   operate_toml_kv_table(
       toml::find_or<std::vector<toml::table>>(root, "aliases", {}), "uri",
       "target", [&](const toml::value &key, const toml::value &value) {
-        global.aliases[key.as_string()] = value.as_string();
+        settings.aliases[key.as_string()] = value.as_string();
       });
 
   auto tasks = toml::find_or<std::vector<toml::value>>(root, "tasks", {});
-  importItems(tasks, "tasks", false);
-  global.cronTasks = toml::get<CronTaskConfigs>(toml::value(tasks));
-  global.enableCron = !global.cronTasks.empty();
+  checkPreferenceImport(importItems(tasks, "tasks", false));
+  settings.cronTasks = toml::get<CronTaskConfigs>(toml::value(tasks));
 
-  auto section_server = toml::find(root, "server");
+  const auto &section_server = root.at("server");
 
-  find_if_exist(section_server, "listen", global.listenAddress, "port",
-                global.listenPort, "serve_file_root",
-                global.serveFileRoot);
-
-  bool enable_cache = true;
-  int cache_subscription = global.cacheSubscription,
-      cache_config = global.cacheConfig, cache_ruleset = global.cacheRuleset;
-
-  if (section_advanced.contains("resource_control")) {
-    global.resourceControl =
-        toml::find<std::string>(section_advanced, "resource_control");
-    global.resourceControlSource = "file:toml";
-  }
-
-  if (section_advanced.contains("force_max_curve_fingerprint"))
-    global.forceMaxCurveFingerprint = toml::find<std::string>(
-        section_advanced, "force_max_curve_fingerprint");
-
-  find_if_exist(
-      section_advanced, "max_pending_connections", global.maxPendingConns,
-      "max_concurrent_threads", global.maxConcurThreads,
-      "request_deadline_ms", global.requestDeadlineMs,
-      "max_allowed_rulesets", global.maxAllowedRulesets,
-      "max_allowed_rules", global.maxAllowedRules,
-      "max_allowed_download_size", global.maxAllowedDownloadSize,
-      "enable_cache", enable_cache, "cache_subscription", cache_subscription,
-      "cache_config", cache_config, "cache_ruleset", cache_ruleset,
-      "script_clean_context", global.scriptCleanContext, "async_fetch_ruleset",
-      global.asyncFetchRuleset, "skip_failed_links", global.skipFailedLinks,
-      "enable_request_coalescing", global.enableRequestCoalescing,
-      "coalesce_retry_on_5xx", global.coalesceRetryOn5xx,
-      "allow_insecure_tls", global.allowInsecureTls,
-      "response_cache_ttl", global.responseCacheTtl);
-
-  if (enable_cache) {
-    global.cacheSubscription = cache_subscription;
-    global.cacheConfig = cache_config;
-    global.cacheRuleset = cache_ruleset;
-    find_if_exist(section_advanced, "serve_cache_on_fetch_fail", global.serveCacheOnFetchFail);
-  } else {
-    global.cacheSubscription = global.cacheConfig = global.cacheRuleset = 0;
-    global.serveCacheOnFetchFail = false;
-  }
+  find_if_exist(section_server, "listen", settings.listenAddress, "port",
+                settings.listenPort, "serve_file_root",
+                settings.serveFileRoot);
 
   auto section_statistics =
       toml::find_or(root, "statistics", toml::value(toml::table()));
-  find_if_exist(section_statistics, "enabled", global.statisticsEnabled,
-                "data_dir", global.statisticsDataDir, "flush_interval",
-                global.statisticsFlushInterval);
+  find_if_exist(section_statistics, "enabled", settings.statisticsEnabled,
+                "data_dir", settings.statisticsDataDir, "flush_interval",
+                settings.statisticsFlushInterval);
   auto section_statistics_geo =
       toml::find_or(section_statistics, "geo", toml::value(toml::table()));
   find_if_exist(section_statistics_geo, "provider",
-                global.statisticsGeoProvider);
+                settings.statisticsGeoProvider);
   string_array country_headers = toml::find_or<string_array>(
       section_statistics_geo, "country_headers", string_array{});
   if (!country_headers.empty())
-    global.statisticsCountryHeaders = country_headers;
+    settings.statisticsCountryHeaders = country_headers;
   string_array region_headers = toml::find_or<string_array>(
       section_statistics_geo, "china_region_headers", string_array{});
   if (!region_headers.empty())
-    global.statisticsChinaRegionHeaders = region_headers;
+    settings.statisticsChinaRegionHeaders = region_headers;
   auto section_dashboard_auth =
       toml::find_or(section_statistics, "dashboard_auth",
                     toml::value(toml::table()));
   find_if_exist(section_dashboard_auth, "enabled",
-                global.dashboardAuthEnabled, "username",
-                global.dashboardAuthUsername, "password",
-                global.dashboardAuthPassword, "max_failures",
-                global.dashboardAuthMaxFailures, "window_seconds",
-                global.dashboardAuthWindowSeconds, "lock_seconds",
-                global.dashboardAuthLockSeconds);
+                settings.dashboardAuthEnabled, "username",
+                settings.dashboardAuthUsername, "password",
+                settings.dashboardAuthPassword, "max_failures",
+                settings.dashboardAuthMaxFailures, "window_seconds",
+                settings.dashboardAuthWindowSeconds, "lock_seconds",
+                settings.dashboardAuthLockSeconds);
   auto section_dashboard_client_ip =
       toml::find_or(section_dashboard_auth, "client_ip",
                     toml::value(toml::table()));
   find_if_exist(section_dashboard_client_ip, "header",
-                global.dashboardAuthClientIpHeader);
-  global.dashboardAuthTrustedProxyCidrs = toml::find_or<string_array>(
+                settings.dashboardAuthClientIpHeader);
+  settings.dashboardAuthTrustedProxyCidrs = toml::find_or<string_array>(
       section_dashboard_client_ip, "trusted_proxy_cidrs",
-      global.dashboardAuthTrustedProxyCidrs);
+      settings.dashboardAuthTrustedProxyCidrs);
 
   auto section_security =
       toml::find_or(root, "security", toml::value(toml::table()));
   if (section_security.contains("profile")) {
-    global.securityDiagnostics.profileSource = "file:toml";
-    global.securityDiagnostics.profileFileSource = "file:toml";
+    settings.securityDiagnostics.profileSource = "file:toml";
+    settings.securityDiagnostics.profileFileSource = "file:toml";
   }
   if (section_security.contains("allow_public_upload")) {
-    global.securityDiagnostics.uploadSource = "file:toml";
-    global.securityDiagnostics.uploadFileSource = "file:toml";
+    settings.securityDiagnostics.uploadSource = "file:toml";
+    settings.securityDiagnostics.uploadFileSource = "file:toml";
   }
-  find_if_exist(section_security, "profile", global.securityProfile,
-                "allow_public_upload", global.allowPublicUpload);
-  finalizeRuntimeSettings();
-
-  writeLog(LOG_LEVEL_INFO, "已加载 TOML 格式偏好设置。");
+  find_if_exist(section_security, "profile", settings.securityProfile,
+                "allow_public_upload", settings.allowPublicUpload);
 }
 
-static void applyRuntimeConfiguration() {
-  webServer.reset_redirect();
-  for (const auto &alias : global.aliases)
-    webServer.append_redirect(alias.first, alias.second);
-  webServer.serve_file_root = global.serveFileRoot;
-  webServer.serve_file = !webServer.serve_file_root.empty();
-  webServer.set_client_ip_policy(client_ip::makePolicy(
-      global.dashboardAuthClientIpHeader,
-      global.dashboardAuthTrustedProxyCidrs));
-  refresh_schedule();
-}
+static void readINIConf(Settings &settings, INIReader &ini,
+                        PreferenceLoad &load) {
+  std::string early_log_level;
+  bool early_print_debug_info = false;
+  ini.get_if_exist("advanced", "log_level", early_log_level);
+  ini.get_bool_if_exist("advanced", "print_debug_info", early_print_debug_info);
+  applyConfiguredLogLevel(settings, early_log_level, early_print_debug_info,
+                          load.log);
 
-bool readConf() {
-  guarded_mutex guard(gMutexConfigure);
-  ScopedLogLevelOverride log_level_scope;
-  writeLog(LOG_LEVEL_INFO, "正在加载偏好设置...");
-
-  Settings previous = global;
-
-  auto restorePreviousSettings = [&](const std::string &reason) {
-    safe_replace_settings(std::move(previous));
-    log_level_scope.set(global.logLevel);
-    writeLog(LOG_LEVEL_FATAL, reason);
-    writeLog(LOG_LEVEL_FATAL, "偏好设置加载失败，已保留上一份有效配置。");
-    return false;
+  const auto read = [&]<typename T>(const char *key, T &value) {
+    if constexpr (std::is_same_v<T, bool>)
+      ini.get_bool_if_exist(key, value);
+    else if constexpr (std::is_same_v<T, std::string>)
+      ini.get_if_exist(key, value);
+    else
+      ini.get_number_if_exist(key, value);
   };
 
-  auto resetReloadableSettings = []() {
-    beginSecuritySettingsLoad();
-    global.printDbgInfo = false;
-    global.logLevel = LOG_LEVEL_INFO;
-    eraseElements(global.excludeRemarks);
-    eraseElements(global.includeRemarks);
-    eraseElements(global.customProxyGroups);
-    eraseElements(global.customRulesets);
-    global.statisticsEnabled = false;
-    global.statisticsDataDir = "stats";
-    global.statisticsFlushInterval = 5;
-    global.statisticsGeoProvider = "header";
-    global.statisticsCountryHeaders = {"CF-IPCountry", "X-Geo-Country",
-                                       "X-Vercel-IP-Country",
-                                       "CloudFront-Viewer-Country"};
-    global.statisticsChinaRegionHeaders = {"CF-Region-Code", "cf-region-code",
-                                           "X-Geo-Subdivision"};
-    global.dashboardAuthEnabled = false;
-    global.dashboardAuthUsername.clear();
-    global.dashboardAuthPassword.clear();
-    global.dashboardAuthClientIpHeader = "none";
-    global.dashboardAuthTrustedProxyCidrs.clear();
-    global.dashboardAuthMaxFailures = 5;
-    global.dashboardAuthWindowSeconds = 300;
-    global.dashboardAuthLockSeconds = 900;
-    global.resourceControl = "compat";
-    global.resourceControlSource = "builtin-default";
-    global.fallbackToDefaultExternalConfig = false;
-    global.customOpenClashRulesSourceSwitch = false;
-    global.emojiEnabled = false;
-    // A removed proxy_bypass setting must return to the upgrade-compatible
-    // default on reload instead of retaining a previous custom policy.
-    global.proxyBypass = kDefaultProxyBypass;
-    global.proxyProviderInterval = kDefaultProxyProviderInterval;
-    global.proxyProviderDirect = kDefaultProxyProviderDirect;
-    global.proxyProviderHealthCheckUrl.clear();
-    global.stashBase = kDefaultStashRuleBase;
-    global.surgePolicyPath = true;
-    global.surfboardPolicyPath = true;
-    global.singBoxWireGuardEndpoint = false;
-    global.singBoxSnellOutbound = false;
-  };
-
-  std::string prefdata;
-  try {
-    prefdata = fileGet(global.prefPath, false);
-  } catch (std::exception &e) {
-    return restorePreviousSettings("PREFERENCE_FILE_READ_FAILED detail=" +
-                                   summarizeSensitiveTextForLog(e.what()));
+  ini.set_current_section("advanced");
+  if (ini.item_exist("resource_control")) {
+    ini.get_if_exist("resource_control", settings.resourceControl);
+    settings.resourceControlSource = "file:ini";
   }
-  std::string extension =
-      toLower(std::filesystem::path(global.prefPath).extension().string());
+  std::optional<bool> enabled;
+  if (ini.item_exist("enable_cache"))
+    enabled = ini.get_bool("enable_cache");
+  readAdvancedScalars(settings, load, enabled, read);
 
-  auto loadYAML = [&](YAML::Node &yaml) {
-    if (!yaml.size() || !yaml["common"])
-      return restorePreviousSettings(
-          "YAML 偏好设置缺少必需的 common 节。");
-    resetReloadableSettings();
-    try {
-      readYAMLConf(yaml, log_level_scope);
-      applyRuntimeConfiguration();
-      publishSettingsSnapshot(global);
-      return true;
-    } catch (std::exception &e) {
-      return restorePreviousSettings("PREFERENCE_YAML_APPLY_FAILED detail=" +
-                                     summarizeSensitiveTextForLog(e.what()));
-    }
-  };
-
-  auto loadTOML = [&](toml::value &conf) {
-    if (conf.is_empty() || !toml::find_or<int>(conf, "version", 0))
-      return restorePreviousSettings(
-          "TOML 偏好设置缺少有效的 version 字段。");
-    resetReloadableSettings();
-    try {
-      readTOMLConf(conf, log_level_scope);
-      applyRuntimeConfiguration();
-      publishSettingsSnapshot(global);
-      return true;
-    } catch (std::exception &e) {
-      return restorePreviousSettings("PREFERENCE_TOML_APPLY_FAILED detail=" +
-                                     summarizeSensitiveTextForLog(e.what()));
-    }
-  };
-
-  if (extension == ".yml" || extension == ".yaml") {
-    try {
-      YAML::Node yaml = YAML::Load(prefdata);
-      return loadYAML(yaml);
-    } catch (std::exception &e) {
-      return restorePreviousSettings("PREFERENCE_YAML_PARSE_FAILED detail=" +
-                                     summarizeSensitiveTextForLog(e.what()));
-    }
-  }
-
-  if (extension == ".toml") {
-    try {
-      toml::value conf = parseToml(prefdata, global.prefPath);
-      return loadTOML(conf);
-    } catch (std::exception &e) {
-      return restorePreviousSettings("PREFERENCE_TOML_PARSE_FAILED detail=" +
-                                     summarizeSensitiveTextForLog(e.what()));
-    }
-  }
-
-  if (extension != ".ini") {
-    if (prefdata.find("common:") != std::string::npos) {
-      try {
-        YAML::Node yaml = YAML::Load(prefdata);
-        return loadYAML(yaml);
-      } catch (std::exception &e) {
-        return restorePreviousSettings(
-            "PREFERENCE_YAML_PARSE_FAILED detail=" +
-            summarizeSensitiveTextForLog(e.what()));
-      }
-    }
-    try {
-      toml::value conf = parseToml(prefdata, global.prefPath);
-      if (!conf.is_empty() && toml::find_or<int>(conf, "version", 0))
-        return loadTOML(conf);
-    } catch (std::exception &e) {
-      writeLog(LOG_LEVEL_DEBUG, "PREFERENCE_TOML_PROBE_FAILED detail=" +
-                      summarizeSensitiveTextForLog(e.what()));
-    }
-  }
-
-  INIReader ini;
-  ini.allow_dup_section_titles = true;
-  int retVal = ini.parse_file(global.prefPath);
-  if (retVal != INIREADER_EXCEPTION_NONE) {
-    return restorePreviousSettings("PREFERENCE_INI_PARSE_FAILED detail=" +
-                                   summarizeSensitiveTextForLog(
-                                       ini.get_last_error()));
-  }
-
-  resetReloadableSettings();
-
-  try {
-    string_array tempArray;
-    CommonScalarSettings common = captureCommonScalarSettings();
-
-    std::string early_log_level;
-    bool early_print_debug_info = false;
-    if (ini.section_exist("advanced")) {
-      ini.enter_section("advanced");
-      ini.get_if_exist("log_level", early_log_level);
-      ini.get_bool_if_exist("print_debug_info", early_print_debug_info);
-    }
-    applyConfiguredLogLevel(early_log_level, early_print_debug_info,
-                            log_level_scope);
-
-  ini.enter_section("common");
-  // api_mode and api_access_token removed - hardcoded in settings.h
-  ini.get_if_exist("default_url", global.defaultUrls);
-  global.enableInsert = ini.get("enable_insert");
-  ini.get_if_exist("insert_url", global.insertUrls);
-  ini.get_bool_if_exist("prepend_insert_url", common.prependInsert);
+  string_array tempArray;
+  // enter_section leaves the preceding section active if a section is missing.
+  ini.set_current_section("common");
+  ini.get_if_exist("default_url", settings.defaultUrls);
+  settings.enableInsert = ini.get("enable_insert");
+  ini.get_if_exist("insert_url", settings.insertUrls);
   if (ini.item_prefix_exist("exclude_remarks"))
-    ini.get_all("exclude_remarks", global.excludeRemarks);
+    ini.get_all("exclude_remarks", settings.excludeRemarks);
   if (ini.item_prefix_exist("include_remarks"))
-    ini.get_all("include_remarks", global.includeRemarks);
-  global.filterScript =
+    ini.get_all("include_remarks", settings.includeRemarks);
+  settings.filterScript =
       ini.get_bool("enable_filter") ? ini.get("filter_script") : "";
-  ini.get_if_exist("base_path", common.basePath);
-  ini.get_if_exist("clash_rule_base", common.clashBase);
-  ini.get_if_exist("surge_rule_base", common.surgeBase);
-  ini.get_if_exist("surfboard_rule_base", common.surfboardBase);
-  ini.get_if_exist("mellow_rule_base", common.mellowBase);
-  ini.get_if_exist("quan_rule_base", common.quanBase);
-  ini.get_if_exist("quanx_rule_base", common.quanXBase);
-  ini.get_if_exist("loon_rule_base", common.loonBase);
-  ini.get_if_exist("sssub_rule_base", common.SSSubBase);
-  ini.get_if_exist("singbox_rule_base", common.singBoxBase);
-  ini.get_if_exist("stash_rule_base", common.stashBase);
-  ini.get_if_exist("default_external_config", common.defaultExtConfig);
-  ini.get_bool_if_exist("fallback_to_default_external_config",
-                        common.fallbackToDefaultExternalConfig);
-  ini.get_bool_if_exist("append_proxy_type", common.appendType);
-  ini.get_if_exist("proxy_config", common.proxyConfig);
-  ini.get_if_exist("proxy_ruleset", common.proxyRuleset);
-  ini.get_if_exist("proxy_subscription", common.proxySubscription);
-  ini.get_if_exist("proxy_bypass", common.proxyBypass);
-  ini.get_bool_if_exist("reload_conf_on_request", common.reloadConfOnRequest);
-  applyCommonScalarSettings(std::move(common));
+  readCommonScalars(settings, read);
 
   if (ini.section_exist("proxy_provider")) {
-    ini.enter_section("proxy_provider");
+    ini.set_current_section("proxy_provider");
     if (ini.item_exist("interval")) {
       std::string interval;
       ini.get_if_exist("interval", interval);
-      global.proxyProviderInterval = requireProxyProviderInterval(interval);
+      settings.proxyProviderInterval = requireProxyProviderInterval(interval);
     }
     if (ini.item_exist("proxy_direct")) {
       std::string proxy_direct;
       ini.get_if_exist("proxy_direct", proxy_direct);
-      global.proxyProviderDirect =
+      settings.proxyProviderDirect =
           requireProxyProviderDirect(proxy_direct);
     }
     if (ini.item_exist("health_check_url")) {
-      global.proxyProviderHealthCheckUrl =
+      settings.proxyProviderHealthCheckUrl =
           readProxyProviderHealthCheckUrl(ini.get("health_check_url"));
     }
   }
 
   if (ini.section_exist("custom_openclash_rules")) {
-    ini.enter_section("custom_openclash_rules");
+    ini.set_current_section("custom_openclash_rules");
     ini.get_bool_if_exist("fallback_enabled",
-                          global.customOpenClashRulesSourceSwitch);
+                          settings.customOpenClashRulesSourceSwitch);
   }
 
   if (ini.section_exist("surge_external_proxy")) {
-    ini.enter_section("surge_external_proxy");
-    ini.get_if_exist("surge_ssr_path", global.surgeSSRPath);
-    ini.get_bool_if_exist("resolve_hostname", global.surgeResolveHostname);
+    ini.set_current_section("surge_external_proxy");
+    ini.get_if_exist("surge_ssr_path", settings.surgeSSRPath);
+    ini.get_bool_if_exist("resolve_hostname", settings.surgeResolveHostname);
   }
 
   if (ini.section_exist("remote_subscription")) {
-    ini.enter_section("remote_subscription");
-    ini.get_bool_if_exist("surge_policy_path", global.surgePolicyPath);
+    ini.set_current_section("remote_subscription");
+    ini.get_bool_if_exist("surge_policy_path", settings.surgePolicyPath);
     ini.get_bool_if_exist("surfboard_policy_path",
-                          global.surfboardPolicyPath);
-    ini.get_bool_if_exist("loon_remote_proxy", global.loonRemoteProxy);
+                          settings.surfboardPolicyPath);
+    ini.get_bool_if_exist("loon_remote_proxy", settings.loonRemoteProxy);
   }
 
   if (ini.section_exist("singbox")) {
-    ini.enter_section("singbox");
+    ini.set_current_section("singbox");
     ini.get_bool_if_exist("wireguard_endpoint",
-                          global.singBoxWireGuardEndpoint);
-    ini.get_bool_if_exist("snell_outbound", global.singBoxSnellOutbound);
+                          settings.singBoxWireGuardEndpoint);
+    ini.get_bool_if_exist("snell_outbound", settings.singBoxSnellOutbound);
   }
 
   if (ini.section_exist("node_pref")) {
-    ini.enter_section("node_pref");
-    global.UDPFlag.set(ini.get("udp_flag"));
-    global.TFOFlag.set(ini.get("tcp_fast_open_flag"));
-    global.skipCertVerify.set(ini.get("skip_cert_verify_flag"));
-    global.TLS13Flag.set(ini.get("tls13_flag"));
-    ini.get_bool_if_exist("sort_flag", global.enableSort);
-    global.sortScript = ini.get("sort_script");
-    ini.get_bool_if_exist("filter_deprecated_nodes", global.filterDeprecated);
-    ini.get_bool_if_exist("append_sub_userinfo", global.appendUserinfo);
-    ini.get_bool_if_exist("clash_use_new_field_name", global.clashUseNewField);
-    ini.get_if_exist("clash_proxies_style", global.clashProxiesStyle);
+    ini.set_current_section("node_pref");
+    settings.UDPFlag.set(ini.get("udp_flag"));
+    settings.TFOFlag.set(ini.get("tcp_fast_open_flag"));
+    settings.skipCertVerify.set(ini.get("skip_cert_verify_flag"));
+    settings.TLS13Flag.set(ini.get("tls13_flag"));
+    ini.get_bool_if_exist("sort_flag", settings.enableSort);
+    settings.sortScript = ini.get("sort_script");
+    ini.get_bool_if_exist("filter_deprecated_nodes", settings.filterDeprecated);
+    ini.get_bool_if_exist("append_sub_userinfo", settings.appendUserinfo);
+    ini.get_bool_if_exist("clash_use_new_field_name", settings.clashUseNewField);
+    ini.get_if_exist("clash_proxies_style", settings.clashProxiesStyle);
     ini.get_bool_if_exist("singbox_add_clash_modes",
-                          global.singBoxAddClashModes);
+                          settings.singBoxAddClashModes);
     if (ini.item_prefix_exist("rename_node")) {
       ini.get_all("rename_node", tempArray);
-      importItems(tempArray, false);
-      auto configs =
+      checkPreferenceImport(importItems(tempArray, false));
+      settings.renames =
           INIBinding::from<RegexMatchConfig>::from_ini(tempArray, "@");
-      safe_set_renames(configs);
       eraseElements(tempArray);
     }
   }
 
   if (ini.section_exist("userinfo")) {
-    ini.enter_section("userinfo");
+    ini.set_current_section("userinfo");
     if (ini.item_prefix_exist("stream_rule")) {
       ini.get_all("stream_rule", tempArray);
-      importItems(tempArray, false);
-      auto configs =
+      checkPreferenceImport(importItems(tempArray, false));
+      settings.streamNodeRules =
           INIBinding::from<RegexMatchConfig>::from_ini(tempArray, "|");
-      safe_set_streams(configs);
       eraseElements(tempArray);
     }
     if (ini.item_prefix_exist("time_rule")) {
       ini.get_all("time_rule", tempArray);
-      importItems(tempArray, false);
-      auto configs =
+      checkPreferenceImport(importItems(tempArray, false));
+      settings.timeNodeRules =
           INIBinding::from<RegexMatchConfig>::from_ini(tempArray, "|");
-      safe_set_times(configs);
       eraseElements(tempArray);
     }
   }
 
-  ini.enter_section("managed_config");
-  ini.get_bool_if_exist("write_managed_config", global.writeManagedConfig);
-  ini.get_if_exist("managed_config_prefix", global.managedConfigPrefix);
-  ini.get_int_if_exist("config_update_interval", global.updateInterval);
-  ini.get_bool_if_exist("config_update_strict", global.updateStrict);
-  ini.get_if_exist("quanx_device_id", global.quanXDevID);
+  ini.set_current_section("managed_config");
+  ini.get_bool_if_exist("write_managed_config", settings.writeManagedConfig);
+  ini.get_if_exist("managed_config_prefix", settings.managedConfigPrefix);
+  ini.get_int_if_exist("config_update_interval", settings.updateInterval);
+  ini.get_bool_if_exist("config_update_strict", settings.updateStrict);
+  ini.get_if_exist("quanx_device_id", settings.quanXDevID);
 
-  ini.enter_section("emojis");
-  ini.get_bool_if_exist("enabled", global.emojiEnabled);
-  ini.get_bool_if_exist("add_emoji", global.addEmoji);
-  ini.get_bool_if_exist("remove_old_emoji", global.removeEmoji);
+  ini.set_current_section("emojis");
+  ini.get_bool_if_exist("enabled", settings.emojiEnabled);
+  ini.get_bool_if_exist("add_emoji", settings.addEmoji);
+  ini.get_bool_if_exist("remove_old_emoji", settings.removeEmoji);
   if (ini.item_prefix_exist("rule")) {
     ini.get_all("rule", tempArray);
-    importItems(tempArray, false);
-    auto configs = INIBinding::from<RegexMatchConfig>::from_ini(tempArray, ",");
-    safe_set_emojis(configs);
+    checkPreferenceImport(importItems(tempArray, false));
+    settings.emojis =
+        INIBinding::from<RegexMatchConfig>::from_ini(tempArray, ",");
     eraseElements(tempArray);
   }
 
   if (ini.section_exist("rulesets"))
-    ini.enter_section("rulesets");
+    ini.set_current_section("rulesets");
   else
-    ini.enter_section("ruleset");
-  global.enableRuleGen = ini.get_bool("enabled");
-  if (global.enableRuleGen) {
+    ini.set_current_section("ruleset");
+  ini.get_bool_if_exist("enabled", settings.enableRuleGen);
+  if (settings.enableRuleGen) {
     ini.get_bool_if_exist("overwrite_original_rules",
-                          global.overwriteOriginalRules);
+                          settings.overwriteOriginalRules);
     ini.get_bool_if_exist("update_ruleset_on_request",
-                          global.updateRulesetOnRequest);
+                          settings.updateRulesetOnRequest);
     if (ini.item_prefix_exist("ruleset")) {
       string_array vArray;
       ini.get_all("ruleset", vArray);
-      importItems(vArray, false);
-      global.customRulesets = INIBinding::from<RulesetConfig>::from_ini(vArray);
+      checkPreferenceImport(importItems(vArray, false));
+      settings.customRulesets = INIBinding::from<RulesetConfig>::from_ini(vArray);
     } else if (ini.item_prefix_exist("surge_ruleset")) {
       string_array vArray;
       ini.get_all("surge_ruleset", vArray);
-      importItems(vArray, false);
-      global.customRulesets = INIBinding::from<RulesetConfig>::from_ini(vArray);
+      checkPreferenceImport(importItems(vArray, false));
+      settings.customRulesets = INIBinding::from<RulesetConfig>::from_ini(vArray);
     }
-  } else {
-    global.overwriteOriginalRules = false;
-    global.updateRulesetOnRequest = false;
   }
 
   if (ini.section_exist("proxy_groups"))
-    ini.enter_section("proxy_groups");
+    ini.set_current_section("proxy_groups");
   else
-    ini.enter_section("clash_proxy_group");
+    ini.set_current_section("clash_proxy_group");
   if (ini.item_prefix_exist("custom_proxy_group")) {
     string_array vArray;
     ini.get_all("custom_proxy_group", vArray);
-    importItems(vArray, false);
-    global.customProxyGroups =
+    checkPreferenceImport(importItems(vArray, false));
+    settings.customProxyGroups =
         INIBinding::from<ProxyGroupConfig>::from_ini(vArray);
   }
 
-  ini.enter_section("template");
-  ini.get_if_exist("template_path", global.templatePath);
+  ini.set_current_section("template");
+  ini.get_if_exist("template_path", settings.templatePath);
   string_multimap tempmap;
   ini.get_items(tempmap);
-  eraseElements(global.templateVars);
   for (auto &x : tempmap) {
     if (x.first == "template_path")
       continue;
-    global.templateVars[x.first] = x.second;
+    settings.templateVars[x.first] = x.second;
   }
-  global.templateVars["managed_config_prefix"] = global.managedConfigPrefix;
 
   if (ini.section_exist("aliases")) {
-    ini.enter_section("aliases");
+    ini.set_current_section("aliases");
     ini.get_items(tempmap);
-    eraseElements(global.aliases);
     for (auto &x : tempmap)
-      global.aliases[x.first] = x.second;
+      settings.aliases[x.first] = x.second;
   }
 
   if (ini.section_exist("tasks")) {
     string_array vArray;
-    ini.enter_section("tasks");
+    ini.set_current_section("tasks");
     ini.get_all("task", vArray);
-    importItems(vArray, false);
-    global.enableCron = !vArray.empty();
-    global.cronTasks = INIBinding::from<CronTaskConfig>::from_ini(vArray);
+    checkPreferenceImport(importItems(vArray, false));
+    settings.cronTasks = INIBinding::from<CronTaskConfig>::from_ini(vArray);
   }
 
-  ini.enter_section("server");
-  ini.get_if_exist("listen", global.listenAddress);
-  ini.get_int_if_exist("port", global.listenPort);
-  global.serveFileRoot = ini.get("serve_file_root");
-
-  ini.enter_section("advanced");
-  if (ini.item_exist("resource_control")) {
-    ini.get_if_exist("resource_control", global.resourceControl);
-    global.resourceControlSource = "file:ini";
-  }
-  ini.get_if_exist("force_max_curve_fingerprint",
-                   global.forceMaxCurveFingerprint);
-  ini.get_int_if_exist("max_pending_connections", global.maxPendingConns);
-  ini.get_int_if_exist("max_concurrent_threads", global.maxConcurThreads);
-  ini.get_int_if_exist("request_deadline_ms", global.requestDeadlineMs);
-  ini.get_number_if_exist("max_allowed_rulesets", global.maxAllowedRulesets);
-  ini.get_number_if_exist("max_allowed_rules", global.maxAllowedRules);
-  ini.get_number_if_exist("max_allowed_download_size",
-                          global.maxAllowedDownloadSize);
-  if (ini.item_exist("enable_cache")) {
-    if (ini.get_bool("enable_cache")) {
-      ini.get_int_if_exist("cache_subscription", global.cacheSubscription);
-      ini.get_int_if_exist("cache_config", global.cacheConfig);
-      ini.get_int_if_exist("cache_ruleset", global.cacheRuleset);
-      ini.get_bool_if_exist("serve_cache_on_fetch_fail",
-                            global.serveCacheOnFetchFail);
-    } else {
-      global.cacheSubscription = global.cacheConfig = global.cacheRuleset =
-          0; // disable cache
-      global.serveCacheOnFetchFail = false;
-    }
-  }
-  ini.get_bool_if_exist("script_clean_context", global.scriptCleanContext);
-  ini.get_bool_if_exist("async_fetch_ruleset", global.asyncFetchRuleset);
-  ini.get_bool_if_exist("skip_failed_links", global.skipFailedLinks);
-  ini.get_bool_if_exist("enable_request_coalescing",
-                        global.enableRequestCoalescing);
-  ini.get_bool_if_exist("coalesce_retry_on_5xx", global.coalesceRetryOn5xx);
-  ini.get_bool_if_exist("allow_insecure_tls", global.allowInsecureTls);
-  ini.get_int_if_exist("response_cache_ttl", global.responseCacheTtl);
+  ini.set_current_section("server");
+  ini.get_if_exist("listen", settings.listenAddress);
+  ini.get_int_if_exist("port", settings.listenPort);
+  settings.serveFileRoot = ini.get("serve_file_root");
 
   if (ini.section_exist("statistics")) {
-    ini.enter_section("statistics");
-    ini.get_bool_if_exist("enabled", global.statisticsEnabled);
-    ini.get_if_exist("data_dir", global.statisticsDataDir);
-    ini.get_int_if_exist("flush_interval", global.statisticsFlushInterval);
-    ini.get_if_exist("geo_provider", global.statisticsGeoProvider);
+    ini.set_current_section("statistics");
+    ini.get_bool_if_exist("enabled", settings.statisticsEnabled);
+    ini.get_if_exist("data_dir", settings.statisticsDataDir);
+    ini.get_int_if_exist("flush_interval", settings.statisticsFlushInterval);
+    ini.get_if_exist("geo_provider", settings.statisticsGeoProvider);
     if (ini.item_exist("country_headers")) {
       string_array country_headers = split(ini.get("country_headers"), ",");
       for (std::string &header : country_headers)
@@ -2094,7 +1778,7 @@ bool readConf() {
                          [](const std::string &value) { return value.empty(); }),
           country_headers.end());
       if (!country_headers.empty())
-        global.statisticsCountryHeaders = country_headers;
+        settings.statisticsCountryHeaders = country_headers;
     }
     if (ini.item_exist("china_region_headers")) {
       string_array region_headers =
@@ -2106,54 +1790,178 @@ bool readConf() {
                          [](const std::string &value) { return value.empty(); }),
           region_headers.end());
       if (!region_headers.empty())
-        global.statisticsChinaRegionHeaders = region_headers;
+        settings.statisticsChinaRegionHeaders = region_headers;
     }
     ini.get_bool_if_exist("dashboard_auth_enabled",
-                          global.dashboardAuthEnabled);
+                          settings.dashboardAuthEnabled);
     ini.get_if_exist("dashboard_auth_username",
-                     global.dashboardAuthUsername);
+                     settings.dashboardAuthUsername);
     ini.get_if_exist("dashboard_auth_password",
-                     global.dashboardAuthPassword);
+                     settings.dashboardAuthPassword);
     ini.get_int_if_exist("dashboard_auth_max_failures",
-                         global.dashboardAuthMaxFailures);
+                         settings.dashboardAuthMaxFailures);
     ini.get_int_if_exist("dashboard_auth_window_seconds",
-                         global.dashboardAuthWindowSeconds);
+                         settings.dashboardAuthWindowSeconds);
     ini.get_int_if_exist("dashboard_auth_lock_seconds",
-                         global.dashboardAuthLockSeconds);
+                         settings.dashboardAuthLockSeconds);
     ini.get_if_exist("dashboard_auth_client_ip_header",
-                     global.dashboardAuthClientIpHeader);
+                     settings.dashboardAuthClientIpHeader);
     if (ini.item_exist("dashboard_auth_trusted_proxy_cidrs")) {
-      global.dashboardAuthTrustedProxyCidrs =
+      settings.dashboardAuthTrustedProxyCidrs =
           split(ini.get("dashboard_auth_trusted_proxy_cidrs"), ",");
     }
   }
 
   if (ini.section_exist("security")) {
-    ini.enter_section("security");
+    ini.set_current_section("security");
     if (ini.item_exist("profile")) {
-      global.securityDiagnostics.profileSource = "file:ini";
-      global.securityDiagnostics.profileFileSource = "file:ini";
-      ini.get_if_exist("profile", global.securityProfile);
+      settings.securityDiagnostics.profileSource = "file:ini";
+      settings.securityDiagnostics.profileFileSource = "file:ini";
+      ini.get_if_exist("profile", settings.securityProfile);
     }
     if (ini.item_exist("allow_public_upload")) {
-      global.securityDiagnostics.uploadSource = "file:ini";
-      global.securityDiagnostics.uploadFileSource = "file:ini";
+      settings.securityDiagnostics.uploadSource = "file:ini";
+      settings.securityDiagnostics.uploadFileSource = "file:ini";
       const std::string raw_upload = ini.get("allow_public_upload");
-      global.securityDiagnostics.uploadInput = raw_upload;
-      global.securityDiagnostics.uploadInputValid =
+      settings.securityDiagnostics.uploadInput = raw_upload;
+      settings.securityDiagnostics.uploadInputValid =
           raw_upload == "true" || raw_upload == "false";
-      ini.get_bool_if_exist("allow_public_upload", global.allowPublicUpload);
+      ini.get_bool_if_exist("allow_public_upload", settings.allowPublicUpload);
     }
   }
-    finalizeRuntimeSettings();
+}
 
-    writeLog(LOG_LEVEL_INFO, "已加载 INI 格式偏好设置。");
-    applyRuntimeConfiguration();
-    publishSettingsSnapshot(global);
+static const char *readPreferenceFile(Settings &settings,
+                                      PreferenceLoad &load,
+                                      const char *&failure_event) {
+  std::string data = fileGet(settings.prefPath, false);
+  const auto extension = toLower(
+      std::filesystem::path(settings.prefPath).extension().string());
+  if (extension == ".yml" || extension == ".yaml" ||
+      (extension != ".ini" && extension != ".toml" &&
+       data.find("common:") != std::string::npos)) {
+    failure_event = "PREFERENCE_YAML_PARSE_FAILED";
+    YAML::Node yaml = YAML::Load(data);
+    if (!yaml.size() || !yaml["common"])
+      throw std::invalid_argument("YAML 偏好设置缺少必需的 common 节。");
+    failure_event = "PREFERENCE_YAML_APPLY_FAILED";
+    readYAMLConf(settings, yaml, load);
+    return "YAML";
+  }
+
+  if (extension != ".ini") {
+    failure_event = "PREFERENCE_TOML_PARSE_FAILED";
+    toml::value conf;
+    try {
+      conf = parseToml(data, settings.prefPath);
+    } catch (const std::exception &e) {
+      if (extension == ".toml")
+        throw;
+      writeLog(LOG_LEVEL_DEBUG, "PREFERENCE_TOML_PROBE_FAILED detail=" +
+                                    summarizeSensitiveTextForLog(e.what()));
+    }
+    if (!conf.is_empty() && toml::find_or<int>(conf, "version", 0)) {
+      failure_event = "PREFERENCE_TOML_APPLY_FAILED";
+      readTOMLConf(settings, conf, load);
+      return "TOML";
+    }
+    if (extension == ".toml")
+      throw std::invalid_argument("TOML 偏好设置缺少有效的 version 字段。");
+  }
+
+  failure_event = "PREFERENCE_INI_PARSE_FAILED";
+  INIReader ini;
+  ini.allow_dup_section_titles = true;
+  if (ini.parse(std::move(data)) != INIREADER_EXCEPTION_NONE)
+    throw std::invalid_argument(ini.get_last_error());
+  if (ini.section_count() == 0)
+    throw std::invalid_argument("INI 偏好设置缺少有效的配置节。");
+  failure_event = "PREFERENCE_INI_APPLY_FAILED";
+  readINIConf(settings, ini, load);
+  return "INI";
+}
+
+static void finalizeRuntimeSettings(Settings &settings,
+                                    const Settings &previous) {
+  if (!settings.enableRuleGen) {
+    settings.overwriteOriginalRules = false;
+    settings.updateRulesetOnRequest = false;
+  }
+  finalizeBasicEnvironmentSettings(settings);
+  finalizeManagedConfig(settings);
+  finalizeSecuritySettings(settings);
+  finalizePerformanceSettings(settings);
+  finalizeDashboardAuthSettings(settings);
+  if (previous.configGeneration != 0) {
+    if (settings.listenAddress != previous.listenAddress ||
+        settings.listenPort != previous.listenPort ||
+        settings.statisticsEnabled != previous.statisticsEnabled) {
+      throw std::invalid_argument(
+          "listener and statistics enablement changes require a process restart");
+    }
+    if (settings.statisticsEnabled &&
+        (settings.statisticsDataDir != previous.statisticsDataDir ||
+         settings.statisticsFlushInterval != previous.statisticsFlushInterval ||
+         settings.statisticsGeoProvider != previous.statisticsGeoProvider ||
+         settings.statisticsCountryHeaders != previous.statisticsCountryHeaders ||
+         settings.statisticsChinaRegionHeaders != previous.statisticsChinaRegionHeaders))
+      throw std::invalid_argument("statistics storage and geo changes require a process restart");
+  }
+  prepareSchedule(settings, previous);
+  configureResourceControl(settings, previous);
+  if (!settings.updateRulesetOnRequest &&
+      settings.customRulesets == previous.customRulesets &&
+      settings.allowInsecureTls == previous.allowInsecureTls &&
+      settings.proxyRuleset == previous.proxyRuleset &&
+      settings.proxyBypass == previous.proxyBypass &&
+      settings.maxAllowedDownloadSize == previous.maxAllowedDownloadSize &&
+      settings.cacheRuleset == previous.cacheRuleset &&
+      settings.serveCacheOnFetchFail == previous.serveCacheOnFetchFail)
+    settings.rulesetsContent = previous.rulesetsContent;
+  ++settings.configGeneration;
+}
+
+bool readConf() {
+  guarded_mutex guard(gMutexConfigure);
+  writeLog(LOG_LEVEL_INFO, "正在加载偏好设置...");
+
+  const auto previous = captureSettingsSnapshot();
+  auto next = std::make_shared<Settings>();
+  PreferenceLoad load{{}, next->maxAllowedDownloadSize};
+  next->maxAllowedDownloadSize = previous->maxAllowedDownloadSize;
+  next->prefPath = global.prefPath;
+  next->CFWChildProcess = global.CFWChildProcess;
+  next->updateRulesetOnRequest = global.CFWChildProcess;
+  next->generatorMode = global.generatorMode;
+  next->generateProfiles = global.generateProfiles;
+  next->configGeneration = previous->configGeneration;
+  // Missing security keys on a CFW reload must not silently revert a
+  // restricted instance to the LAN compatibility profile.
+  if (previous->configGeneration != 0) {
+    next->securityProfile = previous->securityProfile;
+    next->securityDiagnostics.profileSource = "reload-retained";
+  }
+
+  const char *failure_event = "PREFERENCE_FILE_READ_FAILED";
+  try {
+    // Imports consult effectiveSettings() while parsing. Only this thread
+    // should see the candidate until validation and runtime setup succeed.
+    ScopedSettingsView scope(next);
+    const char *format =
+        readPreferenceFile(*next, load, failure_event);
+    next->maxAllowedDownloadSize = load.download_limit;
+    finalizeRuntimeSettings(*next, *previous);
+    writeLog(LOG_LEVEL_INFO, std::string("已加载 ") + format + " 格式偏好设置。");
+    if (previous->configGeneration == 0)
+      global = *next;
+    publishSettingsSnapshot(std::move(next));
     return true;
-  } catch (std::exception &e) {
-    return restorePreviousSettings("PREFERENCE_INI_APPLY_FAILED detail=" +
-                                   summarizeSensitiveTextForLog(e.what()));
+  } catch (const std::exception &e) {
+    load.log.set(previous->logLevel);
+    writeLog(LOG_LEVEL_FATAL, std::string(failure_event) + " detail=" +
+                                  summarizeSensitiveTextForLog(e.what()));
+    writeLog(LOG_LEVEL_FATAL, "偏好设置加载失败，已保留上一份有效配置。");
+    return false;
   }
 }
 

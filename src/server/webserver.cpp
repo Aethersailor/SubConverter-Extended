@@ -275,13 +275,3 @@ std::string httpStaticContentType(const std::string &path) {
 }
 
 void WebServer::stop_web_server() { SERVER_EXIT_FLAG = true; }
-
-void WebServer::set_client_ip_policy(const client_ip::Policy &policy) {
-  std::lock_guard<std::mutex> lock(client_ip_policy_mutex_);
-  client_ip_policy_ = policy;
-}
-
-client_ip::Policy WebServer::client_ip_policy() const {
-  std::lock_guard<std::mutex> lock(client_ip_policy_mutex_);
-  return client_ip_policy_;
-}

@@ -195,8 +195,7 @@ void cron_tick_caller() {
     webServer.stop_web_server();
     return;
   }
-  if (global.enableCron)
-    cron_tick();
+  cron_tick();
   if (global.statisticsEnabled)
     statistics::tick();
 }
@@ -344,29 +343,7 @@ int main(int argc, char *argv[]) {
     refreshRulesets(global.customRulesets, global.rulesetsContent);
   startResourceControlRuntime();
 
-  auto normalize_managed_prefix = [](const std::string &raw_value) {
-    std::string value = trimWhitespace(raw_value, true, true);
-    while (value.size() > 1 && value.back() == '/' && !endsWith(value, "://"))
-      value.pop_back();
-    return value;
-  };
-  global.managedConfigPrefix = normalize_managed_prefix(global.managedConfigPrefix);
-  std::string env_managed_config_prefix =
-      normalize_managed_prefix(getEnv("MANAGED_CONFIG_PREFIX"));
-  std::string env_managed_prefix =
-      normalize_managed_prefix(getEnv("MANAGED_PREFIX"));
-  if (!env_managed_config_prefix.empty() && !env_managed_prefix.empty() &&
-      env_managed_config_prefix != env_managed_prefix) {
-    writeLog(LOG_LEVEL_WARNING,
-             "同时设置了 MANAGED_CONFIG_PREFIX 和 MANAGED_PREFIX，使用 "
-             "MANAGED_CONFIG_PREFIX。");
-  }
-  if (!env_managed_config_prefix.empty())
-    global.managedConfigPrefix = env_managed_config_prefix;
-  else if (!env_managed_prefix.empty())
-    global.managedConfigPrefix = env_managed_prefix;
-  global.templateVars["managed_config_prefix"] = global.managedConfigPrefix;
-  publishSettingsSnapshot(global);
+  publishSettingsSnapshot(std::make_shared<const Settings>(global));
 
   if (global.generatorMode)
     return simpleGenerator();
@@ -418,10 +395,6 @@ int main(int argc, char *argv[]) {
   webServer.append_response("GET", "/getruleset", "text/plain;charset=utf-8",
                             getRuleset);
 
-  std::string env_port = getEnv("PORT");
-  if (getEnv("SUBCONVERTER_LISTEN_PORT").empty() && !env_port.empty())
-    global.listenPort = to_int(env_port, global.listenPort);
-  publishSettingsSnapshot(global);
   const std::string runtime_state_path = publishRuntimeState();
   defer(if (!runtime_state_path.empty())
             std::remove(runtime_state_path.c_str());)

@@ -1112,11 +1112,12 @@ std::string serializeDashboard(const DashboardSnapshot &snapshot) {
   const uint64_t expected_response_cache = calculated.cache_bytes;
   const uint64_t expected_ruleset_cache = calculated.cache_bytes;
   const uint64_t expected_external_cache = calculated.cache_bytes;
+  const auto max_download_size = effectiveSettings().maxAllowedDownloadSize;
   const bool fetch_contract_applied =
-      global.maxAllowedDownloadSize > 0 &&
+      max_download_size > 0 &&
       validateForceMaxFetchContract(
           calculated,
-          static_cast<uint64_t>(global.maxAllowedDownloadSize));
+          static_cast<uint64_t>(max_download_size));
   const bool force_max_applied =
       resources.effective_mode == "force_max" && calculated.valid &&
       fetch_contract_applied && beast_connections.running &&

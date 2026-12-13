@@ -133,10 +133,6 @@ class WebServer
 public:
     std::atomic_bool SERVER_EXIT_FLAG{false};
 
-    // file server
-    bool serve_file = false;
-    std::string serve_file_root;
-
     // basic authentication
     bool require_auth = false;
     std::string auth_user, auth_password, auth_realm = "Please enter username and password:";
@@ -150,26 +146,9 @@ public:
         responses.push_back({method, uri, content_type, response, std::move(async_response)});
     }
 
-    void append_redirect(const std::string &uri, const std::string &target)
-    {
-        redirect_map[uri] = target;
-    }
-
-    void reset_redirect()
-    {
-        std::map<std::string, std::string>().swap(redirect_map);
-    }
-
     int start_web_server(listener_args *args);
-    void set_client_ip_policy(const client_ip::Policy &policy);
-    client_ip::Policy client_ip_policy() const;
 
     std::vector<responseRoute> responses;
-    string_map redirect_map;
-
-private:
-    mutable std::mutex client_ip_policy_mutex_;
-    client_ip::Policy client_ip_policy_;
 };
 
 #endif // WEBSERVER_H_INCLUDED

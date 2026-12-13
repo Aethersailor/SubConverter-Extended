@@ -1616,7 +1616,7 @@ ResourceEnvelope probeCurrentResourceEnvelope() noexcept {
   return resourceEnvelopeFromSnapshot(snapshot);
 }
 
-void configureResourceControl(Settings &settings) {
+void configureResourceControl(Settings &settings, const Settings &previous) {
   const std::string normalized =
       toLower(trimWhitespace(settings.resourceControl, true, true));
   const std::optional<ResourceControlMode> parsed =
@@ -1625,27 +1625,39 @@ void configureResourceControl(Settings &settings) {
     throw std::invalid_argument(
         "advanced.resource_control must be compat, adaptive, or force_max");
   settings.resourceControl = normalized;
+  if (previous.configGeneration != 0) {
+    // Executors retain their startup budgets. A CFW reload must not rebuild
+    // them from current usage or reset the live controller's permits.
+    const auto startup = resourceControlSnapshot();
+    if (startup.mode != normalized ||
+        startup.hardware_pin != settings.forceMaxCurveFingerprint ||
+        startup.configured_cpu_cap != static_cast<uint64_t>(settings.maxConcurThreads) ||
+        startup.configured_pending_connections !=
+            static_cast<uint64_t>(std::max(1, settings.maxPendingConns)) ||
+        startup.configured_deadline_ms != static_cast<uint64_t>(settings.requestDeadlineMs))
+      throw std::invalid_argument(
+          "advanced resource-capacity changes require a process restart");
+    settings.resourceControlEffective = previous.resourceControlEffective;
+    settings.maxConcurThreads = previous.maxConcurThreads;
+    settings.maxPendingConns = previous.maxPendingConns;
+    settings.mrsWorkspaceBytes = previous.mrsWorkspaceBytes;
+    if (*parsed == ResourceControlMode::ForceMax) {
+      const auto &budget = startup.calculated_force_max_budget;
+      if (settings.maxAllowedDownloadSize == 0)
+        settings.maxAllowedDownloadSize = static_cast<long>(forceMaxDerivedDownloadLimit(budget));
+      if (settings.maxAllowedDownloadSize <= 0 ||
+          !validateForceMaxFetchContract(budget, settings.maxAllowedDownloadSize))
+        throw std::invalid_argument("maximum download size exceeds force_max capacity");
+    }
+    return;
+  }
+
   // Include the public DNS workers in the measured startup thread and memory
   // footprint. Slow lookups must not occupy the blocking-I/O lane.
   if (*parsed == ResourceControlMode::ForceMax &&
       (settings.securityProfile == "public" || settings.securityProfile == "strict"))
     preparePublicDnsResolver(settings.maxConcurThreads);
   ResourceControlSnapshot snapshot = discover(settings, *parsed);
-  {
-    std::lock_guard<std::mutex> lock(runtime.mutex);
-    if (runtime.configuration_frozen &&
-        (runtime.snapshot.mode != snapshot.mode ||
-         runtime.snapshot.hardware_pin != snapshot.hardware_pin ||
-         runtime.snapshot.configured_cpu_cap != snapshot.configured_cpu_cap ||
-         runtime.snapshot.configured_pending_connections !=
-             snapshot.configured_pending_connections ||
-         runtime.snapshot.configured_deadline_ms !=
-             snapshot.configured_deadline_ms ||
-         runtime.snapshot.hardware_fingerprint !=
-             snapshot.hardware_fingerprint))
-      throw std::invalid_argument(
-          "advanced resource-capacity changes require a process restart");
-  }
   const bool apply_force_max = *parsed == ResourceControlMode::ForceMax;
   if (apply_force_max &&
       !forceMaxStartupBudgetReady(

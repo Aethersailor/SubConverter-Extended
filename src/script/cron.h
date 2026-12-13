@@ -1,7 +1,9 @@
 #ifndef CRON_H_INCLUDED
 #define CRON_H_INCLUDED
 
-void refresh_schedule();
-size_t cron_tick();
+struct Settings;
+
+void prepareSchedule(Settings &next, const Settings &previous);
+void cron_tick();
 
 #endif // CRON_H_INCLUDED

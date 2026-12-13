@@ -466,7 +466,7 @@ inline bool hardwarePinMatches(
           snapshot.hardware_fingerprint == configured_hardware_pin);
 }
 
-void configureResourceControl(Settings &settings);
+void configureResourceControl(Settings &settings, const Settings &previous);
 ResourceControlSnapshot resourceControlSnapshot();
 ResourceEnvelope probeCurrentResourceEnvelope() noexcept;
 void startResourceControlRuntime();

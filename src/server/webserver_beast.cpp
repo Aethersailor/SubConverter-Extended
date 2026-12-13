@@ -24,6 +24,7 @@
 #include <curl/curlver.h>
 
 #include "handler/settings.h"
+#include "handler/settings_view.h"
 #include "runtime/transport_admission.h"
 #include "server/webserver.h"
 #include "server/webserver_beast.h"
@@ -841,7 +842,9 @@ void BeastSession::process() {
       context_->setCostClass(RequestCostClass::Low);
     else if (request.url == "/getruleset")
       context_->setCostClass(RequestCostClass::Medium);
-    const client_ip::Policy policy = state_->server.client_ip_policy();
+    auto settings = captureSettingsSnapshot();
+    ScopedSettingsView settings_scope(settings);
+    const auto &policy = settings->dashboardClientIpPolicy;
     if (policy.enabled()) {
       std::vector<std::string> values;
       const char *header = client_ip::headerName(policy.header);
@@ -964,9 +967,9 @@ void BeastSession::process() {
         }
       }
       if (!routed) {
-        const auto redirect = state_->server.redirect_map.find(request.url);
+        const auto redirect = settings->aliases.find(request.url);
         if (incoming.method() == http::verb::get &&
-            redirect != state_->server.redirect_map.end()) {
+            redirect != settings->aliases.end()) {
           routed = true;
           std::string location = redirect->second;
           location += location.find('?') == std::string::npos ? '?' : '&';
@@ -978,9 +981,9 @@ void BeastSession::process() {
           response.headers["Location"] = location;
         } else if ((incoming.method() == http::verb::get ||
                     incoming.method() == http::verb::head) &&
-                   state_->server.serve_file) {
+                   !settings->serveFileRoot.empty()) {
           const StaticFileResult static_result = safeStaticFile(
-              state_->server.serve_file_root, request.url, outgoing.body(),
+              settings->serveFileRoot, request.url, outgoing.body(),
               response.content_type);
           if (static_result == StaticFileResult::File) {
             routed = true;
