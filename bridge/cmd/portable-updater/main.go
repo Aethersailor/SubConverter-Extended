@@ -230,36 +230,19 @@ func (u *updater) baseState() updateState {
 }
 
 func (u *updater) readState() updateState {
-	state := u.baseState()
+	current := u.baseState()
+	var state updateState
 	if err := readJSONFile(u.statePath, maxStateFileSize, &state); err != nil || state.Schema != stateSchema {
-		return u.baseState()
+		return current
 	}
-	if current, err := u.currentBuildInfo(u.root); err == nil {
-		state.CurrentVersion = current.Version
-	}
-	state.Architecture = u.arch
-	state.RollbackAvailable = false
-	state.RollbackVersion = ""
-	if rollback, err := u.currentBuildInfo(u.rollbackRoot()); err == nil {
-		state.RollbackAvailable = true
-		state.RollbackVersion = rollback.Version
-	}
+	state.CurrentVersion = current.CurrentVersion
+	state.Architecture = current.Architecture
+	state.RollbackAvailable = current.RollbackAvailable
+	state.RollbackVersion = current.RollbackVersion
 	return state
 }
 
 func (u *updater) writeState(state updateState) error {
-	state.Schema = stateSchema
-	state.UpdatedAt = time.Now().Unix()
-	if current, err := u.currentBuildInfo(u.root); err == nil {
-		state.CurrentVersion = current.Version
-	}
-	state.Architecture = u.arch
-	state.RollbackAvailable = false
-	state.RollbackVersion = ""
-	if rollback, err := u.currentBuildInfo(u.rollbackRoot()); err == nil {
-		state.RollbackAvailable = true
-		state.RollbackVersion = rollback.Version
-	}
 	return writeJSONAtomic(u.statePath, state, 0o600)
 }
 
@@ -267,12 +250,13 @@ func (u *updater) emitState(state updateState) error {
 	if err := u.writeState(state); err != nil {
 		return err
 	}
-	encoded, err := json.Marshal(state)
-	if err != nil {
-		return err
-	}
-	fmt.Println(string(encoded))
+	// A completed install must still signal the launcher to restart if stdout fails.
+	_ = printState(state)
 	return nil
+}
+
+func printState(state updateState) error {
+	return json.NewEncoder(os.Stdout).Encode(state)
 }
 
 func (u *updater) rollbackRoot() string {
@@ -408,7 +392,7 @@ func main() {
 
 	switch command {
 	case "status":
-		err = u.emitState(u.readState())
+		err = printState(u.readState())
 	case "check":
 		exitCode, err = u.withLock(func() (int, error) { return 0, u.checkAndEmit(false) })
 	case "apply":

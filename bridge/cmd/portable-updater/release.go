@@ -66,7 +66,6 @@ type releaseMetadata struct {
 	Version        string
 	Revision       string
 	BuildDate      string
-	AssetName      string
 	AssetURL       string
 	AssetSize      int64
 	AssetSHA256    string
@@ -437,7 +436,6 @@ func (u *updater) metadataFromAPI(ctx context.Context, source string) (releaseMe
 		Version:        manifest.Version,
 		Revision:       manifest.Revision,
 		BuildDate:      manifest.BuildDate,
-		AssetName:      assetName,
 		AssetURL:       targetAsset.BrowserDownloadURL,
 		AssetSize:      manifestTarget.Size,
 		AssetSHA256:    manifestTarget.SHA256,
@@ -474,7 +472,6 @@ func (u *updater) metadataFromLatestManifest(ctx context.Context) (releaseMetada
 			Version:        manifest.Version,
 			Revision:       manifest.Revision,
 			BuildDate:      manifest.BuildDate,
-			AssetName:      assetName,
 			AssetURL:       expectedAssetURL(manifest.Version, assetName),
 			AssetSize:      asset.Size,
 			AssetSHA256:    asset.SHA256,
@@ -552,14 +549,10 @@ func (u *updater) checkAndEmit(silent bool) error {
 	if err != nil {
 		return err
 	}
-	if err := u.writeState(state); err != nil {
-		return err
+	if silent {
+		return u.writeState(state)
 	}
-	if !silent {
-		encoded, _ := json.Marshal(state)
-		fmt.Println(string(encoded))
-	}
-	return nil
+	return u.emitState(state)
 }
 
 func (u *updater) downloadRelease(ctx context.Context, metadata releaseMetadata) (string, string, error) {
@@ -567,7 +560,6 @@ func (u *updater) downloadRelease(ctx context.Context, metadata releaseMetadata)
 	if err := os.MkdirAll(downloadDir, 0o700); err != nil {
 		return "", "", err
 	}
-	finalPath := filepath.Join(downloadDir, metadata.AssetName)
 	var failures []string
 	for _, source := range u.downloadSources() {
 		target, err := proxiedDownloadURL(source, metadata.AssetURL)
@@ -587,14 +579,7 @@ func (u *updater) downloadRelease(ctx context.Context, metadata releaseMetadata)
 			failures = append(failures, fmt.Sprintf("%s: %v", source, err))
 			continue
 		}
-		if err := os.Rename(temporaryPath, finalPath); err != nil {
-			_ = os.Remove(temporaryPath)
-			return "", "", err
-		}
-		if err := syncDirectory(downloadDir); err != nil {
-			return "", "", err
-		}
-		return finalPath, source, nil
+		return temporaryPath, source, nil
 	}
 	return "", "", fmt.Errorf("all portable archive sources failed: %s", strings.Join(failures, "; "))
 }
@@ -650,7 +635,7 @@ func (u *updater) auto() (int, error) {
 	}
 	if _, err := os.Stat(u.statePath); err == nil {
 		state := u.readState()
-		if state.OK && state.State != "error" && state.UpdatedAt > 0 &&
+		if state.OK && state.State != "idle" && state.State != "error" && state.UpdatedAt > 0 &&
 			time.Since(time.Unix(state.UpdatedAt, 0)) < time.Duration(u.config.CheckIntervalSeconds)*time.Second {
 			return 0, nil
 		}

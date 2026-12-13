@@ -62,6 +62,7 @@ func (u *updater) apply() (int, error) {
 	if err != nil {
 		return 1, err
 	}
+	defer os.Remove(archivePath)
 	metadata.DownloadSource = downloadSource
 	candidateRoot, err := u.extractCandidate(archivePath)
 	if err != nil {
