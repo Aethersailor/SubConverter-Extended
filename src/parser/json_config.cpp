@@ -44,9 +44,9 @@ void parseVmessOutbound(const rapidjson::Value &outbound, const rapidjson::Value
     const auto &user = server["users"][0];
     std::string net, tls, sni, type, path, host, edge;
     std::string streamset = "streamSettings", tcpset = "tcpSettings", wsset = "wsSettings";
-    regGetMatch(content, "((?i)streamsettings)", 2, 0, &streamset);
-    regGetMatch(content, "((?i)tcpsettings)", 2, 0, &tcpset);
-    regGetMatch(content, "((?i)wssettings)", 2, 0, &wsset);
+    regExtract(content, "((?i)streamsettings)", {nullptr, &streamset});
+    regExtract(content, "((?i)tcpsettings)", {nullptr, &tcpset});
+    regExtract(content, "((?i)wssettings)", {nullptr, &wsset});
 
     const auto readHeaders = [&](const rapidjson::Value &settings) {
         if (settings.HasMember("headers")) {

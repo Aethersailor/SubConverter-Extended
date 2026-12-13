@@ -29,6 +29,13 @@ inline bool isHttpSchemeLink(const std::string &link) {
   return isHttpScheme(extractHierarchicalScheme(link));
 }
 
+// Callers first distinguish HTTP links from explicit nodes and Telegram links.
+inline bool httpHasSubscriptionPath(const std::string &link) {
+  const size_t begin = link.find("://") + 3;
+  const size_t path = link.find_first_of("/?", begin);
+  return path != std::string::npos && (link[path] == '?' || path + 1 < link.size());
+}
+
 // An explicit node marker avoids guessing whether an HTTP URL is a proxy or a
 // subscription. Keep this URI deliberately narrow: Mihomo ignores HTTP proxy
 // URI paths and queries, and its userinfo decoder can lose complex passwords.

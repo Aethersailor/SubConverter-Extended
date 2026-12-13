@@ -60,6 +60,7 @@ INCLUDE("${CMAKE_CURRENT_SOURCE_DIR}/cmake/bundled_yaml_cpp.cmake")
 SET(YAML_CPP_LIBRARY yaml-cpp::yaml-cpp)
 
 SET(SUBCONVERTER_EXPORT_SOURCES
+    src/generator/config/node_matcher.cpp
     src/generator/config/subexport.cpp
     src/generator/config/export_clash.cpp
     src/generator/config/export_links.cpp

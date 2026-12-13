@@ -600,10 +600,11 @@ bool readLegacyQuanX(const string_array &configs, const std::string &kind, Proxy
     return true;
 }
 
-bool parseConfigLine(const std::string &line, INIReader &ini, Proxy &node) {
-    static const std::string proxystr = "(.*?)\\s*=\\s*(.*)";
+bool parseConfigLine(const std::string &line, CompiledRegex &assignment,
+                     INIReader &ini, Proxy &node) {
     std::string remarks, config;
-    regGetMatch(line, proxystr, 3, 0, &remarks, &config);
+    if (!assignment.extract(line, {nullptr, &remarks, &config}))
+        return false;
     const auto fields = splitProxyFields(config);
     if (fields.empty() || (fields.size() < 3 && fields.front() != "wireguard"))
         return false;
@@ -640,6 +641,10 @@ bool parseConfigLine(const std::string &line, INIReader &ini, Proxy &node) {
 namespace subparser {
 
 bool explodeSurge(const std::string &surge, std::vector<Proxy> &nodes) {
+    // Even WireGuard section references require a comma after the protocol.
+    if (surge.find(',') == std::string::npos || surge.find('=') == std::string::npos)
+        return false;
+
     INIReader ini;
     ini.store_isolated_line = true;
     ini.keep_empty_section = false;
@@ -652,22 +657,19 @@ bool explodeSurge(const std::string &surge, std::vector<Proxy> &nodes) {
     else
         ini.parse(surge);
 
-    if (!ini.section_exist("Proxy") && !ini.section_exist("server_local"))
-        return false;
-    string_multimap proxies;
+    const auto before = nodes.size();
+    CompiledRegex assignment(R"((.*?)\s*=\s*(.*))", CompiledRegexMode::Search);
     for (const auto *section : {"Proxy", "server_local"}) {
-        if (!ini.section_exist(section))
+        const auto *entries = ini.section_items(section);
+        if (!entries)
             continue;
-        string_multimap entries;
-        ini.get_items(section, entries);
-        proxies.merge(entries);
+        for (const auto &entry : *entries) {
+            Proxy node;
+            if (parseConfigLine(entry.second, assignment, ini, node))
+                appendIndexedNode(nodes, std::move(node));
+        }
     }
-    for (const auto &entry : proxies) {
-        Proxy node;
-        if (parseConfigLine(entry.second, ini, node))
-            appendIndexedNode(nodes, std::move(node));
-    }
-    return !nodes.empty();
+    return nodes.size() != before;
 }
 
 } // namespace subparser

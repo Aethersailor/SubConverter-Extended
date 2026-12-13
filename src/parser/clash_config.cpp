@@ -555,7 +555,8 @@ namespace subparser {
 bool parseClash(std::string &content, std::vector<Proxy> &nodes, bool surge_vless) {
     if (!regFind(content, "\"?(Proxy|proxies)\"?:"))
         return false;
-    regGetMatch(content, R"(^(?:Proxy|proxies):$\s(?:(?:^ +?.*$| *?-.*$|)\s?)+)", 1, &content);
+    regExtract(content, R"(^(?:Proxy|proxies):$\s(?:(?:^ +?.*$| *?-.*$|)\s?)+)",
+               {&content});
     Node root = YAML::Load(content);
     if (!root.size() || (!root["Proxy"].IsDefined() && !root["proxies"].IsDefined()))
         return false;

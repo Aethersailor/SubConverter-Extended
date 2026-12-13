@@ -187,8 +187,8 @@ struct Proxy {
   bool VlessSurgeCompatible = true;
   bool FlowShow = false;
   tribool DisableSni;
-  uint32_t UpSpeed;
-  uint32_t DownSpeed;
+  uint32_t UpSpeed = 0;
+  uint32_t DownSpeed = 0;
   String SNI;
   tribool ReduceRtt;
   String UdpRelayMode = "native";

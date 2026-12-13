@@ -1,6 +1,7 @@
 #ifndef REGEXP_H_INCLUDED
 #define REGEXP_H_INCLUDED
 
+#include <initializer_list>
 #include <memory>
 #include <string>
 #include <vector>
@@ -24,6 +25,7 @@ public:
 
     bool valid() const noexcept;
     bool matches(const std::string &subject);
+    bool extract(const std::string &subject, std::initializer_list<std::string *> outputs);
     std::string replace(const std::string &subject,
                         const std::string &replacement,
                         bool global = true);
@@ -37,7 +39,9 @@ bool regValid(const std::string &reg);
 bool regFind(const std::string &src, const std::string &match);
 std::string regReplace(const std::string &src, const std::string &match, const std::string &rep, bool global = true, bool multiline = true);
 bool regMatch(const std::string &src, const std::string &match);
-int regGetMatch(const std::string &src, const std::string &match, size_t group_count, ...);
+// Slot zero is the entire match. A null output skips a capture.
+bool regExtract(const std::string &src, const std::string &pattern,
+                std::initializer_list<std::string *> outputs);
 std::vector<std::string> regGetAllMatch(const std::string &src, const std::string &match, bool group_only = false);
 std::string regTrim(const std::string &src);
 

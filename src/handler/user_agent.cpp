@@ -117,8 +117,7 @@ UserAgentMatch matchUserAgent(const std::string &user_agent,
 
     if (!profile.version_match.empty()) {
       std::string version;
-      if (regGetMatch(normalized_user_agent, profile.version_match, 2,
-                      static_cast<std::string *>(nullptr), &version))
+      if (!regExtract(normalized_user_agent, profile.version_match, {nullptr, &version}))
         continue;
       if (!profile.version_target.empty() &&
           !verGreaterEqual(version, profile.version_target))

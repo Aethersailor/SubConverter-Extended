@@ -830,9 +830,7 @@ StashGroupProviderSelection stashProvidersForGroup(
       });
     } else if (startsWith(rule, "!!GROUP=")) {
       static const std::string group_regex = R"(^!!GROUP=(.+?)(?:!!(.*))?$)";
-      if (regGetMatch(rule, group_regex, 3,
-                       static_cast<std::string *>(nullptr), &selector,
-                       &server_pattern) == 0) {
+      if (regExtract(rule, group_regex, {nullptr, &selector, &server_pattern})) {
         matched_dynamic_selector = true;
         add_matching([&](const StashProxyProvider &provider) {
           return !provider.source_tag.empty() &&

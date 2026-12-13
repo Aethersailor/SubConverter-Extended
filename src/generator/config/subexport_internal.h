@@ -6,6 +6,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "node_matcher.h"
 #include "subexport.h"
 
 namespace subexport {
@@ -75,11 +76,7 @@ std::string xrayLinkOption(const Proxy &proxy, const std::string &key);
 std::string shareLinkHost(const std::string &host);
 std::string hysteria2PortSpec(const Proxy &proxy);
 bool generatorPortIsValid(const std::string &value);
-bool parseProviderGroupIdMatcher(const std::string &rule, std::string &target,
-                                 std::string &real_rule);
 bool isV2RayProfileUuid(const std::string &value);
-bool parseSourceGroupRule(const std::string &rule, std::string &source_pattern,
-                          std::string &server_pattern);
 void processRemark(std::string &remark, const RemarkSet &used_remarks,
                    bool proc_comma = true);
 void prepareRemark(Proxy &node, const RemarkSet &used_remarks,

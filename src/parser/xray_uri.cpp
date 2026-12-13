@@ -203,7 +203,8 @@ void explodeStdVMess(std::string vmess, Proxy &node) {
     extractRemark(vmess, remarks);
     const std::string stdvmess_matcher =
             R"(^([a-z]+)(?:\+([a-z]+))?:([\da-f]{4}(?:[\da-f]{4}-){4}[\da-f]{12})-(\d+)@(.+):(\d+)(?:\/?\?(.*))?$)";
-    if (regGetMatch(vmess, stdvmess_matcher, 8, 0, &net, &tls, &id, &aid, &add, &port, &addition))
+    if (!regExtract(vmess, stdvmess_matcher,
+                    {nullptr, &net, &tls, &id, &aid, &add, &port, &addition}))
         return;
 
     switch (hash_(net)) {
@@ -241,7 +242,8 @@ void explodeShadowrocket(std::string rocket, Proxy &node) {
     addition = rocket.substr(pos + 1);
     rocket.erase(pos);
 
-    if (regGetMatch(urlSafeBase64Decode(rocket), "(.*?):(.*)@(.*):(.*)", 5, 0, &cipher, &id, &add, &port))
+    if (!regExtract(urlSafeBase64Decode(rocket), "(.*?):(.*)@(.*):(.*)",
+                    {nullptr, &cipher, &id, &add, &port}))
         return;
     if (port == "0")
         return;
@@ -286,7 +288,7 @@ void explodeKitsunebi(std::string kit, Proxy &node) {
     addition = kit.substr(pos + 1);
     kit = kit.substr(0, pos);
 
-    if (regGetMatch(kit, "(.*?)@(.*):(.*)", 4, 0, &id, &add, &port))
+    if (!regExtract(kit, "(.*?)@(.*):(.*)", {nullptr, &id, &add, &port}))
         return;
     pos = port.find('/');
     if (pos != std::string::npos) {

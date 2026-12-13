@@ -10,7 +10,6 @@
 #include "generator/template/templates.h"
 #include "handler/settings.h"
 #include "handler/settings_view.h"
-#include "nodemanip.h"
 #include "utils/bitwise.h"
 #include "utils/bounded_output.h"
 #include "utils/logger.h"
@@ -238,8 +237,10 @@ static void appendProviderEmojiOverrides(YAML::Node &overrides,
     if (!unsupported && (startsWith(pattern, "!!GROUP=") ||
                          startsWith(pattern, "!!GROUPID=") ||
                          startsWith(pattern, "!!INSERT="))) {
-      if (!applyMatcher(rule.Match, pattern, source) || pattern.empty())
+      NodeMatcher matcher(rule.Match);
+      if (!matcher.matchesSelector(source) || matcher.remarkPattern().empty())
         continue;
+      pattern = matcher.remarkPattern();
     } else if (!unsupported && startsWith(pattern, "!!")) {
       unsupported = true;
     }

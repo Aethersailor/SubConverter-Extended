@@ -2,7 +2,9 @@
 
 #include <algorithm>
 #include <cctype>
+#include <iterator>
 #include <unordered_set>
+#include "generator/config/node_matcher.h"
 #include "handler/settings_view.h"
 #include "handler/webget.h"
 #include "parser/mihomo_scheme_utils.h"
@@ -261,45 +263,7 @@ static bool isHttpSubscriptionLink(const std::string &link,
     return false;
   if (isLegacyHttpProxyUri(link))
     return false;
-  if (explicitly_remote)
-    return true;
-  const size_t protocol_end = link.find("://") + 3;
-  const size_t query_start = link.find('?', protocol_end);
-  if (query_start != std::string::npos)
-    return true;
-  const size_t path_start = link.find('/', protocol_end);
-  return path_start != std::string::npos &&
-         link.size() - path_start > 1;
-}
-
-static bool parseSourceGroupRule(const std::string &rule,
-                                 std::string &source_pattern,
-                                 std::string &server_pattern) {
-  static const std::string group_regex =
-      R"(^!!GROUP=(.+?)(?:!!(.*))?$)";
-  if (!startsWith(rule, "!!GROUP="))
-    return false;
-  source_pattern.clear();
-  server_pattern.clear();
-  return regGetMatch(rule, group_regex, 3,
-                     static_cast<std::string *>(nullptr), &source_pattern,
-                     &server_pattern) == 0 &&
-         !source_pattern.empty();
-}
-
-static bool parseGroupIdRule(const std::string &rule,
-                             std::string &group_id_pattern,
-                             std::string &server_pattern) {
-  static const std::string group_id_regex =
-      R"(^!!GROUPID=([\d\-+!,]+)(?:!!(.*))?$)";
-  if (!startsWith(rule, "!!GROUPID="))
-    return false;
-  group_id_pattern.clear();
-  server_pattern.clear();
-  return regGetMatch(rule, group_id_regex, 3,
-                     static_cast<std::string *>(nullptr), &group_id_pattern,
-                     &server_pattern) == 0 &&
-         !group_id_pattern.empty();
+  return explicitly_remote || mihomo::httpHasSubscriptionPath(link);
 }
 
 static bool remotePolicyRegexIsSafe(const std::string &pattern) {
@@ -357,8 +321,8 @@ static std::string quanxRemoteCapabilityReason(
         return "unsupported-group-selector";
 
       std::string selector, server_pattern;
-      if (parseGroupIdRule(rule, selector, server_pattern) ||
-          parseSourceGroupRule(rule, selector, server_pattern)) {
+      if (subexport::parseProviderGroupIdMatcher(rule, selector, server_pattern) ||
+          subexport::parseSourceGroupRule(rule, selector, server_pattern)) {
         if (startsWith(rule, "!!GROUP=") && !regValid(selector))
           return "invalid-group-regex";
         if (!server_pattern.empty() &&
@@ -444,10 +408,10 @@ static std::string policyPathCapabilityReason(
 
       std::string selector, server_pattern;
       const bool group_id_selector =
-          parseGroupIdRule(rule, selector, server_pattern);
+          subexport::parseProviderGroupIdMatcher(rule, selector, server_pattern);
       const bool source_selector =
           !group_id_selector &&
-          parseSourceGroupRule(rule, selector, server_pattern);
+          subexport::parseSourceGroupRule(rule, selector, server_pattern);
       if (group_id_selector || source_selector) {
         if (startsWith(rule, "!!GROUP=") && !regValid(selector))
           return "invalid-group-regex";
@@ -502,12 +466,12 @@ static bool loonGroupRuleSelectsRemote(
     const std::string &rule,
     const std::vector<LoonProspectiveRemote> &remotes) {
   std::string selector, server_pattern;
-  if (parseGroupIdRule(rule, selector, server_pattern)) {
+  if (subexport::parseProviderGroupIdMatcher(rule, selector, server_pattern)) {
     return std::any_of(remotes.begin(), remotes.end(), [&](const auto &remote) {
       return matchRange(selector, remote.group_id);
     });
   }
-  if (parseSourceGroupRule(rule, selector, server_pattern)) {
+  if (subexport::parseSourceGroupRule(rule, selector, server_pattern)) {
     return std::any_of(remotes.begin(), remotes.end(), [&](const auto &remote) {
       return !remote.source_tag.empty() && regFind(remote.source_tag, selector);
     });
@@ -576,8 +540,8 @@ static std::string loonRemoteCapabilityReason(
         return "unsupported-group-selector";
 
       std::string selector, server_pattern;
-      if (parseGroupIdRule(rule, selector, server_pattern) ||
-          parseSourceGroupRule(rule, selector, server_pattern)) {
+      if (subexport::parseProviderGroupIdMatcher(rule, selector, server_pattern) ||
+          subexport::parseSourceGroupRule(rule, selector, server_pattern)) {
         if (startsWith(rule, "!!GROUP=") && !regValid(selector))
           return "invalid-group-regex";
         if (!server_pattern.empty() &&
@@ -625,13 +589,13 @@ static bool stashGroupRuleSelectsProvider(
     const std::string &rule,
     const std::vector<StashProspectiveProvider> &providers) {
   std::string selector, server_pattern;
-  if (parseGroupIdRule(rule, selector, server_pattern)) {
+  if (subexport::parseProviderGroupIdMatcher(rule, selector, server_pattern)) {
     return std::any_of(providers.begin(), providers.end(),
                        [&](const auto &provider) {
                          return matchRange(selector, provider.group_id);
                        });
   }
-  if (parseSourceGroupRule(rule, selector, server_pattern)) {
+  if (subexport::parseSourceGroupRule(rule, selector, server_pattern)) {
     return std::any_of(providers.begin(), providers.end(),
                        [&](const auto &provider) {
                          return !provider.source_tag.empty() &&
@@ -716,8 +680,8 @@ static std::string stashProxyProviderCapabilityReason(
         return "unsupported-group-selector";
 
       std::string selector, server_pattern;
-      if (parseGroupIdRule(rule, selector, server_pattern) ||
-          parseSourceGroupRule(rule, selector, server_pattern)) {
+      if (subexport::parseProviderGroupIdMatcher(rule, selector, server_pattern) ||
+          subexport::parseSourceGroupRule(rule, selector, server_pattern)) {
         if (startsWith(rule, "!!GROUP=") && !regValid(selector))
           return "invalid-group-regex";
         if (!server_pattern.empty() &&
@@ -782,8 +746,6 @@ SubStageResponse processSubscriptionNodes(
   ProxyPolicy &proxy = policy.subscription_proxy;
   extra_settings &ext = policy.generator;
 
-  RegexMatchConfigs stream_temp = settings.streamNodeRules,
-                    time_temp = settings.timeNodeRules;
   string_array urls;
   std::vector<Proxy> &nodes = state.nodes;
   std::vector<Proxy> insert_nodes;
@@ -873,8 +835,8 @@ SubStageResponse processSubscriptionNodes(
   parse_set.proxy = &proxy;
   parse_set.exclude_remarks = &lExcludeRemarks;
   parse_set.include_remarks = &lIncludeRemarks;
-  parse_set.stream_rules = &stream_temp;
-  parse_set.time_rules = &time_temp;
+  parse_set.stream_rules = &settings.streamNodeRules;
+  parse_set.time_rules = &settings.timeNodeRules;
   parse_set.sub_info = &subInfo;
   parse_set.parser_mode = parsed.target_descriptor->parser_mode;
   parse_set.surge_vless = parsed.target == "surge" && parsed.surge_version >= 6;
@@ -1801,6 +1763,12 @@ SubStageResponse processSubscriptionNodes(
     }
   }
 
+  // A suspended planning pass is discarded and rebuilt after its fetches.
+  if (resolution && resolution->require_resolved &&
+      ((resolution->missing && !resolution->missing->empty()) ||
+       (resolution->missing_imports && !resolution->missing_imports->empty())))
+    return {};
+
   explain.provider_count =
       ext.providers.size() + ext.stash_proxy_providers.size();
   explain.remote_subscription_count = ext.quanx_server_remotes.size() +
@@ -1855,12 +1823,11 @@ SubStageResponse processSubscriptionNodes(
   }
 
   argPrependInsert.define(settings.prependInsert);
-  if (argPrependInsert) {
-    std::move(nodes.begin(), nodes.end(), std::back_inserter(insert_nodes));
-    nodes.swap(insert_nodes);
-  } else {
-    std::move(insert_nodes.begin(), insert_nodes.end(),
-              std::back_inserter(nodes));
+  if (!insert_nodes.empty()) {
+    if (nodes.empty() || argPrependInsert)
+      nodes.swap(insert_nodes);
+    nodes.insert(nodes.end(), std::make_move_iterator(insert_nodes.begin()),
+                 std::make_move_iterator(insert_nodes.end()));
   }
 
   std::string filterScript = settings.filterScript;

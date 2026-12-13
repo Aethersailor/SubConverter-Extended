@@ -3,11 +3,9 @@
 #include <algorithm>
 #include <cctype>
 #include <climits>
-#include <optional>
 
 #include "handler/settings.h"
 #include "handler/settings_view.h"
-#include "nodemanip.h"
 #include "script/script_quickjs.h"
 #include "utils/bounded_output.h"
 #include "utils/base64/base64.h"
@@ -25,215 +23,6 @@ template <> struct qjs::js_traits<std::reference_wrapper<const Proxy>> {
 };
 #endif
 
-namespace {
-
-class PreparedRangeMatcher {
-public:
-  explicit PreparedRangeMatcher(const std::string &range) {
-    const string_array values = split(range, ",");
-    std::string range_begin_str, range_end_str;
-    static const std::string reg_num = "-?\\d+",
-                             reg_range = "(\\d+)-(\\d+)",
-                             reg_not = "\\!-?(\\d+)",
-                             reg_not_range = "\\!(\\d+)-(\\d+)",
-                             reg_less = "(\\d+)-",
-                             reg_more = "(\\d+)\\+";
-    for (const std::string &value : values) {
-      if (regMatch(value, reg_num)) {
-        terms_.push_back({TermKind::Equal, to_int(value, INT_MAX), 0});
-      } else if (regMatch(value, reg_range)) {
-        regGetMatch(value, reg_range, 3,
-                    static_cast<std::string *>(nullptr), &range_begin_str,
-                    &range_end_str);
-        terms_.push_back({TermKind::Range,
-                          to_int(range_begin_str, INT_MAX),
-                          to_int(range_end_str, INT_MIN)});
-      } else if (regMatch(value, reg_not)) {
-        terms_.push_back({TermKind::NotEqual,
-                          to_int(regReplace(value, reg_not, "$1"), INT_MAX),
-                          0});
-      } else if (regMatch(value, reg_not_range)) {
-        // Preserve the historical two-step parse and ordered overwrite
-        // behavior instead of redefining the range grammar in this change.
-        regGetMatch(value, reg_range, 3,
-                    static_cast<std::string *>(nullptr), &range_begin_str,
-                    &range_end_str);
-        terms_.push_back({TermKind::NotRange,
-                          to_int(range_begin_str, INT_MAX),
-                          to_int(range_end_str, INT_MIN)});
-      } else if (regMatch(value, reg_less)) {
-        terms_.push_back({TermKind::LessOrEqual,
-                          to_int(regReplace(value, reg_less, "$1"), INT_MAX),
-                          0});
-      } else if (regMatch(value, reg_more)) {
-        terms_.push_back({TermKind::GreaterOrEqual,
-                          to_int(regReplace(value, reg_more, "$1"), INT_MIN),
-                          0});
-      }
-    }
-  }
-
-  bool matches(int target) const {
-    bool match = false;
-    for (const Term &term : terms_) {
-      switch (term.kind) {
-      case TermKind::Equal:
-        if (term.first == target)
-          match = true;
-        break;
-      case TermKind::Range:
-        if (target >= term.first && target <= term.second)
-          match = true;
-        break;
-      case TermKind::NotEqual:
-        match = term.first != target;
-        break;
-      case TermKind::NotRange:
-        match = !(target >= term.first && target <= term.second);
-        break;
-      case TermKind::LessOrEqual:
-        if (term.first >= target)
-          match = true;
-        break;
-      case TermKind::GreaterOrEqual:
-        if (term.first <= target)
-          match = true;
-        break;
-      }
-    }
-    return match;
-  }
-
-private:
-  enum class TermKind {
-    Equal,
-    Range,
-    NotEqual,
-    NotRange,
-    LessOrEqual,
-    GreaterOrEqual,
-  };
-
-  struct Term {
-    TermKind kind;
-    int first;
-    int second;
-  };
-
-  std::vector<Term> terms_;
-};
-
-class PreparedGroupRule {
-public:
-  explicit PreparedGroupRule(const std::string &rule) {
-    std::string target;
-    static const std::string groupid_regex =
-        R"(^!!(?:GROUPID|INSERT)=([\d\-+!,]+)(?:!!(.*))?$)";
-    static const std::string group_regex =
-        R"(^!!(?:GROUP)=(.+?)(?:!!(.*))?$)";
-    static const std::string type_regex =
-        R"(^!!(?:TYPE)=(.+?)(?:!!(.*))?$)";
-    static const std::string port_regex =
-        R"(^!!(?:PORT)=(.+?)(?:!!(.*))?$)";
-    static const std::string server_regex =
-        R"(^!!(?:SERVER)=(.+?)(?:!!(.*))?$)";
-
-    if (startsWith(rule, "!!GROUP=")) {
-      kind_ = Kind::Group;
-      regGetMatch(rule, group_regex, 3,
-                  static_cast<std::string *>(nullptr), &target, &real_rule_);
-      selector_regex_.emplace(target, CompiledRegexMode::Search);
-    } else if (startsWith(rule, "!!GROUPID=") ||
-               startsWith(rule, "!!INSERT=")) {
-      kind_ = startsWith(rule, "!!INSERT=") ? Kind::Insert : Kind::GroupId;
-      regGetMatch(rule, groupid_regex, 3,
-                  static_cast<std::string *>(nullptr), &target, &real_rule_);
-      range_matcher_.emplace(target);
-    } else if (startsWith(rule, "!!TYPE=")) {
-      kind_ = Kind::Type;
-      regGetMatch(rule, type_regex, 3,
-                  static_cast<std::string *>(nullptr), &target, &real_rule_);
-      selector_regex_.emplace(target, CompiledRegexMode::FullMatch);
-    } else if (startsWith(rule, "!!PORT=")) {
-      kind_ = Kind::Port;
-      regGetMatch(rule, port_regex, 3,
-                  static_cast<std::string *>(nullptr), &target, &real_rule_);
-      range_matcher_.emplace(target);
-    } else if (startsWith(rule, "!!SERVER=")) {
-      kind_ = Kind::Server;
-      regGetMatch(rule, server_regex, 3,
-                  static_cast<std::string *>(nullptr), &target, &real_rule_);
-      selector_regex_.emplace(target, CompiledRegexMode::Search);
-    } else {
-      real_rule_ = rule;
-    }
-  }
-
-  bool matches(const Proxy &node) {
-    if (!matchesSelector(node))
-      return false;
-    if (real_rule_.empty())
-      return true;
-    if (!remark_regex_)
-      remark_regex_.emplace(real_rule_, CompiledRegexMode::Search);
-    return remark_regex_->matches(node.Remark);
-  }
-
-  const std::string &remarkPattern() const { return real_rule_; }
-
-  bool matchesSelector(const Proxy &node) {
-    static const std::map<ProxyType, const char *> types = {
-        {ProxyType::Shadowsocks, "SS"},      {ProxyType::ShadowsocksR, "SSR"},
-        {ProxyType::VMess, "VMESS"},         {ProxyType::Trojan, "TROJAN"},
-        {ProxyType::Snell, "SNELL"},         {ProxyType::HTTP, "HTTP"},
-        {ProxyType::HTTPS, "HTTPS"},         {ProxyType::SOCKS5, "SOCKS5"},
-        {ProxyType::WireGuard, "WIREGUARD"}, {ProxyType::VLESS, "VLESS"},
-        {ProxyType::Hysteria, "HYSTERIA"},   {ProxyType::Hysteria2, "HYSTERIA2"},
-        {ProxyType::TUIC, "TUIC"},           {ProxyType::AnyTLS, "ANYTLS"},
-        {ProxyType::Naive, "NAIVE"},         {ProxyType::Mieru, "MIERU"}};
-
-    switch (kind_) {
-    case Kind::Plain:
-      return true;
-    case Kind::Group:
-      return selector_regex_ && selector_regex_->matches(node.Group);
-    case Kind::GroupId:
-      return range_matcher_ && range_matcher_->matches(node.GroupId);
-    case Kind::Insert:
-      return range_matcher_ && range_matcher_->matches(-node.GroupId);
-    case Kind::Type:
-      return node.Type != ProxyType::Unknown && selector_regex_ &&
-             selector_regex_->matches(types.at(node.Type));
-    case Kind::Port:
-      return range_matcher_ && range_matcher_->matches(node.Port);
-    case Kind::Server:
-      return selector_regex_ && selector_regex_->matches(node.Hostname);
-    }
-    return false;
-  }
-
-private:
-  enum class Kind { Plain, Group, GroupId, Insert, Type, Port, Server };
-  Kind kind_ = Kind::Plain;
-  std::string real_rule_;
-  std::optional<CompiledRegex> selector_regex_;
-  std::optional<PreparedRangeMatcher> range_matcher_;
-  std::optional<CompiledRegex> remark_regex_;
-};
-
-} // namespace
-
-bool matchRange(const std::string &range, int target) {
-  return PreparedRangeMatcher(range).matches(target);
-}
-
-bool applyMatcher(const std::string &rule, std::string &real_rule,
-                  const Proxy &node) {
-  PreparedGroupRule prepared(rule);
-  real_rule = prepared.remarkPattern();
-  return prepared.matchesSelector(node);
-}
-
 namespace subexport {
 
 bool splitRenameGroupRule(const std::string &match,
@@ -242,7 +31,7 @@ bool splitRenameGroupRule(const std::string &match,
   static const std::string group_regex = R"(^!!(?:GROUP)=(.+?)(?:!!(.*))?$)";
   if (!startsWith(match, "!!GROUP="))
     return false;
-  regGetMatch(match, group_regex, 3, 0, &group_pattern, &name_pattern);
+  regExtract(match, group_regex, {nullptr, &group_pattern, &name_pattern});
   return true;
 }
 
@@ -331,41 +120,11 @@ bool generatorPortIsValid(const std::string &value) {
   }
 }
 
-bool parseProviderGroupIdMatcher(const std::string &rule,
-                                 std::string &target,
-                                 std::string &real_rule) {
-  static const std::string groupid_regex =
-      R"(^!!GROUPID=([\d\-+!,]+)(?:!!(.*))?$)";
-  if (!startsWith(rule, "!!GROUPID="))
-    return false;
-  target.clear();
-  real_rule.clear();
-  return regGetMatch(rule, groupid_regex, 3,
-                     static_cast<std::string *>(nullptr), &target,
-                     &real_rule) == 0 &&
-         !target.empty();
-}
-
 bool isV2RayProfileUuid(const std::string &value) {
   static const std::string pattern =
       "(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-"
       "[0-9a-f]{4}-[0-9a-f]{12}$";
   return regMatch(value, pattern);
-}
-
-bool parseSourceGroupRule(const std::string &rule,
-                               std::string &source_pattern,
-                               std::string &server_pattern) {
-  static const std::string group_regex =
-      R"(^!!GROUP=(.+?)(?:!!(.*))?$)";
-  if (!startsWith(rule, "!!GROUP="))
-    return false;
-  source_pattern.clear();
-  server_pattern.clear();
-  return regGetMatch(rule, group_regex, 3,
-                     static_cast<std::string *>(nullptr), &source_pattern,
-                     &server_pattern) == 0 &&
-         !source_pattern.empty();
 }
 
 void processRemark(std::string &remark, const RemarkSet &used_remarks,
@@ -496,7 +255,7 @@ void groupGenerate(const std::string &rule, const GroupNodes &nodelist,
   }
 #endif // NO_JS_RUNTIME
   else {
-    PreparedGroupRule prepared(rule);
+    NodeMatcher prepared(rule);
     std::unordered_set<std::string> seen(filtered_nodelist.begin(),
                                          filtered_nodelist.end());
     for (const Proxy &x : nodelist) {

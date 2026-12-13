@@ -312,8 +312,7 @@ void proxyToQuan(std::vector<Proxy> &nodes, INIReader &ini,
           celluar_matcher = R"(^(.*?),?celluar\s?=\s?(.*?)(,.*)$)", rem_a,
           rem_b;
       for (auto iter = x.Proxies.begin() + 1; iter != x.Proxies.end(); iter++) {
-        if (regGetMatch(*iter, celluar_matcher, 4, 0, &rem_a, &celluar,
-                        &rem_b)) {
+        if (!regExtract(*iter, celluar_matcher, {nullptr, &rem_a, &celluar, &rem_b})) {
           content += *iter + "\n";
           continue;
         }
