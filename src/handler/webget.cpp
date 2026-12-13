@@ -30,6 +30,8 @@
 
 #include "handler/cocr_source_url.h"
 #include "handler/cache_storage.h"
+#include "handler/fetch_cache.h"
+#include "handler/fetch_route.h"
 #include "handler/curl_handle_pool.h"
 #include "handler/settings.h"
 #include "handler/settings_view.h"
@@ -61,7 +63,6 @@
 #endif // _WIN32
 
 
-static auto user_agent_str = "clash.meta";
 
 bool outboundResolverMayUseThreads() noexcept
 {
@@ -87,754 +88,12 @@ struct curl_progress_data
     AsyncFetchFailure abort_reason = AsyncFetchFailure::None;
 };
 
-static std::atomic<uint64_t> cache_fetch_payload_retained_bytes{0};
-static std::atomic<uint64_t> cache_fetch_payload_peak_retained_bytes{0};
-
-struct CacheFetchPayload : OwnedWebGetAsyncPayload
-{
-    ~CacheFetchPayload()
-    {
-        cache_fetch_payload_retained_bytes.fetch_sub(
-            tracked_retained_bytes_, std::memory_order_relaxed);
-    }
-
-    bool succeeded() const noexcept
-    {
-        return status_code == 200 && failure == AsyncFetchFailure::None;
-    }
-
-    bool retainPayloadBytes()
-    {
-        const uint64_t bytes = content.size() + response_headers.size();
-        return reservePayloadBytes(bytes);
-    }
-
-    bool reservePayloadBytes(uint64_t bytes)
-    {
-        if(!retained_bytes.retain(bytes))
-            return false;
-        tracked_retained_bytes_ = bytes;
-        const uint64_t current = cache_fetch_payload_retained_bytes.fetch_add(
-                                     bytes, std::memory_order_relaxed) +
-                                 bytes;
-        uint64_t peak = cache_fetch_payload_peak_retained_bytes.load(
-            std::memory_order_relaxed);
-        while(current > peak &&
-              !cache_fetch_payload_peak_retained_bytes.compare_exchange_weak(
-                  peak, current, std::memory_order_relaxed,
-                  std::memory_order_relaxed))
-        {
-        }
-        return true;
-    }
-
-    void adoptPayloadBytes(RetainedResponseByteLease lease)
-    {
-        retained_bytes = std::move(lease);
-        const uint64_t bytes = retained_bytes.bytes();
-        tracked_retained_bytes_ = bytes;
-        const uint64_t current = cache_fetch_payload_retained_bytes.fetch_add(
-                                     bytes, std::memory_order_relaxed) +
-                                 bytes;
-        uint64_t peak = cache_fetch_payload_peak_retained_bytes.load(
-            std::memory_order_relaxed);
-        while(current > peak &&
-              !cache_fetch_payload_peak_retained_bytes.compare_exchange_weak(
-                  peak, current, std::memory_order_relaxed,
-                  std::memory_order_relaxed))
-        {
-        }
-    }
-
-    void releasePayloadBytes() noexcept
-    {
-        cache_fetch_payload_retained_bytes.fetch_sub(
-            tracked_retained_bytes_, std::memory_order_relaxed);
-        tracked_retained_bytes_ = 0;
-        retained_bytes.reset();
-    }
-
-private:
-    uint64_t tracked_retained_bytes_ = 0;
-};
-
-static void storeCachePayload(const std::string &path, const std::string &header_path,
-                              const CacheFetchPayload &payload)
-{
-    const CacheUpdateResult cache_update = updateCacheFiles(
-        path, header_path, payload.content, payload.response_headers);
-    if(cache_update == CacheUpdateResult::Unchanged)
-        writeLog(LOG_LEVEL_WARNING,
-                 "CACHE_UPDATE_FAILED body=unchanged headers=unchanged; "
-                 "本次已获取内容仍将直接返回。");
-    else if(cache_update ==
-            CacheUpdateResult::UnchangedHeadersInvalidated)
-        writeLog(LOG_LEVEL_WARNING,
-                 "CACHE_UPDATE_FAILED body=unchanged "
-                 "headers=invalidated; 本次已获取内容仍将直接返回。");
-    else if(cache_update == CacheUpdateResult::BodyCommittedUnsynced)
-        writeLog(LOG_LEVEL_WARNING,
-                 "CACHE_BODY_COMMITTED durability=unconfirmed "
-                 "headers=invalidated; 本次已获取内容仍将直接返回。");
-    else if(cache_update == CacheUpdateResult::HeadersInvalidated)
-        writeLog(LOG_LEVEL_WARNING,
-                 "CACHE_BODY_COMMITTED durability=confirmed "
-                 "headers=invalidated; 本次已获取内容仍将直接返回。");
-}
-
-using SharedCacheFetchPayload = std::shared_ptr<const CacheFetchPayload>;
-
-enum class CacheFetchOwnerKind : uint8_t
-{
-    Sync,
-    Async,
-};
-
-class CacheFetchOperation
-{
-public:
-    enum class AttachResult
-    {
-        Attached,
-        Completed,
-        Abandoned,
-        Retired,
-    };
-
-    using Callback = std::function<void(SharedCacheFetchPayload,
-                                        std::exception_ptr)>;
-
-    explicit CacheFetchOperation(
-        std::chrono::steady_clock::time_point work_deadline =
-            std::chrono::steady_clock::time_point::max())
-        : work_deadline_(work_deadline) {}
-
-    AttachResult attachConsumer()
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        if(done_)
-        {
-            // A retry must not reuse a failed result while its owner is still
-            // delivering callbacks and has not removed the registry entry.
-            if(error_ || !payload_ || !payload_->succeeded())
-                return AttachResult::Retired;
-            return AttachResult::Completed;
-        }
-        if(abandoned_)
-            return AttachResult::Abandoned;
-        ++consumers_;
-        return AttachResult::Attached;
-    }
-
-    void releaseConsumer() noexcept
-    {
-        bool cancel = false;
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            if(consumers_ == 0)
-                return;
-            --consumers_;
-            cancel = consumers_ == 0 && !done_;
-            if(cancel)
-                abandoned_ = true;
-            if(!done_)
-                condition_.notify_all();
-        }
-        if(cancel)
-            work_cancellation_.cancel(RequestCancellationReason::NoConsumers);
-    }
-
-    RequestCancellationToken workCancellationToken() const
-    {
-        return work_cancellation_.token();
-    }
-
-    std::chrono::steady_clock::time_point workDeadline() const noexcept
-    {
-        return work_deadline_;
-    }
-
-    SharedCacheFetchPayload wait(std::chrono::steady_clock::time_point deadline,
-                                 const RequestCancellationToken &cancellation)
-    {
-        std::unique_lock<std::mutex> lock(mutex_);
-        condition_.wait_until(lock, deadline, [&] {
-            return done_ || cancellation.isCancellationRequested();
-        });
-        if(!done_ || cancellation.isCancellationRequested())
-            return {};
-        const std::exception_ptr error = error_;
-        SharedCacheFetchPayload payload = payload_;
-        lock.unlock();
-        if(error)
-            std::rethrow_exception(error);
-        return payload;
-    }
-
-    uint64_t subscribe(Callback callback)
-    {
-        if(!callback)
-            return 0;
-        SharedCacheFetchPayload payload;
-        std::exception_ptr error;
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            if(abandoned_)
-                return 0;
-            if(!done_)
-            {
-                const uint64_t id = next_callback_id_++;
-                callbacks_.emplace(id, std::move(callback));
-                return id;
-            }
-            payload = payload_;
-            error = error_;
-        }
-        invoke(callback, std::move(payload), std::move(error));
-        return 0;
-    }
-
-    bool unsubscribe(uint64_t id) noexcept
-    {
-        if(id == 0)
-            return false;
-        std::lock_guard<std::mutex> lock(mutex_);
-        return callbacks_.erase(id) != 0;
-    }
-
-    bool publish(SharedCacheFetchPayload payload)
-    {
-        return finish(std::move(payload), {});
-    }
-
-    bool publishException(std::exception_ptr error)
-    {
-        return finish({}, std::move(error));
-    }
-
-    bool claimCachePersistence(bool requested) noexcept
-    {
-        return requested &&
-               !cache_persistence_claimed_.exchange(
-                   true, std::memory_order_acq_rel);
-    }
-
-    void requestAsyncCachePersistence(bool requested) noexcept
-    {
-        if(requested)
-            async_cache_persistence_requested_.store(
-                true, std::memory_order_release);
-    }
-
-    bool asyncCachePersistenceRequested() const noexcept
-    {
-        return async_cache_persistence_requested_.load(
-            std::memory_order_acquire);
-    }
-
-private:
-    static void invoke(Callback &callback, SharedCacheFetchPayload payload,
-                       std::exception_ptr error) noexcept
-    {
-        try
-        {
-            callback(std::move(payload), std::move(error));
-        }
-        catch(...)
-        {
-        }
-    }
-
-    bool finish(SharedCacheFetchPayload payload, std::exception_ptr error)
-    {
-        std::unordered_map<uint64_t, Callback> callbacks;
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            if(done_)
-                return false;
-            payload_ = std::move(payload);
-            error_ = std::move(error);
-            done_ = true;
-            callbacks.swap(callbacks_);
-        }
-        condition_.notify_all();
-        for(auto &[_, callback] : callbacks)
-            invoke(callback, payload_, error_);
-        return true;
-    }
-
-    std::mutex mutex_;
-    std::condition_variable condition_;
-    bool done_ = false;
-    bool abandoned_ = false;
-    const std::chrono::steady_clock::time_point work_deadline_;
-    uint64_t consumers_ = 0;
-    uint64_t next_callback_id_ = 1;
-    RequestCancellationSource work_cancellation_;
-    std::atomic_bool cache_persistence_claimed_{false};
-    std::atomic_bool async_cache_persistence_requested_{false};
-    SharedCacheFetchPayload payload_;
-    std::exception_ptr error_;
-    std::unordered_map<uint64_t, Callback> callbacks_;
-};
-
-struct GitHubFileRef
-{
-    std::string owner;
-    std::string repo;
-    std::string ref;
-    std::string path;
-};
-
-struct HttpUrlTarget
-{
-    bool valid = false;
-    std::string host;
-    bool https = false;
-    unsigned port = 0;
-};
-
-static CURLcode curl_init();
 static std::string dataGet(const std::string &url);
 static void shutdownAsyncFetchEngine() noexcept;
 static bool joinAsyncFetchEngine() noexcept;
 
-static bool has_control_character(const std::string &value)
-{
-    for(unsigned char ch : value)
-    {
-        if(std::iscntrl(ch))
-            return true;
-    }
-    return false;
-}
 
-static std::string normalize_http_host(std::string host)
-{
-    host = toLower(host);
-    // A single trailing dot is the DNS absolute-name spelling of the same
-    // host. Repeated dots remain distinct and are never granted a bypass.
-    if(host.size() > 1 && host.back() == '.' && host[host.size() - 2] != '.')
-        host.pop_back();
-    return host;
-}
-
-static bool valid_http_port(const std::string &port)
-{
-    if(port.empty())
-        return false;
-    unsigned int value = 0;
-    for(unsigned char ch : port)
-    {
-        if(!std::isdigit(ch))
-            return false;
-        value = value * 10u + static_cast<unsigned int>(ch - '0');
-        if(value > 65535u)
-            return false;
-    }
-    return value != 0;
-}
-
-static bool has_invalid_http_host_character(const std::string &host)
-{
-    for(unsigned char ch : host)
-    {
-        if(std::iscntrl(ch) || std::isspace(ch) || ch == '/' || ch == '?' ||
-           ch == '#' || ch == '@' || ch == '[' || ch == ']' || ch == '%')
-            return true;
-    }
-    return false;
-}
-
-#if LIBCURL_VERSION_NUM >= 0x073e00
-static bool get_curl_url_part(CURLU *handle, CURLUPart part,
-                              unsigned int flags, std::string &value)
-{
-    char *raw = nullptr;
-    if(curl_url_get(handle, part, &raw, flags) != CURLUE_OK)
-        return false;
-    value.assign(raw);
-    curl_free(raw);
-    return true;
-}
-#endif
-
-static HttpUrlTarget parse_http_url_target(const std::string &url)
-{
-    HttpUrlTarget result;
-    if(url.empty() || has_control_character(url))
-        return result;
-
-#if LIBCURL_VERSION_NUM >= 0x073e00
-    if(curl_init() != CURLE_OK)
-        return result;
-    CURLU *handle = curl_url();
-    if(handle == nullptr)
-        return result;
-    const CURLUcode set_result =
-        curl_url_set(handle, CURLUPART_URL, url.c_str(), 0);
-    std::string scheme;
-    std::string host;
-    bool valid = set_result == CURLUE_OK &&
-                 get_curl_url_part(handle, CURLUPART_SCHEME, 0, scheme) &&
-                 get_curl_url_part(handle, CURLUPART_HOST, 0, host);
-    if(valid)
-    {
-        scheme = toLower(scheme);
-        valid = scheme == "http" || scheme == "https";
-        result.https = scheme == "https";
-        result.port = result.https ? 443 : 80;
-    }
-    if(valid && host.size() >= 2 && host.front() == '[' && host.back() == ']')
-        host = host.substr(1, host.size() - 2);
-    if(valid && (host.empty() || has_invalid_http_host_character(host)))
-        valid = false;
-
-    char *raw_port = nullptr;
-    if(valid)
-    {
-        const CURLUcode port_result =
-            curl_url_get(handle, CURLUPART_PORT, &raw_port, 0);
-        if(port_result == CURLUE_OK)
-        {
-            const std::string port(raw_port);
-            curl_free(raw_port);
-            raw_port = nullptr;
-            valid = valid_http_port(port);
-            if(valid)
-                result.port = static_cast<unsigned>(to_int(port, 0));
-        }
-        else if(port_result != CURLUE_NO_PORT)
-            valid = false;
-    }
-    if(raw_port != nullptr)
-        curl_free(raw_port);
-    curl_url_cleanup(handle);
-    if(!valid)
-        return result;
-    result.host = normalize_http_host(host);
-#else
-    // curl's URL API was introduced in 7.62. Older supported builds use a
-    // deliberately conservative parser: ambiguous or encoded hosts are not
-    // eligible for a loopback bypass and restricted requests reject them.
-    const size_t scheme_end = url.find("://");
-    if(scheme_end == std::string::npos || scheme_end == 0)
-        return result;
-    const std::string scheme = toLower(url.substr(0, scheme_end));
-    if(scheme != "http" && scheme != "https")
-        return result;
-    result.https = scheme == "https";
-    const size_t authority_start = scheme_end + 3;
-    const size_t authority_end = url.find_first_of("/?#", authority_start);
-    std::string authority = url.substr(
-        authority_start, authority_end == std::string::npos
-                             ? std::string::npos
-                             : authority_end - authority_start);
-    const size_t userinfo_end = authority.rfind('@');
-    if(userinfo_end != std::string::npos)
-        authority.erase(0, userinfo_end + 1);
-    if(authority.empty())
-        return result;
-
-    std::string host;
-    std::string port;
-    if(authority.front() == '[')
-    {
-        const size_t close = authority.find(']');
-        if(close == std::string::npos || close == 1)
-            return result;
-        host = authority.substr(1, close - 1);
-        if(close + 1 < authority.size())
-        {
-            if(authority[close + 1] != ':')
-                return result;
-            port = authority.substr(close + 2);
-        }
-    }
-    else
-    {
-        const size_t colon = authority.rfind(':');
-        if(colon != std::string::npos)
-        {
-            if(authority.find(':') != colon)
-                return result;
-            host = authority.substr(0, colon);
-            port = authority.substr(colon + 1);
-        }
-        else
-            host = authority;
-    }
-    if(host.empty() || has_invalid_http_host_character(host) ||
-       (!port.empty() && !valid_http_port(port)) || authority.back() == ':')
-        return result;
-    result.host = normalize_http_host(host);
-    result.port = port.empty() ? (result.https ? 443 : 80)
-                               : static_cast<unsigned>(to_int(port, 0));
-#endif
-
-    result.valid = !result.host.empty();
-    return result;
-}
-
-bool isValidHttpUrl(const std::string &url)
-{
-    return parse_http_url_target(url).valid;
-}
-
-static std::string initial_bypass_no_proxy_pattern(const std::string &host)
-{
-    const client_ip::Address address = client_ip::parseAddress(host);
-    if(!address.valid())
-        // Hostname bypass rules use label-boundary matching before this point.
-        // Passing only the actual initial host keeps redirect-time expansion
-        // inside that already-authorized domain subtree.
-        return host;
-
-#if LIBCURL_VERSION_NUM >= 0x075600
-    const curl_version_info_data *version = curl_version_info(CURLVERSION_NOW);
-    if(version != nullptr && version->version_num >= 0x075600)
-        return host + (host.find(':') == std::string::npos ? "/32" : "/128");
-#endif
-    // Before 7.86 libcurl cannot express an exact numeric NOPROXY match. A
-    // plain IP entry also matches hostname suffixes, so fail closed instead.
-    return "";
-}
-
-enum class NoProxyDirective
-{
-    None,
-    InheritEnvironment,
-    ForceProxy,
-    InitialBypass,
-};
-
-struct ResolvedProxyRoute
-{
-    ResolvedProxyPolicy proxy;
-    NoProxyDirective no_proxy = NoProxyDirective::None;
-    std::string bypass_host;
-    std::string bypass_rule;
-    std::string no_proxy_pattern;
-    std::string inherited_no_proxy;
-
-    std::string cacheIdentity() const
-    {
-        std::string identity = "routing-v3\n" + proxy.cacheIdentity() +
-                               "\nnoproxy=";
-        switch(no_proxy)
-        {
-        case NoProxyDirective::None:
-            identity += "none";
-            break;
-        case NoProxyDirective::InheritEnvironment:
-            identity += "inherit:" + inherited_no_proxy;
-            break;
-        case NoProxyDirective::ForceProxy:
-            identity += "force";
-            break;
-        case NoProxyDirective::InitialBypass:
-            identity += "bypass:" + no_proxy_pattern + ":" + bypass_rule;
-            break;
-        }
-        return identity;
-    }
-};
-
-static ResolvedProxyRoute resolveProxyRoute(
-    const ResolvedProxyPolicy &snapshot, const std::string &url,
-    FetchContext context)
-{
-    ResolvedProxyRoute route;
-    route.proxy = snapshot;
-    switch(snapshot.mode)
-    {
-    case ProxyMode::Direct:
-    case ProxyMode::Cors:
-        break;
-    case ProxyMode::System:
-        if(isPublicFetchRestricted(context) && !snapshot.endpoint.empty())
-            // A public request must not inherit a redirect-time bypass that
-            // can turn a proxied remote URL into a direct loopback request.
-            route.no_proxy = NoProxyDirective::ForceProxy;
-        else
-        {
-            route.no_proxy = NoProxyDirective::InheritEnvironment;
-            route.inherited_no_proxy = getEnv("no_proxy");
-            if(route.inherited_no_proxy.empty())
-                route.inherited_no_proxy = getEnv("NO_PROXY");
-        }
-        break;
-    case ProxyMode::Explicit:
-        route.no_proxy = NoProxyDirective::ForceProxy;
-        if(!isPublicFetchRestricted(context))
-        {
-            const HttpUrlTarget target = parse_http_url_target(url);
-            const ProxyBypassMatch match =
-                target.valid ? snapshot.bypass.matchHost(target.host)
-                             : ProxyBypassMatch {};
-            const std::string pattern = match.matched
-                                            ? initial_bypass_no_proxy_pattern(
-                                                  target.host)
-                                            : "";
-            if(!pattern.empty())
-            {
-                route.no_proxy = NoProxyDirective::InitialBypass;
-                route.bypass_host = target.host;
-                route.bypass_rule = match.rule;
-                route.no_proxy_pattern = pattern;
-            }
-        }
-        break;
-    }
-    return route;
-}
-
-static std::mutex cache_fetch_mutex;
-using CacheFetchRegistryKey =
-    std::pair<std::string, CacheFetchOwnerKind>;
-static std::map<CacheFetchRegistryKey, std::shared_ptr<CacheFetchOperation>>
-    cache_fetches;
 static std::atomic_bool outbound_fetch_shutdown_requested {false};
-
-class SubscriptionCacheDoorkeeper
-{
-public:
-    SubscriptionCacheDoorkeeper() noexcept
-    {
-        const ResourceControlSnapshot resources =
-            resourceControlSnapshot();
-        uint64_t desired_capacity =
-            requestAdmissionSnapshot().max_entries;
-        if(resources.calculated_force_max_budget.valid)
-            desired_capacity = std::max(
-                desired_capacity,
-                resources.calculated_force_max_budget
-                    .flow_queue_entries);
-        capacity_ = static_cast<size_t>(
-            resources.effective_mode == "force_max"
-                ? std::clamp<uint64_t>(desired_capacity, 2, SIZE_MAX - 1)
-                : std::clamp<uint64_t>(desired_capacity, 1024, 16384));
-        if((capacity_ & 1U) != 0)
-            ++capacity_;
-        generation_capacity_ = capacity_ / 2;
-    }
-
-    bool admit(const std::string &cache_key,
-               unsigned int cache_ttl) noexcept
-    {
-        try
-        {
-            const auto now = std::chrono::steady_clock::now();
-            const auto expires_at = now + std::chrono::seconds(
-                                               std::clamp<unsigned int>(
-                                                   cache_ttl, 60, 3600));
-            std::lock_guard<std::mutex> lock(mutex_);
-            auto current = current_entries_.find(cache_key);
-            if(current != current_entries_.end())
-            {
-                if(current->second.expires > now)
-                {
-                    current->second.expires = expires_at;
-                    ++reuse_admitted_total_;
-                    return true;
-                }
-                current_entries_.erase(current);
-            }
-            auto previous = previous_entries_.find(cache_key);
-            if(previous != previous_entries_.end())
-            {
-                if(previous->second.expires > now)
-                {
-                    previous->second.expires = expires_at;
-                    ++reuse_admitted_total_;
-                    return true;
-                }
-                previous_entries_.erase(previous);
-            }
-            if(current_entries_.size() >= generation_capacity_)
-            {
-                // Keep exactly one completed generation. Swapping reuses the
-                // older generation's buckets and keeps total memory bounded;
-                // no timer, learning, or workload-dependent capacity change
-                // is involved.
-                previous_entries_.swap(current_entries_);
-                current_entries_.clear();
-            }
-            force_max_memory::Lease memory;
-            if(!memory.acquire(sizeof(Entry) + sizeof(std::string) +
-                               cache_key.capacity() + 64))
-                return false;
-            current_entries_.emplace(cache_key, Entry{std::move(memory), expires_at});
-            ++first_seen_bypassed_total_;
-        }
-        catch(...)
-        {
-            // This admission hint must never turn an otherwise valid fetch
-            // into a failed request. Allocation or lock failures simply skip
-            // persistence for this occurrence.
-        }
-        return false;
-    }
-
-    SubscriptionCacheAdmissionSnapshot snapshot(bool enabled) const noexcept
-    {
-        try
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            return {
-                enabled,
-                static_cast<uint64_t>(capacity_),
-                static_cast<uint64_t>(current_entries_.size() +
-                                      previous_entries_.size()),
-                first_seen_bypassed_total_,
-                reuse_admitted_total_,
-            };
-        }
-        catch(...)
-        {
-            return {enabled};
-        }
-    }
-
-    void clear() noexcept
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        current_entries_.clear();
-        previous_entries_.clear();
-    }
-
-private:
-    struct Entry
-    {
-        force_max_memory::Lease memory;
-        std::chrono::steady_clock::time_point expires;
-    };
-    mutable std::mutex mutex_;
-    std::unordered_map<std::string, Entry>
-        current_entries_;
-    std::unordered_map<std::string, Entry>
-        previous_entries_;
-    size_t capacity_ = 1024;
-    size_t generation_capacity_ = 512;
-    uint64_t first_seen_bypassed_total_ = 0;
-    uint64_t reuse_admitted_total_ = 0;
-};
-
-static bool subscriptionCacheAdmissionEnabled() noexcept
-{
-    static const bool enabled = [] {
-        const ResourceControlSnapshot resources = resourceControlSnapshot();
-        return resources.effective_mode == "force_max" ||
-               resources.effective_mode == "adaptive";
-    }();
-    return enabled;
-}
-
-static SubscriptionCacheDoorkeeper &subscriptionCacheDoorkeeper()
-{
-    static SubscriptionCacheDoorkeeper doorkeeper;
-    return doorkeeper;
-}
 
 void requestOutboundFetchShutdown() noexcept
 {
@@ -857,12 +116,8 @@ public:
           operation_(std::move(operation)) {}
     ~CacheFetchOwnerCleanup()
     {
-        if(!owner_)
-            return;
-        std::lock_guard<std::mutex> lock(cache_fetch_mutex);
-        auto iter = cache_fetches.find(key_);
-        if(iter != cache_fetches.end() && iter->second == operation_)
-            cache_fetches.erase(iter);
+        if(owner_)
+            eraseCacheFetch(key_, operation_);
     }
 
 private:
@@ -889,201 +144,6 @@ private:
     std::shared_ptr<CacheFetchOperation> operation_;
     std::atomic<bool> attached_;
 };
-
-static CURLcode curl_init()
-{
-    static std::once_flag init_flag;
-    static CURLcode init_result = CURLE_FAILED_INIT;
-    std::call_once(init_flag, []() {
-        init_result = curl_global_init(CURL_GLOBAL_ALL);
-    });
-    return init_result;
-}
-
-static std::string build_cache_key(const std::string &url,
-                                   const ResolvedProxyRoute &route,
-                                   const string_icase_map *request_headers,
-                                   bool restricted)
-{
-    // Restricted callers may only reuse entries fetched under this hop policy.
-    const char *prefix = restricted ? public_cache_prefix : "";
-    if(route.proxy.mode == ProxyMode::Direct &&
-       (!request_headers || request_headers->empty()))
-        return prefix + getMD5(url);
-
-    std::string identity = "url:" + std::to_string(url.size()) + ":" + url;
-    const std::string proxy_identity = route.cacheIdentity();
-    identity += "\nproxy:" + std::to_string(proxy_identity.size()) + ":" + proxy_identity;
-    identity += "\nheaders:";
-    if(request_headers)
-    {
-        for(const auto &header : *request_headers)
-        {
-            std::string name = toLower(header.first);
-            identity += "\n" + name + ":" + std::to_string(header.second.size()) + ":" +
-                        header.second;
-        }
-        if(!request_headers->contains("User-Agent"))
-        {
-            std::string default_user_agent = user_agent_str;
-            identity += "\nuser-agent:" + std::to_string(default_user_agent.size()) + ":" +
-                        default_user_agent;
-        }
-    }
-    return prefix + getMD5(identity);
-}
-
-static std::string build_async_disk_cache_identity(
-    const OwnedWebGetRequest &request, const std::string &effective_url,
-    const ResolvedProxyRoute &route)
-{
-    const Settings &settings = effectiveSettings();
-    std::string identity =
-        "url:" + std::to_string(effective_url.size()) + ":" + effective_url;
-    const std::string route_identity = route.cacheIdentity();
-    identity += "\nroute:" + std::to_string(route_identity.size()) + ":" +
-                route_identity;
-    identity += "\ncontext:" +
-                std::to_string(static_cast<int>(request.context));
-    if(isPublicFetchRestricted(request.context))
-        identity += "\npublic-redirect-policy:1";
-    identity += "\ntls:" + std::to_string(settings.allowInsecureTls);
-    identity += "\nmax-download:" +
-                std::to_string(settings.maxAllowedDownloadSize);
-    for(const auto &[name, value] : request.request_headers)
-    {
-        const std::string lower_name = toLower(name);
-        identity += "\nheader:" + std::to_string(lower_name.size()) + ":" +
-                    lower_name + ":" + std::to_string(value.size()) + ":" +
-                    value;
-    }
-    if(!request.has_request_headers ||
-       !request.request_headers.contains("User-Agent"))
-        identity += "\ndefault-user-agent:" +
-                    std::string(user_agent_str);
-    return identity;
-}
-
-static std::string build_async_cache_identity(
-    const OwnedWebGetRequest &request, const std::string &effective_url,
-    const ResolvedProxyRoute &route)
-{
-    const Settings &settings = effectiveSettings();
-    return build_async_disk_cache_identity(request, effective_url, route) +
-           "\ngeneration:" + std::to_string(settings.configGeneration) +
-           "\nttl:" + std::to_string(request.cache_ttl) +
-           "\nheaders-captured:" +
-           std::to_string(request.capture_response_headers);
-}
-
-static std::string strip_url_query_fragment(const std::string &url)
-{
-    std::string::size_type pos = url.find_first_of("?#");
-    if(pos == std::string::npos)
-        return url;
-    return url.substr(0, pos);
-}
-
-static std::string join_path_segments(const string_array &segments, size_t start,
-                                      size_t end)
-{
-    std::string result;
-    for(size_t i = start; i < end; i++)
-    {
-        if(!result.empty())
-            result += "/";
-        result += segments[i];
-    }
-    return result;
-}
-
-static bool split_github_ref_path(const string_array &segments, size_t ref_start,
-                                  std::string &ref, std::string &path)
-{
-    if(segments.size() <= ref_start + 1)
-        return false;
-
-    size_t path_start = ref_start + 1;
-    if(segments[ref_start] == "refs" &&
-       (segments[ref_start + 1] == "heads" ||
-        segments[ref_start + 1] == "tags"))
-    {
-        if(segments.size() <= ref_start + 3)
-            return false;
-        ref = join_path_segments(segments, ref_start, ref_start + 3);
-        path_start = ref_start + 3;
-    }
-    else
-        ref = segments[ref_start];
-
-    if(path_start >= segments.size())
-        return false;
-
-    path = join_path_segments(segments, path_start, segments.size());
-    return !ref.empty() && !path.empty();
-}
-
-static bool parse_raw_githubusercontent_url(const std::string &url,
-                                            GitHubFileRef &file_ref)
-{
-    const std::string https_prefix = "https://raw.githubusercontent.com/";
-    const std::string http_prefix = "http://raw.githubusercontent.com/";
-    std::string content_path;
-
-    if(startsWith(url, https_prefix))
-        content_path = url.substr(https_prefix.size());
-    else if(startsWith(url, http_prefix))
-        content_path = url.substr(http_prefix.size());
-    else
-        return false;
-
-    string_array segments = split(content_path, "/");
-    if(segments.size() < 4)
-        return false;
-
-    file_ref.owner = segments[0];
-    file_ref.repo = segments[1];
-    return split_github_ref_path(segments, 2, file_ref.ref, file_ref.path);
-}
-
-static bool parse_github_file_url(const std::string &url, GitHubFileRef &file_ref)
-{
-    const std::string https_prefix = "https://github.com/";
-    const std::string http_prefix = "http://github.com/";
-    std::string content_path;
-
-    if(startsWith(url, https_prefix))
-        content_path = url.substr(https_prefix.size());
-    else if(startsWith(url, http_prefix))
-        content_path = url.substr(http_prefix.size());
-    else
-        return false;
-
-    string_array segments = split(content_path, "/");
-    if(segments.size() < 5)
-        return false;
-    if(segments[2] != "raw" && segments[2] != "blob")
-        return false;
-
-    file_ref.owner = segments[0];
-    file_ref.repo = segments[1];
-    return split_github_ref_path(segments, 3, file_ref.ref, file_ref.path);
-}
-
-static bool build_jsdelivr_github_url(const std::string &url,
-                                      std::string &fallback_url)
-{
-    GitHubFileRef file_ref;
-    std::string clean_url = strip_url_query_fragment(url);
-    if(!parse_raw_githubusercontent_url(clean_url, file_ref) &&
-       !parse_github_file_url(clean_url, file_ref))
-        return false;
-
-    const std::string scheme = startsWith(clean_url, "http://") ? "http" : "https";
-    fallback_url = scheme + "://cdn.jsdelivr.net/gh/" + file_ref.owner + "/" +
-                   file_ref.repo + "@" + file_ref.ref + "/" + file_ref.path;
-    return true;
-}
 
 static bool ipv4_in_cidr(uint32_t address, uint32_t network, unsigned int bits)
 {
@@ -1263,7 +323,7 @@ static bool inspectFetchUrl(const std::string &url, FetchContext context, std::s
 {
     if(!isPublicFetchRestricted(context))
         return true;
-    if(url.empty() || url.front() == ' ' || url.back() == ' ' || has_control_character(url))
+    if(url.empty() || url.front() == ' ' || url.back() == ' ' || hasUrlControlCharacter(url))
     {
         writeLog(LOG_LEVEL_WARNING, "已阻止公开请求获取格式异常的 URL：" + summarizeUrlForLog(url));
         return false;
@@ -1278,7 +338,7 @@ static bool inspectFetchUrl(const std::string &url, FetchContext context, std::s
         return false;
     }
 
-    const HttpUrlTarget target = parse_http_url_target(url);
+    const HttpUrlTarget target = parseHttpUrlTarget(url);
     if(!target.valid)
     {
         writeLog(LOG_LEVEL_WARNING,
@@ -1323,7 +383,7 @@ static int public_fetch_prereq_callback(void *clientp, char *peer, char *, int, 
         {
             char *url = nullptr;
             if(curl_easy_getinfo(guard.easy, CURLINFO_EFFECTIVE_URL, &url) != CURLE_OK ||
-               !url || !public_http_target_allowed(parse_http_url_target(url)))
+               !url || !public_http_target_allowed(parseHttpUrlTarget(url)))
             {
                 guard.denied = true;
                 return CURL_PREREQFUNC_ABORT;
@@ -1402,8 +462,8 @@ static CURLcode prepare_public_redirect(PublicFetchGuard &guard, const std::stri
        !next || curl_easy_getinfo(guard.easy, CURLINFO_EFFECTIVE_URL, &current) != CURLE_OK || !current)
         return CURLE_TOO_MANY_REDIRECTS;
     const std::string url(next);
-    const auto target = parse_http_url_target(url);
-    const auto origin = parse_http_url_target(first_url);
+    const auto target = parseHttpUrlTarget(url);
+    const auto origin = parseHttpUrlTarget(first_url);
     const bool same_origin = same_http_origin(target, origin);
     const bool cors = route.proxy.mode == ProxyMode::Cors;
     // Compare the relay's path separately from its normalized authority: a
@@ -1421,12 +481,12 @@ static CURLcode prepare_public_redirect(PublicFetchGuard &guard, const std::stri
     };
     const std::string upstream = relay_upstream(url, target);
     const bool relayed = !upstream.empty();
-    const auto logical = relayed ? parse_http_url_target(upstream) : target;
+    const auto logical = relayed ? parseHttpUrlTarget(upstream) : target;
     if(!public_http_target_allowed(logical))
         return CURLE_REMOTE_ACCESS_DENIED;
-    const auto previous = parse_http_url_target(current);
+    const auto previous = parseHttpUrlTarget(current);
     const auto previous_upstream = relay_upstream(current, previous);
-    const auto previous_logical = previous_upstream.empty() ? previous : parse_http_url_target(previous_upstream);
+    const auto previous_logical = previous_upstream.empty() ? previous : parseHttpUrlTarget(previous_upstream);
     if(logical.host != previous_logical.host &&
        !client_ip::parseAddress(logical.host).valid())
         dns_host = logical.host;
@@ -1438,7 +498,7 @@ static CURLcode prepare_public_redirect(PublicFetchGuard &guard, const std::stri
             return code;
     }
     const bool same_upstream = !cors || (relayed &&
-        same_http_origin(logical, parse_http_url_target(first_url.substr(route.proxy.endpoint.size()))));
+        same_http_origin(logical, parseHttpUrlTarget(first_url.substr(route.proxy.endpoint.size()))));
     if(!same_origin || !same_upstream)
     {
         if(!guard.cross_origin_headers)
@@ -1615,11 +675,6 @@ static bool appendFetchOutput(std::string &output, const char *data,
         return true;
     }
     catch(...) { return false; }
-}
-
-void clearSubscriptionCacheAdmissionHistory() noexcept
-{
-    subscriptionCacheDoorkeeper().clear();
 }
 
 static size_t writer(char *data, size_t size, size_t nmemb, void *user_data)
@@ -2140,7 +1195,7 @@ public:
     CurlMultiEngine()
     {
         dns_wake_->engine = this;
-        if(curl_init() != CURLE_OK)
+        if(initializeFetchCurl() != CURLE_OK)
             return;
         // A blocking DNS lookup would stall the shared curl worker and
         // delay unrelated transfers.
@@ -2576,7 +1631,7 @@ private:
         }
         if(!transfer->request.request_headers.contains("User-Agent"))
             curl_easy_setopt(transfer->easy, CURLOPT_USERAGENT,
-                             user_agent_str);
+                             kFetchUserAgent);
         if(transfer->header_list)
             curl_easy_setopt(transfer->easy, CURLOPT_HTTPHEADER,
                              transfer->header_list);
@@ -3693,7 +2748,7 @@ static int curlGetSyncLegacy(const FetchArgument &argument,
         return 0;
     }
 
-    retVal = curl_init();
+    retVal = initializeFetchCurl();
     if(retVal != CURLE_OK)
     {
         *result.status_code = 0;
@@ -3787,10 +2842,10 @@ static int curlGetSyncLegacy(const FetchArgument &argument,
             header_list = curl_slist_append(header_list, header.data());
         }
         if(!argument.request_headers->contains("User-Agent"))
-            curl_easy_setopt(curl_handle, CURLOPT_USERAGENT, user_agent_str);
+            curl_easy_setopt(curl_handle, CURLOPT_USERAGENT, kFetchUserAgent);
     }
     else
-        curl_easy_setopt(curl_handle, CURLOPT_USERAGENT, user_agent_str);
+        curl_easy_setopt(curl_handle, CURLOPT_USERAGENT, kFetchUserAgent);
     if(header_list)
         curl_easy_setopt(curl_handle, CURLOPT_HTTPHEADER, header_list);
 
@@ -4216,7 +3271,7 @@ static int curlGetWithGitHubFallback(
        original_status == 200 ||
        outbound_fetch_shutdown_requested.load(std::memory_order_relaxed) ||
        !should_try_jsdelivr_fallback(original_code, original_status) ||
-       !build_jsdelivr_github_url(argument.url, fallback_url))
+       !buildJsDelivrGithubUrl(argument.url, fallback_url))
         return original_status;
 
     std::string original_headers, original_cookies;
@@ -4583,7 +3638,7 @@ public:
     void executeCached()
     {
         md("cache");
-        const std::string cache_key = build_cache_key(
+        const std::string cache_key = cacheKey(
             effective_url_, initial_route_, requestHeaders(), isPublicFetchRestricted(request_.context));
         const std::string path = "cache/" + cache_key;
         const std::string header_path = path + "_header";
@@ -4598,55 +3653,14 @@ public:
         }
         if(loadFreshCache(path, header_path))
             return;
-        const bool cache_file_exists = fileExist(path);
-        if(!cache_file_exists && shouldLog(LOG_LEVEL_VERBOSE))
+        if(shouldLog(LOG_LEVEL_VERBOSE) && !fileExist(path))
             writeLog(LOG_LEVEL_VERBOSE,
                      "缓存不存在：" + summarizeUrlForLog(effective_url_) +
                          "，正在创建新缓存。");
-        const bool admission_cold_operation =
-            subscriptionCacheAdmissionEnabled() && !cache_file_exists;
-        const bool gated_cache_persistence =
-            admission_cold_operation &&
-            request_.high_cardinality_cache_admission;
-        bool persist_cache = true;
-        if(gated_cache_persistence)
-            persist_cache = subscriptionCacheDoorkeeper().admit(
-                cache_key, request_.cache_ttl);
-
-        std::shared_ptr<CacheFetchOperation> operation;
-        bool owner = false;
-        const CacheFetchRegistryKey registry_key{
-            cache_key, CacheFetchOwnerKind::Sync};
-        CacheFetchOperation::AttachResult attach_result =
-            CacheFetchOperation::AttachResult::Abandoned;
-        for(;;)
-        {
-            {
-                std::lock_guard<std::mutex> lock(cache_fetch_mutex);
-                auto iter = cache_fetches.find(registry_key);
-                if(iter == cache_fetches.end())
-                {
-                    operation = std::make_shared<CacheFetchOperation>();
-                    cache_fetches.emplace(registry_key, operation);
-                    owner = true;
-                }
-                else
-                {
-                    operation = iter->second;
-                    owner = false;
-                }
-            }
-            attach_result = operation->attachConsumer();
-            if(attach_result != CacheFetchOperation::AttachResult::Abandoned &&
-               attach_result != CacheFetchOperation::AttachResult::Retired)
-                break;
-            std::lock_guard<std::mutex> lock(cache_fetch_mutex);
-            auto iter = cache_fetches.find(registry_key);
-            if(iter != cache_fetches.end() && iter->second == operation)
-                cache_fetches.erase(iter);
-        }
-        const bool consumer_attached =
-            attach_result == CacheFetchOperation::AttachResult::Attached;
+        const auto admission = cacheAdmission(request_, cache_key, path);
+        const CacheFetchRegistryKey registry_key{cache_key, CacheFetchOwnerKind::Sync};
+        auto [operation, owner, consumer_attached] =
+            attachCacheFetch(registry_key, network_deadline_, false);
         CacheFetchOwnerCleanup owner_cleanup(owner, registry_key, operation);
         const auto cancellation = request_context_
                                       ? request_context_->cancellationToken()
@@ -4683,7 +3697,7 @@ public:
             return;
         }
         finalizeCached(path, header_path, *fetched,
-                       operation->claimCachePersistence(persist_cache));
+                       operation->claimCachePersistence(admission.persist));
     }
 
 private:
@@ -4741,30 +3755,6 @@ private:
 OwnedWebGetResult webGetOwned(OwnedWebGetRequest request)
 {
     return OwnedWebGetState(std::move(request)).runSync();
-}
-
-CacheFetchPayloadSnapshot cacheFetchPayloadSnapshot() noexcept
-{
-    uint64_t registry_entries = 0;
-    {
-        std::lock_guard<std::mutex> lock(cache_fetch_mutex);
-        registry_entries = cache_fetches.size();
-    }
-    return {
-        cache_fetch_payload_retained_bytes.load(std::memory_order_relaxed),
-        cache_fetch_payload_peak_retained_bytes.load(
-            std::memory_order_relaxed),
-        registry_entries,
-    };
-}
-
-SubscriptionCacheAdmissionSnapshot
-subscriptionCacheAdmissionSnapshot() noexcept
-{
-    const bool enabled = subscriptionCacheAdmissionEnabled();
-    if(!enabled)
-        return {};
-    return subscriptionCacheDoorkeeper().snapshot(true);
 }
 
 namespace
@@ -4926,29 +3916,16 @@ struct AsyncOwnedCacheFetch
     bool serve_cache_on_fetch_fail = false;
     std::string path;
     std::string header_path;
-    bool admission_cold_operation = false;
     bool gated_cache_persistence = false;
     CacheFetchRegistryKey registry_key;
     std::shared_ptr<CacheFetchOperation> operation;
 };
 
 void eraseAsyncOwnedCacheFetch(
-    const CacheFetchRegistryKey &registry_key,
-    const std::shared_ptr<CacheFetchOperation> &operation) noexcept
-{
-    if(!operation)
-        return;
-    std::lock_guard<std::mutex> lock(cache_fetch_mutex);
-    const auto iter = cache_fetches.find(registry_key);
-    if(iter != cache_fetches.end() && iter->second == operation)
-        cache_fetches.erase(iter);
-}
-
-void eraseAsyncOwnedCacheFetch(
     const std::shared_ptr<AsyncOwnedCacheFetch> &state) noexcept
 {
     if(state)
-        eraseAsyncOwnedCacheFetch(state->registry_key, state->operation);
+        eraseCacheFetch(state->registry_key, state->operation);
 }
 
 void publishAsyncOwnedCacheException(
@@ -5119,8 +4096,7 @@ void commitOrServeStaleAsyncOwnedCache(
     }
     if(payload->succeeded())
     {
-        if(state->admission_cold_operation &&
-           state->gated_cache_persistence &&
+        if(state->gated_cache_persistence &&
            !state->operation->asyncCachePersistenceRequested())
             return;
         storeCachePayload(state->path, state->header_path, *payload);
@@ -5274,7 +4250,7 @@ void startAsyncOwnedCacheNetwork(
                        std::memory_order_relaxed) &&
                    should_try_jsdelivr_fallback(original_code,
                                                  original_status) &&
-                   build_jsdelivr_github_url(state->effective_url,
+                   buildJsDelivrGithubUrl(state->effective_url,
                                              fallback_url))
                 {
                     writeLog(LOG_LEVEL_WARNING,
@@ -5452,7 +4428,7 @@ void startAsyncOwnedDirectFetch(
                        std::memory_order_relaxed) &&
                    should_try_jsdelivr_fallback(original_code,
                                                  original_status) &&
-                   build_jsdelivr_github_url(state->effective_url,
+                   buildJsDelivrGithubUrl(state->effective_url,
                                              fallback_url))
                 {
                     ScopedSettingsView settings_view(state->settings);
@@ -5559,73 +4535,19 @@ static void startOwnedFetch(OwnedWebGetRequest request, const SettingsSnapshot &
                 request.proxy.snapshot();
             const ResolvedProxyRoute initial_route = resolveProxyRoute(
                 proxy_snapshot, request.url, request.context);
-            const std::string legacy_cache_key = build_cache_key(
+            const std::string legacy_cache_key = cacheKey(
                 request.url, initial_route,
                 request.has_request_headers ? &request.request_headers : nullptr,
                 isPublicFetchRestricted(request.context));
-            std::string registry_identity = build_async_cache_identity(request, request.url, initial_route);
-            // Different original hosts can be rewritten to the same download URL.
-            if(source.rewritten && !dns_host.empty())
-                registry_identity += "\npublic-dns:" + dns_host;
-            const std::string disk_identity =
-                build_async_disk_cache_identity(request, request.url,
-                                                initial_route);
-            const std::string cache_key = getMD5(
-                "owned-async-cache:" + disk_identity +
-                ":legacy:" + legacy_cache_key);
-            const std::string async_cache_path = "cache/" + cache_key;
-            const bool admission_cold_operation =
-                subscriptionCacheAdmissionEnabled() &&
-                !fileExist(async_cache_path);
-            const bool gated_cache_persistence =
-                admission_cold_operation &&
-                request.high_cardinality_cache_admission;
-            const bool request_cache_persistence =
-                gated_cache_persistence
-                    ? subscriptionCacheDoorkeeper().admit(
-                          legacy_cache_key, request.cache_ttl)
-                    : admission_cold_operation;
-            registry_key = CacheFetchRegistryKey{
-                registry_identity,
-                CacheFetchOwnerKind::Async};
-            CacheFetchOperation::AttachResult attach_result =
-                CacheFetchOperation::AttachResult::Abandoned;
-            for(;;)
-            {
-                {
-                    std::lock_guard<std::mutex> lock(cache_fetch_mutex);
-                    const auto iter = cache_fetches.find(registry_key);
-                    if(iter == cache_fetches.end())
-                    {
-                        operation = std::make_shared<CacheFetchOperation>(
-                            work_deadline);
-                        cache_fetches.emplace(registry_key, operation);
-                        owner = true;
-                    }
-                    else
-                    {
-                        operation = iter->second;
-                        owner = false;
-                    }
-                }
-                // The operation can become unusable after the registry lookup.
-                // Reuse a completed result only when this request has no DNS
-                // check pending.
-                attach_result = operation->attachConsumer();
-                if(attach_result != CacheFetchOperation::AttachResult::Abandoned &&
-                   attach_result != CacheFetchOperation::AttachResult::Retired &&
-                   (attach_result != CacheFetchOperation::AttachResult::Completed || dns_host.empty()))
-                    break;
-                std::lock_guard<std::mutex> lock(cache_fetch_mutex);
-                const auto iter = cache_fetches.find(registry_key);
-                if(iter != cache_fetches.end() &&
-                   iter->second == operation)
-                    cache_fetches.erase(iter);
-            }
-
-            operation_attached =
-                attach_result ==
-                CacheFetchOperation::AttachResult::Attached;
+            auto identity = asyncCacheIdentity(request, initial_route, legacy_cache_key,
+                                               source.rewritten ? dns_host : std::string{});
+            const auto admission = cacheAdmission(
+                request, legacy_cache_key, identity.disk_path);
+            registry_key = {std::move(identity.registry_key), CacheFetchOwnerKind::Async};
+            auto attachment = attachCacheFetch(registry_key, work_deadline, !dns_host.empty());
+            operation = std::move(attachment.operation);
+            owner = attachment.owner;
+            operation_attached = attachment.attached;
             if(!attachOwnedWebGetAsyncConsumer(
                    consumer, operation, operation_attached))
             {
@@ -5644,12 +4566,12 @@ static void startOwnedFetch(OwnedWebGetRequest request, const SettingsSnapshot &
                         error = std::current_exception();
                     }
                     (void)operation->publishException(std::move(error));
-                    eraseAsyncOwnedCacheFetch(registry_key, operation);
+                    eraseCacheFetch(registry_key, operation);
                 }
                 return;
             }
             operation->requestAsyncCachePersistence(
-                request_cache_persistence);
+                admission.cold && admission.persist);
             // The consumer subscription owns the operation attachment now.
             operation_attached = false;
 
@@ -5688,12 +4610,9 @@ static void startOwnedFetch(OwnedWebGetRequest request, const SettingsSnapshot &
                     settings_snapshot->maxAllowedDownloadSize;
                 state->serve_cache_on_fetch_fail =
                     settings_snapshot->serveCacheOnFetchFail;
-                state->path = async_cache_path;
+                state->path = std::move(identity.disk_path);
                 state->header_path = state->path + "_header";
-                state->admission_cold_operation =
-                    admission_cold_operation;
-                state->gated_cache_persistence =
-                    gated_cache_persistence;
+                state->gated_cache_persistence = admission.gated;
                 state->registry_key = registry_key;
                 state->operation = operation;
                 if(dns_host.empty()) {
@@ -5722,7 +4641,7 @@ static void startOwnedFetch(OwnedWebGetRequest request, const SettingsSnapshot &
             if(owner && operation)
             {
                 (void)operation->publishException(error);
-                eraseAsyncOwnedCacheFetch(registry_key, operation);
+                eraseCacheFetch(registry_key, operation);
             }
             completeOwnedWebGetAsyncConsumer(
                 consumer, {{}, owner ? AsyncFetchFailure::Transport

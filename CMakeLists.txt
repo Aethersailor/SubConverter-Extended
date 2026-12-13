@@ -117,6 +117,8 @@ SET(SUBCONVERTER_RUNTIME_SOURCES
     src/handler/conversion_resource_async.cpp
     src/handler/curl_handle_pool.cpp
     src/handler/external_config_async.cpp
+    src/handler/fetch_cache.cpp
+    src/handler/fetch_route.cpp
     src/handler/inspect_page.cpp
     src/handler/interfaces.cpp
     src/handler/multithread.cpp
