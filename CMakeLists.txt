@@ -144,8 +144,14 @@ SET(SUBCONVERTER_RUNTIME_SOURCES
     src/handler/subscription_sources.cpp
     src/handler/conversion_resource_async.cpp
     src/handler/curl_handle_pool.cpp
+    src/handler/curl_multi.cpp
+    src/handler/curl_transfer.cpp
     src/handler/external_config_async.cpp
     src/handler/fetch_cache.cpp
+    src/handler/fetch_async.cpp
+    src/handler/fetch_continuation.cpp
+    src/handler/fetch_network.cpp
+    src/handler/fetch_policy.cpp
     src/handler/fetch_route.cpp
     src/handler/inspect_page.cpp
     src/handler/interfaces.cpp
