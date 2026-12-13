@@ -1536,7 +1536,7 @@ private:
   uint64_t external_config_charge_bytes_ = 0;
   bool working_capacity_exceeded_ = false;
   std::atomic<uint64_t> terminal_deliveries_{0};
-  ForceMaxFlowOutput output_;
+  ConversionOutput output_;
 };
 
 } // namespace

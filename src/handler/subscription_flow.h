@@ -30,7 +30,7 @@ struct PreparedSubRequest {
   bool early_complete = false;
 };
 
-struct ForceMaxFlowOutput {
+struct ConversionOutput {
   Response response;
   std::string body;
   uint64_t rule_conversions = 0;
@@ -38,7 +38,7 @@ struct ForceMaxFlowOutput {
 };
 
 using ForceMaxFlowCompletion =
-    std::function<void(ForceMaxFlowOutput, ConversionFlowTerminal)>;
+    std::function<void(ConversionOutput, ConversionFlowTerminal)>;
 
 PreparedSubRequest prepareSubRequest(Request &request, Response &response,
                                      std::string &early_body);

@@ -139,6 +139,9 @@ SET(SUBCONVERTER_RUNTIME_SOURCES
     src/handler/conversion_pipeline.cpp
     src/handler/conversion_plan.cpp
     src/handler/conversion_request.cpp
+    src/handler/conversion_dispatch.cpp
+    src/handler/conversion_service.cpp
+    src/handler/response_micro_cache.cpp
     src/handler/subscription_flow.cpp
     src/handler/subscription_response.cpp
     src/handler/subscription_sources.cpp
@@ -153,6 +156,7 @@ SET(SUBCONVERTER_RUNTIME_SOURCES
     src/handler/fetch_network.cpp
     src/handler/fetch_policy.cpp
     src/handler/fetch_route.cpp
+    src/handler/generator.cpp
     src/handler/inspect_page.cpp
     src/handler/interfaces.cpp
     src/handler/multithread.cpp
