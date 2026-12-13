@@ -55,7 +55,14 @@ function trusted_runtime_dir() {
 function update_in_progress() {
 	if (manual_updates())
 		return false;
-	return !!(access(update_pending) || (trusted_runtime_dir() && access(update_lock)));
+	if (access(update_pending))
+		return true;
+	if (!trusted_runtime_dir() || !access(update_lock))
+		return false;
+
+	// The updater reclaims abandoned locks. A new lock may not have a PID yet.
+	const pid = trim(readfile(update_lock + '/pid') || '');
+	return !match(pid, /^[1-9][0-9]*$/) || !!access('/proc/' + pid);
 }
 
 function updater_status() {
