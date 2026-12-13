@@ -3,6 +3,7 @@
 
 #include <cstddef>
 #include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 #include <limits.h>
@@ -37,9 +38,12 @@ struct UnresolvedSubscriptionSource
     string_icase_map request_headers;
 };
 
+struct OwnedWebGetAsyncPayload;
+
+// A resolved failure has no payload but must not trigger another fetch.
 using ResolvedSubscriptionLookup = std::function<bool(
     const std::string &, FetchContext, const string_icase_map &,
-    std::string &, std::string &)>;
+    std::shared_ptr<const OwnedWebGetAsyncPayload> &)>;
 
 inline constexpr int kAddNodesNeedsFetch = -2;
 

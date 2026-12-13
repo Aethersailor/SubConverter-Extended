@@ -72,25 +72,8 @@ static int addSubscriptionNodes(std::string &link, std::vector<Proxy> &allNodes,
   string_array &include_remarks = *parse_set.include_remarks;
   string_icase_map *request_headers = parse_set.request_header;
   std::vector<Proxy> nodes;
-  std::string strSub, extra_headers;
-  const string_icase_map empty_request_headers;
-  auto resolveSubscription = [&](const std::string &source) {
-    const string_icase_map &headers =
-        request_headers ? *request_headers : empty_request_headers;
-    if(parse_set.resolved_subscription_lookup &&
-       parse_set.resolved_subscription_lookup(
-           source, parse_set.fetch_context, headers, strSub,
-           extra_headers))
-      return 1;
-    if(!parse_set.require_resolved_subscription)
-      return 0;
-    if(parse_set.missing_subscription_sources)
-      parse_set.missing_subscription_sources->push_back(
-          {source, parse_set.fetch_context, headers});
-    writeLog(LOG_LEVEL_DEBUG,
-             "NODE_SOURCE_SUSPENDED branch=sub reason=needs_fetch");
-    return -1;
-  };
+  std::string fetched, response_headers;
+  SharedOwnedWebGetAsyncPayload resolved;
 
   const std::string source_branch = local_source ? "local" : "sub";
   if (local_source) {
@@ -99,7 +82,7 @@ static int addSubscriptionNodes(std::string &link, std::vector<Proxy> &allNodes,
                "NODE_SOURCE_FAILED branch=local reason=untrusted_source");
       return -1;
     }
-    strSub = fileGet(link);
+    fetched = fileGet(link);
   } else if (startsWith(link, "data:") ||
              startsWith(link, "surge:///install-config") ||
              (mihomo::isHttpSchemeLink(link) && mihomo::httpHasSubscriptionPath(link))) {
@@ -117,17 +100,29 @@ static int addSubscriptionNodes(std::string &link, std::vector<Proxy> &allNodes,
       }
     }
 
-    const int resolved = resolveSubscription(link);
-    if(resolved < 0)
+    const string_icase_map empty_headers;
+    const auto &headers = request_headers ? *request_headers : empty_headers;
+    const bool found = parse_set.resolved_subscription_lookup &&
+        parse_set.resolved_subscription_lookup(
+            link, parse_set.fetch_context, headers, resolved);
+    if (!found && parse_set.require_resolved_subscription) {
+      if (parse_set.missing_subscription_sources)
+        parse_set.missing_subscription_sources->push_back(
+            {link, parse_set.fetch_context, headers});
+      writeLog(LOG_LEVEL_DEBUG,
+               "NODE_SOURCE_SUSPENDED branch=sub reason=needs_fetch");
       return kAddNodesNeedsFetch;
-    if(resolved == 0)
-      strSub = webGet(link, proxy, effectiveSettings().cacheSubscription,
-                      &extra_headers, request_headers,
-                      parse_set.fetch_context);
+    }
+    if (!found)
+      fetched = webGet(link, proxy, effectiveSettings().cacheSubscription,
+                       &response_headers, request_headers, parse_set.fetch_context);
   } else {
     // Bare HTTP proxies and Mihomo share links follow subscription filtering.
-    strSub = std::move(link);
+    fetched = std::move(link);
   }
+  const std::string &strSub = resolved ? resolved->content : fetched;
+  const std::string &extra_headers =
+      resolved ? resolved->response_headers : response_headers;
   if (!strSub.empty()) {
     if (parse_set.parser_mode == NodeParserMode::MihomoOnly) {
       recordParserInvocation(parse_set);

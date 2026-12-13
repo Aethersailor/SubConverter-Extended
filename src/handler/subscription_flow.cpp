@@ -124,7 +124,6 @@ private:
     missing_subscriptions_.clear();
     resolved_keys_.clear();
     resolved_subscriptions_ = {};
-    dependency_requests_.clear();
     resolved_dependencies_ = {};
     planned_imports_.clear();
     missing_imports_.clear();
@@ -312,7 +311,9 @@ private:
     return true;
   }
 
-  bool planRequestImports(ConversionFlow &flow) {
+  bool planRequestImports(
+      ConversionFlow &flow,
+      std::vector<AsyncConversionResourceRequest> &requests) {
     planned_imports_.clear();
     if (!collectImportSources(flow, parsed_->url, FetchContext::PublicRequest))
       return false;
@@ -320,7 +321,7 @@ private:
         !collectImportSources(flow, settings_->insertUrls,
                               FetchContext::TrustedConfig))
       return false;
-    appendImportRequests(dependency_requests_, planned_imports_);
+    appendImportRequests(requests, planned_imports_);
     return true;
   }
 
@@ -385,6 +386,9 @@ private:
       if (!planImportSource(flow, source.path, source.context))
         return;
     missing_imports_.clear();
+    // Only a late discovery can leave partially parsed nodes and providers.
+    if (!rebuildPolicy(flow))
+      return;
     resolveImportBatch(flow, scan_from);
   }
 
@@ -449,16 +453,11 @@ private:
       resolveImportBatch(flow, batch_end);
       return;
     }
-    // A previous discovery pass may have partially populated node/generator
-    // state before an unexpected import was reported. Rebuild only the
-    // attempt-local parse state; resolved dependencies/import payloads remain.
-    rebuildPolicy();
     beginSubscriptionPlanning(flow);
   }
 
   void releaseResolvedDependencyPayloads() {
     resolved_dependencies_ = {};
-    dependency_requests_.clear();
   }
 
   uint64_t remainingWorkingBytes() const noexcept {
@@ -885,9 +884,9 @@ private:
 
   void preparePlan(ConversionFlow &flow) {
     try {
-      dependency_requests_.clear();
+      std::vector<AsyncConversionResourceRequest> requests;
       ConversionDependencyResolution planning;
-      planning.requests = &dependency_requests_;
+      planning.requests = &requests;
       {
         RequestStageTimer timer(request_.context, RequestStage::Rules);
         std::string error = buildExternalConfigFetchPlan(
@@ -898,17 +897,18 @@ private:
           return;
         }
       }
-      if (!planRequestImports(flow))
+      if (!planRequestImports(flow, requests))
         return;
       if (!flow.setPhase(ConversionFlowPhase::FetchingRulesets))
         throw std::runtime_error("failed to enter dependency phase");
-      if (dependency_requests_.empty()) {
-        dependenciesReady(flow, {});
+      if (requests.empty()) {
+        // All inputs were available when the plan was built.
+        beginSubscriptionPlanning(flow);
         return;
       }
       auto self = shared_from_this();
       if (!resolveConversionResourcesOnFlow(
-              flow, dependency_requests_, settings_, request_.context,
+              flow, std::move(requests), settings_, request_.context,
               [self](ConversionFlow &resumed,
                      AsyncConversionResourceBatchResult result) mutable {
                 self->dependenciesReady(resumed, std::move(result));
@@ -940,12 +940,13 @@ private:
         finishRawBody(flow, std::move(import_error));
         return;
       }
-      rebuildPolicy();
-      prepareTargetTemplateArguments(*parsed_, *policy_);
+      if (!rebuildPolicy(flow))
+        return;
       if (!fetch_plan_->base_path.empty()) {
+        prepareTargetTemplateArguments(*parsed_, *policy_);
         auto self = shared_from_this();
         if (!renderTemplateOnFlow(
-                flow, fetch_plan_->resolved_base_content,
+                flow, std::move(fetch_plan_->resolved_base_content),
                 policy_->template_arguments, settings_->templatePath,
                 fetch_plan_->base_fetch_context, settings_,
                 request_.context,
@@ -1080,7 +1081,7 @@ private:
       throw std::runtime_error("failed to start subscription fan-out");
   }
 
-  void rebuildPolicy() {
+  bool rebuildPolicy(ConversionFlow &flow) {
     response_ = {};
     parsed_ = std::make_unique<ParsedSubRequest>();
     policy_ = std::make_unique<EffectiveSubPolicy>();
@@ -1091,21 +1092,24 @@ private:
         request_, response_, *settings_,
         track_statistics_ ? &rule_stats_ : nullptr,
         *parsed_, *policy_);
-    if (!error.empty())
-      throw std::runtime_error("force max flow request preparation failed");
-    ConversionDependencyResolution resolved;
-    resolved.resolved = &resolved_dependencies_;
-    error = buildExternalConfigFetchPlan(
-        response_, *settings_, *parsed_, *policy_, *fetch_plan_,
-        &*selected_config_, &resolved);
-    if (!error.empty())
-      throw std::runtime_error("force max flow config rebuild failed");
+    if (error.empty()) {
+      ConversionDependencyResolution resolved;
+      resolved.resolved = &resolved_dependencies_;
+      error = buildExternalConfigFetchPlan(
+          response_, *settings_, *parsed_, *policy_, *fetch_plan_,
+          &*selected_config_, &resolved);
+    }
+    if (error.empty())
+      return true;
+    // A resolved dependency can reveal an invalid user ruleset. Keep the
+    // status, headers and diagnostic selected by the regular request path.
+    finishRawBody(flow, std::move(error));
+    return false;
   }
 
   bool lookupSubscription(
       const std::string &url, FetchContext context,
-      const string_icase_map &headers, std::string &content,
-      std::string &response_headers) const {
+      const string_icase_map &headers, SharedOwnedWebGetAsyncPayload &payload) const {
     for (size_t index = 0;
          index < resolved_keys_.size() &&
          index < resolved_subscriptions_.slots.size(); ++index) {
@@ -1115,13 +1119,8 @@ private:
         continue;
       const AsyncSubscriptionSlot &slot =
           resolved_subscriptions_.slots[index];
-      if (slot.payload && slot.failure == AsyncFetchFailure::None) {
-        content = slot.payload->content;
-        response_headers = slot.payload->response_headers;
-      } else {
-        content.clear();
-        response_headers.clear();
-      }
+      if (slot.failure == AsyncFetchFailure::None)
+        payload = slot.payload;
       return true;
     }
     return false;
@@ -1146,7 +1145,8 @@ private:
       resolved_subscriptions_ = std::move(result);
       if (!flow.setPhase(ConversionFlowPhase::Parsing))
         throw std::runtime_error("failed to enter final parse phase");
-      rebuildPolicy();
+      if (!rebuildPolicy(flow))
+        return;
       std::vector<UnresolvedSubscriptionSource> missing;
       SubscriptionResolutionView resolved;
       resolved.require_resolved = true;
@@ -1157,10 +1157,8 @@ private:
       resolved.lookup =
           [self = shared_from_this()](
               const std::string &url, FetchContext context,
-              const string_icase_map &headers, std::string &content,
-              std::string &response_headers) {
-            return self->lookupSubscription(
-                url, context, headers, content, response_headers);
+              const string_icase_map &headers, SharedOwnedWebGetAsyncPayload &payload) {
+            return self->lookupSubscription(url, context, headers, payload);
           };
       const SubStageResponse parsed = processSubscriptionNodes(
           request_, response_, *settings_, *parsed_, *policy_,
@@ -1388,7 +1386,6 @@ private:
     resolved_dependencies_ = {};
     resolved_subscriptions_ = {};
     resolved_keys_.clear();
-    dependency_requests_.clear();
     planned_imports_.clear();
     missing_imports_.clear();
     missing_subscriptions_.clear();
@@ -1489,7 +1486,6 @@ private:
   std::vector<UnresolvedSubscriptionSource> missing_subscriptions_;
   std::vector<UnresolvedSubscriptionSource> resolved_keys_;
   AsyncSubscriptionBatchResult resolved_subscriptions_;
-  std::vector<AsyncConversionResourceRequest> dependency_requests_;
   AsyncConversionResourceBatchResult resolved_dependencies_;
   std::vector<UnresolvedImportSource> planned_imports_;
   std::vector<UnresolvedImportSource> missing_imports_;
