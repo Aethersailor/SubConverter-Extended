@@ -1118,6 +1118,7 @@ void BeastSession::completeResponse(Response response, std::string body,
     response.headers = std::move(cancellation_response.headers);
     body = std::move(cancellation_response.body);
   }
+  // Cancellation and admission errors replace the original file length.
   const bool static_head =
       response.status_code == 200 && static_head_size.has_value();
   if (!shared_body && !static_head &&
@@ -1194,6 +1195,8 @@ void BeastSession::completeResponse(Response response, std::string body,
   };
 
   if (shared_body) {
+    // A HEAD response suppresses its own buffer only. Other consumers may
+    // still be writing the same shared content to their connections.
     http::response<http::buffer_body> outgoing{http::status::ok,
                                                incoming.version()};
     if (!configure_outgoing(outgoing))

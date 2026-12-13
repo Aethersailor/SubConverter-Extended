@@ -445,6 +445,8 @@ void forEachClashProxy(
   for (Proxy &x : nodes) {
     YAML::Node singleproxy;
 
+    // A filtered node must not force a suffix on the next accepted name.
+    // Only reserve the remark after its mapping reaches the output.
     prepareRemark(x, used_remarks, ext.append_proxy_type, false);
 
     const auto udp = resolveNodeOption(ext.udp, x.UDP);
@@ -465,7 +467,8 @@ void forEachClashProxy(
         continue;
       }
 
-      // Preserve the existing compact representation for Mihomo-parsed nodes.
+      // Canonical mappings stay in flow style even when the legacy
+      // projection below is configured to use block style.
       singleproxy.SetStyle(YAML::EmitterStyle::Flow);
       emit(x, singleproxy);
       used_remarks.emplace(x.Remark);

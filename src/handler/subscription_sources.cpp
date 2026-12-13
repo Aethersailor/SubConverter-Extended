@@ -648,6 +648,8 @@ static void appendClashProviders(
     provider.user_agent_explicit = item.has_user_agent;
     if (item.has_user_agent) {
       provider.user_agent = std::move(item.user_agent);
+      // A URL may return different nodes for each explicit User-Agent.
+      // Length prefixes keep both parts of the cache identity unambiguous.
       const std::string identity =
           std::to_string(provider.url.size()) + ":" + provider.url +
           std::to_string(provider.user_agent.size()) + ":" +
@@ -673,6 +675,7 @@ static void appendClashProviders(
       SubExplainProvider explain_provider;
       explain_provider.name_generated = generated_provider_name;
       if (generated_provider_name) {
+        // Generated names can contain URL details that explain mode redacts.
         const std::string safe_name =
             "Provider_Auto_" +
             std::to_string(++generated_explain_provider_index);

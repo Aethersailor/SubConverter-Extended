@@ -41,16 +41,18 @@ std::string urlEncode(const std::string &str) {
 std::string urlDecode(const std::string &str) {
   std::string out;
   out.reserve(str.size());
-  for (size_t i = 0; i < str.size(); ++i) {
-    char c = str[i];
+  std::string_view input = str;
+  while (!input.empty()) {
+    char c = input.front();
+    input.remove_prefix(1);
     if (c == '+') {
       c = ' ';
-    } else if (c == '%' && i + 2 < str.size()) {
-      const int high = fromHex(str[i + 1]);
-      const int low = fromHex(str[i + 2]);
+    } else if (c == '%' && input.size() >= 2) {
+      const int high = fromHex(input[0]);
+      const int low = fromHex(input[1]);
       if (high >= 0 && low >= 0) {
         c = static_cast<char>((high << 4) | low);
-        i += 2;
+        input.remove_prefix(2);
       }
     }
     // This decoder historically strips both raw and escaped line breaks.
