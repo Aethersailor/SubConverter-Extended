@@ -64,13 +64,6 @@ static std::string reserveLoonAlias(std::unordered_set<std::string> &used,
   }
 }
 
-static bool loonRemoteMatchesProvider(const LoonRemoteProxyResource &remote,
-                                      const std::string &provider) {
-  return provider == remote.requested_name ||
-         provider == remote.selection_name ||
-         provider == remote.resource_name;
-}
-
 static std::vector<LoonRemoteProxyResource *>
 loonResourcesForRule(const std::string &rule,
                      std::vector<LoonRemoteProxyResource> &remotes,
@@ -530,9 +523,19 @@ std::string proxyToLoon(std::vector<Proxy> &nodes, const std::string &base_conf,
     };
 
     for (const std::string &provider : x.UsingProvider) {
-      for (const LoonRemoteProxyResource &remote : ext.loon_remote_proxies) {
-        if (loonRemoteMatchesProvider(remote, provider))
+      // A group name can force the first resource to inherit another
+      // resource's selection name. Prefer the subscription identities.
+      bool matched = false;
+      for (const auto &remote : ext.loon_remote_proxies) {
+        if (provider == remote.requested_name || provider == remote.selection_name) {
           add_remote_member(remote.resource_name);
+          matched = true;
+        }
+      }
+      if (!matched) {
+        for (const auto &remote : ext.loon_remote_proxies)
+          if (provider == remote.resource_name)
+            add_remote_member(remote.resource_name);
       }
     }
 
