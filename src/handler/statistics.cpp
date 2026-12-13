@@ -167,7 +167,7 @@ void logPersistenceException(
   }
 }
 
-void persistenceWorker() {
+void persistenceWorker(bool needs_history) {
   const auto heartbeat_interval = std::chrono::seconds(
       statistics_v2::runtimeHeartbeatIntervalSeconds(
           g_engine.flush_interval_seconds));
@@ -200,16 +200,19 @@ void persistenceWorker() {
       if (!store_ready && (stopping || steady_now >= next_retry)) {
         const statistics_v2::StoreStatus status = g_engine.store->open();
         if (status == statistics_v2::StoreStatus::Ready) {
-          // A later recovery must not replace the authoritative in-memory
-          // state. load() only validates/repairs the existing files.
-          g_engine.store->load();
+          auto recovered = g_engine.store->load();
           store_ready = g_engine.store->ready();
           statistics_v2::PersistentImage image;
           uint64_t dirty_version = 0;
           if (store_ready) {
             std::lock_guard<std::mutex> lock(g_engine.mutex);
-            image = g_engine.core.checkpointImage(
-                nowSeconds(), stopping, dirty_version);
+            const auto now = nowSeconds();
+            // Subsequent retries already include disk history, even if this
+            // checkpoint fails. Import the startup baseline exactly once.
+            if (needs_history && recovered.has_image)
+              g_engine.core.restoreStartupHistory(std::move(recovered.image), now);
+            needs_history = false;
+            image = g_engine.core.checkpointImage(now, stopping, dirty_version);
           }
           if (store_ready && g_engine.store->writeCheckpoint(image)) {
             {
@@ -1337,7 +1340,7 @@ void initialize() {
   try {
     if (g_engine.store->open() == statistics_v2::StoreStatus::Ready) {
       const statistics_v2::StoreLoadResult recovered = g_engine.store->load();
-      if (recovered.has_image) {
+      if (recovered.has_image && g_engine.store->ready()) {
         std::lock_guard<std::mutex> lock(g_engine.mutex);
         g_engine.core.startFromImage(recovered.image, nowSeconds());
         loaded = true;
@@ -1365,7 +1368,8 @@ void initialize() {
     g_engine.core.startEmpty(nowSeconds());
   }
 
-  g_engine.persistence_thread = std::thread(persistenceWorker);
+  g_engine.persistence_thread = std::thread(
+      persistenceWorker, !loaded && !g_engine.store->ready());
   writeLog(LOG_LEVEL_INFO, "Statistics v2 已启用，数据目录：" +
                   global.statisticsDataDir);
 }

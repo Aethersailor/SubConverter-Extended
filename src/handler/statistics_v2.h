@@ -116,6 +116,7 @@ public:
 
   void startEmpty(int64_t now_seconds);
   void startFromImage(const PersistentImage &image, int64_t now_seconds);
+  void restoreStartupHistory(PersistentImage history, int64_t now_seconds);
   void record(int64_t now_seconds, GeoId country, GeoId china_region,
               uint64_t rule_conversions);
   DashboardSnapshot dashboardSnapshot(int64_t now_seconds);

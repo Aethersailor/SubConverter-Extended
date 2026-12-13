@@ -480,22 +480,18 @@ void encodePatchPayload(Encoder &encoder, const DirtyPatch &patch) {
   }
 }
 
-bool decodeAndApplyPatch(const uint8_t *data, std::size_t size,
-                         PersistentImage &image) {
+bool decodePatch(const uint8_t *data, std::size_t size, DirtyPatch &patch) {
   if (size > kMaxWalPayloadBytes)
     return false;
   Decoder decoder(data, size);
-  RuntimeState runtime;
-  Counters lifetime;
-  if (!decodeRuntime(decoder, runtime) ||
-      !decodeCounters(decoder, lifetime))
+  if (!decodeRuntime(decoder, patch.runtime) ||
+      !decodeCounters(decoder, patch.lifetime))
     return false;
 
   uint32_t geo_count = 0;
   if (!decoder.u32(geo_count) || geo_count > kGeoCount)
     return false;
-  std::vector<GeoCounters> geo;
-  geo.reserve(geo_count);
+  patch.lifetime_geo.reserve(geo_count);
   std::bitset<kGeoCount> seen_geo;
   for (uint32_t i = 0; i < geo_count; ++i) {
     GeoCounters entry;
@@ -503,14 +499,13 @@ bool decodeAndApplyPatch(const uint8_t *data, std::size_t size,
         seen_geo.test(entry.id) || !decodeCounters(decoder, entry.counters))
       return false;
     seen_geo.set(entry.id);
-    geo.push_back(entry);
+    patch.lifetime_geo.push_back(entry);
   }
 
   uint32_t minute_count = 0;
   if (!decoder.u32(minute_count) || minute_count > kMinuteBucketCount)
     return false;
-  std::vector<IndexedBucket> minutes;
-  minutes.reserve(minute_count);
+  patch.minutes.reserve(minute_count);
   std::bitset<kMinuteBucketCount> seen_minutes;
   for (uint32_t i = 0; i < minute_count; ++i) {
     IndexedBucket entry;
@@ -525,14 +520,13 @@ bool decodeAndApplyPatch(const uint8_t *data, std::size_t size,
              static_cast<int64_t>(kMinuteBucketCount)) != entry.index))
       return false;
     seen_minutes.set(entry.index);
-    minutes.push_back(std::move(entry));
+    patch.minutes.push_back(std::move(entry));
   }
 
   uint32_t day_count = 0;
   if (!decoder.u32(day_count) || day_count > kDailyBucketCount)
     return false;
-  std::vector<IndexedBucket> days;
-  days.reserve(day_count);
+  patch.days.reserve(day_count);
   std::bitset<kDailyBucketCount> seen_days;
   for (uint32_t i = 0; i < day_count; ++i) {
     IndexedBucket entry;
@@ -546,38 +540,43 @@ bool decodeAndApplyPatch(const uint8_t *data, std::size_t size,
              static_cast<int64_t>(kDailyBucketCount)) != entry.index))
       return false;
     seen_days.set(entry.index);
-    days.push_back(std::move(entry));
+    patch.days.push_back(std::move(entry));
   }
-  if (decoder.remaining() != 0)
-    return false;
-
-  image.runtime = runtime;
-  image.lifetime = lifetime;
-  for (const GeoCounters &entry : geo)
-    image.lifetime_geo[entry.id] = entry.counters;
-  for (IndexedBucket &entry : minutes)
-    image.minutes[entry.index] = std::move(entry.record);
-  for (IndexedBucket &entry : days)
-    image.days[entry.index] = std::move(entry.record);
-  return true;
+  return decoder.remaining() == 0;
 }
 
-bool readFile(const std::string &path, std::vector<uint8_t> &bytes,
-              std::size_t max_bytes =
-                  kMaxCheckpointPayloadBytes + kCheckpointEnvelopeBytes) {
+void applyPatch(PersistentImage &image, DirtyPatch &&patch) {
+  image.runtime = patch.runtime;
+  image.lifetime = patch.lifetime;
+  for (const auto &entry : patch.lifetime_geo)
+    image.lifetime_geo[entry.id] = entry.counters;
+  for (auto &entry : patch.minutes)
+    image.minutes[entry.index] = std::move(entry.record);
+  for (auto &entry : patch.days)
+    image.days[entry.index] = std::move(entry.record);
+}
+
+enum class FileRead { Complete, Missing, Oversized, Unavailable };
+
+FileRead readFile(const std::string &path, std::vector<uint8_t> &bytes,
+                  std::size_t max_bytes =
+                      kMaxCheckpointPayloadBytes + kCheckpointEnvelopeBytes) {
   std::error_code error;
   const auto size = std::filesystem::file_size(path, error);
-  if (error || size > max_bytes)
-    return false;
+  if (error)
+    return error == std::errc::no_such_file_or_directory ? FileRead::Missing
+                                                         : FileRead::Unavailable;
+  if (size > max_bytes)
+    return FileRead::Oversized;
+  bytes.resize(static_cast<std::size_t>(size));
   std::FILE *file = std::fopen(path.c_str(), "rb");
   if (!file)
-    return false;
-  bytes.resize(static_cast<std::size_t>(size));
-  const std::size_t read =
+    return FileRead::Unavailable;
+  const auto read =
       bytes.empty() ? 0 : std::fread(bytes.data(), 1, bytes.size(), file);
   const bool ok = read == bytes.size() && std::ferror(file) == 0;
   std::fclose(file);
-  return ok;
+  return ok ? FileRead::Complete : FileRead::Unavailable;
 }
 
 std::FILE *openPersistenceFile(const std::string &path, bool append) {
@@ -869,6 +868,41 @@ void Core::startFromImage(const PersistentImage &image, int64_t now_seconds) {
   runtime_dirty_ = true;
   dirty_version_ = std::max<uint64_t>(dirty_version_, 1);
   revision_ = 1;
+}
+
+void Core::restoreStartupHistory(PersistentImage history, int64_t now_seconds) {
+  // This core started without the directory lock. Its dirty buckets contain
+  // only this process's requests, including any made during recovery.
+  const auto merge = [](BucketRecord &saved, BucketRecord recent) {
+    if (recent.empty() || recent.stamp < saved.stamp)
+      return;
+    if (recent.stamp == saved.stamp) {
+      Aggregate combined;
+      addBucket(combined, saved);
+      addBucket(combined, recent);
+      recent.counters = combined.counters;
+      denseToSparse(combined.geo, recent.geo);
+    }
+    saved = std::move(recent);
+  };
+  for (std::size_t i = 0; i < kMinuteBucketCount; ++i)
+    if (dirty_minutes_.test(i))
+      merge(history.minutes[i], minuteRecord(i));
+  for (std::size_t i = 0; i < kDailyBucketCount; ++i)
+    if (dirty_days_.test(i))
+      merge(history.days[i], dayRecord(i));
+  add(history.lifetime, startup_);
+  for (std::size_t i = 0; i < kGeoCount; ++i)
+    add(history.lifetime_geo[i], startup_geo_[i]);
+
+  auto restored = std::make_unique<Core>();
+  restored->startFromImage(history, now_seconds);
+  restored->started_at_ = started_at_;
+  restored->startup_ = startup_;
+  restored->startup_geo_ = startup_geo_;
+  restored->revision_ = revision_;
+  restored->bumpRevision();
+  *this = std::move(*restored);
 }
 
 void Core::rebuildAggregates(int64_t now_seconds) {
@@ -1359,35 +1393,37 @@ bool Store::ready() const { return ready_ && lock_ != nullptr; }
 bool Store::inspectCheckpoint(const std::string &path,
                               StoreLoadResult &result) {
   std::vector<uint8_t> bytes;
-  return readFile(path, bytes) && decodeCheckpoint(bytes, result);
+  return readFile(path, bytes) == FileRead::Complete &&
+         decodeCheckpoint(bytes, result);
 }
 
 StoreLoadResult Store::load() {
   StoreLoadResult best;
   if (!ready())
     return best;
-  StoreLoadResult first, second;
-  const bool first_ok =
-      inspectCheckpoint(path("statistics-v2-a.bin"), first);
-  const bool second_ok =
-      inspectCheckpoint(path("statistics-v2-b.bin"), second);
-  if (first_ok &&
-      (!second_ok || first.generation > second.generation ||
-       (first.generation == second.generation &&
-        first.sequence >= second.sequence)))
-    best = std::move(first);
-  else if (second_ok)
-    best = std::move(second);
-
-  auto oversized_checkpoint = [&](const char *name) {
-    std::error_code size_error;
-    const auto size = std::filesystem::file_size(path(name), size_error);
-    return !size_error &&
-           size > kMaxCheckpointPayloadBytes + kCheckpointEnvelopeBytes;
-  };
-  if (!best.has_image &&
-      (oversized_checkpoint("statistics-v2-a.bin") ||
-       oversized_checkpoint("statistics-v2-b.bin"))) {
+  // Validate both slots before choosing a generation. An I/O error can hide a
+  // newer valid checkpoint, while a malformed or oversized one can be skipped.
+  bool oversized = false;
+  for (const char *name : {"statistics-v2-a.bin", "statistics-v2-b.bin"}) {
+    std::vector<uint8_t> bytes;
+    const auto status = readFile(path(name), bytes);
+    if (status == FileRead::Unavailable) {
+      setError("statistics checkpoint is unreadable");
+      close();
+      return best;
+    }
+    if (status == FileRead::Oversized)
+      oversized = true;
+    if (status != FileRead::Complete)
+      continue;
+    StoreLoadResult candidate;
+    if (!decodeCheckpoint(bytes, candidate))
+      continue;
+    if (!best.has_image || candidate.generation > best.generation ||
+        (candidate.generation == best.generation && candidate.sequence > best.sequence))
+      best = std::move(candidate);
+  }
+  if (!best.has_image && oversized) {
     setError("statistics checkpoint exceeds the safety limit");
     close();
     return best;
@@ -1400,10 +1436,10 @@ StoreLoadResult Store::load() {
 
   std::vector<uint8_t> wal;
   const std::string wal_path = path("statistics-v2.wal");
-  std::error_code error;
-  if (!std::filesystem::exists(wal_path, error) || error)
+  const auto wal_status = readFile(wal_path, wal, kMaxWalFileBytes);
+  if (wal_status == FileRead::Missing)
     return best;
-  if (!readFile(wal_path, wal, kMaxWalFileBytes)) {
+  if (wal_status != FileRead::Complete) {
     setError("statistics WAL is unreadable or exceeds the safety limit");
     close();
     return best;
@@ -1455,28 +1491,18 @@ StoreLoadResult Store::load() {
       invalid_suffix = true;
       break;
     }
-    if (sequence <= best.sequence) {
-      PersistentImage ignored = best.image;
-      if (!decodeAndApplyPatch(payload, payload_size, ignored)) {
-        invalid_suffix = true;
-        break;
-      }
-      last_valid_offset = decoder.offset();
-      ++valid_records;
-      continue;
-    }
-    if (sequence != best.sequence + 1) {
+    // Validate even duplicate records, but only commit a complete next patch.
+    DirtyPatch patch;
+    if ((sequence > best.sequence && sequence != best.sequence + 1) ||
+        !decodePatch(payload, payload_size, patch)) {
       invalid_suffix = true;
       break;
     }
-    PersistentImage candidate = best.image;
-    if (!decodeAndApplyPatch(payload, payload_size, candidate)) {
-      invalid_suffix = true;
-      break;
+    if (sequence > best.sequence) {
+      applyPatch(best.image, std::move(patch));
+      best.sequence = sequence;
+      sequence_ = sequence;
     }
-    best.image = std::move(candidate);
-    best.sequence = sequence;
-    sequence_ = sequence;
     last_valid_offset = decoder.offset();
     ++valid_records;
   }
@@ -1509,8 +1535,9 @@ bool Store::replaceFile(const std::string &target,
     return false;
   }
   std::vector<uint8_t> verified;
-  if (!readFile(temporary, verified,
-                std::max<std::size_t>(kMaxPayloadBytes + 128, bytes.size())) ||
+  if (readFile(temporary, verified,
+               std::max<std::size_t>(kMaxPayloadBytes + 128, bytes.size())) !=
+          FileRead::Complete ||
       verified != bytes) {
     std::remove(temporary.c_str());
     setError("persistence verification failed");
