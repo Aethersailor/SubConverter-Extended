@@ -95,27 +95,32 @@ SET(SUBCONVERTER_PARSER_SOURCES
 
 IF(NOT BUILD_STATIC_LIBRARY)
 
-SET(DASHBOARD_HTML_SOURCE
-    "${CMAKE_SOURCE_DIR}/resources/dashboard/index.html")
-SET(DASHBOARD_HTML_GENERATED
-    "${CMAKE_CURRENT_BINARY_DIR}/generated/dashboard_page.html.inc")
-IF(NOT EXISTS "${DASHBOARD_HTML_SOURCE}")
-    MESSAGE(FATAL_ERROR
-        "Dashboard source is missing: ${DASHBOARD_HTML_SOURCE}")
-ENDIF()
-ADD_CUSTOM_COMMAND(
-    OUTPUT "${DASHBOARD_HTML_GENERATED}"
-    COMMAND "${CMAKE_COMMAND}"
-            "-DINPUT_FILE=${DASHBOARD_HTML_SOURCE}"
-            "-DOUTPUT_FILE=${DASHBOARD_HTML_GENERATED}"
-            -P "${CMAKE_SOURCE_DIR}/cmake/embed_dashboard.cmake"
-    DEPENDS
-        "${DASHBOARD_HTML_SOURCE}"
-        "${CMAKE_SOURCE_DIR}/cmake/embed_dashboard.cmake"
-    COMMENT "Embedding Dashboard HTML"
-    VERBATIM)
-ADD_CUSTOM_TARGET(dashboard_resource
-    DEPENDS "${DASHBOARD_HTML_GENERATED}")
+FUNCTION(EMBED_PAGE_RESOURCE NAME PATH)
+    SET(SOURCE_PATH "${CMAKE_SOURCE_DIR}/resources/${PATH}")
+    SET(GENERATED_PATH "${CMAKE_CURRENT_BINARY_DIR}/generated/${NAME}.inc")
+    IF(NOT EXISTS "${SOURCE_PATH}")
+        MESSAGE(FATAL_ERROR "Page resource is missing: ${SOURCE_PATH}")
+    ENDIF()
+    ADD_CUSTOM_COMMAND(
+        OUTPUT "${GENERATED_PATH}"
+        COMMAND "${CMAKE_COMMAND}"
+                "-DINPUT_FILE=${SOURCE_PATH}"
+                "-DOUTPUT_FILE=${GENERATED_PATH}"
+                "-DRESOURCE_NAME=${NAME}"
+                -P "${CMAKE_SOURCE_DIR}/cmake/embed_resource.cmake"
+        DEPENDS "${SOURCE_PATH}" "${CMAKE_SOURCE_DIR}/cmake/embed_resource.cmake"
+        COMMENT "Embedding ${PATH}"
+        VERBATIM)
+    SET(PAGE_RESOURCES ${PAGE_RESOURCES} "${GENERATED_PATH}" PARENT_SCOPE)
+ENDFUNCTION()
+
+EMBED_PAGE_RESOURCE(dashboard_html dashboard/index.html)
+EMBED_PAGE_RESOURCE(dashboard_link dashboard/link.html)
+EMBED_PAGE_RESOURCE(inspect_html inspect/index.html)
+EMBED_PAGE_RESOURCE(version_html version/index.html)
+EMBED_PAGE_RESOURCE(favicon_dark version/favicon-dark.svg)
+EMBED_PAGE_RESOURCE(favicon_light version/favicon-light.svg)
+ADD_CUSTOM_TARGET(page_resources DEPENDS ${PAGE_RESOURCES})
 
 SET(SUBCONVERTER_RUNTIME_SOURCES
     src/runtime/blocking_io_executor.cpp
@@ -204,7 +209,7 @@ SET(SUBCONVERTER_RUNTIME_SOURCES
 ADD_EXECUTABLE(${BUILD_TARGET_NAME}
     ${SUBCONVERTER_RUNTIME_SOURCES}
     src/main.cpp)
-ADD_DEPENDENCIES(${BUILD_TARGET_NAME} dashboard_resource)
+ADD_DEPENDENCIES(${BUILD_TARGET_NAME} page_resources)
 TARGET_INCLUDE_DIRECTORIES(${BUILD_TARGET_NAME} PRIVATE
     src
     "${CMAKE_CURRENT_BINARY_DIR}")

@@ -1,5 +1,6 @@
 *.sh text eol=lf
-resources/dashboard/*.html text eol=lf
+resources/**/*.html text eol=lf
+resources/version/*.svg text eol=lf
 openwrt/apk-scripts/* text eol=lf
 openwrt/root/etc/config/* text eol=lf
 openwrt/root/etc/init.d/* text eol=lf
