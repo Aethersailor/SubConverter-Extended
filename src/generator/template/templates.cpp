@@ -18,6 +18,7 @@
 #include "utils/base64/base64.h"
 #include "utils/logger.h"
 #include "utils/cooperative_cpu.h"
+#include "utils/force_max_cooperation.h"
 #include "utils/network.h"
 #include "utils/redact.h"
 #include "utils/regexp.h"
@@ -26,9 +27,6 @@
 #include "utils/urlencode.h"
 #include "utils/yamlcpp_extra.h"
 #include "templates.h"
-
-// 在 ruleconvert.cpp 中定义的全局规则类型白名单
-extern string_array ClashRuleTypes;
 
 static thread_local FetchContext current_template_fetch_context =
     FetchContext::TrustedConfig;
@@ -592,7 +590,7 @@ int render_template(const std::string &content, const template_args &vars,
 const std::string clash_script_template = R"(def main(ctx, md):
   host = md["host"]
 {% for rule in rules %}
-{% if rule.set == "true" %}{% include "group_template" %}{% endif %}
+{% include "group_template" %}
 {% endfor %}
 
 {% if exists("geoips") %}  geoips = { {{ geoips }} }
@@ -607,13 +605,13 @@ const std::string clash_script_template = R"(def main(ctx, md):
       return geoips[key]{% endif %}
   return "{{ match_group }}")";
 
-const std::string clash_script_group_template = R"({% if (rule.has_domain == "false" and rule.has_ipcidr == "false") or rule.original == "true" %}  if ctx.rule_providers["{{ rule.name }}"].match(md):
+const std::string clash_script_group_template = R"({% if existsIn(rule, "name") %}  if ctx.rule_providers["{{ rule.name }}"].match(md):
     ctx.log('[Script] matched {{ rule.group }} rule')
-    return "{{ rule.group }}"{% else %}{% if rule.has_domain == "true" %}  if ctx.rule_providers["{{ rule.name }}_domain"].match(md):
+    return "{{ rule.group }}"{% else %}{% if existsIn(rule, "domain") %}  if ctx.rule_providers["{{ rule.domain }}"].match(md):
     ctx.log('[Script] matched {{ rule.group }} DOMAIN rule')
     return "{{ rule.group }}"{% endif %}
-{% if not rule.keyword == "" %}{% include "keyword_template" %}{% endif %}
-{% if rule.has_ipcidr == "true" %}  if ctx.rule_providers["{{ rule.name }}_ipcidr"].match(md):
+{% if rule.keyword != "" %}{% include "keyword_template" %}{% endif %}
+{% if existsIn(rule, "ipcidr") %}  if ctx.rule_providers["{{ rule.ipcidr }}"].match(md):
     ctx.log('[Script] matched {{ rule.group }} IP rule')
     return "{{ rule.group }}"{% endif %}{% endif %})";
 
@@ -638,29 +636,34 @@ std::string findFileName(const std::string &path)
     return path.substr(pos + 1, pos2 - pos - 1);
 }
 
-int renderClashScript(YAML::Node &base_rule, std::vector<RulesetContent> &ruleset_content_array, const std::string &remote_path_prefix, bool script, bool overwrite_original_rules, bool clash_classical_ruleset, RuleConversionStats *stats)
+std::string renderClashScript(YAML::Node &base_rule, std::vector<RulesetContent> &ruleset_content_array, const std::string &remote_path_prefix, bool script, bool overwrite_original_rules, bool clash_classical_ruleset, RuleConversionStats *stats)
 {
     RequestStageTimer rules_timer(RequestStage::Rules);
+    const auto &settings = effectiveSettings();
+    ForceMaxCooperativeBatch checkpoint(settings.resourceControlEffective == "force_max", 128);
     RuleConversionStats local_stats;
     nlohmann::json data;
-    std::string match_group, geoips, retrieved_rules;
-    std::string strLine, rule_group, rule_path, rule_path_typed, rule_name, old_rule_name;
-    std::stringstream strStrm;
-    string_array vArray, groups;
-    string_map keywords, urls, source_urls, names;
-    std::map<std::string, bool> has_domain, has_ipcidr;
-    std::map<std::string, int> ruleset_interval, rule_type;
+    if(script)
+        data["rules"] = nlohmann::json::array();
+    std::string match_group, geoips;
+    std::unordered_set<std::string> names;
+    auto used_provider_paths = collectRuleProviderPaths(base_rule);
     string_array rules;
-    int index = 0;
+    auto limitReached = [&] {
+        return settings.maxAllowedRules && local_stats.rules >= settings.maxAllowedRules;
+    };
 
-    if(!overwrite_original_rules && base_rule["rules"].IsDefined())
+    if(!script && !overwrite_original_rules && base_rule["rules"].IsDefined())
         rules = safe_as<string_array>(base_rule["rules"]);
 
-    for(RulesetContent &x : ruleset_content_array)
+    for(const RulesetContent &x : ruleset_content_array)
     {
-        rule_group = x.rule_group;
-        rule_path = x.rule_path;
-        rule_path_typed = x.rule_path_typed;
+        checkpoint.complete();
+        if(!script && limitReached())
+            break;
+        const auto &rule_group = x.rule_group;
+        const auto &rule_path = x.rule_path;
+        std::string strLine;
         if(rule_path.empty())
         {
             strLine = materializeRulesetContent(x).substr(2);
@@ -670,7 +673,7 @@ int renderClashScript(YAML::Node &base_rule, std::vector<RulesetContent> &rulese
                     match_group = rule_group;
                 else if(startsWith(strLine, "GEOIP"))
                 {
-                    vArray = split(strLine, ",");
+                    const auto vArray = split(strLine, ",");
                     if(vArray.size() < 2)
                         continue;
                     geoips += python_string_literal(vArray[1]) + ": " +
@@ -680,149 +683,108 @@ int renderClashScript(YAML::Node &base_rule, std::vector<RulesetContent> &rulese
             }
             if(startsWith(strLine, "FINAL"))
                 strLine = "MATCH";
-            strLine = appendClashRuleTarget(strLine, rule_group);
-            rules.emplace_back(std::move(strLine));
+            rules.emplace_back(appendClashRuleTarget(strLine, rule_group));
             local_stats.add();
             continue;
         }
+
+        // Script mode counts provider groups. Keep reading inline GEOIP and MATCH entries.
+        if(script && limitReached())
+            continue;
+        const bool native = x.rule_type == RULESET_CLASH_IPCIDR || x.rule_type == RULESET_CLASH_DOMAIN ||
+                            x.rule_type == RULESET_CLASH_CLASSICAL;
+        if(!native && remote_path_prefix.empty())
+            return "Clash script mode requires a managed_config_prefix for converted rulesets.\n"
+                   "Clash 脚本模式需要配置 managed_config_prefix 才能引用转换后的规则集。";
+        if(!native && !fileExist(rule_path, true) && !isLink(rule_path))
+            continue;
+
+        const auto stem = urlDecode(findFileName(rule_path));
+        std::string rule_name = stem;
+        for(int suffix = 2; names.contains(rule_name); ++suffix)
+            rule_name = stem + " " + std::to_string(suffix);
+        bool domain = x.rule_type == RULESET_CLASH_DOMAIN;
+        bool ipcidr = x.rule_type == RULESET_CLASH_IPCIDR;
+        std::string keyword;
+        if(native || clash_classical_ruleset)
+        {
+            if(script && ipcidr && x.options.no_resolve)
+                writeLog(LOG_LEVEL_WARNING,
+                         "Clash Script 模式不支持规则集选项 "
+                         "no-resolve，已对策略组 '" +
+                             rule_group + "' 安全忽略。");
+            if(!script)
+            {
+                rules.emplace_back(buildClashRuleSetReference(
+                    rule_name, rule_group, x.rule_type, x.options));
+                local_stats.add();
+            }
+        }
         else
         {
-            if(x.rule_type == RULESET_CLASH_IPCIDR || x.rule_type == RULESET_CLASH_DOMAIN || x.rule_type == RULESET_CLASH_CLASSICAL)
-            {
-                rule_name = old_rule_name = urlDecode(findFileName(rule_path));
-                int idx = 2;
-                while(std::find(groups.begin(), groups.end(), rule_name) != groups.end())
-                    rule_name = old_rule_name + " " + std::to_string(idx++);
-                names[rule_name] = rule_group;
-                urls[rule_name] = "*" + rule_path;
-                source_urls[rule_name] = rule_path;
-                rule_type[rule_name] = x.rule_type;
-                ruleset_interval[rule_name] = x.update_interval;
-                switch(x.rule_type)
-                {
-                case RULESET_CLASH_IPCIDR:
-                    has_ipcidr[rule_name] = true;
-                    break;
-                case RULESET_CLASH_DOMAIN:
-                    has_domain[rule_name] = true;
-                    break;
-                case RULESET_CLASH_CLASSICAL:
-                    break;
-                default:
-                    break;
-                }
-                if(script && x.rule_type == RULESET_CLASH_IPCIDR &&
-                   x.options.no_resolve)
-                    writeLog(LOG_LEVEL_WARNING,
-                             "Clash Script 模式不支持规则集选项 "
-                             "no-resolve，已对策略组 '" +
-                                 rule_group + "' 安全忽略。");
-                if(!script)
-                {
-                    rules.emplace_back(buildClashRuleSetReference(
-                        rule_name, rule_group, x.rule_type, x.options));
-                    local_stats.add();
-                }
-                groups.emplace_back(rule_name);
-                continue;
-            }
-            if(!remote_path_prefix.empty())
-            {
-                if(fileExist(rule_path, true) || isLink(rule_path))
-                {
-                    rule_name = old_rule_name = urlDecode(findFileName(rule_path));
-                    int idx = 2;
-                    while(std::find(groups.begin(), groups.end(), rule_name) != groups.end())
-                        rule_name = old_rule_name + " " + std::to_string(idx++);
-                    names[rule_name] = rule_group;
-                    urls[rule_name] = rule_path_typed;
-                    source_urls[rule_name] = rule_path;
-                    rule_type[rule_name] = x.rule_type;
-                    ruleset_interval[rule_name] = x.update_interval;
-                    if(clash_classical_ruleset)
-                    {
-                        if(!script)
-                        {
-                            rules.emplace_back("RULE-SET," + rule_name + "," + rule_group);
-                            local_stats.add();
-                        }
-                        groups.emplace_back(rule_name);
-                        continue;
-                    }
-                }
-                else
-                    continue;
-            }
-
-            retrieved_rules = materializeRulesetContent(x);
-            if(retrieved_rules.empty())
+            std::string content = materializeRulesetContent(x);
+            if(content.empty())
             {
                 writeLog(LOG_LEVEL_WARNING, "获取规则集失败或规则集为空：" +
                                 summarizeUrlForLog(x.rule_path) + "。");
                 continue;
             }
 
-            retrieved_rules = convertRuleset(retrieved_rules, x.rule_type);
-            char delimiter = getLineBreak(retrieved_rules);
-
-            strStrm.clear();
-            strStrm<<retrieved_rules;
-            std::string::size_type lineSize;
+            content = convertRuleset(content, x.rule_type);
+            const char delimiter = getLineBreak(content);
+            std::istringstream stream(std::move(content));
             bool has_no_resolve = false;
-            while(getline(strStrm, strLine, delimiter))
+            while(!limitReached() && getline(stream, strLine, delimiter))
             {
-                lineSize = strLine.size();
-                if(lineSize && strLine[lineSize - 1] == '\r') //remove line break
-                    strLine.erase(--lineSize);
-                if(!lineSize || strLine[0] == ';' || strLine[0] == '#' || (lineSize >= 2 && strLine[0] == '/' && strLine[1] == '/')) //empty lines and comments are ignored
+                checkpoint.complete();
+                if(strLine.ends_with('\r'))
+                    strLine.pop_back();
+                if(strLine.empty() || strLine.starts_with(';') || strLine.starts_with('#') || strLine.starts_with("//"))
                     continue;
 
-                if(startsWith(strLine, "DOMAIN-KEYWORD,"))
+                if(strLine.starts_with("DOMAIN-KEYWORD,"))
                 {
+                    const auto fields = split(strLine, ",");
                     if(script)
                     {
-                        vArray = split(strLine, ",");
-                        if(vArray.size() < 2)
+                        if(fields.size() < 2)
                             continue;
-                        if(keywords.find(rule_name) == keywords.end())
-                            keywords[rule_name] =
-                                python_string_literal(trim(vArray[1]));
-                        else
-                            keywords[rule_name] += "," +
-                                                   python_string_literal(trim(vArray[1]));
+                        if(!keyword.empty())
+                            keyword += ',';
+                        keyword += python_string_literal(trim(fields[1]));
                     }
                     else
                     {
-                        vArray = split(strLine, ",");
-                        if(vArray.size() < 2)
-                        {
-                            strLine = vArray[0] + "," + rule_group;
-                        }
+                        if(fields.size() < 2)
+                            strLine = fields[0] + "," + rule_group;
                         else
                         {
-                            strLine = vArray[0] + "," + trim(vArray[1]) + "," + rule_group;
-                            if(vArray.size() > 2)
-                                strLine += "," + vArray[2];
+                            strLine = fields[0] + "," + trim(fields[1]) + "," + rule_group;
+                            if(fields.size() > 2)
+                                strLine += "," + fields[2];
                         }
-                        rules.emplace_back(strLine);
+                        rules.emplace_back(std::move(strLine));
                         local_stats.add();
                     }
                 }
-                else if(!has_domain[rule_name] && (startsWith(strLine, "DOMAIN,") || startsWith(strLine, "DOMAIN-SUFFIX,")))
-                    has_domain[rule_name] = true;
-                else if(!has_ipcidr[rule_name] && (startsWith(strLine, "IP-CIDR,") || startsWith(strLine, "IP-CIDR6,")))
+                else if(!domain && (strLine.starts_with("DOMAIN,") || strLine.starts_with("DOMAIN-SUFFIX,")))
+                    domain = true;
+                else if(!ipcidr && (strLine.starts_with("IP-CIDR,") || strLine.starts_with("IP-CIDR6,")))
                 {
-                    has_ipcidr[rule_name] = true;
-                    if(strLine.find(",no-resolve") != std::string::npos)
-                        has_no_resolve = true;
+                    ipcidr = true;
+                    has_no_resolve = strLine.find(",no-resolve") != std::string::npos;
                 }
             }
-            if(has_domain[rule_name] && !script)
+            if(limitReached())
+                break;
+            if(domain && !script)
             {
                 rules.emplace_back("RULE-SET," + rule_name + " (Domain)," + rule_group);
                 local_stats.add();
+                if(limitReached())
+                    ipcidr = false;
             }
-            if(has_ipcidr[rule_name] && !script)
+            if(ipcidr && !script)
             {
                 if(has_no_resolve)
                     rules.emplace_back("RULE-SET," + rule_name + " (IP-CIDR)," + rule_group + ",no-resolve");
@@ -830,39 +792,31 @@ int renderClashScript(YAML::Node &base_rule, std::vector<RulesetContent> &rulese
                     rules.emplace_back("RULE-SET," + rule_name + " (IP-CIDR)," + rule_group);
                 local_stats.add();
             }
-            if(!has_domain[rule_name] && !has_ipcidr[rule_name] && !script)
+            if(!domain && !ipcidr && !script)
             {
                 rules.emplace_back("RULE-SET," + rule_name + "," + rule_group);
                 local_stats.add();
             }
-            if(std::find(groups.begin(), groups.end(), rule_name) == groups.end())
-                groups.emplace_back(rule_name);
         }
-    }
-    std::unordered_set<std::string> used_provider_paths =
-        collectRuleProviderPaths(base_rule);
-    for(std::string &x : groups)
-    {
-        std::string url = urls[x], keyword = keywords[x], name = names[x];
-        std::string direct_url =
-            !url.empty() && url[0] == '*' ? url.substr(1) : "";
+
+        names.insert(rule_name);
+        const std::string &direct_url = rule_path;
         bool direct_mrs =
-            !direct_url.empty() && hasExtension(direct_url, ".mrs");
+            native && hasExtension(direct_url, ".mrs");
         bool direct_txt =
-            !direct_url.empty() && hasExtension(direct_url, ".txt");
+            native && hasExtension(direct_url, ".txt");
         bool direct_yaml =
-            !direct_url.empty() &&
+            native &&
             (hasExtension(direct_url, ".yaml") ||
              hasExtension(direct_url, ".yml"));
         std::string provider_format =
             direct_mrs ? "mrs" :
             direct_txt ? "text" :
-            (direct_url.empty() || direct_yaml) ? "yaml" : "";
+            (!native || direct_yaml) ? "yaml" : "";
         const std::string provider_extension =
             direct_mrs ? "mrs" : direct_txt ? "txt" : "yaml";
-        bool group_has_domain = has_domain[x], group_has_ipcidr = has_ipcidr[x];
-        int interval = ruleset_interval[x];
 
+        nlohmann::json script_rule;
         auto emit_provider = [&](const std::string &yaml_key,
                                  const std::string &behavior,
                                  int conversion_type)
@@ -870,62 +824,58 @@ int renderClashScript(YAML::Node &base_rule, std::vector<RulesetContent> &rulese
             YAML::Node provider = base_rule["rule-providers"][yaml_key];
             provider["type"] = "http";
             provider["behavior"] = behavior;
-            if(url[0] == '*')
-                provider["url"] = url.substr(1);
+            if(native)
+                provider["url"] = direct_url;
             else
                 provider["url"] =
                     remote_path_prefix + "/getruleset?type=" +
                     std::to_string(conversion_type) + "&url=" +
-                    urlSafeBase64Encode(url);
+                    urlSafeBase64Encode(x.rule_path_typed);
             provider["path"] = reserveRuleProviderPath(
-                x, behavior, source_urls[x], provider_extension,
+                rule_name, behavior, rule_path, provider_extension,
                 used_provider_paths);
             if(!provider_format.empty())
                 provider["format"] = provider_format;
-            if(interval)
-                provider["interval"] = interval;
+            if(x.update_interval)
+                provider["interval"] = x.update_interval;
+            if(script)
+                script_rule[yaml_key == rule_name ? "name" : behavior] = python_string_escape(yaml_key);
         };
 
-        if(group_has_domain)
+        if(domain)
         {
-            std::string yaml_key = x;
-            if(rule_type[x] != RULESET_CLASH_DOMAIN)
+            std::string yaml_key = rule_name;
+            if(x.rule_type != RULESET_CLASH_DOMAIN)
                 yaml_key += " (Domain)";
             emit_provider(yaml_key, "domain", 3);
         }
-        if(group_has_ipcidr)
+        if(ipcidr)
         {
-            std::string yaml_key = x;
-            if(rule_type[x] != RULESET_CLASH_IPCIDR)
+            std::string yaml_key = rule_name;
+            if(x.rule_type != RULESET_CLASH_IPCIDR)
                 yaml_key += " (IP-CIDR)";
             emit_provider(yaml_key, "ipcidr", 4);
         }
-        if(!group_has_domain && !group_has_ipcidr)
+        if(!domain && !ipcidr)
         {
-            std::string yaml_key = x;
-            emit_provider(yaml_key, "classical", 6);
+            emit_provider(rule_name, "classical", 6);
         }
         if(script)
         {
+            script_rule["group"] = python_string_escape(rule_group);
+            script_rule["keyword"] = std::move(keyword);
+            data["rules"].push_back(std::move(script_rule));
             local_stats.add();
-            std::string json_path = "rules." + std::to_string(index) + ".";
-            parse_json_pointer(data, json_path + "has_domain", group_has_domain ? "true" : "false");
-            parse_json_pointer(data, json_path + "has_ipcidr", group_has_ipcidr ? "true" : "false");
-            parse_json_pointer(data, json_path + "name", python_string_escape(x));
-            parse_json_pointer(data, json_path + "group", python_string_escape(name));
-            parse_json_pointer(data, json_path + "set", "true");
-            parse_json_pointer(data, json_path + "keyword", keyword);
-            parse_json_pointer(data, json_path + "original", (rule_type[x] == RULESET_CLASH_DOMAIN || rule_type[x] == RULESET_CLASH_IPCIDR) ? "true" : "false");
         }
-        index++;
     }
     if(script)
     {
         if(!geoips.empty())
-            parse_json_pointer(data, "geoips", geoips.erase(geoips.size() - 1));
-
-        parse_json_pointer(data, "match_group",
-                           python_string_escape(match_group));
+        {
+            geoips.pop_back();
+            data["geoips"] = std::move(geoips);
+        }
+        data["match_group"] = python_string_escape(match_group);
 
         inja::Environment env;
         env.include_template("keyword_template", env.parse(clash_script_keyword_template));
@@ -944,12 +894,12 @@ int renderClashScript(YAML::Node &base_rule, std::vector<RulesetContent> &rulese
                          summarizeSensitiveTextForLog(e.what()));
             if(stats)
                 stats->add(local_stats.rules);
-            return -1;
+            return "Clash script rendering failed.\nClash 脚本生成失败。";
         }
     }
     else
         base_rule["rules"] = rules;
     if(stats)
         stats->add(local_stats.rules);
-    return 0;
+    return {};
 }

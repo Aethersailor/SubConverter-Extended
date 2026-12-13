@@ -1587,11 +1587,13 @@ std::string proxyToClash(std::vector<Proxy> &nodes,
 
     if (has_external_rules)
       yamlnode.remove(rules_field_name);
-    renderClashScript(
+    ext.external_rule_error = renderClashScript(
         yamlnode, ruleset_content_array, ext.managed_config_prefix,
         ext.clash_script,
         has_external_rules ? true : ext.overwrite_original_rules,
         ext.clash_classical_ruleset, ext.rule_stats);
+    if (!ext.external_rule_error.empty())
+      return "";
     if (has_external_rules) {
       string_array generated_rules;
       if (yamlnode[rules_field_name].IsDefined() &&

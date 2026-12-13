@@ -59,9 +59,8 @@ static std::string convertRulesetUncached(const std::string &content, int type)
         output = regReplace(regReplace(content, "payload:\\r?\\n", "", true), R"(\s?^\s*-\s+('|"?)(.*)\1$)", "\n$2", true);
         if(type == RULESET_CLASH_CLASSICAL) /// classical type
             return output;
-        std::stringstream ss;
-        ss << output;
-        char delimiter = getLineBreak(output);
+        const char delimiter = getLineBreak(output);
+        std::istringstream ss(std::move(output));
         output.clear();
         string_size pos, lineSize;
         while(getline(ss, strLine, delimiter))
@@ -147,11 +146,16 @@ size_t rulesetConversionCacheMaxEntries()
     return ruleset_conversion_cache.maxEntries();
 }
 
-std::string materializeRulesetContent(const RulesetContent &content)
+static const std::string &rulesetSourceText(const RulesetContent &content)
 {
     if(content.resolved_content)
         return *content.resolved_content;
-    return waitWithoutCpuPermit([&] { return content.rule_content.get(); });
+    return waitWithoutCpuPermit([&]() -> const std::string & { return content.rule_content.get(); });
+}
+
+std::string materializeRulesetContent(const RulesetContent &content)
+{
+    return rulesetSourceText(content);
 }
 
 namespace {
@@ -438,7 +442,13 @@ std::string convertRuleset(const std::string &content, int type)
 static std::string materializeInlineRuleset(const RulesetContent &source, size_t max_output_bytes,
                                            RulesetTargetCapabilities target = {})
 {
-    return convertRulesetSource(source, materializeRulesetContent(source), max_output_bytes, target);
+    return convertRulesetSource(source, rulesetSourceText(source), max_output_bytes, target);
+}
+
+static bool prepareRuleLine(std::string &line)
+{
+    line = trimWhitespace(line, true, true);
+    return !line.empty() && !line.starts_with(';') && !line.starts_with('#') && !line.starts_with("//");
 }
 
 size_t rulesetConversionCacheMaxBytes()
@@ -496,31 +506,27 @@ std::string appendClashRuleTarget(const std::string &rule, const std::string &ta
     return output;
 }
 
-static std::string transformRuleToCommon(string_view_array &temp, const std::string &input, const std::string &group, bool no_resolve_only = false)
+static std::string transformRuleToCommon(string_view_array &fields, const std::string &input,
+                                         const std::string &group, bool quantumult)
 {
-    temp.clear();
-    std::string strLine;
-    split(temp, input, ',');
-    if(temp.size() < 2)
+    if(!quantumult && (input.starts_with("AND") || input.starts_with("OR") || input.starts_with("NOT")))
+        return input;
+    fields.clear();
+    split(fields, input, ',');
+    std::string rule(fields.empty() ? std::string_view{} : fields.front());
+    if(fields.size() > 1)
     {
-        strLine = temp[0];
-        strLine += ",";
-        strLine += group;
+        rule += ',';
+        rule += fields[1];
     }
-    else
+    rule += ',';
+    rule += group;
+    if(fields.size() > 2 && (!quantumult || fields[2] == "no-resolve"))
     {
-        strLine = temp[0];
-        strLine += ",";
-        strLine += temp[1];
-        strLine += ",";
-        strLine += group;
-        if(temp.size() > 2 && (!no_resolve_only || temp[2] == "no-resolve"))
-        {
-            strLine += ",";
-            strLine += temp[2];
-        }
+        rule += ',';
+        rule += fields[2];
     }
-    return strLine;
+    return rule;
 }
 
 static void warnNoResolveIgnoredForTarget(
@@ -662,12 +668,9 @@ bool stashRulesetGroupIsSafe(const std::string &value)
            value.find(',') == std::string::npos;
 }
 
-bool normalizeStashRule(std::string rule, const std::string &group,
+bool normalizeStashRule(const std::string &rule, const std::string &group,
                         const RulesetOptions &options, std::string &output)
 {
-    rule = trimWhitespace(rule, true, true);
-    if(rule.empty())
-        return false;
     string_array fields = split(rule, ",");
     for(std::string &field : fields)
     {
@@ -867,16 +870,14 @@ bool rulesetToStash(YAML::Node &base_rule,
         if(startsWith(retrieved, "[]"))
             retrieved.erase(0, 2);
 
-        std::stringstream stream(retrieved);
-        std::string line;
         const char delimiter = getLineBreak(retrieved);
+        std::istringstream stream(std::move(retrieved));
+        std::string line;
         bool emitted_source_rule = false;
         while(getline(stream, line, delimiter))
         {
             checkpoint.complete();
-            line = trimWhitespace(line, true, true);
-            if(line.empty() || line[0] == ';' || line[0] == '#' ||
-               (line.size() >= 2 && line[0] == '/' && line[1] == '/'))
+            if(!prepareRuleLine(line))
                 continue;
             std::string normalized;
             if(!normalizeStashRule(line, source.rule_group, source.options,
@@ -909,74 +910,70 @@ bool rulesetToStash(YAML::Node &base_rule,
     return true;
 }
 
+template <typename Emit>
+static RuleConversionStats forEachClashRule(const std::vector<RulesetContent> &sources,
+                                            size_t max_output_bytes,
+                                            ForceMaxCooperativeBatch &checkpoint, Emit emit)
+{
+    RuleConversionStats stats;
+    const size_t max_allowed_rules = effectiveSettings().maxAllowedRules;
+    for(const RulesetContent &source : sources)
+    {
+        checkpoint.complete();
+        if(max_allowed_rules && stats.rules >= max_allowed_rules)
+            break;
+        std::string content = materializeInlineRuleset(source, max_output_bytes);
+        if(content.empty())
+        {
+            writeLog(LOG_LEVEL_WARNING, "获取规则集失败或规则集为空：'" + source.rule_path + "'。");
+            continue;
+        }
+        if(content.starts_with("[]"))
+        {
+            emit(appendClashRuleTarget(content.substr(2), source.rule_group));
+            stats.add();
+            continue;
+        }
+
+        const char delimiter = getLineBreak(content);
+        std::istringstream stream(std::move(content));
+        std::string line;
+        while((!max_allowed_rules || stats.rules < max_allowed_rules) && getline(stream, line, delimiter))
+        {
+            checkpoint.complete();
+            if(!prepareRuleLine(line))
+                continue;
+            if(std::none_of(ClashRuleTypes.begin(), ClashRuleTypes.end(),
+                            [&](const std::string &type) { return line.starts_with(type); }))
+                continue;
+            stripRulesetComment(line);
+            auto rule = appendClashRuleTarget(line, source.rule_group);
+            if(source.options.no_resolve)
+                rule = appendClashIpCidrNoResolve(rule, source.rule_type, source.options);
+            emit(std::move(rule));
+            stats.add();
+        }
+    }
+    return stats;
+}
+
 void rulesetToClash(YAML::Node &base_rule, std::vector<RulesetContent> &ruleset_content_array,
                     bool overwrite_original_rules, bool new_field_name, RuleConversionStats *stats,
                     size_t max_output_bytes)
 {
     ForceMaxCooperativeBatch checkpoint(
         effectiveSettings().resourceControlEffective == "force_max", 128);
-    RuleConversionStats local_stats;
-    string_array allRules;
-    std::string rule_group, retrieved_rules, strLine;
-    std::istringstream strStrm;
     const std::string field_name = new_field_name ? "rules" : "Rule";
-    const size_t max_allowed_rules = effectiveSettings().maxAllowedRules;
     YAML::Node rules;
-    size_t total_rules = 0;
-
     if(!overwrite_original_rules && base_rule[field_name].IsDefined())
         rules = base_rule[field_name];
 
-    for(RulesetContent &x : ruleset_content_array)
+    string_array allRules;
+    const auto local_stats = forEachClashRule(ruleset_content_array, max_output_bytes, checkpoint,
+        [&](std::string rule) { allRules.emplace_back(std::move(rule)); });
+    for(const std::string &rule : allRules)
     {
-        checkpoint.complete();
-        if(max_allowed_rules && total_rules > max_allowed_rules)
-            break;
-        rule_group = x.rule_group;
-        retrieved_rules = materializeInlineRuleset(x, max_output_bytes);
-        if(retrieved_rules.empty())
-        {
-            writeLog(LOG_LEVEL_WARNING, "获取规则集失败或规则集为空：'" + x.rule_path + "'。");
-            continue;
-        }
-        if(startsWith(retrieved_rules, "[]"))
-        {
-            strLine = retrieved_rules.substr(2);
-            strLine = appendClashRuleTarget(strLine, rule_group);
-            allRules.emplace_back(strLine);
-            total_rules++;
-            local_stats.add();
-            continue;
-        }
-        char delimiter = getLineBreak(retrieved_rules);
-
-        strStrm.clear();
-        strStrm.str(std::move(retrieved_rules));
-        std::string::size_type lineSize;
-        while(getline(strStrm, strLine, delimiter))
-        {
-            checkpoint.complete();
-            if(max_allowed_rules && total_rules > max_allowed_rules)
-                break;
-            strLine = trimWhitespace(strLine, true, true); //remove whitespaces
-            lineSize = strLine.size();
-            if(!lineSize || strLine[0] == ';' || strLine[0] == '#' || (lineSize >= 2 && strLine[0] == '/' && strLine[1] == '/')) //empty lines and comments are ignored
-                continue;
-            if(std::none_of(ClashRuleTypes.begin(), ClashRuleTypes.end(), [&strLine](const std::string& type){return startsWith(strLine, type);}))
-                continue;
-            stripRulesetComment(strLine);
-            strLine = appendClashRuleTarget(strLine, rule_group);
-            strLine =
-                appendClashIpCidrNoResolve(strLine, x.rule_type, x.options);
-            allRules.emplace_back(strLine);
-            total_rules++;
-            local_stats.add();
-        }
-    }
-
-    for(std::string &x : allRules)
-    {
-        rules.push_back(x);
+        rules.push_back(rule);
         checkpoint.complete();
     }
 
@@ -991,70 +988,24 @@ std::string rulesetToClashStr(YAML::Node &base_rule, std::vector<RulesetContent>
 {
     ForceMaxCooperativeBatch checkpoint(
         effectiveSettings().resourceControlEffective == "force_max", 128);
-    RuleConversionStats local_stats;
-    std::string rule_group, retrieved_rules, strLine;
-    std::istringstream strStrm;
     const std::string field_name = new_field_name ? "rules" : "Rule";
-    const size_t max_allowed_rules = effectiveSettings().maxAllowedRules;
     std::string output_content = "\n" + field_name + ":\n";
-    size_t total_rules = 0;
+    auto append = [&](const std::string &rule) {
+        output_content += "  - ";
+        output_content += rule;
+        output_content += '\n';
+    };
 
     if(!overwrite_original_rules && base_rule[field_name].IsDefined())
     {
         for(size_t i = 0; i < base_rule[field_name].size(); i++) {
-            output_content += "  - " + safe_as<std::string>(base_rule[field_name][i]) + "\n";
+            append(safe_as<std::string>(base_rule[field_name][i]));
             checkpoint.complete();
         }
     }
     base_rule.remove(field_name);
 
-    for(RulesetContent &x : ruleset_content_array)
-    {
-        checkpoint.complete();
-        if(max_allowed_rules && total_rules > max_allowed_rules)
-            break;
-        rule_group = x.rule_group;
-        retrieved_rules = materializeInlineRuleset(x, max_output_bytes);
-        if(retrieved_rules.empty())
-        {
-            writeLog(LOG_LEVEL_WARNING, "获取规则集失败或规则集为空：'" + x.rule_path + "'。");
-            continue;
-        }
-        if(startsWith(retrieved_rules, "[]"))
-        {
-            strLine = retrieved_rules.substr(2);
-            strLine = appendClashRuleTarget(strLine, rule_group);
-            output_content += "  - " + strLine + "\n";
-            total_rules++;
-            local_stats.add();
-            continue;
-        }
-        char delimiter = getLineBreak(retrieved_rules);
-
-        strStrm.clear();
-        strStrm.str(std::move(retrieved_rules));
-        std::string::size_type lineSize;
-        while(getline(strStrm, strLine, delimiter))
-        {
-            checkpoint.complete();
-            if(max_allowed_rules && total_rules > max_allowed_rules)
-                break;
-            strLine = trimWhitespace(strLine, true, true); //remove whitespaces
-            lineSize = strLine.size();
-            if(!lineSize || strLine[0] == ';' || strLine[0] == '#' || (lineSize >= 2 && strLine[0] == '/' && strLine[1] == '/')) //empty lines and comments are ignored
-                continue;
-            if(std::none_of(ClashRuleTypes.begin(), ClashRuleTypes.end(), [&strLine](const std::string& type){ return startsWith(strLine, type); }))
-                continue;
-            stripRulesetComment(strLine);
-
-            strLine = appendClashRuleTarget(strLine, rule_group);
-            strLine =
-                appendClashIpCidrNoResolve(strLine, x.rule_type, x.options);
-            output_content += "  - " + strLine + "\n";
-            total_rules++;
-            local_stats.add();
-        }
-    }
+    const auto local_stats = forEachClashRule(ruleset_content_array, max_output_bytes, checkpoint, append);
     if(stats)
         stats->add(local_stats.rules);
     return output_content;
@@ -1069,10 +1020,7 @@ void rulesetToSurge(INIReader &base_rule, std::vector<RulesetContent> &ruleset_c
     RuleConversionStats local_stats;
     warnNoResolveIgnoredForTarget(ruleset_content_array, "非 Clash");
     string_array allRules;
-    std::string rule_group, rule_path, rule_path_typed, retrieved_rules, strLine;
-    std::stringstream strStrm;
     const size_t max_allowed_rules = effectiveSettings().maxAllowedRules;
-    size_t total_rules = 0;
 
     switch(surge_ver) //other version: -3 for Surfboard, -4 for Loon
     {
@@ -1105,184 +1053,117 @@ void rulesetToSurge(INIReader &base_rule, std::vector<RulesetContent> &ruleset_c
         }
     }
 
-    string_view_array temp(4);
-    for(RulesetContent &x : ruleset_content_array)
+    const bool quantumult = surge_ver == -1 || surge_ver == -2;
+    const auto &rule_types = quantumult ? QuanXRuleTypes :
+                             surge_ver == -3 ? SurfRuleTypes :
+                             surge_ver > 2 ? SurgeRuleTypes : Surge2RuleTypes;
+    string_view_array temp;
+    for(const RulesetContent &x : ruleset_content_array)
     {
         checkpoint.complete();
-        if(max_allowed_rules && total_rules > max_allowed_rules)
+        if(max_allowed_rules && local_stats.rules >= max_allowed_rules)
             break;
-        rule_group = x.rule_group;
-        rule_path = x.rule_path;
-        rule_path_typed = x.rule_path_typed;
+        const auto &rule_group = x.rule_group;
+        const auto &rule_path = x.rule_path;
+        const auto &rule_path_typed = x.rule_path_typed;
+        std::string strLine;
         if(rule_path.empty())
         {
-            strLine = materializeRulesetContent(x).substr(2);
+            strLine = rulesetSourceText(x).substr(2);
             if(strLine == "MATCH")
                 strLine = "FINAL";
-            if(surge_ver == -1 || surge_ver == -2)
-            {
-                strLine = transformRuleToCommon(temp, strLine, rule_group, true);
-            }
-            else
-            {
-                if(!startsWith(strLine, "AND") && !startsWith(strLine, "OR") && !startsWith(strLine, "NOT"))
-                    strLine = transformRuleToCommon(temp, strLine, rule_group);
-            }
-            strLine = replaceAllDistinct(strLine, ",,", ",");
-            allRules.emplace_back(strLine);
-            total_rules++;
+            strLine = transformRuleToCommon(temp, strLine, rule_group, quantumult);
+            allRules.emplace_back(replaceAllDistinct(std::move(strLine), ",,", ","));
             local_stats.add();
             continue;
         }
-        else
+
+        if(surge_ver == -1 && x.rule_type == RULESET_QUANX && isLink(rule_path))
         {
-            if(surge_ver == -1 && x.rule_type == RULESET_QUANX && isLink(rule_path))
-            {
-                strLine = rule_path + ", tag=" + rule_group + ", force-policy=" + rule_group + ", enabled=true";
-                base_rule.set("filter_remote", "{NONAME}", strLine);
-                local_stats.add();
-                continue;
-            }
-            if(fileExist(rule_path))
-            {
-                if(surge_ver > 2 && !remote_path_prefix.empty())
-                {
-                    strLine = "RULE-SET," + remote_path_prefix + "/getruleset?type=1&url=" + urlSafeBase64Encode(rule_path_typed) + "," + rule_group;
-                    if(x.update_interval)
-                        strLine += ",update-interval=" + std::to_string(x.update_interval);
-                    allRules.emplace_back(strLine);
-                    local_stats.add();
-                    continue;
-                }
-                else if(surge_ver == -1 && !remote_path_prefix.empty())
-                {
-                    strLine = remote_path_prefix + "/getruleset?type=2&url=" + urlSafeBase64Encode(rule_path_typed) + "&group=" + urlSafeBase64Encode(rule_group);
-                    strLine += ", tag=" + rule_group + ", enabled=true";
-                    base_rule.set("filter_remote", "{NONAME}", strLine);
-                    local_stats.add();
-                    continue;
-                }
-                else if(surge_ver == -4 && !remote_path_prefix.empty())
-                {
-                    strLine = remote_path_prefix + "/getruleset?type=1&url=" + urlSafeBase64Encode(rule_path_typed) + "," + rule_group;
-                    base_rule.set("Remote Rule", "{NONAME}", strLine);
-                    local_stats.add();
-                    continue;
-                }
-            }
-            else if(isLink(rule_path))
-            {
-                if(surge_ver > 2)
-                {
-                    if(x.rule_type != RULESET_SURGE)
-                    {
-                        if(!remote_path_prefix.empty())
-                            strLine = "RULE-SET," + remote_path_prefix + "/getruleset?type=1&url=" + urlSafeBase64Encode(rule_path_typed) + "," + rule_group;
-                        else
-                            continue;
-                    }
-                    else
-                        strLine = "RULE-SET," + rule_path + "," + rule_group;
-
-                    if(x.update_interval)
-                        strLine += ",update-interval=" + std::to_string(x.update_interval);
-
-                    allRules.emplace_back(strLine);
-                    local_stats.add();
-                    continue;
-                }
-                else if(surge_ver == -1 && !remote_path_prefix.empty())
-                {
-                    strLine = remote_path_prefix + "/getruleset?type=2&url=" + urlSafeBase64Encode(rule_path_typed) + "&group=" + urlSafeBase64Encode(rule_group);
-                    strLine += ", tag=" + rule_group + ", enabled=true";
-                    base_rule.set("filter_remote", "{NONAME}", strLine);
-                    local_stats.add();
-                    continue;
-                }
-                else if(surge_ver == -4)
-                {
-                    strLine = rule_path + "," + rule_group;
-                    base_rule.set("Remote Rule", "{NONAME}", strLine);
-                    local_stats.add();
-                    continue;
-                }
-            }
+            strLine = rule_path + ", tag=" + rule_group + ", force-policy=" + rule_group + ", enabled=true";
+            base_rule.set("filter_remote", "{NONAME}", strLine);
+            local_stats.add();
+            continue;
+        }
+        const bool local = fileExist(rule_path);
+        if(!local && !isLink(rule_path))
+            continue;
+        const bool native_remote = !local && x.rule_type == RULESET_SURGE;
+        if(surge_ver > 2 && (native_remote || !remote_path_prefix.empty()))
+        {
+            if(native_remote)
+                strLine = "RULE-SET," + rule_path + "," + rule_group;
             else
-                continue;
-            retrieved_rules = materializeInlineRuleset(x, max_output_bytes,
-                {.domain_regex = false, .ipv6 = surge_ver != -2});
-            if(retrieved_rules.empty())
-            {
-                writeLog(LOG_LEVEL_WARNING, "获取规则集失败或规则集为空：'" + x.rule_path + "'。");
-                continue;
-            }
+                strLine = "RULE-SET," + remote_path_prefix + "/getruleset?type=1&url=" + urlSafeBase64Encode(rule_path_typed) + "," + rule_group;
+            if(x.update_interval)
+                strLine += ",update-interval=" + std::to_string(x.update_interval);
+            allRules.emplace_back(std::move(strLine));
+            local_stats.add();
+            continue;
+        }
+        if(surge_ver == -1 && !remote_path_prefix.empty())
+        {
+            strLine = remote_path_prefix + "/getruleset?type=2&url=" + urlSafeBase64Encode(rule_path_typed) + "&group=" + urlSafeBase64Encode(rule_group);
+            strLine += ", tag=" + rule_group + ", enabled=true";
+            base_rule.set("filter_remote", "{NONAME}", strLine);
+            local_stats.add();
+            continue;
+        }
+        if(surge_ver == -4 && (!local || !remote_path_prefix.empty()))
+        {
+            strLine = local ? remote_path_prefix + "/getruleset?type=1&url=" + urlSafeBase64Encode(rule_path_typed) + "," + rule_group
+                            : rule_path + "," + rule_group;
+            base_rule.set("Remote Rule", "{NONAME}", strLine);
+            local_stats.add();
+            continue;
+        }
 
-            char delimiter = getLineBreak(retrieved_rules);
+        std::string content = materializeInlineRuleset(x, max_output_bytes,
+            {.domain_regex = false, .ipv6 = surge_ver != -2});
+        if(content.empty())
+        {
+            writeLog(LOG_LEVEL_WARNING, "获取规则集失败或规则集为空：'" + x.rule_path + "'。");
+            continue;
+        }
 
-            strStrm.clear();
-            strStrm<<retrieved_rules;
-            std::string::size_type lineSize;
-            while(getline(strStrm, strLine, delimiter))
+        const char delimiter = getLineBreak(content);
+        std::istringstream stream(std::move(content));
+        while((!max_allowed_rules || local_stats.rules < max_allowed_rules) && getline(stream, strLine, delimiter))
+        {
+            checkpoint.complete();
+            if(!prepareRuleLine(strLine))
+                continue;
+            if(surge_ver == -2 && strLine.starts_with("IP-CIDR6"))
+                continue;
+            stripRulesetComment(strLine);
+            if(surge_ver > 2 && x.rule_type == RULESET_CLASH_CLASSICAL)
             {
-                checkpoint.complete();
-                if(max_allowed_rules && total_rules > max_allowed_rules)
-                    break;
-                strLine = trimWhitespace(strLine, true, true);
-                lineSize = strLine.size();
-                if(!lineSize || strLine[0] == ';' || strLine[0] == '#' || (lineSize >= 2 && strLine[0] == '/' && strLine[1] == '/')) //empty lines and comments are ignored
+                // Classical payloads carry no policy. Match exact types so that
+                // DOMAIN-REGEX cannot pass as DOMAIN and lose embedded commas.
+                const auto type = std::string_view(strLine).substr(0, strLine.find(','));
+                if(std::find(rule_types.begin(), rule_types.end(), type) == rule_types.end())
                     continue;
-
-                /// remove unsupported types
-                switch(surge_ver)
+                if(type == "AND" || type == "OR" || type == "NOT" || type == "URL-REGEX")
                 {
-                case -2:
-                    if(startsWith(strLine, "IP-CIDR6"))
-                        continue;
-                    [[fallthrough]];
-                case -1:
-                    if(!std::any_of(QuanXRuleTypes.begin(), QuanXRuleTypes.end(), [&strLine](const std::string& type){return startsWith(strLine, type);}))
-                        continue;
-                    break;
-                case -3:
-                    if(!std::any_of(SurfRuleTypes.begin(), SurfRuleTypes.end(), [&strLine](const std::string& type){return startsWith(strLine, type);}))
-                        continue;
-                    break;
-                default:
-                    if(surge_ver > 2)
-                    {
-                        if(!std::any_of(SurgeRuleTypes.begin(), SurgeRuleTypes.end(), [&strLine](const std::string& type){return startsWith(strLine, type);}))
-                            continue;
-                    }
-                    else
-                    {
-                        if(!std::any_of(Surge2RuleTypes.begin(), Surge2RuleTypes.end(), [&strLine](const std::string& type){return startsWith(strLine, type);}))
-                            continue;
-                    }
+                    allRules.emplace_back(strLine + "," + rule_group);
+                    local_stats.add();
+                    continue;
                 }
-
-                stripRulesetComment(strLine);
-
-                if(surge_ver == -1 || surge_ver == -2)
-                {
-                    if(startsWith(strLine, "IP-CIDR6"))
-                        strLine.replace(0, 8, "IP6-CIDR");
-                    strLine = transformRuleToCommon(temp, strLine, rule_group, true);
-                }
-                else
-                {
-                    if(!startsWith(strLine, "AND") && !startsWith(strLine, "OR") && !startsWith(strLine, "NOT"))
-                        strLine = transformRuleToCommon(temp, strLine, rule_group);
-                }
-                allRules.emplace_back(strLine);
-                total_rules++;
-                local_stats.add();
             }
+            else if(std::none_of(rule_types.begin(), rule_types.end(),
+                                 [&](const std::string &type) { return strLine.starts_with(type); }))
+                continue;
+
+            if(quantumult && strLine.starts_with("IP-CIDR6"))
+                strLine.replace(0, 8, "IP6-CIDR");
+            allRules.emplace_back(transformRuleToCommon(temp, strLine, rule_group, quantumult));
+            local_stats.add();
         }
     }
 
     for(std::string &x : allRules)
     {
-        base_rule.set("{NONAME}", x);
+        base_rule.set("{NONAME}", std::move(x));
         checkpoint.complete();
     }
     if(stats)
@@ -1297,7 +1178,9 @@ struct SingBoxRuleBucket {
     std::string field;
     SingBoxRuleValueKind kind = SingBoxRuleValueKind::String;
     bool match_rule_set_source = false;
-    std::vector<std::string> values;
+    std::unordered_set<std::string> values;
+    // Rehash preserves element addresses, so emission order needs no string copies.
+    std::vector<const std::string *> ordered_values;
 };
 
 bool singBoxRuleSetCodeSafe(const std::string &value) {
@@ -1326,7 +1209,7 @@ bool appendSingBoxRule(std::vector<std::string_view> &args,
                        std::set<std::string> &geosite_codes,
                        std::set<std::string> &geoip_codes,
                        const std::string &rule, std::string &final,
-                       const std::string &rule_group) {
+                       const std::string &rule_group, size_t &generated) {
     args.clear();
     split(args, rule, ',');
     if (args.empty())
@@ -1334,6 +1217,8 @@ bool appendSingBoxRule(std::vector<std::string_view> &args,
 
     const std::string type = toUpper(trimWhitespace(std::string(args[0])));
     if (type == "MATCH" || type == "FINAL") {
+        if (final.empty())
+            ++generated;
         final = rule_group;
         return true;
     }
@@ -1433,16 +1318,18 @@ bool appendSingBoxRule(std::vector<std::string_view> &args,
     bucket.field = field;
     bucket.kind = kind;
     bucket.match_rule_set_source = match_rule_set_source;
-    if (std::find(bucket.values.begin(), bucket.values.end(), value) ==
-        bucket.values.end())
-        bucket.values.emplace_back(std::move(value));
+    const auto [entry, inserted] = bucket.values.insert(std::move(value));
+    if (inserted) {
+        bucket.ordered_values.push_back(&*entry);
+        ++generated;
+    }
     return true;
 }
 
 void emitSingBoxRuleBuckets(
     const std::map<std::string, SingBoxRuleBucket> &buckets,
     const std::string &outbound, rapidjson::Value &rules,
-    rapidjson::MemoryPoolAllocator<> &allocator) {
+    rapidjson::MemoryPoolAllocator<> &allocator, ForceMaxCooperativeBatch &checkpoint) {
     for (const auto &[key, bucket] : buckets) {
         (void)key;
         rapidjson::Value rule(rapidjson::kObjectType);
@@ -1450,22 +1337,23 @@ void emitSingBoxRuleBuckets(
         if (bucket.kind == SingBoxRuleValueKind::Boolean) {
             rule.AddMember(field_name, true, allocator);
         } else if (bucket.kind == SingBoxRuleValueKind::Integer &&
-                   bucket.values.size() == 1) {
+                   bucket.ordered_values.size() == 1) {
             uint32_t parsed = 0;
-            parseSingBoxRuleInteger(bucket.values.front(),
+            parseSingBoxRuleInteger(*bucket.ordered_values.front(),
                                     std::numeric_limits<uint32_t>::max(),
                                     parsed);
             rule.AddMember(field_name, parsed, allocator);
         } else {
             rapidjson::Value values(rapidjson::kArrayType);
-            for (const std::string &value : bucket.values) {
+            for (const std::string *value : bucket.ordered_values) {
+                checkpoint.complete();
                 if (bucket.kind == SingBoxRuleValueKind::Integer) {
                     uint32_t parsed = 0;
                     parseSingBoxRuleInteger(
-                        value, std::numeric_limits<uint32_t>::max(), parsed);
+                        *value, std::numeric_limits<uint32_t>::max(), parsed);
                     values.PushBack(parsed, allocator);
                 } else {
-                    values.PushBack(rapidjson::Value(value.c_str(), allocator),
+                    values.PushBack(rapidjson::Value(value->c_str(), allocator),
                                     allocator);
                 }
             }
@@ -1546,10 +1434,8 @@ void rulesetToSingBox(rapidjson::Document &base_rule, std::vector<RulesetContent
     RuleConversionStats local_stats;
     warnNoResolveIgnoredForTarget(ruleset_content_array, "sing-box");
     using namespace rapidjson_ext;
-    std::string rule_group, retrieved_rules, strLine, final;
-    std::stringstream strStrm;
+    std::string final;
     const Settings &settings = effectiveSettings();
-    size_t total_rules = 0;
     auto &allocator = base_rule.GetAllocator();
     const std::string rule_set_http_client =
         singBoxRuleSetHttpClient(base_rule);
@@ -1588,59 +1474,46 @@ void rulesetToSingBox(rapidjson::Document &base_rule, std::vector<RulesetContent
         rules.PushBack(direct_object, allocator);
     }
 
-
-    std::vector<std::string_view> temp(4);
+    string_view_array temp;
+    // Statistics count accepted input. Only distinct emitted values use the quota.
+    size_t generated = 0;
     std::set<std::string> geosite_codes, geoip_codes;
-    for(RulesetContent &x : ruleset_content_array)
+    for(const RulesetContent &source : ruleset_content_array)
     {
         checkpoint.complete();
-        if(settings.maxAllowedRules && total_rules > settings.maxAllowedRules)
+        if(settings.maxAllowedRules && generated >= settings.maxAllowedRules)
             break;
-        rule_group = x.rule_group;
-        retrieved_rules = materializeInlineRuleset(x, max_output_bytes);
-        if(retrieved_rules.empty())
+        std::string content = materializeInlineRuleset(source, max_output_bytes);
+        if(content.empty())
         {
-            writeLog(LOG_LEVEL_WARNING, "获取规则集失败或规则集为空：'" + x.rule_path + "'。");
+            writeLog(LOG_LEVEL_WARNING, "获取规则集失败或规则集为空：'" + source.rule_path + "'。");
             continue;
         }
-        if(startsWith(retrieved_rules, "[]"))
-        {
-            strLine = retrieved_rules.substr(2);
-            std::map<std::string, SingBoxRuleBucket> buckets;
-            if (appendSingBoxRule(temp, buckets, geosite_codes, geoip_codes,
-                                  strLine, final, rule_group)) {
-                emitSingBoxRuleBuckets(buckets, rule_group, rules, allocator);
-                total_rules++;
-                local_stats.add();
-            }
-            continue;
-        }
-        char delimiter = getLineBreak(retrieved_rules);
 
-        strStrm.clear();
-        strStrm<<retrieved_rules;
-
-        std::string::size_type lineSize;
         std::map<std::string, SingBoxRuleBucket> buckets;
-
-        while(getline(strStrm, strLine, delimiter))
-        {
-            checkpoint.complete();
-            if(settings.maxAllowedRules && total_rules > settings.maxAllowedRules)
-                break;
-            strLine = trimWhitespace(strLine, true, true); //remove whitespaces
-            lineSize = strLine.size();
-            if(!lineSize || strLine[0] == ';' || strLine[0] == '#' || (lineSize >= 2 && strLine[0] == '/' && strLine[1] == '/')) //empty lines and comments are ignored
-                continue;
-            stripRulesetComment(strLine);
-            if (appendSingBoxRule(temp, buckets, geosite_codes, geoip_codes,
-                                  strLine, final, rule_group))
-            {
-                total_rules++;
+        auto append = [&](const std::string &rule) {
+            if(appendSingBoxRule(temp, buckets, geosite_codes, geoip_codes,
+                                 rule, final, source.rule_group, generated))
                 local_stats.add();
+        };
+        if(content.starts_with("[]"))
+            append(content.substr(2));
+        else
+        {
+            const char delimiter = getLineBreak(content);
+            std::istringstream stream(std::move(content));
+            std::string line;
+            while((!settings.maxAllowedRules || generated < settings.maxAllowedRules) &&
+                  getline(stream, line, delimiter))
+            {
+                checkpoint.complete();
+                if(!prepareRuleLine(line))
+                    continue;
+                stripRulesetComment(line);
+                append(line);
             }
         }
-        emitSingBoxRuleBuckets(buckets, rule_group, rules, allocator);
+        emitSingBoxRuleBuckets(buckets, source.rule_group, rules, allocator, checkpoint);
     }
 
     rapidjson::Value rule_sets(rapidjson::kArrayType);
