@@ -46,6 +46,7 @@ std::string trimQuote(const std::string &str, bool before = true, bool after = t
 std::string trimWhitespace(const std::string &str, bool before = false, bool after = true);
 std::string randomStr(int len);
 bool isStrUTF8(const std::string &data);
+std::string truncateUtf8(const std::string &value, size_t max_bytes);
 
 std::string toLower(const std::string &str);
 std::string toUpper(const std::string &str);

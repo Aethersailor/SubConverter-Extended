@@ -156,16 +156,6 @@ static bool isWindowsReservedName(const std::string &name) {
   return reserved.find(base) != reserved.end();
 }
 
-static std::string clampProviderNameLength(const std::string &name,
-                                           size_t max_len) {
-  if (name.size() <= max_len)
-    return name;
-  std::string truncated = name.substr(0, max_len);
-  while (!truncated.empty() && !isStrUTF8(truncated))
-    truncated.pop_back();
-  return truncated;
-}
-
 static std::string sanitizeProviderName(const std::string &input) {
   std::string name = trimWhitespace(input, true, true);
   if (name.empty())
@@ -221,7 +211,7 @@ static std::string sanitizeProviderName(const std::string &input) {
   if (cleaned.empty() || isWindowsReservedName(cleaned))
     return "";
 
-  cleaned = clampProviderNameLength(cleaned, kProviderNameMaxLen);
+  cleaned = truncateUtf8(cleaned, kProviderNameMaxLen);
   cleaned = trimOf(cleaned, '.', true, true);
   if (cleaned.empty() || isWindowsReservedName(cleaned))
     return "";
@@ -239,7 +229,7 @@ static std::string sanitizeRemoteResourceName(const std::string &input) {
 
 static std::string reserveStashProviderName(
     const std::string &base, std::unordered_set<std::string> &reserved_keys) {
-  std::string base_name = clampProviderNameLength(base, 64);
+  std::string base_name = truncateUtf8(base, 64);
   if (base_name.empty())
     base_name = "SubConverter_Provider";
   if (reserved_keys.insert(toLower(base_name)).second)
@@ -249,7 +239,7 @@ static std::string reserveStashProviderName(
     const std::string suffix = "_" + std::to_string(suffix_index++);
     const size_t max_base = 64 > suffix.size() ? 64 - suffix.size() : 0;
     const std::string candidate =
-        clampProviderNameLength(base_name, max_base) + suffix;
+        truncateUtf8(base_name, max_base) + suffix;
     if (reserved_keys.insert(toLower(candidate)).second)
       return candidate;
   }
@@ -1133,7 +1123,7 @@ SubStageResponse processSubscriptionNodes(
       std::unordered_set<std::string> provider_names;
       auto reserve_provider_name = [&](const std::string &base) {
         std::string base_name =
-            clampProviderNameLength(base, kProviderNameMaxLen);
+            truncateUtf8(base, kProviderNameMaxLen);
         base_name = trimOf(base_name, '.', true, true);
         if (base_name.empty())
           base_name = "Provider";
@@ -1145,10 +1135,10 @@ SubStageResponse processSubscriptionNodes(
           size_t max_base = kProviderNameMaxLen > suffix.size()
                                 ? kProviderNameMaxLen - suffix.size()
                                 : 0;
-          std::string prefix = clampProviderNameLength(base_name, max_base);
+          std::string prefix = truncateUtf8(base_name, max_base);
           prefix = trimOf(prefix, '.', true, true);
           if (prefix.empty())
-            prefix = clampProviderNameLength("Provider", max_base);
+            prefix = truncateUtf8("Provider", max_base);
           std::string candidate = prefix + suffix;
           if (provider_names.insert(candidate).second)
             return candidate;
@@ -1335,7 +1325,7 @@ SubStageResponse processSubscriptionNodes(
     std::unordered_set<std::string> resource_tags;
     auto reserve_resource_tag = [&](const std::string &base) {
       std::string base_tag =
-          clampProviderNameLength(base, kProviderNameMaxLen);
+          truncateUtf8(base, kProviderNameMaxLen);
       if (base_tag.empty())
         base_tag = "Provider";
       if (resource_tags.insert(base_tag).second)
@@ -1347,7 +1337,7 @@ SubStageResponse processSubscriptionNodes(
                                     ? kProviderNameMaxLen - suffix.size()
                                     : 0;
         std::string candidate =
-            clampProviderNameLength(base_tag, max_base) + suffix;
+            truncateUtf8(base_tag, max_base) + suffix;
         if (resource_tags.insert(candidate).second)
           return candidate;
       }
@@ -1602,7 +1592,7 @@ SubStageResponse processSubscriptionNodes(
 
     std::unordered_set<std::string> resource_names;
     auto reserve_resource_name = [&](const std::string &base) {
-      std::string base_name = clampProviderNameLength(base, 64);
+      std::string base_name = truncateUtf8(base, 64);
       if (base_name.empty())
         base_name = "SubConverter_Remote";
       if (resource_names.insert(base_name).second)
@@ -1612,7 +1602,7 @@ SubStageResponse processSubscriptionNodes(
         const std::string suffix = "_" + std::to_string(suffix_index++);
         const size_t max_base = 64 > suffix.size() ? 64 - suffix.size() : 0;
         const std::string candidate =
-            clampProviderNameLength(base_name, max_base) + suffix;
+            truncateUtf8(base_name, max_base) + suffix;
         if (resource_names.insert(candidate).second)
           return candidate;
       }

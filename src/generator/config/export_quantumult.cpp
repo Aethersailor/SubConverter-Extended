@@ -1,0 +1,950 @@
+#include "subexport_internal.h"
+
+#include <algorithm>
+#include <cctype>
+
+#include "utils/bitwise.h"
+#include "utils/bounded_output.h"
+#include "utils/base64/base64.h"
+#include "utils/logger.h"
+#include "utils/redact.h"
+#include "utils/regexp.h"
+#include "utils/stl_extra.h"
+#include "utils/urlencode.h"
+
+using namespace subexport;
+
+static bool quanxProxyScalarIsSafe(const std::string &value) {
+  if (value.empty())
+    return true;
+  if (trim(value) != value)
+    return false;
+  for (const unsigned char character : value) {
+    if (character == ',' || character < 0x20 || character == 0x7f)
+      return false;
+  }
+  return true;
+}
+
+static bool quanxPlainXrayTransportIsSafe(const Proxy &proxy) {
+  return proxy.Edge.empty() && proxy.GRPCServiceName.empty() &&
+         proxy.GRPCMode.empty() && proxy.QUICSecure.empty() &&
+         proxy.QUICSecret.empty() && proxy.XrayLinkOptions.empty() &&
+         proxy.UnderlyingProxy.empty() && !proxy.V2rayHttpUpgrade;
+}
+
+static bool appendQuanXRealityFields(const Proxy &proxy,
+                                     std::string &output) {
+  if (!realityPublicKeyIsValid(proxy.PublicKey) ||
+      !realityShortIdIsValid(proxy.ShortId))
+    return false;
+  output += ", reality-base64-pubkey=" + proxy.PublicKey;
+  if (!proxy.ShortId.empty())
+    output += ", reality-hex-shortid=" + proxy.ShortId;
+  return true;
+}
+
+static bool quanxTlsAlpnHex(const std::vector<String> &alpn_list,
+                            std::string &output) {
+  static constexpr char hex_digits[] = "0123456789abcdef";
+  output.clear();
+  size_t encoded_bytes = 0;
+  for (const std::string &alpn : alpn_list) {
+    if (alpn.empty() || alpn.size() > 255 ||
+        encoded_bytes > 65535 - alpn.size() - 1)
+      return false;
+    const unsigned char length = static_cast<unsigned char>(alpn.size());
+    output += hex_digits[length >> 4];
+    output += hex_digits[length & 0x0f];
+    for (const unsigned char byte : alpn) {
+      output += hex_digits[byte >> 4];
+      output += hex_digits[byte & 0x0f];
+    }
+    encoded_bytes += alpn.size() + 1;
+  }
+  return true;
+}
+
+static bool appendQuanXXrayTransport(const Proxy &proxy, bool reality,
+                                     bool tls_active, std::string &output) {
+  const std::string &transport = proxy.TransferProtocol;
+  const bool fake_http = proxy.FakeType == "http";
+  if (transport == "tcp") {
+    if (fake_http) {
+      if (tls_active || !quanxProxyScalarIsSafe(proxy.Host) ||
+          !quanxProxyScalarIsSafe(proxy.Path))
+        return false;
+      output += ", obfs=http";
+      if (!proxy.Host.empty())
+        output += ", obfs-host=" + proxy.Host;
+      if (!proxy.Path.empty())
+        output += ", obfs-uri=" + proxy.Path;
+      return true;
+    }
+    if (!proxy.FakeType.empty() && proxy.FakeType != "none")
+      return false;
+    if (!tls_active)
+      return true;
+    if (reality && proxy.ServerName.empty())
+      return false;
+    if (!quanxProxyScalarIsSafe(proxy.ServerName))
+      return false;
+    output += ", obfs=over-tls";
+    if (!proxy.ServerName.empty())
+      output += ", obfs-host=" + proxy.ServerName;
+    return true;
+  }
+
+  if (transport != "ws" ||
+      (!proxy.FakeType.empty() && proxy.FakeType != "none") ||
+      !quanxProxyScalarIsSafe(proxy.Host) ||
+      !quanxProxyScalarIsSafe(proxy.Path))
+    return false;
+
+  if (tls_active) {
+    const std::string http_host =
+        proxy.Host.empty() ? proxy.Hostname : proxy.Host;
+    const std::string tls_host =
+        proxy.ServerName.empty() ? proxy.Hostname : proxy.ServerName;
+    if (!quanxProxyScalarIsSafe(http_host) ||
+        !quanxProxyScalarIsSafe(tls_host) ||
+        toLower(http_host) != toLower(tls_host))
+      return false;
+    output += ", obfs=wss";
+    if (!http_host.empty())
+      output += ", obfs-host=" + http_host;
+  } else {
+    output += ", obfs=ws";
+    if (!proxy.Host.empty())
+      output += ", obfs-host=" + proxy.Host;
+  }
+  if (!proxy.Path.empty())
+    output += ", obfs-uri=" + proxy.Path;
+  return true;
+}
+
+std::string proxyToQuan(std::vector<Proxy> &nodes, const std::string &base_conf,
+                        std::vector<RulesetContent> &ruleset_content_array,
+                        const ProxyGroupConfigs &extra_proxy_group,
+                        extra_settings &ext, size_t max_output_bytes) {
+  ext.target_generation_stats = TargetGenerationStats{};
+  ext.target_generation_stats.input_nodes = nodes.size();
+  INIReader ini;
+  ini.store_any_line = true;
+  if (!ext.nodelist && ini.parse(base_conf) != 0) {
+    writeLog(LOG_LEVEL_ERROR, "QUANTUMULT_BASE_CONFIG_PARSE_FAILED detail=" +
+                    summarizeSensitiveTextForLog(ini.get_last_error()));
+    return "";
+  }
+
+  proxyToQuan(nodes, ini, ruleset_content_array, extra_proxy_group, ext,
+              max_output_bytes);
+
+  if (ext.nodelist) {
+    string_array allnodes;
+    ini.get_all("SERVER", "{NONAME}", allnodes);
+    Base64OutputSink encoded(max_output_bytes);
+    for (size_t index = 0; index < allnodes.size(); ++index) {
+      if (index != 0)
+        encoded.append("\n");
+      encoded.append(allnodes[index]);
+    }
+    return encoded.release();
+  }
+  return ini.to_string(max_output_bytes);
+}
+
+void proxyToQuan(std::vector<Proxy> &nodes, INIReader &ini,
+                 std::vector<RulesetContent> &ruleset_content_array,
+                 const ProxyGroupConfigs &extra_proxy_group,
+                 extra_settings &ext, size_t max_output_bytes) {
+  TargetGenerationStats &generation_stats = ext.target_generation_stats;
+  generation_stats = TargetGenerationStats{};
+  generation_stats.input_nodes = nodes.size();
+  std::string proxyStr;
+  GroupNodes nodelist;
+  RemarkSet used_remarks;
+  used_remarks.reserve(nodes.size());
+
+  ini.set_current_section("SERVER");
+  ini.erase_section();
+  for (Proxy &x : nodes) {
+    TargetNodeGenerationTracker generation_tracker(generation_stats, x.Type);
+    prepareRemark(x, used_remarks, ext.append_proxy_type);
+
+    std::string &hostname = x.Hostname, &method = x.EncryptMethod,
+                &password = x.Password, &id = x.UserId,
+                &transproto = x.TransferProtocol, &host = x.Host,
+                &path = x.Path, &edge = x.Edge, &protocol = x.Protocol,
+                &protoparam = x.ProtocolParam, &obfs = x.OBFS,
+                &obfsparam = x.OBFSParam, &plugin = x.Plugin,
+                &pluginopts = x.PluginOption, &username = x.Username;
+    std::string port = std::to_string(x.Port);
+    bool &tlssecure = x.TLSSecure;
+    const auto scv = resolveNodeOption(ext.skip_cert_verify, x.AllowInsecure);
+
+    switch (x.Type) {
+    case ProxyType::VMess:
+      if (method == "auto")
+        method = "chacha20-ietf-poly1305";
+      proxyStr = x.Remark + " = vmess, " + hostname + ", " + port + ", " +
+                 method + ", \"" + id + "\", group=" + x.Group;
+      if (tlssecure) {
+        proxyStr += ", over-tls=true, tls-host=" + host;
+        if (!scv.is_undef())
+          proxyStr += ", certificate=" + std::string(scv.get() ? "0" : "1");
+      }
+      if (transproto == "ws") {
+        proxyStr += ", obfs=ws, obfs-path=\"" + path +
+                    "\", obfs-header=\"Host: " + host;
+        if (!edge.empty())
+          proxyStr += "[Rr][Nn]Edge: " + edge;
+        proxyStr += "\"";
+      }
+
+      if (ext.nodelist)
+        proxyStr = "vmess://" + urlSafeBase64Encode(proxyStr);
+      break;
+    case ProxyType::ShadowsocksR:
+      if (ext.nodelist) {
+        proxyStr = shadowsocksRShareLink(x);
+      } else {
+        proxyStr = x.Remark + " = shadowsocksr, " + hostname + ", " + port +
+                   ", " + method + ", \"" + password + "\", group=" + x.Group +
+                   ", protocol=" + protocol + ", obfs=" + obfs;
+        if (!protoparam.empty())
+          proxyStr += ", protocol_param=" + protoparam;
+        if (!obfsparam.empty())
+          proxyStr += ", obfs_param=" + obfsparam;
+      }
+      break;
+    case ProxyType::Shadowsocks:
+      if (ext.nodelist) {
+        proxyStr = shadowsocksShareLink(x, true);
+      } else {
+        proxyStr = x.Remark + " = shadowsocks, " + hostname + ", " + port +
+                   ", " + method + ", \"" + password + "\", group=" + x.Group;
+        if (plugin == "obfs-local" && !pluginopts.empty()) {
+          proxyStr += ", " + replaceAllDistinct(pluginopts, ";", ", ");
+        }
+      }
+      break;
+    case ProxyType::HTTP:
+    case ProxyType::HTTPS:
+      proxyStr = x.Remark + " = http, upstream-proxy-address=" + hostname +
+                 ", upstream-proxy-port=" + port + ", group=" + x.Group;
+      if (!username.empty() && !password.empty())
+        proxyStr +=
+            ", upstream-proxy-auth=true, upstream-proxy-username=" + username +
+            ", upstream-proxy-password=" + password;
+      else
+        proxyStr += ", upstream-proxy-auth=false";
+
+      if (tlssecure) {
+        proxyStr += ", over-tls=true";
+        if (!host.empty())
+          proxyStr += ", tls-host=" + host;
+        if (!scv.is_undef())
+          proxyStr += ", certificate=" + std::string(scv.get() ? "0" : "1");
+      }
+
+      if (ext.nodelist)
+        proxyStr = "http://" + urlSafeBase64Encode(proxyStr);
+      break;
+    case ProxyType::SOCKS5:
+      proxyStr = x.Remark + " = socks, upstream-proxy-address=" + hostname +
+                 ", upstream-proxy-port=" + port + ", group=" + x.Group;
+      if (!username.empty() && !password.empty())
+        proxyStr +=
+            ", upstream-proxy-auth=true, upstream-proxy-username=" + username +
+            ", upstream-proxy-password=" + password;
+      else
+        proxyStr += ", upstream-proxy-auth=false";
+
+      if (tlssecure) {
+        proxyStr += ", over-tls=true";
+        if (!host.empty())
+          proxyStr += ", tls-host=" + host;
+        if (!scv.is_undef())
+          proxyStr += ", certificate=" + std::string(scv.get() ? "0" : "1");
+      }
+
+      if (ext.nodelist)
+        proxyStr = "socks://" + urlSafeBase64Encode(proxyStr);
+      break;
+    default:
+      continue;
+    }
+
+    ini.set("{NONAME}", proxyStr);
+    used_remarks.emplace(x.Remark);
+    if (!ext.nodelist && !extra_proxy_group.empty())
+      nodelist.emplace_back(x);
+    generation_tracker.markEmitted();
+  }
+
+  if (ext.nodelist)
+    return;
+
+  ini.set_current_section("POLICY");
+  ini.erase_section();
+
+  for (const ProxyGroupConfig &x : extra_proxy_group) {
+    string_array filtered_nodelist;
+    std::string type;
+    std::string singlegroup;
+    std::string proxies;
+
+    switch (x.Type) {
+    case ProxyGroupType::Select:
+    case ProxyGroupType::Fallback:
+      type = "static";
+      break;
+    case ProxyGroupType::URLTest:
+      type = "auto";
+      break;
+    case ProxyGroupType::LoadBalance:
+      type = "balance, round-robin";
+      break;
+    case ProxyGroupType::SSID: {
+      singlegroup = x.Name + " : wifi = " + x.Proxies[0];
+      std::string content, celluar,
+          celluar_matcher = R"(^(.*?),?celluar\s?=\s?(.*?)(,.*)$)", rem_a,
+          rem_b;
+      for (auto iter = x.Proxies.begin() + 1; iter != x.Proxies.end(); iter++) {
+        if (regGetMatch(*iter, celluar_matcher, 4, 0, &rem_a, &celluar,
+                        &rem_b)) {
+          content += *iter + "\n";
+          continue;
+        }
+        content += rem_a + rem_b + "\n";
+      }
+      if (!celluar.empty())
+        singlegroup += ", celluar = " + celluar;
+      singlegroup += "\n" + replaceAllDistinct(trimOf(content, ','), ",", "\n");
+      ini.set("{NONAME}", base64Encode(singlegroup)); // insert order
+    }
+      continue;
+    default:
+      continue;
+    }
+
+    for (const auto &y : x.Proxies)
+      groupGenerate(y, nodelist, filtered_nodelist, true, ext);
+
+    if (filtered_nodelist.empty())
+      filtered_nodelist.emplace_back("direct");
+
+    if (filtered_nodelist.size() < 2) // force groups with 1 node to be static
+      type = "static";
+
+    proxies = join(filtered_nodelist, "\n");
+
+    singlegroup = x.Name + " : " + type;
+    if (type == "static")
+      singlegroup += ", " + filtered_nodelist[0];
+    singlegroup += "\n" + proxies + "\n";
+    ini.set("{NONAME}", base64Encode(singlegroup));
+  }
+
+  if (ext.enable_rule_generator)
+    rulesetToSurge(ini, ruleset_content_array, -2, ext.overwrite_original_rules,
+                   "", ext.rule_stats, max_output_bytes);
+}
+
+static std::string escapeQuanXRegexLiteral(const std::string &value) {
+  std::string escaped;
+  escaped.reserve(value.size() * 2);
+  for (char ch : value) {
+    switch (ch) {
+    case '\\':
+    case '.':
+    case '^':
+    case '$':
+    case '|':
+    case '(':
+    case ')':
+    case '[':
+    case ']':
+    case '{':
+    case '}':
+    case '*':
+    case '+':
+    case '?':
+      escaped.push_back('\\');
+      break;
+    default:
+      break;
+    }
+    escaped.push_back(ch);
+  }
+  return escaped;
+}
+
+static std::string quanxResourceTagRegex(
+    const std::vector<const QuanXServerRemote *> &resources) {
+  string_array alternatives;
+  alternatives.reserve(resources.size());
+  for (const QuanXServerRemote *resource : resources)
+    alternatives.emplace_back(escapeQuanXRegexLiteral(resource->resource_tag));
+  if (alternatives.size() == 1)
+    return "^" + alternatives.front() + "$";
+  return "^(?:" + join(alternatives, "|") + ")$";
+}
+
+struct QuanXRemoteSelector {
+  std::vector<const QuanXServerRemote *> resources;
+  std::string server_pattern;
+};
+
+static QuanXRemoteSelector quanxRemoteSelectorForGroup(
+    const ProxyGroupConfig &group,
+    const std::vector<QuanXServerRemote> &resources) {
+  QuanXRemoteSelector selector;
+  if (resources.empty() || group.Type == ProxyGroupType::SSID)
+    return selector;
+
+  for (const QuanXServerRemote &resource : resources)
+    selector.resources.emplace_back(&resource);
+
+  if (!group.UsingProvider.empty()) {
+    selector.resources.erase(
+        std::remove_if(selector.resources.begin(), selector.resources.end(),
+                       [&](const QuanXServerRemote *resource) {
+                         return std::find(group.UsingProvider.begin(),
+                                          group.UsingProvider.end(),
+                                          resource->resource_tag) ==
+                                    group.UsingProvider.end() &&
+                                std::find(group.UsingProvider.begin(),
+                                          group.UsingProvider.end(),
+                                          resource->requested_resource_tag) ==
+                                    group.UsingProvider.end() &&
+                                std::find(group.UsingProvider.begin(),
+                                          group.UsingProvider.end(),
+                                          resource->selection_resource_tag) ==
+                                    group.UsingProvider.end();
+                       }),
+        selector.resources.end());
+    selector.server_pattern = ".*";
+  }
+
+  for (const std::string &rule : group.Proxies) {
+    if (startsWith(rule, "[]") || rule == "DIRECT" || rule == "REJECT")
+      continue;
+
+    std::string target, server_pattern;
+    if (parseProviderGroupIdMatcher(rule, target, server_pattern)) {
+      selector.resources.erase(
+          std::remove_if(selector.resources.begin(), selector.resources.end(),
+                         [&](const QuanXServerRemote *resource) {
+                           return !matchRange(target, resource->group_id);
+                         }),
+          selector.resources.end());
+      selector.server_pattern =
+          server_pattern.empty() ? ".*" : server_pattern;
+    } else if (parseSourceGroupRule(rule, target, server_pattern)) {
+      selector.resources.erase(
+          std::remove_if(selector.resources.begin(), selector.resources.end(),
+                         [&](const QuanXServerRemote *resource) {
+                           return resource->source_tag.empty() ||
+                                  !regFind(resource->source_tag, target);
+                         }),
+          selector.resources.end());
+      selector.server_pattern =
+          server_pattern.empty() ? ".*" : server_pattern;
+    } else if (!startsWith(rule, "!!") && !startsWith(rule, "script:")) {
+      selector.server_pattern = rule;
+    }
+    break;
+  }
+
+  if (selector.server_pattern.empty())
+    selector.resources.clear();
+  return selector;
+}
+
+static std::string quanxRemoteTagFromLine(const std::string &line) {
+  std::string trimmed = trimWhitespace(line, true, true);
+  if (trimmed.empty() || startsWith(trimmed, ";") ||
+      startsWith(trimmed, "#") || startsWith(trimmed, "//"))
+    return "";
+  for (std::string item : split(trimmed, ",")) {
+    item = trimWhitespace(item, true, true);
+    std::string lower = toLower(item);
+    if (startsWith(lower, "tag="))
+      return trimWhitespace(item.substr(4), true, true);
+  }
+  return "";
+}
+
+static void appendQuanXServerRemotes(INIReader &ini, extra_settings &ext) {
+  if (ext.quanx_server_remotes.empty())
+    return;
+
+  std::unordered_set<std::string> used_tags;
+  string_array existing_lines;
+  ini.get_all("server_remote", "{NONAME}", existing_lines);
+  for (const std::string &line : existing_lines) {
+    std::string tag = quanxRemoteTagFromLine(line);
+    if (!tag.empty())
+      used_tags.emplace(std::move(tag));
+  }
+
+  ini.set_current_section("server_remote");
+  for (QuanXServerRemote &remote : ext.quanx_server_remotes) {
+    std::string base_tag = remote.resource_tag;
+    std::string candidate = base_tag;
+    int suffix_index = 1;
+    while (!used_tags.insert(candidate).second) {
+      const std::string suffix = "_" + std::to_string(suffix_index++);
+      const size_t max_base = 64 > suffix.size() ? 64 - suffix.size() : 0;
+      candidate = truncateUtf8(base_tag, max_base) + suffix;
+    }
+    if (candidate != remote.resource_tag) {
+      remote.resource_tag = candidate;
+      writeLog(LOG_LEVEL_INFO,
+               "QUANX_REMOTE_TAG_RENAMED group_id=" +
+                   std::to_string(remote.group_id));
+    }
+
+    std::string safe_url = replaceAllDistinct(remote.url, ",", "%2C");
+    std::string line = safe_url + ", tag=" + remote.resource_tag;
+    if (remote.has_update_interval) {
+      const int interval =
+          remote.update_interval == 0 ? -1 : remote.update_interval;
+      line += ", update-interval=" + std::to_string(interval);
+    }
+    line += ", enabled=true";
+    ini.set("{NONAME}", std::move(line));
+  }
+}
+
+std::string proxyToQuanX(std::vector<Proxy> &nodes,
+                         const std::string &base_conf,
+                         std::vector<RulesetContent> &ruleset_content_array,
+                         const ProxyGroupConfigs &extra_proxy_group,
+                         extra_settings &ext, size_t max_output_bytes) {
+  ext.target_generation_stats = TargetGenerationStats{};
+  ext.target_generation_stats.input_nodes = nodes.size();
+  INIReader ini;
+  ini.store_any_line = true;
+  ini.add_direct_save_section("general");
+  ini.add_direct_save_section("dns");
+  ini.add_direct_save_section("rewrite_remote");
+  ini.add_direct_save_section("rewrite_local");
+  ini.add_direct_save_section("task_local");
+  ini.add_direct_save_section("mitm");
+  ini.add_direct_save_section("server_remote");
+  if (!ext.nodelist && ini.parse(base_conf) != 0) {
+    writeLog(LOG_LEVEL_ERROR, "QUANTUMULT_X_BASE_CONFIG_PARSE_FAILED detail=" +
+                    summarizeSensitiveTextForLog(ini.get_last_error()));
+    return "";
+  }
+
+  if (!ext.nodelist)
+    appendQuanXServerRemotes(ini, ext);
+  proxyToQuanX(nodes, ini, ruleset_content_array, extra_proxy_group, ext,
+               max_output_bytes);
+  if (!ext.nodelist)
+    ext.target_generation_stats.remote_references_emitted =
+        ext.quanx_server_remotes.size();
+
+  if (ext.nodelist) {
+    string_array allnodes;
+    ini.get_all("server_local", "{NONAME}", allnodes);
+    BoundedOutputSink all_links(max_output_bytes);
+    for (size_t index = 0; index < allnodes.size(); ++index) {
+      if (index != 0)
+        all_links.append("\n");
+      all_links.append(allnodes[index]);
+    }
+    return all_links.release();
+  }
+  return ini.to_string(max_output_bytes);
+}
+
+void proxyToQuanX(std::vector<Proxy> &nodes, INIReader &ini,
+                  std::vector<RulesetContent> &ruleset_content_array,
+                  const ProxyGroupConfigs &extra_proxy_group,
+                  extra_settings &ext, size_t max_output_bytes) {
+  TargetGenerationStats &generation_stats = ext.target_generation_stats;
+  generation_stats = TargetGenerationStats{};
+  generation_stats.input_nodes = nodes.size();
+  std::string proxyStr;
+  GroupNodes nodelist;
+  RemarkSet used_remarks;
+  used_remarks.reserve(nodes.size());
+
+  ini.set_current_section("server_local");
+  ini.erase_section();
+  for (Proxy &x : nodes) {
+    TargetNodeGenerationTracker generation_tracker(generation_stats, x.Type);
+    prepareRemark(x, used_remarks, ext.append_proxy_type);
+
+    if (x.Port == 0 || x.Hostname.empty() || x.Remark.empty() ||
+        !quanxProxyScalarIsSafe(x.Hostname) ||
+        !quanxProxyScalarIsSafe(x.Remark))
+      continue;
+
+    std::string &hostname = x.Hostname, &method = x.EncryptMethod,
+                &id = x.UserId, &transproto = x.TransferProtocol,
+                &host = x.Host, &path = x.Path, &password = x.Password,
+                &plugin = x.Plugin, &pluginopts = x.PluginOption,
+                &protocol = x.Protocol, &protoparam = x.ProtocolParam,
+                &obfs = x.OBFS, &obfsparam = x.OBFSParam,
+                &username = x.Username;
+    std::string port = std::to_string(x.Port);
+    const std::string endpoint = shareLinkHost(hostname) + ":" + port;
+    bool &tlssecure = x.TLSSecure;
+    bool emit_tls_verification = false;
+    bool force_disable_tfo = false;
+
+    const auto udp = resolveNodeOption(ext.udp, x.UDP);
+    const auto tfo = resolveNodeOption(ext.tfo, x.TCPFastOpen);
+    auto scv = resolveNodeOption(ext.skip_cert_verify, x.AllowInsecure);
+    const auto tls13 = resolveNodeOption(ext.tls13, x.TLS13);
+
+    switch (x.Type) {
+    case ProxyType::VMess: {
+      const bool reality = x.TLSStr == "reality" || !x.PublicKey.empty();
+      const bool tls_active = reality || tlssecure;
+      const std::string quanx_method =
+          method == "auto" ? "chacha20-ietf-poly1305" : method;
+      if (quanx_method.empty() || id.empty() ||
+          !quanxProxyScalarIsSafe(quanx_method) ||
+          !quanxProxyScalarIsSafe(id) ||
+          !quanxPlainXrayTransportIsSafe(x) || !x.Flow.empty() ||
+          !x.Encryption.empty() ||
+          (!x.PacketEncoding.empty() && x.PacketEncoding != "none") ||
+          (!x.TLSStr.empty() && x.TLSStr != "none" && x.TLSStr != "tls" &&
+           x.TLSStr != "reality") ||
+          (x.TLSStr == "none" && tlssecure) ||
+          (!x.ShortId.empty() && !reality))
+        continue;
+      proxyStr = "vmess = " + endpoint + ", method=" + quanx_method +
+                 ", password=" + id;
+      if (x.AlterId != 0)
+        proxyStr += ", aead=false";
+      if (!appendQuanXXrayTransport(x, reality, tls_active, proxyStr))
+        continue;
+      if (reality) {
+        if (!appendQuanXRealityFields(x, proxyStr))
+          continue;
+        force_disable_tfo = true;
+      } else if (tls_active) {
+        std::string alpn_hex;
+        if (!quanxTlsAlpnHex(x.AlpnList, alpn_hex))
+          continue;
+        if (!alpn_hex.empty())
+          proxyStr += ", tls-alpn=" + alpn_hex;
+        emit_tls_verification = true;
+      } else if (!x.AlpnList.empty()) {
+        continue;
+      }
+      break;
+    }
+    case ProxyType::VLESS: {
+      const bool reality = x.TLSStr == "reality" || !x.PublicKey.empty();
+      const bool tls_active = reality || tlssecure;
+      const bool vision = x.Flow == "xtls-rprx-vision";
+      if (id.empty() || !quanxProxyScalarIsSafe(id) ||
+          !quanxPlainXrayTransportIsSafe(x) ||
+          (!x.Encryption.empty() && x.Encryption != "none") ||
+          (!x.PacketEncoding.empty() && x.PacketEncoding != "none") ||
+          (!x.Flow.empty() && !vision) ||
+          (vision && (!reality || transproto != "tcp" ||
+                      x.FakeType == "http")) ||
+          (!x.TLSStr.empty() && x.TLSStr != "none" && x.TLSStr != "tls" &&
+           x.TLSStr != "reality") ||
+          (x.TLSStr == "none" && tlssecure) ||
+          (!x.ShortId.empty() && !reality))
+        continue;
+      proxyStr =
+          "vless = " + endpoint + ", method=none, password=" + id;
+      if (!appendQuanXXrayTransport(x, reality, tls_active, proxyStr))
+        continue;
+      if (reality) {
+        if (!appendQuanXRealityFields(x, proxyStr))
+          continue;
+        if (vision)
+          proxyStr += ", vless-flow=xtls-rprx-vision";
+        force_disable_tfo = true;
+      } else if (tls_active) {
+        std::string alpn_hex;
+        if (!quanxTlsAlpnHex(x.AlpnList, alpn_hex))
+          continue;
+        if (!alpn_hex.empty())
+          proxyStr += ", tls-alpn=" + alpn_hex;
+        emit_tls_verification = true;
+      } else if (!x.AlpnList.empty()) {
+        continue;
+      }
+      break;
+    }
+    case ProxyType::Shadowsocks:
+      proxyStr = "shadowsocks = " + endpoint +
+                  ", method=" + method + ", password=" + password;
+      if (!plugin.empty()) {
+        switch (hash_(plugin)) {
+        case "simple-obfs"_hash:
+        case "obfs-local"_hash:
+          if (!pluginopts.empty())
+            proxyStr += ", " + replaceAllDistinct(pluginopts, ";", ", ");
+          break;
+        case "v2ray-plugin"_hash:
+          pluginopts = replaceAllDistinct(pluginopts, ";", "&");
+          plugin = getUrlArg(pluginopts, "mode") == "websocket" ? "ws" : "";
+          host = getUrlArg(pluginopts, "host");
+          path = getUrlArg(pluginopts, "path");
+          tlssecure = pluginopts.find("tls") != std::string::npos;
+          if (tlssecure && plugin == "ws") {
+            plugin += 's';
+            if (!tls13.is_undef())
+              proxyStr += ", tls13=" + std::string(tls13 ? "true" : "false");
+          }
+          proxyStr += ", obfs=" + plugin;
+          if (!host.empty())
+            proxyStr += ", obfs-host=" + host;
+          if (!path.empty())
+            proxyStr += ", obfs-uri=" + path;
+          break;
+        default:
+          continue;
+        }
+      }
+
+      break;
+    case ProxyType::ShadowsocksR:
+      proxyStr = "shadowsocks = " + endpoint +
+                  ", method=" + method + ", password=" + password +
+                  ", ssr-protocol=" + protocol;
+      if (!protoparam.empty())
+        proxyStr += ", ssr-protocol-param=" + protoparam;
+      proxyStr += ", obfs=" + obfs;
+      if (!obfsparam.empty())
+        proxyStr += ", obfs-host=" + obfsparam;
+      break;
+    case ProxyType::HTTP:
+    case ProxyType::HTTPS:
+      proxyStr = "http = " + endpoint +
+                  ", username=" + (username.empty() ? "none" : username) +
+                  ", password=" + (password.empty() ? "none" : password);
+      if (tlssecure) {
+        proxyStr += ", over-tls=true";
+        emit_tls_verification = true;
+        if (!tls13.is_undef())
+          proxyStr += ", tls13=" + std::string(tls13 ? "true" : "false");
+      } else {
+        proxyStr += ", over-tls=false";
+      }
+      break;
+    case ProxyType::Trojan: {
+      const bool reality = x.TLSStr == "reality" || !x.PublicKey.empty();
+      const bool tls_active = reality || tlssecure;
+      if (!tls_active || password.empty() ||
+          !quanxProxyScalarIsSafe(password) ||
+          !quanxPlainXrayTransportIsSafe(x) || !x.Flow.empty() ||
+          !x.Encryption.empty() ||
+          (!x.PacketEncoding.empty() && x.PacketEncoding != "none") ||
+          (!x.FakeType.empty() && x.FakeType != "none") ||
+          (transproto != "tcp" && transproto != "ws") ||
+          (!x.TLSStr.empty() && x.TLSStr != "tls" &&
+           x.TLSStr != "reality") ||
+          (!x.ShortId.empty() && !reality))
+        continue;
+      proxyStr = "trojan = " + endpoint + ", password=" + password;
+      if (transproto == "tcp") {
+        if (reality && x.ServerName.empty())
+          continue;
+        if (!quanxProxyScalarIsSafe(x.ServerName))
+          continue;
+        proxyStr += ", over-tls=true";
+        if (!x.ServerName.empty())
+          proxyStr += ", tls-host=" + x.ServerName;
+      } else {
+        const std::string http_host = host.empty() ? hostname : host;
+        const std::string tls_host =
+            x.ServerName.empty() ? hostname : x.ServerName;
+        if (!quanxProxyScalarIsSafe(http_host) ||
+            !quanxProxyScalarIsSafe(tls_host) ||
+            !quanxProxyScalarIsSafe(path) ||
+            toLower(http_host) != toLower(tls_host))
+          continue;
+        proxyStr += ", obfs=wss";
+        if (!http_host.empty())
+          proxyStr += ", obfs-host=" + http_host;
+        if (!path.empty())
+          proxyStr += ", obfs-uri=" + path;
+      }
+      if (reality) {
+        if (!appendQuanXRealityFields(x, proxyStr))
+          continue;
+        force_disable_tfo = true;
+      } else {
+        std::string alpn_hex;
+        if (!quanxTlsAlpnHex(x.AlpnList, alpn_hex))
+          continue;
+        if (!alpn_hex.empty())
+          proxyStr += ", tls-alpn=" + alpn_hex;
+        emit_tls_verification = true;
+      }
+      break;
+    }
+    case ProxyType::AnyTLS: {
+      const bool reality = x.TLSStr == "reality" || !x.PublicKey.empty();
+      if (password.empty() || !quanxProxyScalarIsSafe(password) ||
+          !quanxPlainXrayTransportIsSafe(x) || !x.Flow.empty() ||
+          !x.Encryption.empty() ||
+          (!x.PacketEncoding.empty() && x.PacketEncoding != "none") ||
+          (!transproto.empty() && transproto != "tcp") ||
+          (!x.FakeType.empty() && x.FakeType != "none") ||
+          !x.Path.empty() ||
+          (!x.TLSStr.empty() && x.TLSStr != "tls" &&
+           x.TLSStr != "reality") ||
+          !quanxProxyScalarIsSafe(x.ServerName) ||
+          (!x.ShortId.empty() && !reality) ||
+          (reality && x.ServerName.empty()))
+        continue;
+      proxyStr =
+          "anytls = " + endpoint + ", password=" + password + ", over-tls=true";
+      if (!x.ServerName.empty())
+        proxyStr += ", tls-host=" + x.ServerName;
+      if (reality) {
+        if (!appendQuanXRealityFields(x, proxyStr))
+          continue;
+        force_disable_tfo = true;
+      } else {
+        std::string alpn_hex;
+        if (!quanxTlsAlpnHex(x.AlpnList, alpn_hex))
+          continue;
+        if (!alpn_hex.empty())
+          proxyStr += ", tls-alpn=" + alpn_hex;
+        emit_tls_verification = true;
+      }
+      break;
+    }
+    case ProxyType::SOCKS5:
+      proxyStr = "socks5 = " + endpoint;
+      if (!username.empty() && !password.empty()) {
+        proxyStr += ", username=" + username + ", password=" + password;
+        if (tlssecure) {
+          proxyStr += ", over-tls=true, tls-host=" + host;
+          emit_tls_verification = true;
+          if (!tls13.is_undef())
+            proxyStr += ", tls13=" + std::string(tls13 ? "true" : "false");
+        } else {
+          proxyStr += ", over-tls=false";
+        }
+      }
+      break;
+    default:
+      continue;
+    }
+    if (force_disable_tfo)
+      proxyStr += ", fast-open=false";
+    else if (!tfo.is_undef())
+      proxyStr += ", fast-open=" + tfo.get_str();
+    if (!udp.is_undef())
+      proxyStr += ", udp-relay=" + udp.get_str();
+    if (emit_tls_verification && !scv.is_undef())
+      proxyStr += ", tls-verification=" + scv.reverse().get_str();
+    proxyStr += ", tag=" + x.Remark;
+
+    ini.set("{NONAME}", proxyStr);
+    used_remarks.emplace(x.Remark);
+    if (!ext.nodelist && !extra_proxy_group.empty())
+      nodelist.emplace_back(x);
+    generation_tracker.markEmitted();
+  }
+
+  if (ext.nodelist)
+    return;
+
+  string_multimap original_groups;
+  ini.set_current_section("policy");
+  ini.get_items(original_groups);
+  ini.erase_section();
+
+  for (const ProxyGroupConfig &x : extra_proxy_group) {
+    std::string type;
+    string_array filtered_nodelist;
+    bool has_remote_selector = false;
+
+    switch (x.Type) {
+    case ProxyGroupType::Select:
+      type = "static";
+      break;
+    case ProxyGroupType::URLTest:
+      type = "url-latency-benchmark";
+      break;
+    case ProxyGroupType::Fallback:
+      type = "available";
+      break;
+    case ProxyGroupType::LoadBalance:
+      type = "round-robin";
+      break;
+    case ProxyGroupType::SSID:
+      type = "ssid";
+      for (const auto &proxy : x.Proxies)
+        filtered_nodelist.emplace_back(replaceAllDistinct(proxy, "=", ":"));
+      break;
+    default:
+      continue;
+    }
+
+    if (x.Type != ProxyGroupType::SSID) {
+      for (const auto &y : x.Proxies)
+        groupGenerate(y, nodelist, filtered_nodelist, true, ext);
+
+      QuanXRemoteSelector remote_selector =
+          quanxRemoteSelectorForGroup(x, ext.quanx_server_remotes);
+      if (!remote_selector.resources.empty()) {
+        filtered_nodelist.emplace_back(
+            "resource-tag-regex=" +
+            quanxResourceTagRegex(remote_selector.resources));
+        filtered_nodelist.emplace_back("server-tag-regex=" +
+                                       remote_selector.server_pattern);
+        has_remote_selector = true;
+      }
+
+      if (filtered_nodelist.empty() && !has_remote_selector)
+        filtered_nodelist.emplace_back("direct");
+
+      if (filtered_nodelist.size() < 2 &&
+          !has_remote_selector) // force groups with 1 node to be static
+        type = "static";
+    }
+
+    auto iter =
+        std::find_if(original_groups.begin(), original_groups.end(),
+                     [&](const string_multimap::value_type &n) {
+                       std::string groupdata = n.second;
+                       std::string::size_type cpos = groupdata.find(',');
+                       if (cpos != std::string::npos)
+                         return trim(groupdata.substr(0, cpos)) == x.Name;
+                       else
+                         return false;
+                     });
+    if (iter != original_groups.end()) {
+      string_array vArray = split(iter->second, ",");
+      if (vArray.size() > 1) {
+        if (trim(vArray[vArray.size() - 1]).find("img-url") == 0)
+          filtered_nodelist.emplace_back(trim(vArray[vArray.size() - 1]));
+      }
+    }
+
+    std::string proxies = join(filtered_nodelist, ", ");
+
+    std::string singlegroup = type + "=" + x.Name + ", " + proxies;
+    if (x.Type != ProxyGroupType::Select && x.Type != ProxyGroupType::SSID) {
+      singlegroup += ", check-interval=" + std::to_string(x.Interval);
+      if (x.Tolerance > 0)
+        singlegroup += ", tolerance=" + std::to_string(x.Tolerance);
+    }
+    ini.set("{NONAME}", singlegroup);
+  }
+
+  if (ext.enable_rule_generator)
+    rulesetToSurge(ini, ruleset_content_array, -1, ext.overwrite_original_rules,
+                   ext.managed_config_prefix, ext.rule_stats, max_output_bytes);
+}

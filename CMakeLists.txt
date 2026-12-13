@@ -59,6 +59,19 @@ int main(){std::to_string(0);}
 INCLUDE("${CMAKE_CURRENT_SOURCE_DIR}/cmake/bundled_yaml_cpp.cmake")
 SET(YAML_CPP_LIBRARY yaml-cpp::yaml-cpp)
 
+SET(SUBCONVERTER_EXPORT_SOURCES
+    src/generator/config/subexport.cpp
+    src/generator/config/export_clash.cpp
+    src/generator/config/export_links.cpp
+    src/generator/config/export_loon.cpp
+    src/generator/config/export_mellow.cpp
+    src/generator/config/export_quantumult.cpp
+    src/generator/config/export_singbox.cpp
+    src/generator/config/export_stash.cpp
+    src/generator/config/export_surge.cpp
+    src/generator/config/export_v2ray.cpp
+    src/generator/config/export_wireguard.cpp)
+
 IF(NOT BUILD_STATIC_LIBRARY)
 
 SET(DASHBOARD_HTML_SOURCE
@@ -99,7 +112,7 @@ SET(SUBCONVERTER_RUNTIME_SOURCES
     src/generator/config/external_rules.cpp
     src/generator/config/nodemanip.cpp
     src/generator/config/ruleconvert.cpp
-    src/generator/config/subexport.cpp
+    ${SUBCONVERTER_EXPORT_SOURCES}
     src/generator/template/templates.cpp
     src/generator/template/template_async.cpp
     src/handler/dashboard_auth.cpp
@@ -289,7 +302,7 @@ ADD_LIBRARY(${BUILD_TARGET_NAME} STATIC
     src/generator/config/clash_proxy.cpp
     src/generator/config/external_rules.cpp
     src/generator/config/ruleconvert.cpp
-    src/generator/config/subexport.cpp
+    ${SUBCONVERTER_EXPORT_SOURCES}
     src/generator/template/templates.cpp
     src/lib/wrapper.cpp
     src/parser/mieru_uri.cpp

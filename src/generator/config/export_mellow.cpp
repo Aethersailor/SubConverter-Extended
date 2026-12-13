@@ -1,0 +1,175 @@
+#include "subexport_internal.h"
+
+#include <algorithm>
+
+#include "utils/bitwise.h"
+#include "utils/bounded_output.h"
+#include "utils/logger.h"
+#include "utils/redact.h"
+#include "utils/stl_extra.h"
+#include "utils/urlencode.h"
+
+using namespace subexport;
+
+std::string proxyToMellow(std::vector<Proxy> &nodes,
+                          const std::string &base_conf,
+                          std::vector<RulesetContent> &ruleset_content_array,
+                          const ProxyGroupConfigs &extra_proxy_group,
+                          extra_settings &ext, size_t max_output_bytes) {
+  ext.target_generation_stats = TargetGenerationStats{};
+  ext.target_generation_stats.input_nodes = nodes.size();
+  INIReader ini;
+  ini.store_any_line = true;
+  if (ini.parse(base_conf) != 0) {
+    writeLog(LOG_LEVEL_ERROR, "MELLOW_BASE_CONFIG_PARSE_FAILED detail=" +
+                    summarizeSensitiveTextForLog(ini.get_last_error()));
+    return "";
+  }
+
+  proxyToMellow(nodes, ini, ruleset_content_array, extra_proxy_group, ext,
+                max_output_bytes);
+
+  return ini.to_string(max_output_bytes);
+}
+
+void proxyToMellow(std::vector<Proxy> &nodes, INIReader &ini,
+                   std::vector<RulesetContent> &ruleset_content_array,
+                   const ProxyGroupConfigs &extra_proxy_group,
+                   extra_settings &ext, size_t max_output_bytes) {
+  TargetGenerationStats &generation_stats = ext.target_generation_stats;
+  generation_stats = TargetGenerationStats{};
+  generation_stats.input_nodes = nodes.size();
+  std::string proxy;
+  std::string url;
+  GroupNodes nodelist;
+  string_array remarks_list;
+  RemarkSet used_remarks;
+  used_remarks.reserve(nodes.size());
+
+  ini.set_current_section("Endpoint");
+
+  for (Proxy &x : nodes) {
+    TargetNodeGenerationTracker generation_tracker(generation_stats, x.Type);
+    prepareRemark(x, used_remarks, ext.append_proxy_type);
+
+    std::string &hostname = x.Hostname, &username = x.Username,
+                &password = x.Password,
+                &id = x.UserId, &transproto = x.TransferProtocol,
+                &host = x.Host, &path = x.Path,
+                &quicsecure = x.QUICSecure, &quicsecret = x.QUICSecret;
+    std::string port = std::to_string(x.Port);
+    const std::string tlssecure = x.TLSSecure ? "true" : "false";
+
+    const auto tfo = resolveNodeOption(ext.tfo, x.TCPFastOpen);
+    const auto scv = resolveNodeOption(ext.skip_cert_verify, x.AllowInsecure);
+
+    switch (x.Type) {
+    case ProxyType::Shadowsocks:
+      if (!x.Plugin.empty())
+        continue;
+      if (!surgeProxyScalarIsSafe(x.Remark))
+        continue;
+      proxy = x.Remark + ", ss, " + shadowsocksShareLink(x, false, false);
+      break;
+    case ProxyType::VMess:
+      proxy =
+          x.Remark + ", vmess1, vmess1://" + id + "@" + hostname + ":" + port;
+      if (!path.empty())
+        proxy += path;
+      proxy += "?network=" + transproto;
+      switch (hash_(transproto)) {
+      case "ws"_hash:
+        proxy += "&ws.host=" + urlEncode(host);
+        break;
+      case "http"_hash:
+        if (!host.empty())
+          proxy += "&http.host=" + urlEncode(host);
+        break;
+      case "quic"_hash:
+        if (!quicsecure.empty())
+          proxy += "&quic.security=" + quicsecure + "&quic.key=" + quicsecret;
+        break;
+      case "kcp"_hash:
+      case "tcp"_hash:
+        break;
+      }
+      proxy += "&tls=" + tlssecure;
+      if (tlssecure == "true") {
+        if (!host.empty())
+          proxy += "&tls.servername=" + urlEncode(host);
+      }
+      if (!scv.is_undef())
+        proxy += "&tls.allowinsecure=" + scv.get_str();
+      if (!tfo.is_undef())
+        proxy += "&sockopt.tcpfastopen=" + tfo.get_str();
+      break;
+    case ProxyType::SOCKS5:
+      if (!surgeProxyScalarIsSafe(x.Remark) ||
+          !surgeProxyScalarIsSafe(hostname) ||
+          !surgeProxyScalarIsSafe(username) ||
+          !surgeProxyScalarIsSafe(password))
+        continue;
+      proxy = x.Remark + ", builtin, socks, address=" + hostname +
+              ", port=" + port + ", user=" + username + ", pass=" + password;
+      break;
+    case ProxyType::HTTP:
+      if (!surgeProxyScalarIsSafe(x.Remark) ||
+          !surgeProxyScalarIsSafe(hostname) ||
+          !surgeProxyScalarIsSafe(username) ||
+          !surgeProxyScalarIsSafe(password))
+        continue;
+      proxy = x.Remark + ", builtin, http, address=" + hostname +
+              ", port=" + port + ", user=" + username + ", pass=" + password;
+      break;
+    default:
+      continue;
+    }
+
+    ini.set("{NONAME}", proxy);
+    remarks_list.emplace_back(x.Remark);
+    used_remarks.emplace(x.Remark);
+    if (!extra_proxy_group.empty())
+      nodelist.emplace_back(x);
+    generation_tracker.markEmitted();
+  }
+
+  ini.set_current_section("EndpointGroup");
+
+  for (const ProxyGroupConfig &x : extra_proxy_group) {
+    string_array filtered_nodelist;
+    url.clear();
+    proxy.clear();
+
+    switch (x.Type) {
+    case ProxyGroupType::Select:
+    case ProxyGroupType::URLTest:
+    case ProxyGroupType::Fallback:
+    case ProxyGroupType::LoadBalance:
+      break;
+    default:
+      continue;
+    }
+
+    for (const auto &y : x.Proxies)
+      groupGenerate(y, nodelist, filtered_nodelist, false, ext);
+
+    if (filtered_nodelist.empty()) {
+      if (remarks_list.empty())
+        filtered_nodelist.emplace_back("DIRECT");
+      else
+        filtered_nodelist = remarks_list;
+    }
+
+
+    proxy = x.Name + ", ";
+    proxy += join(filtered_nodelist, ":");
+    proxy +=
+        ", latency, interval=300, timeout=6"; // use hard-coded values for now
+
+    ini.set("{NONAME}", proxy); // insert order
+  }
+
+  if (ext.enable_rule_generator)
+    rulesetToSurge(ini, ruleset_content_array, 0, ext.overwrite_original_rules,
+                   "", ext.rule_stats, max_output_bytes);
+}
