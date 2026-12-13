@@ -9,13 +9,11 @@
 #include <filesystem>
 #include <fstream>
 #include <future>
-#include <iomanip>
 #include <limits>
 #include <memory>
 #include <mutex>
 #include <new>
 #include <optional>
-#include <sstream>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -55,25 +53,24 @@ std::string nextBeastRequestId() {
   static const uint64_t prefix = static_cast<uint64_t>(
       std::chrono::high_resolution_clock::now().time_since_epoch().count());
   static std::atomic<uint64_t> counter{0};
-  std::ostringstream value;
-  value << std::hex << std::nouppercase << std::setfill('0') << std::setw(16)
-        << prefix << std::setw(16)
-        << counter.fetch_add(1, std::memory_order_relaxed) + 1;
-  return value.str();
+  const auto id = counter.fetch_add(1, std::memory_order_relaxed) + 1;
+  constexpr char digits[] = "0123456789abcdef";
+  std::string value(32, '0');
+  for (unsigned i = 0; i < 16; ++i) {
+    value[15 - i] = digits[(prefix >> (i * 4)) & 0xf];
+    value[31 - i] = digits[(id >> (i * 4)) & 0xf];
+  }
+  return value;
 }
 
-bool blacklistedHeader(const std::string &name) {
-  const std::string lower = toLower(name);
-  return lower == "host" || lower == "accept" || lower == "accept-encoding";
-}
-
-std::string requestPathForLog(const std::string &path) {
+std::string requestPathForLog(beast::string_view target) {
+  const auto path = target.substr(0, target.find('?'));
   if (!path.empty() && path.size() <= 256 &&
       std::all_of(path.begin(), path.end(), [](unsigned char ch) {
         return std::isalnum(ch) || ch == '/' || ch == '.' || ch == '_' ||
                ch == '-' || ch == '~';
       }))
-    return path;
+    return std::string(path);
   return "<redacted> path_length=" + std::to_string(path.size());
 }
 
@@ -105,14 +102,22 @@ bool isHealthTarget(beast::string_view target) {
          (target.size() == path.size() || target[path.size()] == '?');
 }
 
-template <class Body>
-void appendExposeHeader(http::response<Body> &response,
-                        const std::string &name) {
-  std::string current = response[http::field::access_control_expose_headers];
-  if (!current.empty())
-    current += ", ";
-  current += name;
-  response.set(http::field::access_control_expose_headers, current);
+std::string redirectLocation(const std::string &target,
+                             const string_multimap &arguments) {
+  if (arguments.empty())
+    return target;
+  // Preserve the configured query and keep fragments after all new parameters.
+  const auto fragment = target.find('#');
+  std::string location = target.substr(0, fragment);
+  const auto query = location.find('?');
+  if (query == std::string::npos)
+    location += '?';
+  else if (query + 1 < location.size() && !location.ends_with('&'))
+    location += '&';
+  location += joinArguments(arguments);
+  if (fragment != std::string::npos)
+    location.append(target, fragment);
+  return location;
 }
 
 enum class StaticFileResult { NotFound, File, Redirect, Forbidden, Capacity };
@@ -202,17 +207,21 @@ private:
   void onRead(beast::error_code error, std::size_t bytes);
   void onTransportAdmission(OwnerAdmissionResult result);
   void process();
-  void completeAsyncResponse(Response response, std::string body,
-                             bool explain_request,
-                             std::string client_address);
+  void dispatchAsync(const responseRoute &route, Request &&request,
+                     bool explain_request);
+  void postResponse(Response response, std::string body, bool explain_request,
+                    std::string client_address);
+  void completeResponse(Response response, std::string body,
+                        bool explain_request, const std::string &client_address,
+                        std::optional<uint64_t> static_head_size = std::nullopt);
   void armCancellationObservers();
   void armAdmissionDisconnectObserver();
   void writeHealthResponse();
   void writeImmediateError(http::status status, const std::string &body,
                            const char *retry_after = nullptr);
-  void writeResponse(http::response<http::string_body> response);
-  void writeSharedResponse(http::response<http::buffer_body> response,
-                           shared_response_body body);
+  template <class Body>
+  void writeResponse(http::response<Body> response,
+                     shared_response_body storage = {});
   void onWrite(bool keep_alive, beast::error_code error, std::size_t bytes);
   void finish(bool response_sent = false);
 
@@ -370,7 +379,7 @@ public:
     response->set(http::field::retry_after, "1");
     response->set("X-Request-ID", nextBeastRequestId());
     response->set(http::field::access_control_allow_origin, "*");
-    appendExposeHeader(*response, "X-Request-ID");
+    response->set(http::field::access_control_expose_headers, "X-Request-ID");
     response->body() =
         stopping.load()
             ? "Service is shutting down.\n服务正在关闭。\n"
@@ -801,7 +810,7 @@ void BeastSession::writeHealthResponse() {
   response.set(http::field::content_type, "text/plain; charset=utf-8");
   response.set(http::field::access_control_allow_origin, "*");
   response.set("X-Request-ID", request_id_);
-  appendExposeHeader(response, "X-Request-ID");
+  response.set(http::field::access_control_expose_headers, "X-Request-ID");
   if (state_->server.require_auth &&
       incoming[http::field::authorization] !=
           "Basic " + base64Encode(state_->server.auth_user + ":" +
@@ -818,38 +827,75 @@ void BeastSession::writeHealthResponse() {
   response.prepare_payload();
   if (incoming.method() == http::verb::head)
     response.body().clear();
-  writeLog(response.result_int() >= 500 ? LOG_LEVEL_ERROR : LOG_LEVEL_INFO,
-           "HTTP_RESPONSE_PREPARED method=" +
-               std::string(incoming.method_string()) +
-               " path=/healthz status=" +
-               std::to_string(response.result_int()) +
-               " duration_ms=0 response_bytes=" +
-               std::to_string(response.body().size()) +
-               " response_bytes_known=true");
+  if (shouldLog(LOG_LEVEL_INFO))
+    writeLog(LOG_LEVEL_INFO,
+             "HTTP_RESPONSE_PREPARED method=" +
+                 std::string(incoming.method_string()) +
+                 " path=/healthz status=" +
+                 std::to_string(response.result_int()) +
+                 " duration_ms=0 response_bytes=" +
+                 std::to_string(response.body().size()) +
+                 " response_bytes_known=true");
   writeResponse(std::move(response));
+}
+
+void BeastSession::dispatchAsync(const responseRoute &route, Request &&request,
+                                 bool explain_request) {
+  auto complete = [self = shared_from_this(), explain_request,
+                   content_type = route.content_type,
+                   address = request.remote_addr](Response response,
+                                                  std::string body) mutable {
+    if (response.content_type.empty())
+      response.content_type = std::move(content_type);
+    self->postResponse(std::move(response), std::move(body), explain_request,
+                       std::move(address));
+  };
+  try {
+    route.async_rc(std::move(request), complete);
+  } catch (...) {
+    Response failure;
+    failure.status_code = 500;
+    failure.content_type = "text/plain; charset=utf-8";
+    complete(std::move(failure), "Internal server error while processing request.\n"
+                                 "处理请求时发生内部服务器错误。\n");
+  }
+}
+
+void BeastSession::postResponse(Response response, std::string body,
+                                bool explain_request, std::string client_address) {
+  asio::post(stream_.get_executor(),
+             [self = shared_from_this(), response = std::move(response),
+              body = std::move(body), explain_request,
+              address = std::move(client_address)]() mutable {
+    if (self->async_completed_.exchange(true, std::memory_order_acq_rel) ||
+        self->finished_.load(std::memory_order_acquire))
+      return;
+    ScopedLogRequestContext log_scope(self->request_id_);
+    ScopedRequestContext request_scope(self->context_);
+    self->completeResponse(std::move(response), std::move(body),
+                           explain_request, address);
+  });
 }
 
 void BeastSession::process() {
   ScopedLogRequestContext log_scope(request_id_);
   ScopedRequestContext request_scope(context_);
   const auto &incoming = parser_->get();
-  http::response<http::string_body> outgoing{http::status::ok,
-                                             incoming.version()};
-  outgoing.keep_alive(incoming.keep_alive() && !state_->stopping.load());
-  outgoing.set(http::field::server, kServerHeader);
-  outgoing.set(http::field::access_control_allow_origin, "*");
-  if (incoming.find(http::field::access_control_request_headers) !=
-      incoming.end())
-    outgoing.set(http::field::access_control_allow_headers,
-                 incoming[http::field::access_control_request_headers]);
-  outgoing.set("X-Request-ID", request_id_);
-  appendExposeHeader(outgoing, "X-Request-ID");
+  Request request;
+  Response response;
+  std::string body;
   bool explain_request = false;
   std::optional<uint64_t> static_head_size;
+  const auto fail = [&] {
+    context_->suggestFailure(RequestFailureAttribution::Server);
+    response = {};
+    response.status_code = 500;
+    response.content_type = "text/plain; charset=utf-8";
+    body = "Internal server error while processing request.\n"
+           "处理请求时发生内部服务器错误。\n";
+  };
 
   try {
-    ::Request request;
-    Response response;
     request.method = incoming.method_string();
     parseHttpTarget({incoming.target().data(), incoming.target().size()},
                     request.url, request.argument);
@@ -867,43 +913,30 @@ void BeastSession::process() {
     auto settings = captureSettingsSnapshot();
     ScopedSettingsView settings_scope(settings);
     const auto &policy = settings->dashboardClientIpPolicy;
-    if (policy.enabled()) {
-      std::vector<std::string> values;
-      const char *header = client_ip::headerName(policy.header);
-      auto field = incoming.begin();
-      const auto field_end = incoming.end();
-      if (field != field_end) {
-        const std::string normalized_header = toLower(header);
-        do {
-          if (toLower(std::string(field->name_string())) == normalized_header)
-            values.emplace_back(field->value());
-        } while (++field != field_end);
-      }
-      request.client_address =
-          client_ip::resolve(request.client_address, values, policy).address;
-    }
+    const char *client_header =
+        policy.enabled() ? client_ip::headerName(policy.header) : nullptr;
+    std::vector<std::string> forwarded;
     for (const auto &field : incoming) {
-      const std::string name(field.name_string());
-      if (startsWith(name, "LOCAL_") || startsWith(name, "REMOTE_") ||
-          blacklistedHeader(name))
+      const auto name = field.name_string();
+      if (client_header && beast::iequals(name, client_header))
+        forwarded.emplace_back(field.value());
+      if (field.name() == http::field::host ||
+          field.name() == http::field::accept ||
+          field.name() == http::field::accept_encoding ||
+          name.substr(0, 6) == "LOCAL_" || name.substr(0, 7) == "REMOTE_")
         continue;
-      request.headers.emplace(name, std::string(field.value()));
+      request.headers.emplace(std::string(name), std::string(field.value()));
     }
-    if (incoming.method() == http::verb::post ||
-        incoming.method() == http::verb::put ||
-        incoming.method() == http::verb::patch) {
-      request.postdata = incoming[http::field::content_type] ==
-                                 "application/x-www-form-urlencoded"
-                             ? urlDecode(incoming.body())
-                             : incoming.body();
-    }
+    if (client_header)
+      request.client_address =
+          client_ip::resolve(request.client_address, forwarded, policy).address;
 
     if (incoming.find("SubConverter-Request") != incoming.end()) {
       response.status_code = 500;
       response.content_type = "text/plain";
       response.headers["Cache-Control"] = "private, no-store";
-      outgoing.body() = "Internal error: loop request detected.\n"
-                        "内部错误：检测到循环请求。\n";
+      body = "Internal error: loop request detected.\n"
+             "内部错误：检测到循环请求。\n";
     } else if (state_->server.require_auth &&
                incoming[http::field::authorization] !=
                    "Basic " + base64Encode(state_->server.auth_user + ":" +
@@ -912,8 +945,8 @@ void BeastSession::process() {
       response.content_type = "text/plain";
       response.headers["WWW-Authenticate"] =
           "Basic realm=" + state_->server.auth_realm + ", charset=\"UTF-8\"";
-      outgoing.body() = "Unauthorized: missing or invalid credentials.\n"
-                        "未授权：认证凭据缺失或无效。";
+      body = "Unauthorized: missing or invalid credentials.\n"
+             "未授权：认证凭据缺失或无效。";
     } else if (incoming.method() == http::verb::options) {
       std::string allowed;
       for (const auto &route : state_->server.responses) {
@@ -929,197 +962,69 @@ void BeastSession::process() {
         response.headers["Access-Control-Allow-Headers"] =
             "Content-Type,Authorization";
       }
-    } else {
-      bool routed = false;
-      if (const responseRoute *route = findResponseRoute(
-              state_->server.responses, request.method, request.url)) {
-        routed = true;
-        if (route->async_rc) {
-          const std::string client_address = request.remote_addr;
-          const std::string default_content_type = route->content_type;
-          auto self = shared_from_this();
-          try {
-            route->async_rc(
-                std::move(request),
-                [self, explain_request, default_content_type,
-                 client_address](Response async_response,
-                                 std::string body) mutable {
-                  if (async_response.content_type.empty())
-                    async_response.content_type = default_content_type;
-                  asio::post(
-                      self->stream_.get_executor(),
-                      [self, response = std::move(async_response),
-                       body = std::move(body), explain_request,
-                       client_address]() mutable {
-                        self->completeAsyncResponse(
-                            std::move(response), std::move(body),
-                            explain_request, std::move(client_address));
-                      });
-                });
-          } catch (...) {
-            Response failure;
-            failure.status_code = 500;
-            failure.content_type = "text/plain; charset=utf-8";
-            failure.headers["Cache-Control"] = "private, no-store";
-            asio::post(
-                self->stream_.get_executor(),
-                [self, failure = std::move(failure), explain_request,
-                 client_address]() mutable {
-                  self->completeAsyncResponse(
-                      std::move(failure),
-                      "Internal server error while processing request.\n"
-                      "处理请求时发生内部服务器错误。\n",
-                      explain_request, std::move(client_address));
-                });
-          }
-          return;
-        }
-        outgoing.body() = invokeResponseRoute(*route, request, response);
+    } else if (const auto *route = findResponseRoute(
+                   state_->server.responses, request.method, request.url)) {
+      if (incoming.method() == http::verb::post ||
+          incoming.method() == http::verb::put ||
+          incoming.method() == http::verb::patch) {
+        request.postdata = incoming[http::field::content_type] ==
+                                   "application/x-www-form-urlencoded"
+                               ? urlDecode(incoming.body())
+                               : incoming.body();
       }
-      if (!routed) {
-        const auto redirect = settings->aliases.find(request.url);
-        if (incoming.method() == http::verb::get &&
-            redirect != settings->aliases.end()) {
-          routed = true;
-          std::string location = redirect->second;
-          location += location.find('?') == std::string::npos ? '?' : '&';
-          for (const auto &[name, value] : request.argument)
-            location += name + "=" + urlEncode(value) + "&";
-          if (!location.empty() && location.back() == '&')
-            location.pop_back();
-          response.status_code = 302;
-          response.headers["Location"] = location;
-        } else if ((incoming.method() == http::verb::get ||
-                    incoming.method() == http::verb::head) &&
-                   !settings->serveFileRoot.empty()) {
-          const StaticFileResult static_result = safeStaticFile(
-              settings->serveFileRoot, request, response, static_head_size);
-          if (static_result == StaticFileResult::File) {
-            routed = true;
-            response.status_code = 200;
-          } else if (static_result == StaticFileResult::Capacity) {
-            routed = true;
-            context_->suggestFailure(RequestFailureAttribution::Capacity);
-          } else if (static_result == StaticFileResult::Redirect) {
-            routed = true;
-            response.status_code = 301;
-            response.headers["Location"] = request.url + "/";
-          } else if (static_result == StaticFileResult::Forbidden) {
-            routed = true;
-            response.status_code = 403;
-          }
-        }
-      }
-      if (!routed)
-        response.status_code = 404;
-      if (response.shared_body) {
-        asio::post(
-            stream_.get_executor(),
-            [self = shared_from_this(), response = std::move(response),
-             body = std::move(outgoing.body()), explain_request,
-             client_address = request.remote_addr]() mutable {
-              self->completeAsyncResponse(
-                  std::move(response), std::move(body), explain_request,
-                  std::move(client_address));
-            });
+      if (route->async_rc) {
+        dispatchAsync(*route, std::move(request), explain_request);
         return;
       }
+      body = invokeResponseRoute(*route, request, response);
+    } else if (const auto alias = settings->aliases.find(request.url);
+               incoming.method() == http::verb::get &&
+               alias != settings->aliases.end()) {
+      response.status_code = 302;
+      response.headers["Location"] =
+          redirectLocation(alias->second, request.argument);
+    } else if ((incoming.method() == http::verb::get ||
+                incoming.method() == http::verb::head) &&
+               !settings->serveFileRoot.empty()) {
+      switch (safeStaticFile(settings->serveFileRoot, request, response,
+                             static_head_size)) {
+      case StaticFileResult::File:
+        break;
+      case StaticFileResult::Capacity:
+        context_->suggestFailure(RequestFailureAttribution::Capacity);
+        break;
+      case StaticFileResult::Redirect:
+        response.status_code = 301;
+        response.headers["Location"] = request.url + "/";
+        break;
+      case StaticFileResult::Forbidden:
+        response.status_code = 403;
+        break;
+      case StaticFileResult::NotFound:
+        response.status_code = 404;
+        break;
+      }
+    } else {
+      response.status_code = 404;
     }
-
-    outgoing.result(static_cast<http::status>(response.status_code));
-    for (const auto &[name, value] : response.headers)
-      outgoing.set(name, value);
-    if (!response.content_type.empty())
-      outgoing.set(http::field::content_type, response.content_type);
-    if (response.status_code >= 400 &&
-        !hasNoStoreDirective(
-            std::string(outgoing[http::field::cache_control])))
-      outgoing.set(http::field::cache_control, "private, no-store");
-    outgoing.set("X-Client-IP", request.remote_addr);
   } catch (const std::exception &error) {
-    context_->suggestFailure(RequestFailureAttribution::Server);
     writeLog(LOG_LEVEL_ERROR,
              "HTTP_UNEXPECTED_EXCEPTION backend=beast detail=" +
                  summarizeSensitiveTextForLog(error.what()));
-    outgoing.result(http::status::internal_server_error);
-    outgoing.set(http::field::content_type, "text/plain; charset=utf-8");
-    outgoing.set(http::field::cache_control, "private, no-store");
-    outgoing.body() = "Internal server error while processing request.\n"
-                      "处理请求时发生内部服务器错误。\n";
+    fail();
   } catch (...) {
-    context_->suggestFailure(RequestFailureAttribution::Server);
-    outgoing.result(http::status::internal_server_error);
-    outgoing.set(http::field::content_type, "text/plain; charset=utf-8");
-    outgoing.set(http::field::cache_control, "private, no-store");
-    outgoing.body() = "Internal server error while processing request.\n"
-                      "处理请求时发生内部服务器错误。\n";
+    fail();
   }
 
-  if (context_->suggestedFailure() == RequestFailureAttribution::Capacity) {
-    outgoing.result(http::status::service_unavailable);
-    outgoing.set(http::field::content_type, "text/plain; charset=utf-8");
-    outgoing.set(http::field::cache_control, "private, no-store");
-    outgoing.set(http::field::retry_after, "1");
-    outgoing.body() =
-        "Service temporarily unavailable: retained byte or execution "
-        "capacity is full.\n服务暂时不可用：保留字节或执行容量已满。\n";
+  // Shared responses already own a byte lease. Check their deadline on the
+  // socket executor, but charge private bodies before queueing a write.
+  if (response.shared_body) {
+    postResponse(std::move(response), std::move(body), explain_request,
+                 std::move(request.remote_addr));
+    return;
   }
-
-  RequestCancellationResponse cancellation_response;
-  if (requestCancellationResponse(context_, cancellation_response)) {
-    outgoing.result(
-        static_cast<http::status>(cancellation_response.status_code));
-    outgoing.set(http::field::content_type, "text/plain; charset=utf-8");
-    for (const auto &[name, value] : cancellation_response.headers)
-      outgoing.set(name, value);
-    outgoing.body() = std::move(cancellation_response.body);
-  }
-  if (outgoing.result() != http::status::ok)
-    static_head_size.reset();
-  if (!static_head_size && context_ &&
-      !context_->retainResponseBytes(outgoing.body().capacity())) {
-    outgoing.result(http::status::service_unavailable);
-    outgoing.set(http::field::content_type, "text/plain; charset=utf-8");
-    outgoing.set(http::field::cache_control, "private, no-store");
-    outgoing.set(http::field::retry_after, "1");
-    outgoing.body() =
-        "Service temporarily unavailable: retained response byte capacity "
-        "is full.\n服务暂时不可用：响应字节容量已满。\n";
-  }
-
-  if (explain_request) {
-    outgoing.set(http::field::cache_control,
-                 "private, no-store, max-age=0");
-    outgoing.set(http::field::pragma, "no-cache");
-  }
-
-  const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-      RequestContext::Clock::now() - started_at_);
-  const uint64_t response_bytes =
-      parser_->get().method() == http::verb::head
-          ? 0
-          : static_cast<uint64_t>(outgoing.body().size());
-  writeLog(outgoing.result_int() >= 500 ? LOG_LEVEL_ERROR : LOG_LEVEL_INFO,
-           "HTTP_RESPONSE_PREPARED method=" +
-               std::string(parser_->get().method_string()) + " path=" +
-               requestPathForLog(std::string(parser_->get().target()).substr(
-                   0, parser_->get().target().find('?'))) +
-               " status=" + std::to_string(outgoing.result_int()) +
-               " duration_ms=" +
-               std::to_string(std::max<int64_t>(0, elapsed.count())) +
-               " response_bytes=" + std::to_string(response_bytes) +
-               " response_bytes_known=true");
-
-  const uint64_t body_size = static_head_size.value_or(outgoing.body().size());
-  outgoing.prepare_payload();
-  if (parser_->get().method() == http::verb::head) {
-    outgoing.body().clear();
-    outgoing.content_length(body_size);
-  }
-  asio::post(state_->context,
-             [self = shared_from_this(), response = std::move(outgoing)]() mutable {
-               self->writeResponse(std::move(response));
-             });
+  completeResponse(std::move(response), std::move(body), explain_request,
+                   request.remote_addr, static_head_size);
 }
 
 void BeastSession::armAdmissionDisconnectObserver() {
@@ -1186,15 +1091,10 @@ void BeastSession::onTransportAdmission(OwnerAdmissionResult result) {
   readBody();
 }
 
-void BeastSession::completeAsyncResponse(Response response,
-                                         std::string body,
-                                         bool explain_request,
-                                         std::string client_address) {
-  if (async_completed_.exchange(true, std::memory_order_acq_rel) ||
-      finished_.load(std::memory_order_acquire))
-    return;
-  ScopedLogRequestContext log_scope(request_id_);
-  ScopedRequestContext request_scope(context_);
+void BeastSession::completeResponse(Response response, std::string body,
+                                    bool explain_request,
+                                    const std::string &client_address,
+                                    std::optional<uint64_t> static_head_size) {
   const auto &incoming = parser_->get();
   shared_response_body shared_body = std::move(response.shared_body);
 
@@ -1215,11 +1115,13 @@ void BeastSession::completeAsyncResponse(Response response,
     shared_body.reset();
     response.status_code = cancellation_response.status_code;
     response.content_type = "text/plain; charset=utf-8";
-    for (const auto &[name, value] : cancellation_response.headers)
-      response.headers[name] = value;
+    response.headers = std::move(cancellation_response.headers);
     body = std::move(cancellation_response.body);
   }
-  if (!shared_body && !context_->retainResponseBytes(body.capacity())) {
+  const bool static_head =
+      response.status_code == 200 && static_head_size.has_value();
+  if (!shared_body && !static_head &&
+      !context_->retainResponseBytes(body.capacity())) {
     response.status_code = 503;
     response.content_type = "text/plain; charset=utf-8";
     response.headers = {{"Cache-Control", "private, no-store"},
@@ -1240,47 +1142,62 @@ void BeastSession::completeAsyncResponse(Response response,
       response.headers["Cache-Control"] = "private, no-store";
   }
 
-  const std::size_t body_size =
-      shared_body ? shared_body->content.size() : body.size();
+  uint64_t body_size = shared_body ? shared_body->content.size() : body.size();
+  if (static_head)
+    body_size = *static_head_size;
   auto configure_outgoing = [&](auto &outgoing) {
-    outgoing.keep_alive(incoming.keep_alive() && !state_->stopping.load());
-    outgoing.set(http::field::server, kServerHeader);
-    outgoing.set(http::field::access_control_allow_origin, "*");
-    if (incoming.find(http::field::access_control_request_headers) !=
-        incoming.end())
-      outgoing.set(http::field::access_control_allow_headers,
-                   incoming[http::field::access_control_request_headers]);
-    outgoing.set("X-Request-ID", request_id_);
-    appendExposeHeader(outgoing, "X-Request-ID");
-    outgoing.result(static_cast<http::status>(response.status_code));
-    for (const auto &[name, value] : response.headers)
-      outgoing.set(name, value);
-    if (!response.content_type.empty())
-      outgoing.set(http::field::content_type, response.content_type);
-    outgoing.set("X-Client-IP", client_address);
+    try {
+      outgoing.keep_alive(incoming.keep_alive() && !state_->stopping.load());
+      outgoing.set(http::field::server, kServerHeader);
+      outgoing.set(http::field::access_control_allow_origin, "*");
+      if (incoming.find(http::field::access_control_request_headers) !=
+          incoming.end())
+        outgoing.set(http::field::access_control_allow_headers,
+                     incoming[http::field::access_control_request_headers]);
+      outgoing.set("X-Request-ID", request_id_);
+      outgoing.set(http::field::access_control_expose_headers, "X-Request-ID");
+      outgoing.result(static_cast<http::status>(response.status_code));
+      for (const auto &[name, value] : response.headers)
+        outgoing.set(name, value);
+      if (!response.content_type.empty())
+        outgoing.set(http::field::content_type, response.content_type);
+      if (!client_address.empty())
+        outgoing.set("X-Client-IP", client_address);
+    } catch (const std::exception &error) {
+      // Beast can reject an oversized generated field (e.g. a redirect).
+      // Discard the unfinished message before starting any socket write.
+      context_->suggestFailure(RequestFailureAttribution::Server);
+      writeLog(LOG_LEVEL_ERROR, "HTTP_RESPONSE_HEADER_ERROR detail=" +
+                                    summarizeSensitiveTextForLog(error.what()));
+      writeImmediateError(http::status::internal_server_error,
+                          "Internal server error while processing request.\n"
+                          "处理请求时发生内部服务器错误。\n");
+      return false;
+    }
+    const auto level =
+        response.status_code >= 500 ? LOG_LEVEL_ERROR : LOG_LEVEL_INFO;
+    if (shouldLog(level)) {
+      const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+          RequestContext::Clock::now() - started_at_);
+      writeLog(level, "HTTP_RESPONSE_PREPARED method=" +
+                          std::string(incoming.method_string()) + " path=" +
+                          requestPathForLog(incoming.target()) +
+                          " status=" + std::to_string(response.status_code) +
+                          " duration_ms=" +
+                          std::to_string(std::max<int64_t>(0, elapsed.count())) +
+                          " response_bytes=" +
+                          std::to_string(incoming.method() == http::verb::head
+                                             ? 0 : body_size) +
+                          " response_bytes_known=true");
+    }
+    return true;
   };
-
-  const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-      RequestContext::Clock::now() - started_at_);
-  const uint64_t response_bytes =
-      incoming.method() == http::verb::head
-          ? 0
-          : static_cast<uint64_t>(body_size);
-  writeLog(response.status_code >= 500 ? LOG_LEVEL_ERROR : LOG_LEVEL_INFO,
-           "HTTP_RESPONSE_PREPARED method=" +
-               std::string(incoming.method_string()) + " path=" +
-               requestPathForLog(std::string(incoming.target()).substr(
-                   0, incoming.target().find('?'))) +
-               " status=" + std::to_string(response.status_code) +
-               " duration_ms=" +
-               std::to_string(std::max<int64_t>(0, elapsed.count())) +
-               " response_bytes=" + std::to_string(response_bytes) +
-               " response_bytes_known=true");
 
   if (shared_body) {
     http::response<http::buffer_body> outgoing{http::status::ok,
                                                incoming.version()};
-    configure_outgoing(outgoing);
+    if (!configure_outgoing(outgoing))
+      return;
     outgoing.content_length(body_size);
     if (incoming.method() == http::verb::head || body_size == 0) {
       outgoing.body().data = nullptr;
@@ -1291,11 +1208,12 @@ void BeastSession::completeAsyncResponse(Response response,
       outgoing.body().size = body_size;
     }
     outgoing.body().more = false;
-    writeSharedResponse(std::move(outgoing), std::move(shared_body));
+    writeResponse(std::move(outgoing), std::move(shared_body));
   } else {
     http::response<http::string_body> outgoing{http::status::ok,
                                                incoming.version()};
-    configure_outgoing(outgoing);
+    if (!configure_outgoing(outgoing))
+      return;
     outgoing.body() = std::move(body);
     outgoing.prepare_payload();
     if (incoming.method() == http::verb::head) {
@@ -1313,10 +1231,12 @@ void BeastSession::writeImmediateError(http::status status,
   const unsigned version = incoming.version() == 0 ? 11 : incoming.version();
   http::response<http::string_body> response{status, version};
   response.keep_alive(false);
+  if (status == http::status::internal_server_error)
+    response.set(http::field::access_control_allow_origin, "*");
   response.set(http::field::content_type, "text/plain; charset=utf-8");
   response.set(http::field::cache_control, "private, no-store");
   response.set("X-Request-ID", request_id_);
-  appendExposeHeader(response, "X-Request-ID");
+  response.set(http::field::access_control_expose_headers, "X-Request-ID");
   if (retry_after)
     response.set(http::field::retry_after, retry_after);
   response.content_length(body.size());
@@ -1338,63 +1258,35 @@ void BeastSession::writeImmediateError(http::status status,
   writeResponse(std::move(response));
 }
 
-void BeastSession::writeResponse(http::response<http::string_body> response) {
-  if (finished_.load())
-    return;
-  processing_.store(true, std::memory_order_release);
-  context_->setCurrentStage(RequestStage::Send);
-  sending_started_at_ = RequestContext::Clock::now();
-  response_status_ = response.result_int();
-  auto retained = std::make_shared<http::response<http::string_body>>(
-      std::move(response));
-  const bool keep_alive = retained->keep_alive();
-  if (context_->deadline() != RequestContext::Clock::time_point::max()) {
-    const auto now = RequestContext::Clock::now();
-    if (now >= context_->deadline())
-      stream_.expires_after(std::chrono::milliseconds(250));
+template <class Body>
+void BeastSession::writeResponse(http::response<Body> response,
+                                 shared_response_body storage) {
+  // Synchronous handlers run on a worker. Only the socket executor may
+  // change the write deadline or start the operation.
+  auto retained = std::make_shared<http::response<Body>>(std::move(response));
+  asio::dispatch(stream_.get_executor(),
+                 [self = shared_from_this(), retained,
+                  storage = std::move(storage)]() mutable {
+    if (self->finished_.load())
+      return;
+    self->processing_.store(true, std::memory_order_release);
+    self->context_->setCurrentStage(RequestStage::Send);
+    self->sending_started_at_ = RequestContext::Clock::now();
+    self->response_status_ = retained->result_int();
+    const auto deadline = self->context_->deadline();
+    if (deadline == RequestContext::Clock::time_point::max())
+      self->stream_.expires_after(std::chrono::seconds(15));
+    else if (self->sending_started_at_ >= deadline)
+      self->stream_.expires_after(std::chrono::milliseconds(250));
     else
-      stream_.expires_at(context_->deadline());
-  } else
-    stream_.expires_after(std::chrono::seconds(15));
-  http::async_write(stream_, *retained,
-                    [self = shared_from_this(), retained, keep_alive](
-                        beast::error_code error, std::size_t bytes) {
-                      self->onWrite(keep_alive, error, bytes);
-                    });
-}
-
-void BeastSession::writeSharedResponse(
-    http::response<http::buffer_body> response,
-    shared_response_body body) {
-  if (finished_.load())
-    return;
-  processing_.store(true, std::memory_order_release);
-  context_->setCurrentStage(RequestStage::Send);
-  sending_started_at_ = RequestContext::Clock::now();
-  response_status_ = response.result_int();
-  auto retained_response =
-      std::make_shared<http::response<http::buffer_body>>(
-          std::move(response));
-  auto serializer =
-      std::make_shared<http::response_serializer<http::buffer_body>>(
-          *retained_response);
-  const bool keep_alive = retained_response->keep_alive();
-  if (context_->deadline() != RequestContext::Clock::time_point::max()) {
-    const auto now = RequestContext::Clock::now();
-    if (now >= context_->deadline())
-      stream_.expires_after(std::chrono::milliseconds(250));
-    else
-      stream_.expires_at(context_->deadline());
-  } else {
-    stream_.expires_after(std::chrono::seconds(15));
-  }
-  http::async_write(
-      stream_, *serializer,
-      [self = shared_from_this(), retained_response, serializer,
-       body = std::move(body), keep_alive](beast::error_code error,
-                                           std::size_t bytes) {
-        self->onWrite(keep_alive, error, bytes);
-      });
+      self->stream_.expires_at(deadline);
+    // A buffer_body only borrows its bytes. Hold the lease through completion.
+    http::async_write(self->stream_, *retained,
+                      [self, retained, storage = std::move(storage)](
+                          beast::error_code error, std::size_t bytes) {
+      self->onWrite(retained->keep_alive(), error, bytes);
+    });
+  });
 }
 
 void BeastSession::onWrite(bool keep_alive, beast::error_code error,

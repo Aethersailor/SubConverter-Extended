@@ -87,10 +87,11 @@ std::string decodeTargetComponent(std::string_view text, bool query) {
     const std::size_t length = unicode ? 5 : 2;
     if (text.size() >= length) {
       const char *end = text.data() + length;
-      unsigned int value;
+      unsigned int value = 0;
       const auto parsed = std::from_chars(text.data() + (unicode ? 1 : 0),
                                           end, value, 16);
-      if (parsed.ptr == end && (value < 0xd800 || value > 0xdfff)) {
+      if (parsed.ec == std::errc{} && parsed.ptr == end &&
+          (value < 0xd800 || value > 0xdfff)) {
         if (unicode)
           boost::nowide::utf::utf_traits<char>::encode(
               value, std::back_inserter(decoded));
@@ -118,6 +119,8 @@ bool requestCancellationResponse(
     context->requestCancellation(RequestCancellationReason::Deadline);
     reason = context->cancellationToken().reason();
   }
+  if (reason == RequestCancellationReason::None)
+    return false;
   response.headers = {{"Cache-Control", "private, no-store"}};
   switch (reason) {
   case RequestCancellationReason::Deadline:

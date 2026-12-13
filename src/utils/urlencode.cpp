@@ -1,74 +1,73 @@
-#include <cctype>
-#include <string>
+#include "urlencode.h"
 
-#include "string.h"
+#include <string_view>
 
-unsigned char toHex(unsigned char x) { return x > 9 ? x + 55 : x + 48; }
+namespace {
 
-unsigned char fromHex(unsigned char x) {
-  unsigned char y;
-  if (x >= 'A' && x <= 'Z')
-    y = x - 'A' + 10;
-  else if (x >= 'a' && x <= 'z')
-    y = x - 'a' + 10;
-  else if (x >= '0' && x <= '9')
-    y = x - '0';
-  else
-    y = x;
-  return y;
-}
-
-std::string urlEncode(const std::string &str) {
-  std::string strTemp = "";
-  string_size length = str.length();
-  for (string_size i = 0; i < length; i++) {
-    if (isalnum((unsigned char)str[i]) || (str[i] == '-') || (str[i] == '_') ||
-        (str[i] == '.') || (str[i] == '~'))
-      strTemp += str[i];
-    else {
-      strTemp += '%';
-      strTemp += toHex((unsigned char)str[i] >> 4);
-      strTemp += toHex((unsigned char)str[i] % 16);
+void appendEncoded(std::string &out, std::string_view input) {
+  static constexpr char hex[] = "0123456789ABCDEF";
+  for (const unsigned char c : input) {
+    if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+        (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' ||
+        c == '~') {
+      out += c;
+    } else {
+      out += '%';
+      out += hex[c >> 4];
+      out += hex[c & 15];
     }
   }
-  return strTemp;
+}
+
+int fromHex(unsigned char c) {
+  if (c >= '0' && c <= '9')
+    return c - '0';
+  if (c >= 'a' && c <= 'f')
+    return c - 'a' + 10;
+  if (c >= 'A' && c <= 'F')
+    return c - 'A' + 10;
+  return -1;
+}
+
+} // namespace
+
+std::string urlEncode(const std::string &str) {
+  std::string out;
+  out.reserve(str.size());
+  appendEncoded(out, str);
+  return out;
 }
 
 std::string urlDecode(const std::string &str) {
-  std::string strTemp;
-  string_size length = str.length();
-  for (string_size i = 0; i < length; i++) {
-    if (str[i] == '+')
-      strTemp += ' ';
-    else if (str[i] == '%') {
-      if (i + 2 < length &&
-          std::isxdigit(static_cast<unsigned char>(str[i + 1])) &&
-          std::isxdigit(static_cast<unsigned char>(str[i + 2]))) {
-        unsigned char high = fromHex((unsigned char)str[++i]);
-        unsigned char low = fromHex((unsigned char)str[++i]);
-        unsigned char decoded = high * 16 + low;
-        // 过滤掉 CR(\r) 和 LF(\n) 控制字符
-        // 这些字符在合法的 URL 中不应存在，通常是客户端 bug 导致的
-        if (decoded != '\r' && decoded != '\n')
-          strTemp += decoded;
-      } else
-        strTemp += str[i];
-    } else {
-      // 同样过滤非编码形式的 \r 和 \n
-      if (str[i] != '\r' && str[i] != '\n')
-        strTemp += str[i];
+  std::string out;
+  out.reserve(str.size());
+  for (size_t i = 0; i < str.size(); ++i) {
+    char c = str[i];
+    if (c == '+') {
+      c = ' ';
+    } else if (c == '%' && i + 2 < str.size()) {
+      const int high = fromHex(str[i + 1]);
+      const int low = fromHex(str[i + 2]);
+      if (high >= 0 && low >= 0) {
+        c = static_cast<char>((high << 4) | low);
+        i += 2;
+      }
     }
+    // This decoder historically strips both raw and escaped line breaks.
+    if (c != '\r' && c != '\n')
+      out += c;
   }
-  return strTemp;
+  return out;
 }
 
 std::string joinArguments(const string_multimap &args) {
-  std::string strTemp;
-  for (auto &p : args) {
-    strTemp += p.first + "=" + urlEncode(p.second) + "&";
+  std::string query;
+  for (const auto &[name, value] : args) {
+    if (!query.empty())
+      query += '&';
+    appendEncoded(query, name);
+    query += '=';
+    appendEncoded(query, value);
   }
-  if (!strTemp.empty()) {
-    strTemp.pop_back();
-  }
-  return strTemp;
+  return query;
 }
