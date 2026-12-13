@@ -514,12 +514,16 @@ std::string proxyToLoon(std::vector<Proxy> &nodes, const std::string &base_conf,
     for (const auto &y : x.Proxies)
       groupGenerate(y, nodelist, filtered_nodelist, true, ext);
 
+    // A literal [] member can already refer to a remote. Count the selected
+    // resource once even when its name need not be appended to the group.
+    const size_t local_count = filtered_nodelist.size();
+    std::unordered_set<std::string> selected_remotes;
     auto add_remote_member = [&](const std::string &member) {
-      if (std::find(filtered_nodelist.begin(), filtered_nodelist.end(),
-                    member) == filtered_nodelist.end()) {
+      if (!selected_remotes.insert(member).second)
+        return;
+      const auto end = filtered_nodelist.begin() + local_count;
+      if (std::find(filtered_nodelist.begin(), end, member) == end)
         filtered_nodelist.emplace_back(member);
-        generation_stats.remote_references_emitted++;
-      }
     };
 
     for (const std::string &provider : x.UsingProvider) {
@@ -576,6 +580,7 @@ std::string proxyToLoon(std::vector<Proxy> &nodes, const std::string &base_conf,
       add_remote_member(filter_name);
     }
 
+    generation_stats.remote_references_emitted += selected_remotes.size();
     if (filtered_nodelist.empty())
       filtered_nodelist.emplace_back("DIRECT");
 
@@ -593,10 +598,6 @@ std::string proxyToLoon(std::vector<Proxy> &nodes, const std::string &base_conf,
     }
 
     group = x.TypeStr() + ",";
-    /*
-    for(std::string &y : filtered_nodelist)
-        group += "," + y;
-    */
     group += join(filtered_nodelist, ",");
     if (x.Type != ProxyGroupType::Select) {
       group += ",url=" + x.Url + ",interval=" + std::to_string(x.Interval);
