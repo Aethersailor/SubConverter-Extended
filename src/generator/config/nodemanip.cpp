@@ -23,7 +23,6 @@
 #include "utils/logger.h"
 #include "utils/map_extra.h"
 #include "utils/network.h"
-#include "parser/config/proxy_utils.h"
 #include "utils/regexp.h"
 #include "utils/redact.h"
 #include "utils/string.h"
@@ -40,125 +39,6 @@ int explodeConf(const std::string &filepath, std::vector<Proxy> &nodes) {
 
 void copyNodes(std::vector<Proxy> &source, std::vector<Proxy> &dest) {
   std::move(source.begin(), source.end(), std::back_inserter(dest));
-}
-
-static void appendMihomoNodes(std::vector<mihomo::ProxyNode> &source,
-                              std::vector<Proxy> &nodes) {
-  nodes.reserve(nodes.size() + source.size());
-  for (auto &mnode : source) {
-    Proxy node;
-    node.Remark = std::move(mnode.name);
-    node.Type = getProxyTypeFromString(mnode.type);
-    node.Hostname = std::move(mnode.server);
-    node.Port = mnode.port;
-    node.CanonicalProxyJson = std::move(mnode.canonical_json);
-
-    nlohmann::json canonical;
-    try {
-      canonical = nlohmann::json::parse(node.CanonicalProxyJson);
-    } catch (const nlohmann::json::exception &) {
-      continue;
-    }
-
-    const bool is_vless = node.Type == ProxyType::VLESS;
-    const bool is_hysteria2 = node.Type == ProxyType::Hysteria2;
-
-    for (auto it = canonical.begin(); it != canonical.end(); ++it) {
-      const std::string &key = it.key();
-      if (!it->is_string() && !it->is_boolean() && !it->is_number())
-        continue;
-
-      std::string value;
-      if (it->is_string())
-        value = it->get<std::string>();
-      else if (it->is_boolean())
-        value = it->get<bool>() ? "true" : "false";
-      else
-        value = it->dump();
-
-      if (key == "password")
-        node.Password = value;
-      else if (key == "cipher" || key == "method")
-        node.EncryptMethod = value;
-      else if (key == "uuid")
-        node.UserId = value;
-      else if (key == "alterId")
-        node.AlterId = std::stoi(value);
-      else if (key == "udp") {
-        // The Go bridge also accepts 0/1 and strconv.ParseBool spellings.
-        node.UDP = value == "true" || value == "1" || value == "True" ||
-                   value == "TRUE" || value == "t" || value == "T";
-      } else if (is_hysteria2 && key == "skip-cert-verify")
-        node.AllowInsecure = (value == "true");
-      else if (key == "tls")
-        node.TLSStr = is_vless && value == "true" ? "tls" : value;
-      else if (key == "sni" || key == "servername")
-        node.ServerName = value;
-      else if (key == "network")
-        node.TransferProtocol = value;
-      else if (is_vless && key == "flow")
-        node.Flow = value;
-      else if (is_vless &&
-               (key == "client-fingerprint" || key == "fingerprint"))
-        node.Fingerprint = value;
-      else if (is_vless && key == "packet-encoding")
-        node.PacketEncoding = value;
-      else if (is_hysteria2 && key == "obfs")
-        node.OBFSParam = value;
-      else if (is_hysteria2 && key == "obfs-password")
-        node.OBFSPassword = value;
-      else if (is_hysteria2 && key == "ports")
-        node.Ports = value;
-    }
-
-    auto parse_object = [&](const std::string &key) {
-      auto value = canonical.find(key);
-      if (value == canonical.end() || !value->is_object())
-        return nlohmann::json();
-      return *value;
-    };
-
-    nlohmann::json ws_options = parse_object("ws-opts");
-    if (is_vless && !ws_options.empty()) {
-      node.Path = ws_options.value("path", std::string());
-      const nlohmann::json headers = ws_options.value(
-          "headers", nlohmann::json::object());
-      if (headers.is_object()) {
-        node.Host = headers.value(
-            "Host", headers.value("host", std::string()));
-        node.Edge = headers.value(
-            "Edge", headers.value("edge", std::string()));
-      }
-    }
-
-    nlohmann::json grpc_options = parse_object("grpc-opts");
-    if (is_vless && !grpc_options.empty()) {
-      node.GRPCServiceName =
-          grpc_options.value("grpc-service-name", std::string());
-      node.Path = node.GRPCServiceName;
-      node.GRPCMode = grpc_options.value("grpc-mode", std::string());
-    }
-
-    nlohmann::json reality_options = parse_object("reality-opts");
-    if (is_vless && !reality_options.empty()) {
-      node.PublicKey = reality_options.value("public-key", std::string());
-      node.ShortId = reality_options.value("short-id", std::string());
-    }
-
-    auto alpn = canonical.find("alpn");
-    if (is_vless && alpn != canonical.end()) {
-      if (alpn->is_array()) {
-        for (const auto &value : *alpn) {
-          if (value.is_string())
-            node.AlpnList.emplace_back(value.get<std::string>());
-        }
-      } else if (alpn->is_string()) {
-        node.AlpnList.emplace_back(alpn->get<std::string>());
-      }
-    }
-
-    nodes.emplace_back(std::move(node));
-  }
 }
 
 static bool isBrowserUA(const std::string &ua) {
@@ -376,8 +256,7 @@ static int addSubscriptionNodes(std::string &link, std::vector<Proxy> &allNodes,
                "NODE_PARSER_INVOKE parser=mihomo branch=" + source_branch);
 #ifdef USE_MIHOMO_PARSER
       try {
-        auto mihomo_nodes = mihomo::parseSubscription(strSub);
-        appendMihomoNodes(mihomo_nodes, nodes);
+        nodes = mihomo::parseSubscription(strSub);
       } catch (const BoundedOutputExceeded &) {
         throw;
       } catch (const std::exception &e) {
@@ -570,9 +449,7 @@ int addNodes(std::string link, std::vector<Proxy> &allNodes, int groupID,
                "NODE_PARSER_INVOKE parser=mihomo branch=direct");
 #ifdef USE_MIHOMO_PARSER
       try {
-        auto mihomo_nodes = mihomo::parseSubscription(link);
-        std::vector<Proxy> parsed_nodes;
-        appendMihomoNodes(mihomo_nodes, parsed_nodes);
+        auto parsed_nodes = mihomo::parseSubscription(link);
         if (parsed_nodes.empty()) {
           recordParserFailure(parse_set);
           writeLog(LOG_LEVEL_ERROR,

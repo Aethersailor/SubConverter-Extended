@@ -5547,6 +5547,7 @@ void explodeSingbox(rapidjson::Value &outbounds, std::vector<Proxy> &nodes, bool
 
                         vlessConstruct(node, group, ps, server, port, type, id, aid, net, "auto", flow, mode, path,
                                        host, "", tls, pbk, sid, fingerprint, sni, alpnList, packet_encoding, udp);
+                        node.SingBoxVlessTCPFastOpen = tfo;
                         if (surge_vless) {
                             node.AllowInsecure = scv;
                             node.TCPFastOpen = tfo;

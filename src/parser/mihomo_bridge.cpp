@@ -6,7 +6,9 @@
 #include <stdexcept>
 #include <utility>
 #include <cstring>
+#include "parser/config/proxy_utils.h"
 #include "utils/parser_memory.h"
+#include "utils/string.h"
 
 #ifdef USE_MIHOMO_PARSER
 #include "libmihomo.h"
@@ -64,6 +66,99 @@ private:
   size_t subscription_size_;
 };
 
+// Extract the fields used by filters, scripts and target overrides while the
+// bridge JSON is already parsed. Keep the complete mapping for Clash output.
+void projectProxyOptions(const nlohmann::json &canonical, Proxy &node) {
+  const bool is_vless = node.Type == ProxyType::VLESS;
+  const bool is_hysteria2 = node.Type == ProxyType::Hysteria2;
+
+  for (auto it = canonical.begin(); it != canonical.end(); ++it) {
+    const std::string &key = it.key();
+    if (!it->is_string() && !it->is_boolean() && !it->is_number())
+      continue;
+
+    std::string value;
+    if (it->is_string())
+      value = it->get<std::string>();
+    else if (it->is_boolean())
+      value = it->get<bool>() ? "true" : "false";
+    else
+      value = it->dump();
+
+    if (key == "password")
+      node.Password = value;
+    else if (key == "cipher" || key == "method")
+      node.EncryptMethod = value;
+    else if (key == "uuid")
+      node.UserId = value;
+    else if (key == "alterId")
+      node.AlterId = std::stoi(value);
+    else if (key == "udp") {
+      // The Go bridge also accepts 0/1 and strconv.ParseBool spellings.
+      node.UDP = value == "true" || value == "1" || value == "True" ||
+                 value == "TRUE" || value == "t" || value == "T";
+    } else if (is_hysteria2 && key == "skip-cert-verify")
+      node.AllowInsecure = (value == "true");
+    else if (key == "tls")
+      node.TLSStr = is_vless && value == "true" ? "tls" : value;
+    else if (key == "sni" || key == "servername")
+      node.ServerName = value;
+    else if (key == "network")
+      node.TransferProtocol = value;
+    else if (is_vless && key == "flow")
+      node.Flow = value;
+    else if (is_vless &&
+             (key == "client-fingerprint" || key == "fingerprint"))
+      node.Fingerprint = value;
+    else if (is_vless && key == "packet-encoding")
+      node.PacketEncoding = value;
+    else if (is_hysteria2 && key == "obfs")
+      node.OBFSParam = value;
+    else if (is_hysteria2 && key == "obfs-password")
+      node.OBFSPassword = value;
+    else if (is_hysteria2 && key == "ports")
+      node.Ports = value;
+  }
+
+  if (!is_vless)
+    return;
+
+  if (const auto ws = canonical.find("ws-opts");
+      ws != canonical.end() && ws->is_object()) {
+    node.Path = ws->value("path", std::string());
+    if (const auto headers = ws->find("headers");
+        headers != ws->end() && headers->is_object()) {
+      node.Host = headers->value("Host", headers->value("host", std::string()));
+      node.Edge = headers->value("Edge", headers->value("edge", std::string()));
+    }
+  }
+
+  if (const auto grpc = canonical.find("grpc-opts");
+      grpc != canonical.end() && grpc->is_object() && !grpc->empty()) {
+    node.GRPCServiceName = grpc->value("grpc-service-name", std::string());
+    node.Path = node.GRPCServiceName;
+    node.GRPCMode = grpc->value("grpc-mode", std::string());
+  }
+
+  if (const auto reality = canonical.find("reality-opts");
+      reality != canonical.end() && reality->is_object()) {
+    node.PublicKey = reality->value("public-key", std::string());
+    node.ShortId = reality->value("short-id", std::string());
+  }
+
+  auto alpn = canonical.find("alpn");
+  if (alpn != canonical.end()) {
+    if (alpn->is_array()) {
+      for (const auto &value : *alpn) {
+        if (value.is_string())
+          node.AlpnList.emplace_back(value.get<std::string>());
+      }
+    } else if (alpn->is_string()) {
+      node.AlpnList.emplace_back(alpn->get<std::string>());
+    }
+  }
+}
+
 } // namespace
 
 namespace mihomo {
@@ -98,9 +193,9 @@ std::string decodeMrsRuleset(const std::string &content, MrsBehavior behavior,
 #endif
 }
 
-std::vector<ProxyNode> parseSubscription(const std::string &subscription) {
+std::vector<Proxy> parseSubscription(const std::string &subscription) {
   reserveSubscriptionParseMemory(subscription);
-  std::vector<ProxyNode> nodes;
+  std::vector<Proxy> nodes;
   LargeParseMemoryGuard memory_guard(subscription.size());
 
   // Call Go function
@@ -117,6 +212,7 @@ std::vector<ProxyNode> parseSubscription(const std::string &subscription) {
   // Parse JSON result
   try {
     auto json_result = nlohmann::json::parse(result.get());
+    result.reset();
 
     // Check for error
     if (json_result.contains("error")) {
@@ -124,35 +220,23 @@ std::vector<ProxyNode> parseSubscription(const std::string &subscription) {
       throw std::runtime_error("Mihomo 解析器错误：" + error);
     }
 
-    // Parse proxy array
     nodes.reserve(json_result.size());
-    for (const auto &item : json_result) {
-      ProxyNode node;
-      node.name = item.value("name", "");
-      node.type = item.value("type", "");
-      node.server = item.value("server", "");
-      node.canonical_json = item.dump();
-
-      // Port: handle both number and string
-      if (item.contains("port")) {
-        if (item["port"].is_number()) {
-          node.port = item["port"].get<int>();
-        } else if (item["port"].is_string()) {
-          try {
-            node.port = std::stoi(item["port"].get<std::string>());
-          } catch (...) {
-            node.port = 0;
-          }
-        } else {
-          node.port = 0;
-        }
-      } else {
-        node.port = 0;
+    for (auto &item : json_result) {
+      auto &node = nodes.emplace_back();
+      node.Remark = item.value("name", "");
+      node.Type = getProxyTypeFromString(item.value("type", ""));
+      node.Hostname = item.value("server", "");
+      if (const auto port = item.find("port"); port != item.end()) {
+        if (port->is_number())
+          node.Port = port->get<int>();
+        else if (port->is_string())
+          node.Port = to_int(port->get_ref<const std::string &>(), 0);
       }
-
-      nodes.emplace_back(std::move(node));
+      node.CanonicalProxyJson = item.dump();
+      projectProxyOptions(item, node);
+      // Release each mapping as its compact representation takes ownership.
+      item = nullptr;
     }
-
   } catch (const nlohmann::json::exception &e) {
     throw std::runtime_error(std::string("JSON 解析错误：") + e.what());
   }

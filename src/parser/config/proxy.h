@@ -123,6 +123,8 @@ struct Proxy {
   tribool TCPFastOpen;
   tribool AllowInsecure;
   tribool TLS13;
+  // Stash rejects VLESS nodes with generic TFO enabled.
+  tribool SingBoxVlessTCPFastOpen;
 
   uint16_t SnellVersion = 0;
   tribool SnellReuse;

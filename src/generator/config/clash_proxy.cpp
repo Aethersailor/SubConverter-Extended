@@ -165,15 +165,7 @@ YAML::Node stringToYaml(const std::string &value, bool force_quoted = false) {
   return result;
 }
 
-bool requiresCompatibilityQuote(const std::vector<std::string> &path) {
-  // The former formatter always quoted Reality short IDs. Keep that stable
-  // presentation while moving the behavior into the structured serializer.
-  return path.size() == 2 && path[0] == "reality-opts" &&
-         path[1] == "short-id";
-}
-
-YAML::Node jsonToYaml(const nlohmann::json &value,
-                      std::vector<std::string> &path) {
+YAML::Node jsonToYaml(const nlohmann::json &value, bool reality_options = false) {
   if (value.is_null())
     return YAML::Node(YAML::NodeType::Null);
   if (value.is_boolean())
@@ -185,26 +177,24 @@ YAML::Node jsonToYaml(const nlohmann::json &value,
   if (value.is_number_float())
     return YAML::Node(value.get<double>());
   if (value.is_string())
-    return stringToYaml(value.get<std::string>(),
-                        requiresCompatibilityQuote(path));
+    return stringToYaml(value.get_ref<const std::string &>());
 
   if (value.is_array()) {
     YAML::Node result(YAML::NodeType::Sequence);
-    for (const auto &item : value) {
-      path.push_back("[]");
-      result.push_back(jsonToYaml(item, path));
-      path.pop_back();
-    }
+    for (const auto &item : value)
+      result.push_back(jsonToYaml(item));
     return result;
   }
 
   if (value.is_object()) {
     YAML::Node result(YAML::NodeType::Map);
     for (auto item = value.begin(); item != value.end(); ++item) {
-      YAML::Node key = stringToYaml(item.key());
-      path.push_back(item.key());
-      result[key] = jsonToYaml(item.value(), path);
-      path.pop_back();
+      // Reality short IDs must remain quoted, including numeric-looking IDs.
+      const bool quote_id = reality_options && item.key() == "short-id" &&
+                            item->is_string();
+      result.force_insert(stringToYaml(item.key()),
+                          quote_id ? stringToYaml(item->get_ref<const std::string &>(), true)
+                                   : jsonToYaml(item.value()));
     }
     return result;
   }
@@ -360,8 +350,9 @@ YAML::Node buildCanonicalClashProxy(const Proxy &proxy,
     const std::string &key = item.key();
     if (key == "name" || key == "server" || key == "port")
       continue;
-    std::vector<std::string> path{key};
-    result[stringToYaml(key)] = jsonToYaml(item.value(), path);
+    // JSON object keys are unique. Avoid scanning the growing YAML mapping.
+    result.force_insert(stringToYaml(key),
+                        jsonToYaml(item.value(), key == "reality-opts"));
   }
 
   const std::string protocol = canonical.value("type", std::string());

@@ -65,6 +65,10 @@ std::string generatePeer(const WireGuardPeer &peer,
 std::string generateLoonWireGuardPeer(const WireGuardPeer &peer);
 bool wireGuardStructuredConfigIsSafe(const Proxy &node);
 
+tribool resolveNodeOption(tribool target_override, tribool source) {
+  return target_override.define(source);
+}
+
 class TargetNodeGenerationTracker {
 public:
   TargetNodeGenerationTracker(TargetGenerationStats &stats, ProxyType type)
@@ -1643,14 +1647,10 @@ static void proxyToClashImpl(std::vector<Proxy> &nodes, YAML::Node &yamlnode,
 
     processRemark(x.Remark, used_remarks, false);
 
-    tribool udp = ext.udp;
-    tribool xudp = ext.xudp;
-    tribool scv = ext.skip_cert_verify;
-    tribool tfo = ext.tfo;
-    udp.define(x.UDP);
-    xudp.define(x.XUDP);
-    scv.define(x.AllowInsecure);
-    tfo.define(x.TCPFastOpen);
+    const auto udp = resolveNodeOption(ext.udp, x.UDP);
+    const auto xudp = resolveNodeOption(ext.xudp, x.XUDP);
+    const auto scv = resolveNodeOption(ext.skip_cert_verify, x.AllowInsecure);
+    const auto tfo = resolveNodeOption(ext.tfo, x.TCPFastOpen);
 
     // Mihomo-produced nodes keep one complete typed mapping. Clash output is
     // derived from that canonical document, while legacy target generators
@@ -3983,24 +3983,13 @@ static std::string proxyToStashImpl(
         node.Type == ProxyType::Shadowsocks ||
         node.Type == ProxyType::SOCKS5 || node.Type == ProxyType::Snell ||
         node.Type == ProxyType::Trojan;
-    tribool udp = node.UDP;
-    if (stash_udp_field) {
-      udp = ext.udp;
-      udp.define(node.UDP);
-    } else if (!ext.stash_request_udp.is_undef()) {
-      if (node.Type == ProxyType::Mieru)
-        continue;
-      udp = ext.stash_request_udp;
-      udp.define(node.UDP);
-    }
-    tribool tfo = node.TCPFastOpen;
-    if (node.Type == ProxyType::Hysteria2) {
-      tfo = ext.tfo;
-      tfo.define(node.TCPFastOpen);
-    } else if (!ext.stash_request_tfo.is_undef()) {
-      tfo = ext.stash_request_tfo;
-      tfo.define(node.TCPFastOpen);
-    }
+    if (node.Type == ProxyType::Mieru && !ext.stash_request_udp.is_undef())
+      continue;
+    const auto udp = resolveNodeOption(
+        stash_udp_field ? ext.udp : ext.stash_request_udp, node.UDP);
+    const auto tfo = resolveNodeOption(
+        node.Type == ProxyType::Hysteria2 ? ext.tfo : ext.stash_request_tfo,
+        node.TCPFastOpen);
     const bool stash_tls_capable =
         node.Type == ProxyType::HTTP || node.Type == ProxyType::HTTPS ||
         node.Type == ProxyType::SOCKS5 || node.Type == ProxyType::VMess ||
@@ -4009,14 +3998,9 @@ static std::string proxyToStashImpl(
         node.Type == ProxyType::Hysteria2 || node.Type == ProxyType::TUIC ||
         (node.Type == ProxyType::Shadowsocks &&
          toLower(node.Plugin) == "v2ray-plugin");
-    tribool insecure = stash_tls_capable ? ext.skip_cert_verify
-                                         : node.AllowInsecure;
-    tribool tls13 = node.TLS13;
-    if (!ext.stash_request_tls13.is_undef()) {
-      tls13 = ext.stash_request_tls13;
-      tls13.define(node.TLS13);
-    }
-    insecure.define(node.AllowInsecure);
+    const auto insecure = resolveNodeOption(
+        stash_tls_capable ? ext.skip_cert_verify : tribool(), node.AllowInsecure);
+    const auto tls13 = resolveNodeOption(ext.stash_request_tls13, node.TLS13);
     YAML::Node generated;
     generated.SetStyle(YAML::EmitterStyle::Block);
     if (!buildStashNode(node, generated, udp, tfo, insecure, tls13))
@@ -4772,12 +4756,10 @@ std::string proxyToSurge(std::vector<Proxy> &nodes,
     ;
     bool &tlssecure = x.TLSSecure;
 
-    tribool udp = ext.udp, tfo = ext.tfo, scv = ext.skip_cert_verify,
-            tls13 = ext.tls13;
-    udp.define(x.UDP);
-    tfo.define(x.TCPFastOpen);
-    scv.define(x.AllowInsecure);
-    tls13.define(x.TLS13);
+    const auto udp = resolveNodeOption(ext.udp, x.UDP);
+    const auto tfo = resolveNodeOption(ext.tfo, x.TCPFastOpen);
+    const auto scv = resolveNodeOption(ext.skip_cert_verify, x.AllowInsecure);
+    const auto tls13 = resolveNodeOption(ext.tls13, x.TLS13);
 
     std::string proxy, section, real_section;
     string_array args, headers;
@@ -5404,8 +5386,8 @@ void writeV2RayTlsProfile(V2RayProfileWriter &writer, const Proxy &proxy,
                           const extra_settings &ext,
                           const std::string &security) {
   writeV2RayProfileString(writer, "StreamSecurity", security);
-  tribool allow_insecure = ext.skip_cert_verify;
-  allow_insecure.define(proxy.AllowInsecure);
+  const auto allow_insecure =
+      resolveNodeOption(ext.skip_cert_verify, proxy.AllowInsecure);
   if (!allow_insecure.is_undef())
     writeV2RayProfileString(writer, "AllowInsecure",
                             allow_insecure.get() ? "true" : "false");
@@ -5696,8 +5678,8 @@ bool writeV2RayProfilePayload(const Proxy &proxy, V2RayClientTarget target,
     writeV2RayTlsProfile(writer, proxy, ext, security);
   } else if (proxy.Type == ProxyType::Hysteria2) {
     writeV2RayProfileString(writer, "StreamSecurity", security);
-    tribool allow_insecure = ext.skip_cert_verify;
-    allow_insecure.define(proxy.AllowInsecure);
+    const auto allow_insecure =
+        resolveNodeOption(ext.skip_cert_verify, proxy.AllowInsecure);
     if (!allow_insecure.is_undef())
       writeV2RayProfileString(writer, "AllowInsecure",
                               allow_insecure.get() ? "true" : "false");
@@ -6509,8 +6491,7 @@ void proxyToQuan(std::vector<Proxy> &nodes, INIReader &ini,
                 &pluginopts = x.PluginOption, &username = x.Username;
     std::string port = std::to_string(x.Port);
     bool &tlssecure = x.TLSSecure;
-    tribool scv = ext.skip_cert_verify;
-    scv.define(x.AllowInsecure);
+    const auto scv = resolveNodeOption(ext.skip_cert_verify, x.AllowInsecure);
 
     switch (x.Type) {
     case ProxyType::VMess:
@@ -6924,7 +6905,6 @@ void proxyToQuanX(std::vector<Proxy> &nodes, INIReader &ini,
   generation_stats = TargetGenerationStats{};
   generation_stats.input_nodes = nodes.size();
   std::string proxyStr;
-  tribool udp, tfo, scv, tls13;
   std::vector<Proxy> nodelist;
   RemarkSet used_remarks;
   used_remarks.reserve(nodes.size());
@@ -6958,14 +6938,10 @@ void proxyToQuanX(std::vector<Proxy> &nodes, INIReader &ini,
     bool emit_tls_verification = false;
     bool force_disable_tfo = false;
 
-    udp = ext.udp;
-    tfo = ext.tfo;
-    scv = ext.skip_cert_verify;
-    tls13 = ext.tls13;
-    udp.define(x.UDP);
-    tfo.define(x.TCPFastOpen);
-    scv.define(x.AllowInsecure);
-    tls13.define(x.TLS13);
+    const auto udp = resolveNodeOption(ext.udp, x.UDP);
+    const auto tfo = resolveNodeOption(ext.tfo, x.TCPFastOpen);
+    auto scv = resolveNodeOption(ext.skip_cert_verify, x.AllowInsecure);
+    const auto tls13 = resolveNodeOption(ext.tls13, x.TLS13);
 
     switch (x.Type) {
     case ProxyType::VMess: {
@@ -7447,7 +7423,6 @@ void proxyToMellow(std::vector<Proxy> &nodes, INIReader &ini,
   generation_stats.input_nodes = nodes.size();
   std::string proxy;
   std::string url;
-  tribool tfo, scv;
   std::vector<Proxy> nodelist;
   string_array remarks_list;
   RemarkSet used_remarks;
@@ -7472,10 +7447,8 @@ void proxyToMellow(std::vector<Proxy> &nodes, INIReader &ini,
     std::string port = std::to_string(x.Port);
     const std::string tlssecure = x.TLSSecure ? "true" : "false";
 
-    tfo = ext.tfo;
-    scv = ext.skip_cert_verify;
-    tfo.define(x.TCPFastOpen);
-    scv.define(x.AllowInsecure);
+    const auto tfo = resolveNodeOption(ext.tfo, x.TCPFastOpen);
+    const auto scv = resolveNodeOption(ext.skip_cert_verify, x.AllowInsecure);
 
     switch (x.Type) {
     case ProxyType::Shadowsocks:
@@ -7752,10 +7725,9 @@ std::string proxyToLoon(std::vector<Proxy> &nodes, const std::string &base_conf,
     std::string port = std::to_string(x.Port), aid = std::to_string(x.AlterId);
     bool &tlssecure = x.TLSSecure;
 
-    tribool scv = ext.skip_cert_verify, udp = ext.udp, tfo = ext.tfo;
-    scv.define(x.AllowInsecure);
-    udp.define(x.UDP);
-    tfo.define(x.TCPFastOpen);
+    const auto scv = resolveNodeOption(ext.skip_cert_verify, x.AllowInsecure);
+    const auto udp = resolveNodeOption(ext.udp, x.UDP);
+    const auto tfo = resolveNodeOption(ext.tfo, x.TCPFastOpen);
     std::string proxy;
 
     switch (x.Type) {
@@ -8409,12 +8381,10 @@ void proxyToSingBox(std::vector<Proxy> &nodes, rapidjson::Document &json,
 
     processRemark(x.Remark, used_remarks, false);
 
-    tribool udp = ext.udp, tfo = ext.tfo, scv = ext.skip_cert_verify,
-            xudp = ext.xudp;
-    udp.define(x.UDP);
-    xudp.define(x.XUDP);
-    tfo.define(x.TCPFastOpen);
-    scv.define(x.AllowInsecure);
+    const auto udp = resolveNodeOption(ext.udp, x.UDP);
+    const auto xudp = resolveNodeOption(ext.xudp, x.XUDP);
+    const auto scv = resolveNodeOption(ext.skip_cert_verify, x.AllowInsecure);
+    auto tfo = resolveNodeOption(ext.tfo, x.TCPFastOpen);
 
     rapidjson::Value proxy(rapidjson::kObjectType);
     switch (x.Type) {
@@ -8466,6 +8436,7 @@ void proxyToSingBox(std::vector<Proxy> &nodes, rapidjson::Document &json,
            x.PacketEncoding != "xudp"))
         continue;
       addSingBoxCommonMembers(proxy, x, "vless", allocator);
+      tfo.define(x.SingBoxVlessTCPFastOpen);
       proxy.AddMember("uuid", rapidjson::StringRef(x.UserId.c_str()),
                       allocator);
       const bool emit_xudp = x.PacketEncoding == "xudp" ||
