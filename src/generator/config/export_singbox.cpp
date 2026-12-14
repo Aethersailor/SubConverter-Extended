@@ -256,6 +256,282 @@ static rapidjson::Value buildSingBoxWireGuardPeer(
   return result;
 }
 
+static void addSingBoxWireGuard(
+    rapidjson::Value &proxy, const Proxy &x,
+    const std::vector<WireGuardPeer> &structured_peers, bool wireguard_endpoint,
+    rapidjson::MemoryPoolAllocator<> &allocator) {
+  rapidjson::Value addresses(rapidjson::kArrayType);
+  for (const std::string &address : wireGuardLocalAddresses(x)) {
+    const std::string prefixed = wireGuardAddressWithDefaultPrefix(address);
+    addresses.PushBack(rapidjson::Value(prefixed.c_str(), allocator), allocator);
+  }
+  rapidjson::Value peers(rapidjson::kArrayType);
+  for (const WireGuardPeer &peer : structured_peers)
+    peers.PushBack(
+        buildSingBoxWireGuardPeer(peer, wireguard_endpoint, allocator), allocator);
+  proxy.AddMember("type", "wireguard", allocator);
+  proxy.AddMember("tag", rapidjson::Value(x.Remark.c_str(), allocator),
+                  allocator);
+  if (wireguard_endpoint) {
+    if (!x.WireGuardSystem.is_undef())
+      proxy.AddMember("system", x.WireGuardSystem.get(), allocator);
+    if (!x.WireGuardInterfaceName.empty())
+      proxy.AddMember("name",
+                      rapidjson::Value(x.WireGuardInterfaceName.c_str(),
+                                       allocator),
+                      allocator);
+    if (x.Mtu > 0)
+      proxy.AddMember("mtu", x.Mtu, allocator);
+    proxy.AddMember("address", addresses, allocator);
+    proxy.AddMember("private_key",
+                    rapidjson::Value(x.PrivateKey.c_str(), allocator), allocator);
+    if (x.WireGuardListenPort > 0)
+      proxy.AddMember("listen_port", x.WireGuardListenPort, allocator);
+    proxy.AddMember("peers", peers, allocator);
+    if (x.WireGuardWorkers > 0)
+      proxy.AddMember("workers", x.WireGuardWorkers, allocator);
+    return;
+  }
+
+  proxy.AddMember("local_address", addresses, allocator);
+  proxy.AddMember("private_key",
+                  rapidjson::Value(x.PrivateKey.c_str(), allocator), allocator);
+  proxy.AddMember("peers", peers, allocator);
+  if (!x.WireGuardSystem.is_undef())
+    proxy.AddMember("system_interface", x.WireGuardSystem.get(), allocator);
+  if (!x.WireGuardInterfaceName.empty())
+    proxy.AddMember("interface_name",
+                    rapidjson::Value(x.WireGuardInterfaceName.c_str(),
+                                     allocator),
+                    allocator);
+  if (x.WireGuardWorkers > 0)
+    proxy.AddMember("workers", x.WireGuardWorkers, allocator);
+  if (x.Mtu > 0)
+    proxy.AddMember("mtu", x.Mtu, allocator);
+}
+
+static bool addSingBoxHysteria(rapidjson::Value &proxy, const Proxy &x,
+                                tribool scv,
+                                rapidjson::MemoryPoolAllocator<> &allocator) {
+  bool up_uses_mbps = false, down_uses_mbps = false;
+  int up_mbps = 0, down_mbps = 0;
+  std::string up_bandwidth, down_bandwidth, port_spec;
+  if (!parseSingBoxBandwidth(x.UpMbps, up_uses_mbps, up_mbps,
+                             up_bandwidth) ||
+      !parseSingBoxBandwidth(x.DownMbps, down_uses_mbps, down_mbps,
+                             down_bandwidth))
+    return false;
+  if ((!x.FakeType.empty() && x.FakeType != "udp") ||
+      (!x.TransferProtocol.empty() && x.TransferProtocol != "tcp" &&
+       x.TransferProtocol != "udp"))
+    return false;
+  if (!x.HysteriaHopInterval.empty() &&
+      !regMatch(x.HysteriaHopInterval,
+                R"(^([1-9][0-9]*(?:ns|us|ms|s|m|h))+$)"))
+    return false;
+  if ((x.Ports.empty() && x.Port == 0) ||
+      (!x.Ports.empty() && !singBoxHysteriaPortSpec(x, port_spec)))
+    return false;
+  addSingBoxCommonMembers(proxy, x, "hysteria", allocator);
+  if (!x.Ports.empty()) {
+    proxy.RemoveMember("server_port");
+    auto server_ports = stringArrayToJsonArray(port_spec, ",", allocator);
+    proxy.AddMember("server_ports", server_ports, allocator);
+  }
+  if (!x.HysteriaHopInterval.empty())
+    proxy.AddMember(
+        "hop_interval",
+        rapidjson::StringRef(x.HysteriaHopInterval.c_str()), allocator);
+  if (!x.AuthStr.empty())
+    proxy.AddMember("auth_str",
+                    rapidjson::StringRef(x.AuthStr.c_str()), allocator);
+  else if (!x.Auth.empty())
+    proxy.AddMember("auth", rapidjson::StringRef(x.Auth.c_str()),
+                    allocator);
+  if (up_uses_mbps)
+    proxy.AddMember("up_mbps", up_mbps, allocator);
+  else
+    proxy.AddMember("up",
+                    rapidjson::Value(up_bandwidth.c_str(), allocator),
+                    allocator);
+  if (down_uses_mbps)
+    proxy.AddMember("down_mbps", down_mbps, allocator);
+  else
+    proxy.AddMember("down",
+                    rapidjson::Value(down_bandwidth.c_str(), allocator),
+                    allocator);
+  rapidjson::Value tls(rapidjson::kObjectType);
+  tls.AddMember("enabled", true, allocator);
+  addSingBoxAlpn(tls, x, allocator);
+  if (!x.ServerName.empty())
+    tls.AddMember("server_name",
+                  rapidjson::StringRef(x.ServerName.c_str()), allocator);
+  tls.AddMember("insecure", buildBooleanValue(scv), allocator);
+  proxy.AddMember("tls", tls, allocator);
+  if (!x.TransferProtocol.empty())
+    proxy.AddMember(
+        "network", rapidjson::StringRef(x.TransferProtocol.c_str()),
+        allocator);
+  if (!x.OBFSParam.empty())
+    proxy.AddMember("obfs", rapidjson::StringRef(x.OBFSParam.c_str()),
+                    allocator);
+  return true;
+}
+
+static void addSingBoxHysteria2(rapidjson::Value &proxy, const Proxy &x,
+                                 tribool scv,
+                                 rapidjson::MemoryPoolAllocator<> &allocator) {
+  addSingBoxCommonMembers(proxy, x, "hysteria2", allocator);
+  proxy.AddMember("password", rapidjson::StringRef(x.Password.c_str()),
+                  allocator);
+  if (!x.Ports.empty()) {
+    const std::string port_spec = singBoxHysteria2PortSpec(x);
+    proxy.RemoveMember("server_port");
+    auto server_ports = stringArrayToJsonArray(port_spec, ",", allocator);
+    proxy.AddMember("server_ports", server_ports, allocator);
+  }
+  if (!x.TLSSecure) {
+    rapidjson::Value tls(rapidjson::kObjectType);
+    tls.AddMember("enabled", true, allocator);
+    if (!x.ServerName.empty())
+      tls.AddMember("server_name",
+                    rapidjson::StringRef(x.ServerName.c_str()), allocator);
+    addSingBoxAlpn(tls, x, allocator);
+    if (!x.PublicKey.empty()) {
+      tls.AddMember("certificate",
+                    rapidjson::StringRef(x.PublicKey.c_str()), allocator);
+    }
+    tls.AddMember("insecure", buildBooleanValue(scv), allocator);
+    proxy.AddMember("tls", tls, allocator);
+  }
+  int bandwidth = 0;
+  if (parseMbpsValue(x.UpMbps, bandwidth))
+    proxy.AddMember("up_mbps", bandwidth, allocator);
+  if (parseMbpsValue(x.DownMbps, bandwidth))
+    proxy.AddMember("down_mbps", bandwidth, allocator);
+  if (!x.OBFSParam.empty()) {
+    rapidjson::Value obfs(rapidjson::kObjectType);
+    obfs.AddMember("type", rapidjson::StringRef(x.OBFSParam.c_str()),
+                   allocator);
+    if (!x.OBFSPassword.empty()) {
+      obfs.AddMember("password",
+                     rapidjson::StringRef(x.OBFSPassword.c_str()),
+                     allocator);
+    }
+    proxy.AddMember("obfs", obfs, allocator);
+  }
+}
+
+static void addSingBoxTuic(rapidjson::Value &proxy, const Proxy &x, tribool scv,
+                            rapidjson::MemoryPoolAllocator<> &allocator) {
+  addSingBoxCommonMembers(proxy, x, "tuic", allocator);
+  proxy.AddMember("password", rapidjson::StringRef(x.Password.c_str()),
+                  allocator);
+  proxy.AddMember("uuid", rapidjson::StringRef(x.UserId.c_str()),
+                  allocator);
+  if (!x.TLSSecure) {
+    rapidjson::Value tls(rapidjson::kObjectType);
+    tls.AddMember("enabled", true, allocator);
+    if (!scv.is_undef()) {
+      tls.AddMember("insecure", buildBooleanValue(scv), allocator);
+    }
+    if (!x.ServerName.empty())
+      tls.AddMember("server_name",
+                    rapidjson::StringRef(x.ServerName.c_str()), allocator);
+    addSingBoxAlpn(tls, x, allocator);
+    if (!x.DisableSni.is_undef()) {
+      tls.AddMember("disable_sni", buildBooleanValue(x.DisableSni),
+                    allocator);
+    }
+    proxy.AddMember("tls", tls, allocator);
+  }
+  if (!x.CongestionControl.empty()) {
+    proxy.AddMember("congestion_control",
+                    rapidjson::StringRef(x.CongestionControl.c_str()),
+                    allocator);
+  }
+  if (!x.UdpRelayMode.empty()) {
+    proxy.AddMember("udp_relay_mode",
+                    rapidjson::StringRef(x.UdpRelayMode.c_str()),
+                    allocator);
+  }
+  if (!x.ReduceRtt.is_undef()) {
+    proxy.AddMember("zero_rtt_handshake", buildBooleanValue(x.ReduceRtt),
+                    allocator);
+  }
+}
+
+static bool addSingBoxSnell(rapidjson::Value &proxy, const Proxy &x,
+                             tribool udp_override,
+                             rapidjson::MemoryPoolAllocator<> &allocator) {
+  if (x.Password.empty() || x.Hostname.empty() || x.Port == 0 ||
+      x.SnellUDPPort != 0 || !x.ShadowTLSPassword.empty() ||
+      !x.ShadowTLSSNI.empty() || x.ShadowTLSVersion != 0 || !x.Path.empty() ||
+      !x.UnderlyingProxy.empty() || !x.TransferProtocol.empty())
+    return false;
+  if (!x.TLSStr.empty() || x.TLSSecure || !x.PublicKey.empty() ||
+      !x.PrivateKey.empty() || !x.PreSharedKey.empty() ||
+      !x.ServerName.empty() || !x.SNI.empty() || !x.Fingerprint.empty() ||
+      !x.Alpn.empty() || !x.AlpnList.empty())
+    return false;
+  if (x.SnellUserKey.size() > 255 ||
+      (!x.SnellNetwork.empty() && x.SnellNetwork != "tcp" &&
+       x.SnellNetwork != "udp"))
+    return false;
+
+  const uint16_t output_version = x.SnellVersion == 5 ? 4 : x.SnellVersion;
+  if (output_version != 4 && output_version != 6)
+    return false;
+
+  if (output_version == 4) {
+    if (!x.SnellMode.empty() ||
+        (!x.OBFS.empty() && x.OBFS != "none" && x.OBFS != "http") ||
+        (!x.Host.empty() && x.OBFS != "http") ||
+        !x.OBFSParam.empty())
+      return false;
+  } else if (x.Password.size() < 12 || x.Password.size() > 255 ||
+             !x.OBFS.empty() || !x.OBFSParam.empty() ||
+             !x.Host.empty() ||
+             (!x.SnellMode.empty() && x.SnellMode != "default" &&
+              x.SnellMode != "unshaped" &&
+              x.SnellMode != "unsafe-raw")) {
+    return false;
+  }
+
+  addSingBoxCommonMembers(proxy, x, "snell", allocator);
+  proxy.AddMember("version", output_version, allocator);
+  proxy.AddMember("psk", rapidjson::StringRef(x.Password.c_str()),
+                  allocator);
+  if (!x.SnellUserKey.empty())
+    proxy.AddMember("userkey",
+                    rapidjson::StringRef(x.SnellUserKey.c_str()),
+                    allocator);
+  if (!x.SnellReuse.is_undef())
+    proxy.AddMember("reuse", buildBooleanValue(x.SnellReuse), allocator);
+
+  std::string network;
+  if (!udp_override.is_undef())
+    network = udp_override ? std::string() : "tcp";
+  else if (!x.SnellNetwork.empty())
+    network = x.SnellNetwork;
+  else if (!x.UDP.is_undef() && !x.UDP)
+    network = "tcp";
+  if (!network.empty())
+    proxy.AddMember("network", rapidjson::Value(network.c_str(), allocator),
+                    allocator);
+
+  if (output_version == 4 && x.OBFS == "http") {
+    proxy.AddMember("obfs_mode", "http", allocator);
+    if (!x.Host.empty())
+      proxy.AddMember("obfs_host",
+                      rapidjson::StringRef(x.Host.c_str()), allocator);
+  }
+  if (output_version == 6 && !x.SnellMode.empty())
+    proxy.AddMember("mode", rapidjson::StringRef(x.SnellMode.c_str()),
+                    allocator);
+  return true;
+}
+
 static void buildSingBoxOutbounds(std::vector<Proxy> &nodes,
                                   rapidjson::Document &json,
                                   const ProxyGroupConfigs &extra_proxy_group,
@@ -273,6 +549,8 @@ static void buildSingBoxOutbounds(std::vector<Proxy> &nodes,
   rapidjson::Value outbounds(rapidjson::kArrayType);
   rapidjson::Value global_outbounds(rapidjson::kArrayType);
   rapidjson::Value endpoints(rapidjson::kArrayType);
+  // Endpoint mode appends WireGuard nodes to the template's endpoints.
+  // Legacy outbound mode leaves that collection untouched.
   if (wireguard_endpoint && json.IsObject() && json.HasMember("endpoints") &&
       json["endpoints"].IsArray())
     endpoints.CopyFrom(json["endpoints"], allocator);
@@ -293,6 +571,8 @@ static void buildSingBoxOutbounds(std::vector<Proxy> &nodes,
   if (add_clash_modes)
     global_outbounds.PushBack("DIRECT", allocator);
 
+  // Reserve tags and group membership only after protocol checks succeed.
+  // Skipped nodes must neither consume names nor appear in selectors.
   const auto record_node = [&](const Proxy &node) {
     used_remarks.emplace(node.Remark);
     if (collect_group_nodes)
@@ -395,55 +675,16 @@ static void buildSingBoxOutbounds(std::vector<Proxy> &nodes,
       const auto structured_peers = wireGuardPeers(x);
       wireguard_nodes_emitted++;
       wireguard_peers_emitted += structured_peers.size();
-      rapidjson::Value addresses(rapidjson::kArrayType);
-      for (const std::string &address : wireGuardLocalAddresses(x)) {
-        const std::string prefixed = wireGuardAddressWithDefaultPrefix(address);
-        addresses.PushBack(rapidjson::Value(prefixed.c_str(), allocator), allocator);
-      }
-      rapidjson::Value peers(rapidjson::kArrayType);
-      for (const WireGuardPeer &peer : structured_peers)
-        peers.PushBack(buildSingBoxWireGuardPeer(peer, wireguard_endpoint, allocator),
-                       allocator);
+      addSingBoxWireGuard(proxy, x, structured_peers, wireguard_endpoint,
+                          allocator);
       if (wireguard_endpoint) {
-        rapidjson::Value endpoint(rapidjson::kObjectType);
-        endpoint.AddMember("type", "wireguard", allocator);
-        endpoint.AddMember("tag", rapidjson::Value(x.Remark.c_str(), allocator), allocator);
-        if (!x.WireGuardSystem.is_undef())
-          endpoint.AddMember("system", x.WireGuardSystem.get(), allocator);
-        if (!x.WireGuardInterfaceName.empty())
-          endpoint.AddMember("name",
-                             rapidjson::Value(x.WireGuardInterfaceName.c_str(), allocator),
-                             allocator);
-        if (x.Mtu > 0)
-          endpoint.AddMember("mtu", x.Mtu, allocator);
-        endpoint.AddMember("address", addresses, allocator);
-        endpoint.AddMember("private_key",
-                           rapidjson::Value(x.PrivateKey.c_str(), allocator), allocator);
-        if (x.WireGuardListenPort > 0)
-          endpoint.AddMember("listen_port", x.WireGuardListenPort, allocator);
-        endpoint.AddMember("peers", peers, allocator);
-        if (x.WireGuardWorkers > 0)
-          endpoint.AddMember("workers", x.WireGuardWorkers, allocator);
-        endpoints.PushBack(endpoint, allocator);
+        // Endpoint tags can still be selected by groups. Record the node
+        // here and skip the outbound-only TLS and network defaults below.
+        endpoints.PushBack(proxy, allocator);
         record_node(x);
         generation_tracker.markEmitted();
         continue;
       }
-      proxy.AddMember("type", "wireguard", allocator);
-      proxy.AddMember("tag", rapidjson::Value(x.Remark.c_str(), allocator), allocator);
-      proxy.AddMember("local_address", addresses, allocator);
-      proxy.AddMember("private_key", rapidjson::Value(x.PrivateKey.c_str(), allocator), allocator);
-      proxy.AddMember("peers", peers, allocator);
-      if (!x.WireGuardSystem.is_undef())
-        proxy.AddMember("system_interface", x.WireGuardSystem.get(), allocator);
-      if (!x.WireGuardInterfaceName.empty())
-        proxy.AddMember("interface_name",
-                        rapidjson::Value(x.WireGuardInterfaceName.c_str(), allocator),
-                        allocator);
-      if (x.WireGuardWorkers > 0)
-        proxy.AddMember("workers", x.WireGuardWorkers, allocator);
-      if (x.Mtu > 0)
-        proxy.AddMember("mtu", x.Mtu, allocator);
       break;
     }
     case ProxyType::HTTP:
@@ -465,66 +706,8 @@ static void buildSingBoxOutbounds(std::vector<Proxy> &nodes,
       break;
     }
     case ProxyType::Hysteria: {
-      bool up_uses_mbps = false, down_uses_mbps = false;
-      int up_mbps = 0, down_mbps = 0;
-      std::string up_bandwidth, down_bandwidth, port_spec;
-      if (!parseSingBoxBandwidth(x.UpMbps, up_uses_mbps, up_mbps,
-                                 up_bandwidth) ||
-          !parseSingBoxBandwidth(x.DownMbps, down_uses_mbps, down_mbps,
-                                 down_bandwidth) ||
-          (!x.FakeType.empty() && x.FakeType != "udp") ||
-          (!x.TransferProtocol.empty() && x.TransferProtocol != "tcp" &&
-           x.TransferProtocol != "udp") ||
-          (!x.HysteriaHopInterval.empty() &&
-           !regMatch(x.HysteriaHopInterval,
-                     R"(^([1-9][0-9]*(?:ns|us|ms|s|m|h))+$)")) ||
-          (x.Ports.empty() && x.Port == 0) ||
-          (!x.Ports.empty() &&
-           !singBoxHysteriaPortSpec(x, port_spec)))
+      if (!addSingBoxHysteria(proxy, x, scv, allocator))
         continue;
-      addSingBoxCommonMembers(proxy, x, "hysteria", allocator);
-      if (!x.Ports.empty()) {
-        proxy.RemoveMember("server_port");
-        auto server_ports = stringArrayToJsonArray(port_spec, ",", allocator);
-        proxy.AddMember("server_ports", server_ports, allocator);
-      }
-      if (!x.HysteriaHopInterval.empty())
-        proxy.AddMember(
-            "hop_interval",
-            rapidjson::StringRef(x.HysteriaHopInterval.c_str()), allocator);
-      if (!x.AuthStr.empty())
-        proxy.AddMember("auth_str",
-                        rapidjson::StringRef(x.AuthStr.c_str()), allocator);
-      else if (!x.Auth.empty())
-        proxy.AddMember("auth", rapidjson::StringRef(x.Auth.c_str()),
-                        allocator);
-      if (up_uses_mbps)
-        proxy.AddMember("up_mbps", up_mbps, allocator);
-      else
-        proxy.AddMember("up",
-                        rapidjson::Value(up_bandwidth.c_str(), allocator),
-                        allocator);
-      if (down_uses_mbps)
-        proxy.AddMember("down_mbps", down_mbps, allocator);
-      else
-        proxy.AddMember("down",
-                        rapidjson::Value(down_bandwidth.c_str(), allocator),
-                        allocator);
-      rapidjson::Value tls(rapidjson::kObjectType);
-      tls.AddMember("enabled", true, allocator);
-      addSingBoxAlpn(tls, x, allocator);
-      if (!x.ServerName.empty())
-        tls.AddMember("server_name",
-                      rapidjson::StringRef(x.ServerName.c_str()), allocator);
-      tls.AddMember("insecure", buildBooleanValue(scv), allocator);
-      proxy.AddMember("tls", tls, allocator);
-      if (!x.TransferProtocol.empty())
-        proxy.AddMember(
-            "network", rapidjson::StringRef(x.TransferProtocol.c_str()),
-            allocator);
-      if (!x.OBFSParam.empty())
-        proxy.AddMember("obfs", rapidjson::StringRef(x.OBFSParam.c_str()),
-                        allocator);
       break;
     }
     case ProxyType::Hysteria2: {
@@ -532,45 +715,7 @@ static void buildSingBoxOutbounds(std::vector<Proxy> &nodes,
           !x.Hysteria2GeckoMinPacketSize.empty() ||
           !x.Hysteria2GeckoMaxPacketSize.empty())
         continue;
-      addSingBoxCommonMembers(proxy, x, "hysteria2", allocator);
-      proxy.AddMember("password", rapidjson::StringRef(x.Password.c_str()),
-                      allocator);
-      if (!x.Ports.empty()) {
-        const std::string port_spec = singBoxHysteria2PortSpec(x);
-        proxy.RemoveMember("server_port");
-        auto server_ports = stringArrayToJsonArray(port_spec, ",", allocator);
-        proxy.AddMember("server_ports", server_ports, allocator);
-      }
-      if (!x.TLSSecure) {
-        rapidjson::Value tls(rapidjson::kObjectType);
-        tls.AddMember("enabled", true, allocator);
-        if (!x.ServerName.empty())
-          tls.AddMember("server_name",
-                        rapidjson::StringRef(x.ServerName.c_str()), allocator);
-        addSingBoxAlpn(tls, x, allocator);
-        if (!x.PublicKey.empty()) {
-          tls.AddMember("certificate",
-                        rapidjson::StringRef(x.PublicKey.c_str()), allocator);
-        }
-        tls.AddMember("insecure", buildBooleanValue(scv), allocator);
-        proxy.AddMember("tls", tls, allocator);
-      }
-      int bandwidth = 0;
-      if (parseMbpsValue(x.UpMbps, bandwidth))
-        proxy.AddMember("up_mbps", bandwidth, allocator);
-      if (parseMbpsValue(x.DownMbps, bandwidth))
-        proxy.AddMember("down_mbps", bandwidth, allocator);
-      if (!x.OBFSParam.empty()) {
-        rapidjson::Value obfs(rapidjson::kObjectType);
-        obfs.AddMember("type", rapidjson::StringRef(x.OBFSParam.c_str()),
-                       allocator);
-        if (!x.OBFSPassword.empty()) {
-          obfs.AddMember("password",
-                         rapidjson::StringRef(x.OBFSPassword.c_str()),
-                         allocator);
-        }
-        proxy.AddMember("obfs", obfs, allocator);
-      }
+      addSingBoxHysteria2(proxy, x, scv, allocator);
       break;
     }
     case ProxyType::TUIC: {
@@ -579,41 +724,7 @@ static void buildSingBoxOutbounds(std::vector<Proxy> &nodes,
       // cannot be represented by this outbound schema.
       if (x.UserId.empty() || x.Password.empty())
         continue;
-      addSingBoxCommonMembers(proxy, x, "tuic", allocator);
-      proxy.AddMember("password", rapidjson::StringRef(x.Password.c_str()),
-                      allocator);
-      proxy.AddMember("uuid", rapidjson::StringRef(x.UserId.c_str()),
-                      allocator);
-      if (!x.TLSSecure) {
-        rapidjson::Value tls(rapidjson::kObjectType);
-        tls.AddMember("enabled", true, allocator);
-        if (!scv.is_undef()) {
-          tls.AddMember("insecure", buildBooleanValue(scv), allocator);
-        }
-        if (!x.ServerName.empty())
-          tls.AddMember("server_name",
-                        rapidjson::StringRef(x.ServerName.c_str()), allocator);
-        addSingBoxAlpn(tls, x, allocator);
-        if (!x.DisableSni.is_undef()) {
-          tls.AddMember("disable_sni", buildBooleanValue(x.DisableSni),
-                        allocator);
-        }
-        proxy.AddMember("tls", tls, allocator);
-      }
-      if (!x.CongestionControl.empty()) {
-        proxy.AddMember("congestion_control",
-                        rapidjson::StringRef(x.CongestionControl.c_str()),
-                        allocator);
-      }
-      if (!x.UdpRelayMode.empty()) {
-        proxy.AddMember("udp_relay_mode",
-                        rapidjson::StringRef(x.UdpRelayMode.c_str()),
-                        allocator);
-      }
-      if (!x.ReduceRtt.is_undef()) {
-        proxy.AddMember("zero_rtt_handshake", buildBooleanValue(x.ReduceRtt),
-                        allocator);
-      }
+      addSingBoxTuic(proxy, x, scv, allocator);
       break;
     }
     case ProxyType::AnyTLS: {
@@ -637,72 +748,9 @@ static void buildSingBoxOutbounds(std::vector<Proxy> &nodes,
     }
     case ProxyType::Snell: {
       snell_nodes_input++;
-      if (!snell_outbound || x.Password.empty() || x.Hostname.empty() ||
-          x.Port == 0 || x.SnellUDPPort != 0 ||
-          !x.ShadowTLSPassword.empty() || !x.ShadowTLSSNI.empty() ||
-          x.ShadowTLSVersion != 0 || !x.Path.empty() ||
-          !x.UnderlyingProxy.empty() || !x.TransferProtocol.empty() ||
-          !x.TLSStr.empty() || x.TLSSecure || !x.PublicKey.empty() ||
-          !x.PrivateKey.empty() || !x.PreSharedKey.empty() ||
-          !x.ServerName.empty() || !x.SNI.empty() ||
-          !x.Fingerprint.empty() || !x.Alpn.empty() ||
-          !x.AlpnList.empty() || x.SnellUserKey.size() > 255 ||
-          (!x.SnellNetwork.empty() && x.SnellNetwork != "tcp" &&
-           x.SnellNetwork != "udp"))
+      if (!snell_outbound || !addSingBoxSnell(proxy, x, ext.udp, allocator))
         continue;
-
-      const bool normalize_v5 = x.SnellVersion == 5;
-      uint16_t output_version = normalize_v5 ? 4 : x.SnellVersion;
-      if (output_version != 4 && output_version != 6)
-        continue;
-
-      if (output_version == 4) {
-        if (!x.SnellMode.empty() ||
-            (!x.OBFS.empty() && x.OBFS != "none" && x.OBFS != "http") ||
-            (!x.Host.empty() && x.OBFS != "http") ||
-            !x.OBFSParam.empty())
-          continue;
-      } else if (x.Password.size() < 12 || x.Password.size() > 255 ||
-                 !x.OBFS.empty() || !x.OBFSParam.empty() ||
-                 !x.Host.empty() ||
-                 (!x.SnellMode.empty() && x.SnellMode != "default" &&
-                  x.SnellMode != "unshaped" &&
-                  x.SnellMode != "unsafe-raw")) {
-        continue;
-      }
-
-      addSingBoxCommonMembers(proxy, x, "snell", allocator);
-      proxy.AddMember("version", output_version, allocator);
-      proxy.AddMember("psk", rapidjson::StringRef(x.Password.c_str()),
-                      allocator);
-      if (!x.SnellUserKey.empty())
-        proxy.AddMember("userkey",
-                        rapidjson::StringRef(x.SnellUserKey.c_str()),
-                        allocator);
-      if (!x.SnellReuse.is_undef())
-        proxy.AddMember("reuse", buildBooleanValue(x.SnellReuse), allocator);
-
-      std::string network;
-      if (!ext.udp.is_undef())
-        network = ext.udp ? std::string() : "tcp";
-      else if (!x.SnellNetwork.empty())
-        network = x.SnellNetwork;
-      else if (!x.UDP.is_undef() && !x.UDP)
-        network = "tcp";
-      if (!network.empty())
-        proxy.AddMember("network", rapidjson::Value(network.c_str(), allocator),
-                        allocator);
-
-      if (output_version == 4 && x.OBFS == "http") {
-        proxy.AddMember("obfs_mode", "http", allocator);
-        if (!x.Host.empty())
-          proxy.AddMember("obfs_host",
-                          rapidjson::StringRef(x.Host.c_str()), allocator);
-      }
-      if (output_version == 6 && !x.SnellMode.empty())
-        proxy.AddMember("mode", rapidjson::StringRef(x.SnellMode.c_str()),
-                        allocator);
-      if (normalize_v5)
+      if (x.SnellVersion == 5)
         snell_v5_normalized++;
       snell_nodes_emitted++;
       break;
@@ -805,6 +853,8 @@ static void buildSingBoxOutbounds(std::vector<Proxy> &nodes,
       type = "selector";
       break;
     }
+    // The fallback and load-balance groups share the urltest projection.
+    // Only a URLTest group supplies the explicit probe settings below.
     case ProxyGroupType::URLTest:
     case ProxyGroupType::Fallback:
     case ProxyGroupType::LoadBalance: {

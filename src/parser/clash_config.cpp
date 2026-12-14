@@ -76,6 +76,7 @@ struct ClashProxy {
     bool readXray(Proxy &node, bool vless, bool surge_vless);
     bool readWireGuard(Proxy &node);
     bool readHysteria(Proxy &node);
+    bool readMieru(Proxy &node);
     void readShadowsocks(Proxy &node);
 };
 
@@ -87,6 +88,8 @@ bool ClashProxy::parse(Proxy &node, bool surge_vless) {
     singleproxy["port"] >>= port;
     singleproxy["port-range"] >>= ports;
 
+    // WireGuard peers can supply their own ports. A Mieru range also
+    // works without a single port, with zero as the placeholder.
     if ((port.empty() || port == "0") && proxytype != "wireguard" && ports.empty())
         return false;
     udp = safe_as<std::string>(singleproxy["udp"]);
@@ -96,6 +99,8 @@ bool ClashProxy::parse(Proxy &node, bool surge_vless) {
             if (protocol.IsScalar() && !protocol.Scalar().empty())
                 alpnList.push_back(protocol.Scalar());
         }
+        // TUIC and Hysteria constructors take the first protocol.
+        // Keep the full preference order for exporters that support it.
         if (!alpnList.empty())
             alpn = alpnList.front();
     }
@@ -127,6 +132,7 @@ bool ClashProxy::parse(Proxy &node, bool surge_vless) {
             singleproxy["password"] >>= password;
             singleproxy["protocol"] >>= protocol;
             singleproxy["obfs"] >>= obfs;
+            // Prefer hyphenated SSR keys when both spellings are present.
             if (singleproxy["protocol-param"].IsDefined())
                 singleproxy["protocol-param"] >>= protoparam;
             else
@@ -262,46 +268,41 @@ bool ClashProxy::parse(Proxy &node, bool surge_vless) {
                             tribool(), scv, tribool(), "", idle_check, idle_timeout, min_idle);
             break;
         }
-        case "mieru"_hash: {
-            std::string user, password, multiplexing, transfer_protocol, mieru_handshake_mode, mieru_traffic_pattern;
-            singleproxy["password"] >>= password;
-            singleproxy["username"] >>= user;
-            if (!singleproxy["multiplexing"].IsNull()) {
-                singleproxy["multiplexing"] >>= multiplexing;
-            }
-            transfer_protocol = "TCP";
-            if (!singleproxy["transport"].IsNull()) {
-                singleproxy["transport"] >>= transfer_protocol;
-            }
-            singleproxy["handshake-mode"] >>= mieru_handshake_mode;
-            singleproxy["traffic-pattern"] >>= mieru_traffic_pattern;
-            {
-                MieruPortBinding binding;
-                if (user.empty() || password.empty() || server.empty() ||
-                    (!ports.empty() && !port.empty() && port != "0") ||
-                    !isValidMieruMultiplexing(multiplexing) ||
-                    !isValidMieruHandshakeMode(mieru_handshake_mode) ||
-                    !isValidMieruTrafficPattern(mieru_traffic_pattern) ||
-                    !parseMieruPortBinding(ports.empty() ? port : ports,
-                                           transfer_protocol, binding))
-                    return false;
-                const std::string normalized_port =
-                    binding.is_range ? "0" : binding.port;
-                const std::string normalized_range =
-                    binding.is_range ? binding.port : std::string();
-                mieruConstruct(node, MIERU_DEFAULT_GROUP, ps,
-                               normalized_port, password, server,
-                               normalized_range, user, multiplexing,
-                               binding.protocol, udp, tribool(), scv,
-                               tribool(), "");
-                node.MieruHandshakeMode = mieru_handshake_mode;
-                node.MieruTrafficPattern = mieru_traffic_pattern;
-            }
-            break;
-        }
+        case "mieru"_hash:
+            return readMieru(node);
         default:
             return false;
     }
+    return true;
+}
+
+bool ClashProxy::readMieru(Proxy &node) {
+    std::string user, password, multiplexing, transport = "TCP", handshake_mode, traffic_pattern;
+    singleproxy["password"] >>= password;
+    singleproxy["username"] >>= user;
+    if (!singleproxy["multiplexing"].IsNull())
+        singleproxy["multiplexing"] >>= multiplexing;
+    if (!singleproxy["transport"].IsNull())
+        singleproxy["transport"] >>= transport;
+    singleproxy["handshake-mode"] >>= handshake_mode;
+    singleproxy["traffic-pattern"] >>= traffic_pattern;
+
+    MieruPortBinding binding;
+    if (user.empty() || password.empty() || server.empty() ||
+        (!ports.empty() && !port.empty() && port != "0") ||
+        !isValidMieruMultiplexing(multiplexing) ||
+        !isValidMieruHandshakeMode(handshake_mode) ||
+        !isValidMieruTrafficPattern(traffic_pattern) ||
+        !parseMieruPortBinding(ports.empty() ? port : ports, transport, binding))
+        return false;
+
+    const std::string normalized_port = binding.is_range ? "0" : binding.port;
+    const std::string normalized_range = binding.is_range ? binding.port : std::string();
+    mieruConstruct(node, MIERU_DEFAULT_GROUP, ps, normalized_port, password, server,
+                   normalized_range, user, multiplexing, binding.protocol, udp, tribool(), scv,
+                   tribool(), "");
+    node.MieruHandshakeMode = handshake_mode;
+    node.MieruTrafficPattern = traffic_pattern;
     return true;
 }
 

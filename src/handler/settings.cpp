@@ -1222,6 +1222,8 @@ static void readYAMLConf(Settings &settings, YAML::Node &node,
     node["custom_openclash_rules"]["fallback_enabled"] >>
         settings.customOpenClashRulesSourceSwitch;
 
+  // The INI binding also handles imported text entries. Keep the delimiter
+  // specific to each rule family when combining them with YAML mappings.
   const auto regex_rules = [](YAML::Node rules, const char *delimiter,
                               const char *replacement = "replace") {
     string_array entries;
@@ -1252,6 +1254,8 @@ static void readYAMLConf(Settings &settings, YAML::Node &node,
     settings.emojis = regex_rules(emojis["rules"], ",", "emoji");
   }
 
+  // Prefer the plural section and key independently so configurations
+  // migrated one level at a time still select the intended list.
   const char *rulesets_title =
       node["rulesets"].IsDefined() ? "rulesets" : "ruleset";
   if (auto section = node[rulesets_title]; section.IsDefined()) {
@@ -1365,6 +1369,8 @@ static void readTOMLConf(Settings &settings, const toml::value &root,
   common("include_remarks", settings.includeRemarks);
   readCommonScalars(settings, common);
 
+  // Typed TOML options distinguish an absent setting from a malformed
+  // override. A quoted boolean or interval must not select a default.
   if (root.contains("proxy_provider")) {
     const auto &section_proxy_provider =
         root.as_table().at("proxy_provider");
@@ -1411,6 +1417,8 @@ static void readTOMLConf(Settings &settings, const toml::value &root,
   settings.timeNodeRules = toml::find_or<RegexMatchConfigs>(
       root, "userinfo", "time_rule", RegexMatchConfigs{});
 
+  // Expand import directives before binding the array to its element type.
+  // The directives themselves are not valid rename, emoji or ruleset entries.
   const auto imported = []<class T>(const toml::value &section, const char *key,
                                     T &target) {
     auto items = toml::find_or<std::vector<toml::value>>(section, key, {});

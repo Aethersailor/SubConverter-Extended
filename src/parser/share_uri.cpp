@@ -114,14 +114,16 @@ void extractRemark(std::string &link, std::string &remark) {
 std::string decodeShareUriUserInfo(const std::string &value) {
     std::string decoded;
     decoded.reserve(value.size());
-    for (size_t i = 0; i < value.size(); ++i) {
-        unsigned char ch = static_cast<unsigned char>(value[i]);
-        if (ch == '%' && i + 2 < value.size()) {
-            const int high = shareUriHexValue(static_cast<unsigned char>(value[i + 1]));
-            const int low = shareUriHexValue(static_cast<unsigned char>(value[i + 2]));
+    std::string_view input = value;
+    while (!input.empty()) {
+        unsigned char ch = static_cast<unsigned char>(input.front());
+        input.remove_prefix(1);
+        if (ch == '%' && input.size() >= 2) {
+            const int high = shareUriHexValue(static_cast<unsigned char>(input[0]));
+            const int low = shareUriHexValue(static_cast<unsigned char>(input[1]));
             if (high >= 0 && low >= 0) {
                 ch = static_cast<unsigned char>((high << 4) | low);
-                i += 2;
+                input.remove_prefix(2);
             }
         }
         if (ch != '\r' && ch != '\n')

@@ -647,6 +647,8 @@ std::string renderClashScript(YAML::Node &base_rule, std::vector<RulesetContent>
         data["rules"] = nlohmann::json::array();
     std::string match_group, geoips;
     std::unordered_set<std::string> names;
+    // Distinct YAML names can map to the same sanitized filename.
+    // Reserve cache paths independently, including those in the base config.
     auto used_provider_paths = collectRuleProviderPaths(base_rule);
     string_array rules;
     auto limitReached = [&] {
@@ -742,6 +744,8 @@ std::string renderClashScript(YAML::Node &base_rule, std::vector<RulesetContent>
                 if(strLine.empty() || strLine.starts_with(';') || strLine.starts_with('#') || strLine.starts_with("//"))
                     continue;
 
+                // A domain provider cannot represent substring matches.
+                // Keep these inline in the rule list or the generated script.
                 if(strLine.starts_with("DOMAIN-KEYWORD,"))
                 {
                     const auto fields = split(strLine, ",");
@@ -781,6 +785,8 @@ std::string renderClashScript(YAML::Node &base_rule, std::vector<RulesetContent>
             {
                 rules.emplace_back("RULE-SET," + rule_name + " (Domain)," + rule_group);
                 local_stats.add();
+                // Domain and IP references count separately. If the domain
+                // rule used the last slot, omit the IP provider as well.
                 if(limitReached())
                     ipcidr = false;
             }

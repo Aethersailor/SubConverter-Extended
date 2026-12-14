@@ -112,6 +112,8 @@ int simpleGenerator() {
   writeLog(LOG_LEVEL_INFO, "生成器配置读取完成。\n");
 
   string_array sections = ini.get_section_names();
+  // Validate the entire selection before replacing any output files.
+  // A later misspelled section must not leave a partially updated batch.
   if (!global.generateProfiles.empty()) {
     writeLog(LOG_LEVEL_INFO,
              "正在按指定生成项生成：\"" + global.generateProfiles + "\"...");
@@ -180,6 +182,7 @@ int simpleGenerator() {
       failed = true;
       continue;
     }
+    // The rename is already visible even if the directory sync failed.
     if (fileCommitDurabilityUnconfirmed(write_result)) {
       writeLog(LOG_LEVEL_WARNING,
                "ARTIFACT_WRITE_VISIBLE target=" + x +

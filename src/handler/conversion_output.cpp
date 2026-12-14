@@ -114,6 +114,8 @@ static std::string serializeSubExplainReport(const SubExplainReport &report,
                                              const Response &response,
                                              size_t max_output_bytes =
                                                  std::numeric_limits<size_t>::max()) {
+  // Stream into the bounded sink so the diagnostic response obeys the
+  // same output limit as a generated subscription.
   BoundedOutputSink buffer(max_output_bytes);
   rapidjson::Writer<BoundedOutputSink> writer(buffer);
 
@@ -271,6 +273,8 @@ static std::string serializeSubExplainReport(const SubExplainReport &report,
     writer.Bool(provider.proxy_direct);
     writer.Key("proxy_field_emitted");
     writer.Bool(provider.proxy_direct);
+    // Report the presence and length of an explicit UA without copying
+    // the caller's header value into the response.
     if (provider.explicit_user_agent_length) {
       writeJsonString(writer, "user_agent_source", "explicit");
       writer.Key("user_agent_length");
@@ -299,6 +303,8 @@ uint64_t forceMaxGenerationWorkingEstimate(
     const ProxyGroupConfigs &groups,
     const std::vector<RulesetContent> &rulesets,
     const std::string *base_content, bool nodelist) noexcept {
+  // Saturate on overflow. Wrapping would make an oversized conversion
+  // appear cheap enough to admit under the force_max memory budget.
   uint64_t total = UINT64_C(64) * 1024;
   auto add = [&](uint64_t value) {
     if (value > UINT64_MAX - total) {
@@ -432,6 +438,8 @@ uint64_t forceMaxGenerationWorkingEstimate(
       return UINT64_MAX;
   }
 
+  // A node name may be repeated in every group. List output omits these
+  // references, so charging for the cross product there would overcount.
   if (!nodelist && !nodes.empty() && !groups.empty()) {
     uint64_t references = scaled(nodes.size(), groups.size());
     const uint64_t per_reference =
@@ -463,6 +471,30 @@ uint64_t forceMaxGenerationWorkingEstimate(
   return total;
 }
 
+static void recordGenerationStats(SubExplainReport &report,
+                                  const TargetGenerationStats &stats,
+                                  const std::string &event) {
+  string_array unsupported_protocols;
+  unsupported_protocols.reserve(stats.unsupported_by_type.size());
+  for (const auto &[type, count] : stats.unsupported_by_type) {
+    unsupported_protocols.emplace_back(toLower(getProxyTypeName(type)) +
+                                       ":" + std::to_string(count));
+  }
+  const size_t unsupported_count = stats.unsupported_nodes();
+  writeLog(unsupported_count ? LOG_LEVEL_WARNING : LOG_LEVEL_INFO,
+           event + " input=" + std::to_string(stats.input_nodes) +
+               " emitted=" + std::to_string(stats.emitted_nodes) +
+               " unsupported=" + std::to_string(unsupported_count) +
+               " protocols=" + (unsupported_protocols.empty()
+                                    ? std::string("none")
+                                    : join(unsupported_protocols, ";")) +
+               " remote_references=" +
+               std::to_string(stats.remote_references_emitted));
+  report.generated_node_count = stats.emitted_nodes;
+  report.unsupported_node_count = unsupported_count;
+  report.unsupported_protocols = std::move(unsupported_protocols);
+}
+
 SubStageResponse dispatchTargetGenerator(
     Request &request, Response &response, const Settings &settings,
     ParsedSubRequest &parsed, EffectiveSubPolicy &policy,
@@ -489,6 +521,8 @@ SubStageResponse dispatchTargetGenerator(
   std::string &output = generation.output;
   ProxyGroupConfigs dummy_group;
   std::vector<RulesetContent> dummy_ruleset;
+  // The async flow supplies an already rendered base. Rendering it twice
+  // could reinterpret template syntax introduced by a substitution.
   auto renderBase = [&](const std::string &path) {
     if (resolved_base_content) {
       base_content = *resolved_base_content;
@@ -501,6 +535,8 @@ SubStageResponse dispatchTargetGenerator(
   };
 
   std::string &managed_url = generation.managed_url;
+  // Preserve a profile URL across refreshes. Reconstruct the conversion
+  // URL only for requests without a usable profile override.
   managed_url = base64Decode(getUrlArg(argument, "profile_data"));
   generation.managed_url_from_profile_data = !managed_url.empty();
   if (managed_url.empty())
@@ -513,6 +549,31 @@ SubStageResponse dispatchTargetGenerator(
                           const std::string &content, bool write_manage_url) {
     (void)content;
     pending_uploads.push_back({name, path, write_manage_url});
+  };
+
+  auto prependManagedConfig = [&](bool include_interval) {
+    if (ext.nodelist)
+      return;
+    if (settings.writeManagedConfig && !settings.managedConfigPrefix.empty())
+      generation.managed_url_used = true;
+    if (!generation.managed_url_used)
+      return;
+    // The prefix and the joined string coexist with the retained body.
+    // Reserve headroom for both allocations before building the header.
+    if (output.capacity() > max_output_bytes)
+      throw BoundedOutputExceeded();
+    BoundedOutputSink prefix((max_output_bytes - output.capacity()) / 2);
+    prefix.append("#!MANAGED-CONFIG ");
+    prefix.append(managed_url);
+    if (include_interval) {
+      prefix.append(" interval=");
+      prefix.append(std::to_string(policy.update_interval));
+    }
+    prefix.append(" strict=");
+    prefix.append(policy.update_strict ? "true" : "false");
+    prefix.append("\n\n");
+    output = boundedConcatWithRetained(prefix.release(), output,
+                                       max_output_bytes);
   };
 
   proxy = parseProxy(settings.proxyConfig, settings.proxyBypass);
@@ -547,78 +608,29 @@ SubStageResponse dispatchTargetGenerator(
 
   case "surge"_hash:
     writeLog(LOG_LEVEL_INFO, "生成目标：Surge " + std::to_string(parsed.surge_version));
-    if (ext.nodelist) {
-      output = proxyToSurge(nodes, base_content, dummy_ruleset, dummy_group,
-                            parsed.surge_version, ext, max_output_bytes);
-    } else {
-      if (renderBase(policy.surge_base) != 0) {
-        *status_code = 400;
-        return {true, base_content};
-      }
-      output = proxyToSurge(nodes, base_content, ruleset_content,
-                            policy.custom_proxy_groups, parsed.surge_version,
-                            ext, max_output_bytes);
+    if (!ext.nodelist && renderBase(policy.surge_base) != 0) {
+      *status_code = 400;
+      return {true, base_content};
     }
-
-    {
-      const TargetGenerationStats &stats = ext.surge_generation_stats;
-      string_array unsupported_protocols;
-      unsupported_protocols.reserve(stats.unsupported_by_type.size());
-      for (const auto &[type, count] : stats.unsupported_by_type) {
-        unsupported_protocols.emplace_back(toLower(getProxyTypeName(type)) +
-                                           ":" + std::to_string(count));
-      }
-      const size_t unsupported_count = stats.unsupported_nodes();
-      writeLog(unsupported_count ? LOG_LEVEL_WARNING : LOG_LEVEL_INFO,
-               "SURGE_NODE_GENERATION input=" +
-                   std::to_string(stats.input_nodes) + " emitted=" +
-                   std::to_string(stats.emitted_nodes) + " unsupported=" +
-                   std::to_string(unsupported_count) + " protocols=" +
-                   (unsupported_protocols.empty()
-                        ? std::string("none")
-                        : join(unsupported_protocols, ";")) +
-                   " remote_references=" +
-                   std::to_string(stats.remote_references_emitted));
-      parsed.explain.generated_node_count = stats.emitted_nodes;
-      parsed.explain.unsupported_node_count = unsupported_count;
-      parsed.explain.unsupported_protocols = unsupported_protocols;
-
-      if (!ext.surge_policy_paths.empty() &&
-          stats.remote_references_emitted == 0) {
-        *status_code = 400;
-        return {true,
-                "Invalid request: the Surge policy-path subscription was not "
-                "selected by any compatible proxy group.\n"
-                "无效请求：没有兼容的策略组选择该 Surge policy-path 订阅。"};
-      }
+    output = proxyToSurge(nodes, base_content,
+                          ext.nodelist ? dummy_ruleset : ruleset_content,
+                          ext.nodelist ? dummy_group : policy.custom_proxy_groups,
+                          parsed.surge_version, ext, max_output_bytes);
+    recordGenerationStats(parsed.explain, ext.surge_generation_stats,
+                          "SURGE_NODE_GENERATION");
+    if (!ext.surge_policy_paths.empty() &&
+        ext.surge_generation_stats.remote_references_emitted == 0) {
+      *status_code = 400;
+      return {true,
+              "Invalid request: the Surge policy-path subscription was not "
+              "selected by any compatible proxy group.\n"
+              "无效请求：没有兼容的策略组选择该 Surge policy-path 订阅。"};
     }
-
     if (upload)
       recordUpload(ext.nodelist ? "surge" + surge_version_text + "list"
                                 : "surge" + surge_version_text,
                    upload_path, output, true);
-    if (!ext.nodelist) {
-      if (settings.writeManagedConfig && !settings.managedConfigPrefix.empty())
-        generation.managed_url_used = true;
-      if (generation.managed_url_used)
-        {
-          if (output.capacity() > max_output_bytes)
-            throw BoundedOutputExceeded();
-          BoundedOutputSink prefix(
-              (max_output_bytes - output.capacity()) / 2);
-          prefix.append("#!MANAGED-CONFIG ");
-          prefix.append(managed_url);
-          if (policy.update_interval) {
-            prefix.append(" interval=");
-            prefix.append(std::to_string(policy.update_interval));
-          }
-          prefix.append(" strict=");
-          prefix.append(policy.update_strict ? "true" : "false");
-          prefix.append("\n\n");
-          output = boundedConcatWithRetained(prefix.release(), output,
-                                             max_output_bytes);
-        }
-    }
+    prependManagedConfig(policy.update_interval != 0);
     break;
 
   case "surfboard"_hash:
@@ -630,66 +642,23 @@ SubStageResponse dispatchTargetGenerator(
     output = proxyToSurge(nodes, base_content, ruleset_content,
                           policy.custom_proxy_groups, -3, ext,
                           max_output_bytes);
-    {
-      const TargetGenerationStats &stats = ext.surfboard_generation_stats;
-      string_array unsupported_protocols;
-      unsupported_protocols.reserve(stats.unsupported_by_type.size());
-      for (const auto &[type, count] : stats.unsupported_by_type) {
-        unsupported_protocols.emplace_back(toLower(getProxyTypeName(type)) +
-                                           ":" + std::to_string(count));
-      }
-      const size_t unsupported_count = stats.unsupported_nodes();
-      writeLog(unsupported_count ? LOG_LEVEL_WARNING : LOG_LEVEL_INFO,
-               "SURFBOARD_NODE_GENERATION input=" +
-                   std::to_string(stats.input_nodes) + " emitted=" +
-                   std::to_string(stats.emitted_nodes) + " unsupported=" +
-                   std::to_string(unsupported_count) + " protocols=" +
-                   (unsupported_protocols.empty()
-                        ? std::string("none")
-                        : join(unsupported_protocols, ";")) +
-                   " remote_references=" +
-                   std::to_string(stats.remote_references_emitted));
-      parsed.explain.generated_node_count = stats.emitted_nodes;
-      parsed.explain.unsupported_node_count = unsupported_count;
-      parsed.explain.unsupported_protocols = unsupported_protocols;
-
-      if (!ext.surfboard_policy_paths.empty() &&
-          stats.remote_references_emitted == 0) {
-        *status_code = 400;
-        return {true,
-                "Invalid request: the Surfboard policy-path subscription was "
-                "not selected by any compatible proxy group.\n"
-                "无效请求：没有兼容的策略组选择该 Surfboard policy-path "
-                "订阅。"};
-      }
+    recordGenerationStats(parsed.explain, ext.surfboard_generation_stats,
+                          "SURFBOARD_NODE_GENERATION");
+    if (!ext.surfboard_policy_paths.empty() &&
+        ext.surfboard_generation_stats.remote_references_emitted == 0) {
+      *status_code = 400;
+      return {true,
+              "Invalid request: the Surfboard policy-path subscription was "
+              "not selected by any compatible proxy group.\n"
+              "无效请求：没有兼容的策略组选择该 Surfboard policy-path "
+              "订阅。"};
     }
     if (upload)
       recordUpload("surfboard", upload_path, output, true);
-    if (!ext.nodelist) {
-      if (settings.writeManagedConfig && !settings.managedConfigPrefix.empty())
-        generation.managed_url_used = true;
-      if (generation.managed_url_used)
-        {
-          if (output.capacity() > max_output_bytes)
-            throw BoundedOutputExceeded();
-          BoundedOutputSink prefix(
-              (max_output_bytes - output.capacity()) / 2);
-          prefix.append("#!MANAGED-CONFIG ");
-          prefix.append(managed_url);
-          if (policy.update_interval > 0) {
-            prefix.append(" interval=");
-            prefix.append(std::to_string(policy.update_interval));
-          }
-          prefix.append(" strict=");
-          prefix.append(policy.update_strict ? "true" : "false");
-          prefix.append("\n\n");
-          output = boundedConcatWithRetained(prefix.release(), output,
-                                             max_output_bytes);
-        }
-    }
+    prependManagedConfig(policy.update_interval > 0);
     break;
 
-  case "stash"_hash:
+  case "stash"_hash: {
     writeLog(LOG_LEVEL_INFO, "生成目标：Stash");
     if (renderBase(policy.stash_base) != 0) {
       *status_code = 400;
@@ -697,14 +666,11 @@ SubStageResponse dispatchTargetGenerator(
     }
     output = proxyToStash(nodes, base_content, ruleset_content,
                           policy.custom_proxy_groups, ext, max_output_bytes);
-    parsed.explain.rule_provider_count =
-        ext.stash_rule_stats.final_provider_count;
-    parsed.explain.inline_rule_source_count =
-        ext.stash_rule_stats.inline_sources;
-    parsed.explain.expanded_rule_source_count =
-        ext.stash_rule_stats.expanded_sources;
-    parsed.explain.unsupported_ruleset_count =
-        ext.stash_rule_stats.unsupported_sources;
+    const auto &rules = ext.stash_rule_stats;
+    parsed.explain.rule_provider_count = rules.final_provider_count;
+    parsed.explain.inline_rule_source_count = rules.inline_sources;
+    parsed.explain.expanded_rule_source_count = rules.expanded_sources;
+    parsed.explain.unsupported_ruleset_count = rules.unsupported_sources;
     if (!ext.external_rule_error.empty()) {
       *status_code = 400;
       return {true, ext.external_rule_error};
@@ -721,6 +687,7 @@ SubStageResponse dispatchTargetGenerator(
     if (upload)
       recordUpload("stash", upload_path, output, false);
     break;
+  }
 
   case "mellow"_hash:
     writeLog(LOG_LEVEL_INFO, "生成目标：Mellow");
@@ -856,37 +823,15 @@ SubStageResponse dispatchTargetGenerator(
     }
     output = proxyToLoon(nodes, base_content, ruleset_content,
                          policy.custom_proxy_groups, ext, max_output_bytes);
-    {
-      const TargetGenerationStats &stats = ext.loon_generation_stats;
-      string_array unsupported_protocols;
-      unsupported_protocols.reserve(stats.unsupported_by_type.size());
-      for (const auto &[type, count] : stats.unsupported_by_type) {
-        unsupported_protocols.emplace_back(toLower(getProxyTypeName(type)) +
-                                           ":" + std::to_string(count));
-      }
-      const size_t unsupported_count = stats.unsupported_nodes();
-      writeLog(unsupported_count ? LOG_LEVEL_WARNING : LOG_LEVEL_INFO,
-               "LOON_NODE_GENERATION input=" +
-                   std::to_string(stats.input_nodes) + " emitted=" +
-                   std::to_string(stats.emitted_nodes) + " unsupported=" +
-                   std::to_string(unsupported_count) + " protocols=" +
-                   (unsupported_protocols.empty()
-                        ? std::string("none")
-                        : join(unsupported_protocols, ";")) +
-                   " remote_references=" +
-                   std::to_string(stats.remote_references_emitted));
-      parsed.explain.generated_node_count = stats.emitted_nodes;
-      parsed.explain.unsupported_node_count = unsupported_count;
-      parsed.explain.unsupported_protocols = unsupported_protocols;
-
-      if (!ext.loon_remote_proxies.empty() &&
-          stats.remote_references_emitted == 0) {
-        *status_code = 400;
-        return {true,
-                "Invalid request: no compatible Loon proxy group selected "
-                "the Remote Proxy subscription.\n"
-                "无效请求：没有兼容的 Loon 策略组选择 Remote Proxy 订阅。"};
-      }
+    recordGenerationStats(parsed.explain, ext.loon_generation_stats,
+                          "LOON_NODE_GENERATION");
+    if (!ext.loon_remote_proxies.empty() &&
+        ext.loon_generation_stats.remote_references_emitted == 0) {
+      *status_code = 400;
+      return {true,
+              "Invalid request: no compatible Loon proxy group selected "
+              "the Remote Proxy subscription.\n"
+              "无效请求：没有兼容的 Loon 策略组选择 Remote Proxy 订阅。"};
     }
     if (upload)
       recordUpload("loon", upload_path, output, false);
@@ -926,29 +871,12 @@ SubStageResponse dispatchTargetGenerator(
             "请将该请求反馈给服务维护者。"};
   }
 
+  // A native remote reference is usable output even when no individual
+  // nodes could be serialized for this target.
   if (parsed.target_descriptor->parser_mode == NodeParserMode::LegacyOnly) {
     const TargetGenerationStats &stats = ext.target_generation_stats;
-    string_array unsupported_protocols;
-    unsupported_protocols.reserve(stats.unsupported_by_type.size());
-    for (const auto &[type, count] : stats.unsupported_by_type) {
-      unsupported_protocols.emplace_back(toLower(getProxyTypeName(type)) +
-                                         ":" + std::to_string(count));
-    }
-    const size_t unsupported_count = stats.unsupported_nodes();
-    writeLog(unsupported_count ? LOG_LEVEL_WARNING : LOG_LEVEL_INFO,
-             "TARGET_NODE_GENERATION target=" + target + " input=" +
-                 std::to_string(stats.input_nodes) + " emitted=" +
-                 std::to_string(stats.emitted_nodes) + " unsupported=" +
-                 std::to_string(unsupported_count) + " protocols=" +
-                 (unsupported_protocols.empty()
-                      ? std::string("none")
-                      : join(unsupported_protocols, ";")) +
-                 " remote_references=" +
-                 std::to_string(stats.remote_references_emitted));
-    parsed.explain.generated_node_count = stats.emitted_nodes;
-    parsed.explain.unsupported_node_count = unsupported_count;
-    parsed.explain.unsupported_protocols = unsupported_protocols;
-
+    recordGenerationStats(parsed.explain, stats,
+                          "TARGET_NODE_GENERATION target=" + target);
     if (stats.input_nodes > 0 && stats.emitted_nodes == 0 &&
         stats.remote_references_emitted == 0) {
       *status_code = 400;
@@ -959,6 +887,8 @@ SubStageResponse dispatchTargetGenerator(
     }
   }
 
+  // The asynchronous caller owns upload scheduling. Defer only the
+  // destination metadata and keep a single copy of the generated output.
   if (deferred_uploads) {
     *deferred_uploads = std::move(pending_uploads);
   } else {
@@ -1025,6 +955,8 @@ std::string assembleSubResponse(
   std::string &output_content = generation.output;
   std::string &managed_url = generation.managed_url;
 
+  // Selected request headers can change provider output for the same URL.
+  // Vary on the names without echoing header values.
   for (const auto &[name, value] : provider_headers) {
     (void)value;
     appendVaryHeader(response, name);
@@ -1037,6 +969,8 @@ std::string assembleSubResponse(
     auto rawArg = [&](const std::string &name) {
       return getUrlArg(argument, name);
     };
+    // The sensitive flag redacts the raw argument only. Callers must supply
+    // a safe summary for the effective value, which remains visible.
     auto addParameter = [&](const std::string &name,
                             const std::string &effective_value,
                             const std::string &status,
@@ -1198,6 +1132,8 @@ std::string assembleSubResponse(
                  explain.upload_suppressed
                      ? "Uploads are disabled in explain mode."
                      : "");
+    // A provider-only response has no local node names to transform.
+    // Report the provider switch separately from the node defaults.
     const bool only_clash_providers =
         !ext.providers.empty() && explain.total_node_count == 0;
     if (!settings.emojiEnabled) {
@@ -1285,6 +1221,8 @@ std::string assembleSubResponse(
     addParameter("token", "not used", "ignored",
                  "Token authentication is disabled.", true);
 
+    // Recognized options can be ignored for a specific target. Keep them
+    // out of the unknown list even when no effective value was recorded.
     const std::unordered_set<std::string> known_parameters = {
         "target", "url", "ver", "new_name", "group", "upload_path",
         "include", "exclude", "groups", "ruleset", "config", "dev_id",

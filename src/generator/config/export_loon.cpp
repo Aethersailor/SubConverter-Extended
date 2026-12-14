@@ -32,6 +32,117 @@ static bool loonPlainXrayTransportIsSafe(const Proxy &proxy) {
          proxy.UnderlyingProxy.empty() && !proxy.V2rayHttpUpgrade;
 }
 
+static bool loonSupportsBasicTransport(const Proxy &x) {
+  if (x.TransferProtocol == "tcp")
+    return true;
+  return (x.TransferProtocol == "ws" || x.TransferProtocol == "http") &&
+         loonProxyScalarIsSafe(x.Path) && loonProxyScalarIsSafe(x.Host);
+}
+
+static bool loonXrayTlsIsCompatible(const Proxy &x) {
+  if ((x.TLSStr == "none" && x.TLSSecure) ||
+      (x.TLSStr == "tls" && !x.TLSSecure) ||
+      (!x.FakeType.empty() && x.FakeType != "none"))
+    return false;
+  if (!x.Fingerprint.empty() &&
+      (!x.TLSSecure || !loonProxyScalarIsSafe(x.Fingerprint)))
+    return false;
+  return x.ServerName.empty() ||
+         (x.TLSSecure && loonProxyScalarIsSafe(x.ServerName));
+}
+
+static bool loonSupportsVmess(const Proxy &x) {
+  if (x.Port == 0 || x.EncryptMethod.empty() || x.UserId.empty() ||
+      !loonProxyScalarIsSafe(x.Hostname) ||
+      !loonProxyScalarIsSafe(x.EncryptMethod) ||
+      !loonQuotedScalarIsSafe(x.UserId))
+    return false;
+  if (!loonPlainXrayTransportIsSafe(x) || !x.AlpnList.empty() ||
+      !x.PacketEncoding.empty() || !x.TLS13.is_undef() || x.XUDP)
+    return false;
+  return (x.TLSStr.empty() || x.TLSStr == "none" || x.TLSStr == "tls") &&
+         loonXrayTlsIsCompatible(x) && loonSupportsBasicTransport(x);
+}
+
+static bool loonSupportsVless(const Proxy &x, bool reality) {
+  if (x.Port == 0 || x.UserId.empty() || !loonProxyScalarIsSafe(x.Hostname) ||
+      !loonQuotedScalarIsSafe(x.UserId) || !loonPlainXrayTransportIsSafe(x) ||
+      !x.AlpnList.empty())
+    return false;
+  if ((!x.Encryption.empty() && x.Encryption != "none") ||
+      (!x.PacketEncoding.empty() && x.PacketEncoding != "none"))
+    return false;
+  if (!x.TLS13.is_undef() || x.XUDP || !loonXrayTlsIsCompatible(x))
+    return false;
+  if (reality)
+    return x.TLSSecure && x.TransferProtocol == "tcp" &&
+           x.Flow == "xtls-rprx-vision" && !x.PublicKey.empty() &&
+           !x.ServerName.empty() && loonQuotedScalarIsSafe(x.PublicKey) &&
+           loonProxyScalarIsSafe(x.ShortId);
+  if (!x.TLSStr.empty() && x.TLSStr != "none" && x.TLSStr != "tls")
+    return false;
+  return x.Flow.empty() && x.PublicKey.empty() && x.ShortId.empty() &&
+         loonSupportsBasicTransport(x);
+}
+
+static bool loonSupportsTrojan(const Proxy &x) {
+  if (x.Port == 0 || x.Password.empty() || !x.TLSSecure ||
+      !loonProxyScalarIsSafe(x.Hostname) ||
+      !loonQuotedScalarIsSafe(x.Password) ||
+      !loonPlainXrayTransportIsSafe(x) || !loonSupportsBasicTransport(x))
+    return false;
+  if (x.AlpnList.size() > 1 || !x.PublicKey.empty() || !x.ShortId.empty() ||
+      !x.Flow.empty() || !x.PacketEncoding.empty() || !x.TLS13.is_undef() ||
+      x.XUDP)
+    return false;
+  if ((!x.TLSStr.empty() && x.TLSStr != "tls") ||
+      (!x.FakeType.empty() && x.FakeType != "none"))
+    return false;
+  return (x.ServerName.empty() || loonProxyScalarIsSafe(x.ServerName)) &&
+         (x.Fingerprint.empty() || loonProxyScalarIsSafe(x.Fingerprint)) &&
+         (x.AlpnList.empty() || loonProxyScalarIsSafe(x.AlpnList.front()));
+}
+
+static bool loonSupportsHysteria2(const Proxy &x, tribool scv, bool salamander) {
+  if (x.Port == 0 || x.Password.empty() || !loonProxyScalarIsSafe(x.Hostname) ||
+      !loonQuotedScalarIsSafe(x.Password) || !x.UpMbps.empty() ||
+      !x.Ports.empty() || !x.Hysteria2ECH.empty() || !x.Alpn.empty() ||
+      !x.AlpnList.empty() || !x.PublicKey.empty() || !x.OBFS.empty() ||
+      !x.HysteriaHopInterval.empty() || !x.Hysteria2RealmUrl.empty() ||
+      !x.Hysteria2GeckoMinPacketSize.empty() ||
+      !x.Hysteria2GeckoMaxPacketSize.empty())
+    return false;
+  if (!x.ServerName.empty() && !loonProxyScalarIsSafe(x.ServerName))
+    return false;
+  if (!x.Fingerprint.empty() &&
+      (!loonProxyScalarIsSafe(x.Fingerprint) || (!scv.is_undef() && scv.get())))
+    return false;
+  return (x.OBFSParam.empty() && x.OBFSPassword.empty()) ||
+         (salamander && !x.OBFSPassword.empty() &&
+          loonQuotedScalarIsSafe(x.OBFSPassword));
+}
+
+static bool appendLoonWireGuardPeers(const Proxy &x, std::string &proxy) {
+  // Loon stores a single keepalive interval for the entire interface.
+  const auto peers = wireGuardPeers(x);
+  const uint16_t common_keepalive = peers.empty() ? 0 : peers.front().KeepAlive;
+  if (std::any_of(peers.begin(), peers.end(),
+                  [common_keepalive](const WireGuardPeer &peer) {
+                    return peer.KeepAlive != common_keepalive;
+                  }))
+    return false;
+  if (common_keepalive > 0)
+    proxy += ", keepalive=" + std::to_string(common_keepalive);
+  proxy += ", peers=[";
+  for (size_t peer_index = 0; peer_index < peers.size(); ++peer_index) {
+    if (peer_index > 0)
+      proxy += ",";
+    proxy += "{" + generateLoonWireGuardPeer(peers[peer_index]) + "}";
+  }
+  proxy += "]";
+  return true;
+}
+
 static void collectLoonSectionNames(INIReader &ini, const std::string &section,
                                     std::unordered_set<std::string> &names) {
   string_multimap items;
@@ -150,6 +261,8 @@ std::string proxyToLoon(std::vector<Proxy> &nodes, const std::string &base_conf,
     return "";
   }
 
+  // Remote resources and filters share the namespace of local proxies and
+  // groups. Reserve their aliases before replacing the template sections.
   std::unordered_set<std::string> used_remote_aliases;
   if (!ext.nodelist)
     appendLoonRemoteProxies(ini, nodes, extra_proxy_group, ext,
@@ -159,6 +272,7 @@ std::string proxyToLoon(std::vector<Proxy> &nodes, const std::string &base_conf,
   ini.erase_section();
 
   for (Proxy &x : nodes) {
+    // Check the raw name before prepareRemark quotes names containing commas.
     if (!loonQuotedScalarIsSafe(x.Remark)) {
       generation_stats.unsupported_by_type[x.Type]++;
       continue;
@@ -171,7 +285,7 @@ std::string proxyToLoon(std::vector<Proxy> &nodes, const std::string &base_conf,
                 &id = x.UserId, &transproto = x.TransferProtocol,
                 &host = x.Host, &path = x.Path, &protocol = x.Protocol,
                 &protoparam = x.ProtocolParam, &obfs = x.OBFS,
-                &obfsparam = x.OBFSParam, flow = x.Flow, pk = x.PublicKey,
+                &obfsparam = x.OBFSParam, pk = x.PublicKey,
                 shortId = x.ShortId, sni = x.ServerName;
     std::string port = std::to_string(x.Port), aid = std::to_string(x.AlterId);
     bool &tlssecure = x.TLSSecure;
@@ -196,28 +310,7 @@ std::string proxyToLoon(std::vector<Proxy> &nodes, const std::string &base_conf,
       }
       break;
     case ProxyType::VMess:
-      if (x.Port == 0 || method.empty() || id.empty() ||
-          !loonProxyScalarIsSafe(hostname) ||
-          !loonProxyScalarIsSafe(method) || !loonQuotedScalarIsSafe(id) ||
-          !loonPlainXrayTransportIsSafe(x) || !x.AlpnList.empty() ||
-          !x.PacketEncoding.empty() ||
-          !x.TLS13.is_undef() || x.XUDP ||
-          (!x.TLSStr.empty() && x.TLSStr != "none" && x.TLSStr != "tls") ||
-          (x.TLSStr == "none" && tlssecure) ||
-          (x.TLSStr == "tls" && !tlssecure) ||
-          (!x.FakeType.empty() && x.FakeType != "none") ||
-          (!x.Fingerprint.empty() &&
-           (!tlssecure || !loonProxyScalarIsSafe(x.Fingerprint))) ||
-          (!sni.empty() && (!tlssecure || !loonProxyScalarIsSafe(sni)))) {
-        generation_stats.unsupported_by_type[x.Type]++;
-        continue;
-      }
-      if (transproto != "tcp" && transproto != "ws" && transproto != "http") {
-        generation_stats.unsupported_by_type[x.Type]++;
-        continue;
-      }
-      if ((transproto == "ws" || transproto == "http") &&
-          (!loonProxyScalarIsSafe(path) || !loonProxyScalarIsSafe(host))) {
+      if (!loonSupportsVmess(x)) {
         generation_stats.unsupported_by_type[x.Type]++;
         continue;
       }
@@ -236,42 +329,17 @@ std::string proxyToLoon(std::vector<Proxy> &nodes, const std::string &base_conf,
       break;
     case ProxyType::VLESS: {
       const bool reality = x.TLSStr == "reality";
-      if (x.Port == 0 || id.empty() || !loonProxyScalarIsSafe(hostname) ||
-          !loonQuotedScalarIsSafe(id) || !loonPlainXrayTransportIsSafe(x) ||
-          !x.AlpnList.empty() ||
-          (!x.Encryption.empty() && x.Encryption != "none") ||
-          (!x.PacketEncoding.empty() && x.PacketEncoding != "none") ||
-          !x.TLS13.is_undef() || x.XUDP ||
-          (x.TLSStr == "none" && tlssecure) ||
-          (x.TLSStr == "tls" && !tlssecure) ||
-          (!x.FakeType.empty() && x.FakeType != "none") ||
-          (!x.Fingerprint.empty() &&
-           (!tlssecure || !loonProxyScalarIsSafe(x.Fingerprint))) ||
-          (!sni.empty() && (!tlssecure || !loonProxyScalarIsSafe(sni)))) {
+      if (!loonSupportsVless(x, reality)) {
         generation_stats.unsupported_by_type[x.Type]++;
         continue;
       }
       if (reality) {
-        if (!tlssecure || transproto != "tcp" || flow != "xtls-rprx-vision" ||
-            pk.empty() || sni.empty() || !loonQuotedScalarIsSafe(pk) ||
-            !loonProxyScalarIsSafe(shortId)) {
-          generation_stats.unsupported_by_type[x.Type]++;
-          continue;
-        }
         proxy = "VLESS," + hostname + "," + port + ",\"" + id +
                 "\",transport=tcp,flow=xtls-rprx-vision,public-key=\"" + pk + "\"";
         if (!shortId.empty())
           proxy += ",short-id=" + shortId;
         proxy += ",over-tls=true,sni=" + sni;
       } else {
-        if ((!x.TLSStr.empty() && x.TLSStr != "none" && x.TLSStr != "tls") ||
-            !flow.empty() || !pk.empty() || !shortId.empty() ||
-            (transproto != "tcp" && transproto != "ws" && transproto != "http") ||
-            ((transproto == "ws" || transproto == "http") &&
-             (!loonProxyScalarIsSafe(path) || !loonProxyScalarIsSafe(host)))) {
-          generation_stats.unsupported_by_type[x.Type]++;
-          continue;
-        }
         proxy = "VLESS," + hostname + "," + port + ",\"" + id +
                 "\",transport=" + transproto;
         if (transproto == "ws" || transproto == "http")
@@ -307,22 +375,7 @@ std::string proxyToLoon(std::vector<Proxy> &nodes, const std::string &base_conf,
             ",skip-cert-verify=" + std::string(scv.get() ? "true" : "false");
       break;
     case ProxyType::Trojan:
-      if (x.Port == 0 || password.empty() || !tlssecure ||
-          !loonProxyScalarIsSafe(hostname) ||
-          !loonQuotedScalarIsSafe(password) ||
-          !loonPlainXrayTransportIsSafe(x) ||
-          (transproto != "tcp" && transproto != "ws" && transproto != "http") ||
-          ((transproto == "ws" || transproto == "http") &&
-           (!loonProxyScalarIsSafe(path) || !loonProxyScalarIsSafe(host))) ||
-          x.AlpnList.size() > 1 || !x.PublicKey.empty() || !x.ShortId.empty() ||
-          !x.Flow.empty() || !x.PacketEncoding.empty() ||
-          !x.TLS13.is_undef() || x.XUDP ||
-          (!x.TLSStr.empty() && x.TLSStr != "tls") ||
-          (!x.FakeType.empty() && x.FakeType != "none") ||
-          (!sni.empty() && !loonProxyScalarIsSafe(sni)) ||
-          (!x.Fingerprint.empty() && !loonProxyScalarIsSafe(x.Fingerprint)) ||
-          (!x.AlpnList.empty() &&
-           !loonProxyScalarIsSafe(x.AlpnList.front()))) {
+      if (!loonSupportsTrojan(x)) {
         generation_stats.unsupported_by_type[x.Type]++;
         continue;
       }
@@ -396,44 +449,15 @@ std::string proxyToLoon(std::vector<Proxy> &nodes, const std::string &base_conf,
       }
       if (x.Mtu > 0)
         proxy += ", mtu=" + std::to_string(x.Mtu);
-      {
-        const auto peers = wireGuardPeers(x);
-        uint16_t common_keepalive = peers.empty() ? 0 : peers.front().KeepAlive;
-        if (std::any_of(peers.begin(), peers.end(), [common_keepalive](const WireGuardPeer &peer) {
-              return peer.KeepAlive != common_keepalive;
-            })) {
-          generation_stats.unsupported_by_type[x.Type]++;
-          continue;
-        }
-        if (common_keepalive > 0)
-          proxy += ", keepalive=" + std::to_string(common_keepalive);
-        proxy += ", peers=[";
-        for (size_t peer_index = 0; peer_index < peers.size(); ++peer_index) {
-          if (peer_index > 0)
-            proxy += ",";
-          proxy += "{" + generateLoonWireGuardPeer(peers[peer_index]) + "}";
-        }
-        proxy += "]";
+      if (!appendLoonWireGuardPeers(x, proxy)) {
+        generation_stats.unsupported_by_type[x.Type]++;
+        continue;
       }
       break;
     case ProxyType::Hysteria2: {
       const bool salamander = x.OBFSParam == "salamander";
       int download_bandwidth = 0;
-      if (x.Port == 0 || password.empty() || !loonProxyScalarIsSafe(hostname) ||
-          !loonQuotedScalarIsSafe(password) || !x.UpMbps.empty() ||
-          !x.Ports.empty() || !x.Hysteria2ECH.empty() || !x.Alpn.empty() ||
-          !x.AlpnList.empty() || !x.PublicKey.empty() || !x.OBFS.empty() ||
-          !x.HysteriaHopInterval.empty() || !x.Hysteria2RealmUrl.empty() ||
-          !x.Hysteria2GeckoMinPacketSize.empty() ||
-          !x.Hysteria2GeckoMaxPacketSize.empty() ||
-          (!x.ServerName.empty() &&
-           !loonProxyScalarIsSafe(x.ServerName)) ||
-          (!x.Fingerprint.empty() &&
-           (!loonProxyScalarIsSafe(x.Fingerprint) ||
-            (!scv.is_undef() && scv.get()))) ||
-          ((!x.OBFSParam.empty() || !x.OBFSPassword.empty()) &&
-           (!salamander || x.OBFSPassword.empty() ||
-            !loonQuotedScalarIsSafe(x.OBFSPassword))) ||
+      if (!loonSupportsHysteria2(x, scv, salamander) ||
           (!x.DownMbps.empty() &&
            (!parseMbpsValue(x.DownMbps, download_bandwidth) ||
             download_bandwidth <= 0))) {
@@ -558,6 +582,8 @@ std::string proxyToLoon(std::vector<Proxy> &nodes, const std::string &base_conf,
           loonResourcesForRule(rule, ext.loon_remote_proxies, server_pattern);
       if (selected.empty())
         continue;
+      // An unrestricted match can reference resources directly. Only a
+      // narrower server pattern needs a separate Remote Filter alias.
       if (server_pattern == ".*") {
         for (const LoonRemoteProxyResource *remote : selected)
           add_remote_member(remote->resource_name);
@@ -584,6 +610,7 @@ std::string proxyToLoon(std::vector<Proxy> &nodes, const std::string &base_conf,
     if (filtered_nodelist.empty())
       filtered_nodelist.emplace_back("DIRECT");
 
+    // Reuse the template's trailing icon after rebuilding the member list.
     auto iter = std::find_if(original_groups.begin(), original_groups.end(),
                              [&](const string_multimap::value_type &n) {
                                return trim(n.first) == x.Name;

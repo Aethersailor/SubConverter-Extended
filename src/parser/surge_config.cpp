@@ -172,6 +172,8 @@ bool readSurgeWireGuard(const string_array &configs, const std::string &remarks,
                 break;
         }
     }
+    // A named section overrides inline scalar settings. Its DNS servers
+    // and peers extend the lists already supplied on the proxy line.
     if (!section.empty()) {
         ini.get_items("WireGuard " + section, wireguard_config);
         if (wireguard_config.empty())
@@ -222,6 +224,7 @@ bool readSurgeWireGuard(const string_array &configs, const std::string &remarks,
         peer = replaceAllDistinct(replaceAllDistinct(peer, "{", "("), "}", ")");
     }
     parsePeers(node, peer);
+    // Apply defaults before copying the first peer into the legacy fields.
     for (auto &parsed_peer : node.WireGuardPeers) {
         if (parsed_peer.PreSharedKey.empty())
             parsed_peer.PreSharedKey = password;
@@ -295,44 +298,46 @@ bool readSurgeSnell(const string_array &configs, const std::string &remarks, Pro
         }
     }
 
+    // An empty version defaults to v1. Explicit zero remains invalid.
     const int snell_version = version.empty()
                                   ? 1
                                   : to_int(version, 0);
     const uint16_t parsed_udp_port = parseUint16Option(
         snell_udp_port, 0);
+    if (password.empty() || snell_version < 1 || snell_version > 6 ||
+        (!reuse_text.empty() && reuse.is_undef()) ||
+        (!snell_udp_port.empty() && (parsed_udp_port == 0 || snell_version < 3)))
+        return false;
+
+    // Snell v6 replaces the older obfs options with mode.
+    if (snell_version == 6) {
+        if (!plugin.empty() || !host.empty() || !obfs_uri.empty())
+            return false;
+        if (!snell_mode.empty() && snell_mode != "default" &&
+            snell_mode != "unshaped" && snell_mode != "unsafe-raw")
+            return false;
+    } else {
+        const bool valid_obfs = plugin.empty() || plugin == "http" ||
+                                (plugin == "tls" && snell_version <= 3);
+        if (!snell_mode.empty() || !valid_obfs || (!obfs_uri.empty() && plugin != "http"))
+            return false;
+    }
+
     const uint16_t parsed_shadow_version = parseUint16Option(
         shadow_tls_version, 0);
     const bool has_shadow_tls =
         !shadow_tls_password.empty() ||
         !shadow_tls_sni.empty() ||
         !shadow_tls_version.empty();
-    const bool valid_obfs =
-        plugin.empty() || plugin == "http" ||
-        (plugin == "tls" && snell_version <= 3);
-    if (password.empty() || snell_version < 1 ||
-        snell_version > 6 ||
-        (!reuse_text.empty() && reuse.is_undef()) ||
-        !valid_obfs ||
-        (snell_version == 6 &&
-         (!plugin.empty() || !host.empty() ||
-          !obfs_uri.empty())) ||
-        (!obfs_uri.empty() && plugin != "http") ||
-        (!snell_udp_port.empty() &&
-         (parsed_udp_port == 0 || snell_version < 3)) ||
-        (snell_version == 6
-             ? (!snell_mode.empty() &&
-                snell_mode != "default" &&
-                snell_mode != "unshaped" &&
-                snell_mode != "unsafe-raw")
-             : !snell_mode.empty()) ||
-        (has_shadow_tls &&
-         (shadow_tls_password.empty() || !plugin.empty() ||
-          (parsed_shadow_version != 0 &&
-           parsed_shadow_version != 2 &&
-           parsed_shadow_version != 3) ||
-          (parsed_shadow_version == 3 &&
-           shadow_tls_sni.empty()))))
-        return false;
+    // Shadow TLS has its own version numbering. Only v3 requires SNI.
+    if (has_shadow_tls) {
+        if (shadow_tls_password.empty() || !plugin.empty())
+            return false;
+        if (parsed_shadow_version != 0 && parsed_shadow_version != 2 && parsed_shadow_version != 3)
+            return false;
+        if (parsed_shadow_version == 3 && shadow_tls_sni.empty())
+            return false;
+    }
     snellConstruct(node, SNELL_DEFAULT_GROUP, remarks, server,
                    port, password, plugin, host, obfs_uri,
                    static_cast<uint16_t>(snell_version), reuse,
@@ -427,6 +432,8 @@ bool readSurgeProxy(const string_array &configs, const std::string &remarks, Pro
             case "shadow-tls-sni"_hash:
             case "shadow-tls-password"_hash:
             case "shadow-tls-version"_hash:
+                // This Shadowsocks import path only handles simple-obfs.
+                // Dropping a Shadow TLS handshake would change the connection.
                 if (custom || ss)
                     return false;
                 break;
@@ -465,6 +472,7 @@ bool readSurgeProxy(const string_array &configs, const std::string &remarks, Pro
                 tls13 = value;
                 break;
             case "vmess-aead"_hash:
+                // The VMess constructor expects an alterId, with zero enabling AEAD.
                 aead = value == "true" ? "0" : "1";
                 break;
         }
@@ -535,10 +543,12 @@ bool readLegacyQuanX(const string_array &configs, const std::string &kind, Proxy
                 path = value;
                 break;
             case "over-tls"_hash:
+                // Xray takes a TLS mode. HTTP and Trojan compare the original boolean text.
                 if (!ss)
                     tls = xray ? (value == "true" ? "tls" : "") : value;
                 break;
             case "obfs"_hash:
+                // Legacy QuanX uses obfs for both Shadowsocks plugins and Xray transports.
                 if (ss) {
                     mode = value;
                     if (value == "http" || value == "tls")
@@ -574,6 +584,7 @@ bool readLegacyQuanX(const string_array &configs, const std::string &kind, Proxy
                 options += ";path=" + path;
             options += ";" + tls;
         }
+        // The ssr-protocol option distinguishes SSR from ordinary Shadowsocks.
         if (!protocol.empty())
             ssrConstruct(node, SSR_DEFAULT_GROUP, remarks, server, port, protocol, method,
                          mode, password, host, protoparam, udp, tfo, scv);

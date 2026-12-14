@@ -369,6 +369,110 @@ static bool buildShadowrocketMieruGroup(std::vector<const Proxy *> &members,
   return buildMieruSimpleUri(config, link);
 }
 
+static std::string hysteria2ShareLink(const Proxy &x) {
+  std::vector<std::string> query;
+  appendShareQuery(query, "insecure", x.AllowInsecure.get() ? "1" : "0");
+  appendShareQuery(query, "obfs", x.OBFSParam);
+  appendShareQuery(query, "obfs-password", x.OBFSPassword);
+  appendShareQuery(query, "sni", x.ServerName);
+  appendShareQuery(query, "pinSHA256", x.Fingerprint);
+  appendShareQuery(query, "ech", x.Hysteria2ECH);
+  appendShareQuery(query, "minPacketSize", x.Hysteria2GeckoMinPacketSize);
+  appendShareQuery(query, "maxPacketSize", x.Hysteria2GeckoMaxPacketSize);
+  if (!x.Hysteria2RealmUrl.empty()) {
+    // Realm URLs carry auth in the query and may already have parameters.
+    appendShareQuery(query, "auth", x.Password);
+    std::string link = "hysteria2+" + x.Hysteria2RealmUrl;
+    const std::string query_string = joinShareQuery(query);
+    if (!query_string.empty())
+      link += (link.find('?') == std::string::npos ? "?" : "&") +
+              query_string.substr(1);
+    return link + "#" + urlEncode(x.Remark);
+  }
+  const std::string port_spec = hysteria2PortSpec(x);
+  return "hysteria2://" +
+         (x.Password.empty() ? std::string() : urlEncode(x.Password) + "@") +
+         shareLinkHost(x.Hostname) + ":" + port_spec + "/" +
+         joinShareQuery(query) + "#" + urlEncode(x.Remark);
+}
+
+static void appendVlessTransportQuery(const Proxy &x,
+                                      std::vector<std::string> &query) {
+  const auto &fake_type = x.FakeType, &host = x.Host, &path = x.Path;
+  switch (hash_(x.TransferProtocol)) {
+  case "tcp"_hash:
+    appendShareQuery(query, "headerType", fake_type);
+    if (fake_type == "http") {
+      appendShareQuery(query, "host", host);
+      appendShareQuery(query, "path", path.empty() ? "/" : path);
+    }
+    break;
+  case "kcp"_hash:
+    appendShareQuery(query, "headerType", fake_type);
+    appendShareQuery(query, "seed", path);
+    break;
+  case "ws"_hash:
+  case "http"_hash:
+  case "httpupgrade"_hash:
+    appendShareQuery(query, "headerType", fake_type);
+    appendShareQuery(query, "host", host);
+    appendShareQuery(query, "path", path.empty() ? "/" : path);
+    break;
+  case "grpc"_hash:
+    appendShareQuery(query, "serviceName", x.GRPCServiceName);
+    appendShareQuery(query, "mode", x.GRPCMode);
+    appendShareQuery(query, "authority", xrayLinkOption(x, "authority"));
+    break;
+  case "xhttp"_hash:
+    appendShareQuery(query, "host", host);
+    appendShareQuery(query, "path", path.empty() ? "/" : path);
+    appendShareQuery(query, "mode", x.GRPCMode);
+    appendShareQuery(query, "extra", xrayLinkOption(x, "extra"));
+    break;
+  case "quic"_hash:
+    appendShareQuery(query, "headerType", fake_type);
+    appendShareQuery(query, "quicSecurity", x.QUICSecure);
+    appendShareQuery(query, "key", x.QUICSecret);
+    break;
+  default:
+    break;
+  }
+}
+
+static void appendTrojanTransportQuery(const Proxy &x,
+                                       std::vector<std::string> &query) {
+  // Trojan stores the gRPC service and QUIC key in Path, unlike VLESS.
+  const auto &transproto = x.TransferProtocol, &fake_type = x.FakeType,
+             &host = x.Host, &path = x.Path;
+  if (transproto == "tcp") {
+    appendShareQuery(query, "headerType", fake_type);
+    if (fake_type == "http") {
+      appendShareQuery(query, "host", host);
+      appendShareQuery(query, "path", path.empty() ? "/" : path);
+    }
+  } else if (transproto == "kcp") {
+    appendShareQuery(query, "headerType", fake_type);
+    appendShareQuery(query, "seed", path);
+  } else if (transproto == "ws" || transproto == "http" ||
+             transproto == "httpupgrade") {
+    appendShareQuery(query, "host", host);
+    appendShareQuery(query, "path", path.empty() ? "/" : path);
+  } else if (transproto == "grpc") {
+    appendShareQuery(query, "serviceName", path);
+    appendShareQuery(query, "mode", x.GRPCMode);
+    appendShareQuery(query, "authority", xrayLinkOption(x, "authority"));
+  } else if (transproto == "xhttp") {
+    appendShareQuery(query, "host", host);
+    appendShareQuery(query, "path", path.empty() ? "/" : path);
+    appendShareQuery(query, "mode", x.GRPCMode);
+    appendShareQuery(query, "extra", xrayLinkOption(x, "extra"));
+  } else if (transproto == "quic") {
+    appendShareQuery(query, "headerType", fake_type);
+    appendShareQuery(query, "quicSecurity", host);
+    appendShareQuery(query, "key", path);
+  }
+}
+
 static std::string proxyToSingleProfile(const std::vector<Proxy> &nodes,
                                         const SingleLinkProfile &profile,
                                         extra_settings &ext,
@@ -377,6 +481,8 @@ static std::string proxyToSingleProfile(const std::vector<Proxy> &nodes,
   generation_stats = TargetGenerationStats{};
   generation_stats.input_nodes = nodes.size();
   std::string proxyStr;
+  // Apply the output limit to the representation returned to the caller.
+  // The subscription uses one Base64 stream across all links and newlines.
   std::optional<BoundedOutputSink> plain_links;
   std::optional<Base64OutputSink> encoded_links;
   if (ext.nodelist)
@@ -396,6 +502,8 @@ static std::string proxyToSingleProfile(const std::vector<Proxy> &nodes,
   const bool hysteria2 = profile.hysteria2;
   const bool vless = profile.vless;
   const bool shadowrocket = profile.dialect == SingleLinkDialect::Shadowrocket;
+  // A Mieru resource can span nonadjacent nodes after filtering or sorting.
+  // Collect its bindings before emitting a link at the first surviving node.
   std::unordered_map<std::string, ShadowrocketMieruGroup> mieru_groups;
   if (shadowrocket) {
     for (const Proxy &node : nodes) {
@@ -414,11 +522,8 @@ static std::string proxyToSingleProfile(const std::vector<Proxy> &nodes,
                       &pbk = x.PublicKey, &sid = x.ShortId,
                       &fp = x.Fingerprint,
                       &packet_encoding = x.PacketEncoding,
-                      &fake_type = x.FakeType, &mode = x.GRPCMode,
-                      &obfs = x.OBFS, &obfsparam = x.OBFSParam,
-                      &obfsPassword = x.OBFSPassword, &id = x.UserId,
-                      &transproto = x.TransferProtocol, &host = x.Host,
-                      &tls = x.TLSStr, &path = x.Path;
+                      &obfs = x.OBFS, &id = x.UserId,
+                      &transproto = x.TransferProtocol, &tls = x.TLSStr;
     const std::vector<string> &alpns = x.AlpnList;
     std::string port = std::to_string(x.Port);
     switch (x.Type) {
@@ -464,36 +569,7 @@ static std::string proxyToSingleProfile(const std::vector<Proxy> &nodes,
     case ProxyType::Hysteria2:
       if (!hysteria2)
         continue;
-      {
-        std::vector<std::string> query;
-        appendShareQuery(query, "insecure",
-                         x.AllowInsecure.get() ? "1" : "0");
-        appendShareQuery(query, "obfs", obfsparam);
-        appendShareQuery(query, "obfs-password", obfsPassword);
-        appendShareQuery(query, "sni", sni);
-        appendShareQuery(query, "pinSHA256", x.Fingerprint);
-        appendShareQuery(query, "ech", x.Hysteria2ECH);
-        appendShareQuery(query, "minPacketSize",
-                         x.Hysteria2GeckoMinPacketSize);
-        appendShareQuery(query, "maxPacketSize",
-                         x.Hysteria2GeckoMaxPacketSize);
-        if (!x.Hysteria2RealmUrl.empty()) {
-          appendShareQuery(query, "auth", password);
-          proxyStr = "hysteria2+" + x.Hysteria2RealmUrl;
-          const std::string query_string = joinShareQuery(query);
-          if (!query_string.empty())
-            proxyStr += (proxyStr.find('?') == std::string::npos ? "?" : "&") +
-                        query_string.substr(1);
-          proxyStr += "#" + urlEncode(remark);
-        } else {
-          const std::string port_spec = hysteria2PortSpec(x);
-          proxyStr = "hysteria2://" +
-                     (password.empty() ? std::string()
-                                       : urlEncode(password) + "@") +
-                     shareLinkHost(hostname) + ":" + port_spec + "/" +
-                     joinShareQuery(query) + "#" + urlEncode(remark);
-        }
-      }
+      proxyStr = hysteria2ShareLink(x);
       break;
     case ProxyType::Hysteria:
       if (!shadowrocket)
@@ -553,6 +629,7 @@ static std::string proxyToSingleProfile(const std::vector<Proxy> &nodes,
         }
         if (!group.valid)
           continue;
+        // Count every represented binding even though the URI is written once.
         generation_tracker.markEmitted();
         if (group.written)
           continue;
@@ -580,44 +657,7 @@ static std::string proxyToSingleProfile(const std::vector<Proxy> &nodes,
           appendShareQuery(query, "alpn", join(alpns, ","));
         appendShareQuery(query, "sni", sni);
         appendShareQuery(query, "type", transproto);
-        switch (hash_(transproto)) {
-        case "tcp"_hash:
-          appendShareQuery(query, "headerType", fake_type);
-          if (fake_type == "http") {
-            appendShareQuery(query, "host", host);
-            appendShareQuery(query, "path", path.empty() ? "/" : path);
-          }
-          break;
-        case "kcp"_hash:
-          appendShareQuery(query, "headerType", fake_type);
-          appendShareQuery(query, "seed", path);
-          break;
-        case "ws"_hash:
-        case "http"_hash:
-        case "httpupgrade"_hash:
-          appendShareQuery(query, "headerType", fake_type);
-          appendShareQuery(query, "host", host);
-          appendShareQuery(query, "path", path.empty() ? "/" : path);
-          break;
-        case "grpc"_hash:
-          appendShareQuery(query, "serviceName", x.GRPCServiceName);
-          appendShareQuery(query, "mode", mode);
-          appendShareQuery(query, "authority", xrayLinkOption(x, "authority"));
-          break;
-        case "xhttp"_hash:
-          appendShareQuery(query, "host", host);
-          appendShareQuery(query, "path", path.empty() ? "/" : path);
-          appendShareQuery(query, "mode", mode);
-          appendShareQuery(query, "extra", xrayLinkOption(x, "extra"));
-          break;
-        case "quic"_hash:
-          appendShareQuery(query, "headerType", fake_type);
-          appendShareQuery(query, "quicSecurity", x.QUICSecure);
-          appendShareQuery(query, "key", x.QUICSecret);
-          break;
-        default:
-          break;
-        }
+        appendVlessTransportQuery(x, query);
         for (const char *key : {"fm", "ech", "pcs", "vcn", "pqv", "spx"})
           appendShareQuery(query, key, xrayLinkOption(x, key));
         proxyStr = "vless://" +
@@ -643,33 +683,7 @@ static std::string proxyToSingleProfile(const std::vector<Proxy> &nodes,
         if (!alpns.empty())
           appendShareQuery(query, "alpn", join(alpns, ","));
         appendShareQuery(query, "type", transproto);
-        if (transproto == "tcp") {
-          appendShareQuery(query, "headerType", fake_type);
-          if (fake_type == "http") {
-            appendShareQuery(query, "host", host);
-            appendShareQuery(query, "path", path.empty() ? "/" : path);
-          }
-        } else if (transproto == "kcp") {
-          appendShareQuery(query, "headerType", fake_type);
-          appendShareQuery(query, "seed", path);
-        } else if (transproto == "ws" || transproto == "http" ||
-                   transproto == "httpupgrade") {
-          appendShareQuery(query, "host", host);
-          appendShareQuery(query, "path", path.empty() ? "/" : path);
-        } else if (transproto == "grpc") {
-          appendShareQuery(query, "serviceName", path);
-          appendShareQuery(query, "mode", mode);
-          appendShareQuery(query, "authority", xrayLinkOption(x, "authority"));
-        } else if (transproto == "xhttp") {
-          appendShareQuery(query, "host", host);
-          appendShareQuery(query, "path", path.empty() ? "/" : path);
-          appendShareQuery(query, "mode", mode);
-          appendShareQuery(query, "extra", xrayLinkOption(x, "extra"));
-        } else if (transproto == "quic") {
-          appendShareQuery(query, "headerType", fake_type);
-          appendShareQuery(query, "quicSecurity", host);
-          appendShareQuery(query, "key", path);
-        }
+        appendTrojanTransportQuery(x, query);
         for (const char *key : {"fm", "ech", "pcs", "vcn"})
           appendShareQuery(query, key, xrayLinkOption(x, key));
         proxyStr = "trojan://" + urlEncode(password) + "@" +
@@ -785,6 +799,7 @@ std::string proxyToSSD(std::vector<Proxy> &nodes, std::string &group,
   TargetGenerationStats &generation_stats = ext.target_generation_stats;
   generation_stats = TargetGenerationStats{};
   generation_stats.input_nodes = nodes.size();
+  // The ssd:// prefix counts toward the limit but stays outside the Base64 data.
   Base64OutputSink encoded(max_output_bytes);
   encoded.prepend("ssd://");
   rapidjson::Writer<Base64OutputSink> writer(encoded);
@@ -803,6 +818,7 @@ std::string proxyToSSD(std::vector<Proxy> &nodes, std::string &group,
   writer.Key("password");
   writer.String("password");
   if (!userinfo.empty()) {
+    // Subscription headers report bytes while SSD traffic fields use GiB.
     const auto fields = parseSubscriptionUserInfoFields(userinfo);
     double used = (to_number(fields.upload, 0.0) +
                    to_number(fields.download, 0.0)) /
@@ -855,6 +871,7 @@ std::string proxyToSSD(std::vector<Proxy> &nodes, std::string &group,
       writer.EndObject();
       break;
     case ProxyType::ShadowsocksR:
+      // SSD has no SSR protocol or obfuscation fields. Only plain SS fits.
       if (std::count(ss_ciphers.begin(), ss_ciphers.end(), method) > 0 &&
           protocol == "origin" && obfs == "plain") {
         writer.StartObject();
@@ -877,6 +894,7 @@ std::string proxyToSSD(std::vector<Proxy> &nodes, std::string &group,
     default:
       continue;
     }
+    // Keep IDs contiguous when unsupported entries are skipped.
     index++;
     generation_tracker.markEmitted();
   }

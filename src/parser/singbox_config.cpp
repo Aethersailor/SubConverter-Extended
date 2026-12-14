@@ -319,6 +319,8 @@ bool explodeSingboxSnellNode(const rapidjson::Value &singboxNode,
         mode = singboxNode["mode"].GetString();
     }
 
+    // Version 4 uses HTTP obfuscation and accepts "none" for a bare connection.
+    // Version 6 uses mode instead and imposes its own PSK length limits.
     if (version == 4) {
         if (!mode.empty() || (obfs != "" && obfs != "none" && obfs != "http") ||
             (!obfs_host.empty() && obfs != "http"))
@@ -333,6 +335,8 @@ bool explodeSingboxSnellNode(const rapidjson::Value &singboxNode,
             return reject("version-6-fields");
     }
 
+    // An empty network means both transports. Preserve UDP-only separately
+    // because the shared UDP flag cannot distinguish it from that default.
     snellConstruct(node, SNELL_DEFAULT_GROUP, remarks, server,
                    std::to_string(port), password, obfs, obfs_host, "",
                    static_cast<uint16_t>(version), reuse,
@@ -396,6 +400,7 @@ struct SingboxProxy {
     bool readTls();
     bool readXray(Proxy &node, const std::string &type, bool surge_vless);
     bool readHysteria(Proxy &node, bool version2);
+    bool readNaive(Proxy &node);
 };
 
 bool SingboxProxy::readTls() {
@@ -472,6 +477,7 @@ bool SingboxProxy::parse(Proxy &node, bool surge_vless) {
         case "snell"_hash:
             return explodeSingboxSnellNode(singboxNode, node);
         case "wireguard"_hash:
+            // The endpoints array uses a separate WireGuard schema.
             return explodeSingboxWireGuardNode(singboxNode, false, node);
         case "http"_hash:
             httpConstruct(node, "", ps, server, port, GetMember(singboxNode, "username"),
@@ -506,45 +512,8 @@ bool SingboxProxy::parse(Proxy &node, bool surge_vless) {
             node.ShortId = sid;
             break;
         }
-        case "naive"_hash: {
-            std::string user, password;
-            if (tls != "tls" && tls != "reality")
-                return false;
-            user = GetMember(singboxNode, "username");
-            password = GetMember(singboxNode, "password");
-            if (password.empty())
-                return false;
-            bool naive_quic = false;
-            uint32_t insecure_concurrency = 0;
-            if (singboxNode.HasMember("quic")) {
-                if (!singboxNode["quic"].IsBool())
-                    return false;
-                naive_quic = singboxNode["quic"].GetBool();
-            }
-            if (singboxNode.HasMember("insecure_concurrency")) {
-                if (!singboxNode["insecure_concurrency"].IsUint())
-                    return false;
-                insecure_concurrency =
-                    singboxNode["insecure_concurrency"].GetUint();
-            }
-            naiveConstruct(node, NAIVE_DEFAULT_GROUP, ps, port,
-                           user, password, server, alpnList,
-                           fingerprint, sni, scv, naive_quic,
-                           insecure_concurrency);
-            node.TLSStr = tls;
-            node.PublicKey = pbk;
-            node.ShortId = sid;
-            node.CongestionControl =
-                GetMember(singboxNode,
-                          "quic_congestion_control");
-            if (singboxNode.HasMember("udp_over_tcp")) {
-                if (!singboxNode["udp_over_tcp"].IsBool())
-                    return false;
-                node.NaiveUot =
-                    singboxNode["udp_over_tcp"].GetBool();
-            }
-            break;
-        }
+        case "naive"_hash:
+            return readNaive(node);
         case "tuic"_hash: {
             std::string password, id, congestion_control, udp_relay_mode;
             tribool rrt;
@@ -568,6 +537,40 @@ bool SingboxProxy::parse(Proxy &node, bool surge_vless) {
         }
         default:
             return false;
+    }
+    return true;
+}
+
+bool SingboxProxy::readNaive(Proxy &node) {
+    if (tls != "tls" && tls != "reality")
+        return false;
+    const auto user = GetMember(singboxNode, "username");
+    const auto password = GetMember(singboxNode, "password");
+    if (password.empty())
+        return false;
+
+    bool naive_quic = false;
+    uint32_t insecure_concurrency = 0;
+    if (singboxNode.HasMember("quic")) {
+        if (!singboxNode["quic"].IsBool())
+            return false;
+        naive_quic = singboxNode["quic"].GetBool();
+    }
+    if (singboxNode.HasMember("insecure_concurrency")) {
+        if (!singboxNode["insecure_concurrency"].IsUint())
+            return false;
+        insecure_concurrency = singboxNode["insecure_concurrency"].GetUint();
+    }
+    naiveConstruct(node, NAIVE_DEFAULT_GROUP, ps, port, user, password, server, alpnList,
+                   fingerprint, sni, scv, naive_quic, insecure_concurrency);
+    node.TLSStr = tls;
+    node.PublicKey = pbk;
+    node.ShortId = sid;
+    node.CongestionControl = GetMember(singboxNode, "quic_congestion_control");
+    if (singboxNode.HasMember("udp_over_tcp")) {
+        if (!singboxNode["udp_over_tcp"].IsBool())
+            return false;
+        node.NaiveUot = singboxNode["udp_over_tcp"].GetBool();
     }
     return true;
 }

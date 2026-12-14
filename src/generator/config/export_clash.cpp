@@ -435,6 +435,181 @@ void fillClashStringSequence(YAML::Node target, const string_array &values) {
     target[index] = values[index];
 }
 
+void addClashShadowsocksPlugin(YAML::Node &singleproxy, const Proxy &x,
+                               tribool scv) {
+  const auto pluginopts = replaceAllDistinct(x.PluginOption, ";", "&");
+  switch (hash_(x.Plugin)) {
+  case "simple-obfs"_hash:
+  case "obfs-local"_hash:
+    singleproxy["plugin"] = "obfs";
+    singleproxy["plugin-opts"]["mode"] =
+        urlDecode(getUrlArg(pluginopts, "obfs"));
+    singleproxy["plugin-opts"]["host"] =
+        urlDecode(getUrlArg(pluginopts, "obfs-host"));
+    break;
+  case "v2ray-plugin"_hash:
+    singleproxy["plugin"] = "v2ray-plugin";
+    singleproxy["plugin-opts"]["mode"] = getUrlArg(pluginopts, "mode");
+    singleproxy["plugin-opts"]["host"] = getUrlArg(pluginopts, "host");
+    singleproxy["plugin-opts"]["path"] = getUrlArg(pluginopts, "path");
+    singleproxy["plugin-opts"]["tls"] =
+        pluginopts.find("tls") != std::string::npos;
+    singleproxy["plugin-opts"]["mux"] =
+        pluginopts.find("mux") != std::string::npos;
+    if (!scv.is_undef())
+      singleproxy["plugin-opts"]["skip-cert-verify"] = scv.get();
+    break;
+  }
+}
+
+bool addClashV2RayTransport(YAML::Node &singleproxy, const Proxy &x,
+                            bool new_field_name) {
+  const bool vless = x.Type == ProxyType::VLESS;
+  switch (hash_(x.TransferProtocol)) {
+  case "tcp"_hash:
+    if (vless)
+      singleproxy["network"] = x.TransferProtocol;
+    break;
+  case "ws"_hash:
+    singleproxy["network"] = x.TransferProtocol;
+    if (new_field_name) {
+      singleproxy["ws-opts"]["path"] = x.Path;
+      if (!x.Host.empty())
+        singleproxy["ws-opts"]["headers"]["Host"] = x.Host;
+      if (!x.Edge.empty())
+        singleproxy["ws-opts"]["headers"]["Edge"] = x.Edge;
+      if (vless && !x.V2rayHttpUpgrade.is_undef()) {
+        singleproxy["ws-opts"]["v2ray-http-upgrade"] =
+            x.V2rayHttpUpgrade.get();
+      }
+    } else {
+      singleproxy["ws-path"] = x.Path;
+      if (!x.Host.empty())
+        singleproxy["ws-headers"]["Host"] = x.Host;
+      if (!x.Edge.empty())
+        singleproxy["ws-headers"]["Edge"] = x.Edge;
+    }
+    break;
+  case "http"_hash:
+    singleproxy["network"] = x.TransferProtocol;
+    singleproxy["http-opts"]["method"] = "GET";
+    singleproxy["http-opts"]["path"].push_back(x.Path);
+    if (!x.Host.empty())
+      singleproxy["http-opts"]["headers"]["Host"].push_back(x.Host);
+    if (!x.Edge.empty())
+      singleproxy["http-opts"]["headers"]["Edge"].push_back(x.Edge);
+    break;
+  case "h2"_hash:
+    singleproxy["network"] = x.TransferProtocol;
+    singleproxy["h2-opts"]["path"] = x.Path;
+    if (!x.Host.empty())
+      singleproxy["h2-opts"]["host"].push_back(x.Host);
+    break;
+  case "grpc"_hash:
+    singleproxy["network"] = x.TransferProtocol;
+    if (vless) {
+      singleproxy["grpc-opts"]["grpc-mode"] = x.GRPCMode;
+      singleproxy["grpc-opts"]["grpc-service-name"] = x.GRPCServiceName;
+    } else {
+      singleproxy["servername"] = x.Host;
+      singleproxy["grpc-opts"]["grpc-service-name"] = x.Path;
+    }
+    break;
+  default:
+    return false;
+  }
+  return true;
+}
+
+void addClashVlessTlsOptions(YAML::Node &singleproxy, const Proxy &x,
+                             tribool scv) {
+  if (!scv.is_undef())
+    singleproxy["skip-cert-verify"] = scv.get();
+  if (!x.PublicKey.empty()) {
+    singleproxy["reality-opts"]["public-key"] = x.PublicKey;
+  }
+  if (!x.ServerName.empty())
+    singleproxy["servername"] = x.ServerName;
+  if (!x.ShortId.empty()) {
+    singleproxy["reality-opts"]["short-id"] = "" + x.ShortId;
+  }
+  if (!x.PublicKey.empty() || x.Flow == "xtls-rprx-vision") {
+    singleproxy["client-fingerprint"] = "chrome";
+  }
+  if (!x.Fingerprint.empty()) {
+    singleproxy["client-fingerprint"] = x.Fingerprint;
+  }
+}
+
+void addClashSnellObfs(YAML::Node &singleproxy, const Proxy &x) {
+  const std::string snell_obfs =
+      !x.ShadowTLSPassword.empty() ? "shadow-tls" : x.OBFS;
+  if (!snell_obfs.empty()) {
+    singleproxy["obfs-opts"]["mode"] = snell_obfs;
+    const std::string &snell_host = x.ShadowTLSSNI.empty()
+                                        ? x.Host
+                                        : x.ShadowTLSSNI;
+    if (!snell_host.empty())
+      singleproxy["obfs-opts"]["host"] = snell_host;
+  }
+  if (snell_obfs == "shadow-tls") {
+    if (!x.ShadowTLSPassword.empty())
+      singleproxy["obfs-opts"]["password"] = x.ShadowTLSPassword;
+    if (x.ShadowTLSVersion > 0)
+      singleproxy["obfs-opts"]["version"] = x.ShadowTLSVersion;
+    if (!x.AlpnList.empty())
+      singleproxy["obfs-opts"]["alpn"] = x.AlpnList;
+  }
+}
+
+void addClashWireGuardPeers(YAML::Node &singleproxy, const Proxy &x) {
+  const auto peers = wireGuardPeers(x);
+  if (peers.size() == 1) {
+    const WireGuardPeer &peer = peers.front();
+    singleproxy["server"] = peer.Hostname;
+    singleproxy["port"] = peer.Port;
+    singleproxy["public-key"] = peer.PublicKey;
+    if (!peer.PreSharedKey.empty())
+      singleproxy["pre-shared-key"] = peer.PreSharedKey;
+    if (!peer.Reserved.empty())
+      for (const std::string &value : split(peer.Reserved, ","))
+        singleproxy["reserved"].push_back(to_int(trim(value), 0));
+  } else {
+    singleproxy.remove("server");
+    singleproxy.remove("port");
+    for (const WireGuardPeer &peer : peers) {
+      YAML::Node yaml_peer;
+      yaml_peer["server"] = peer.Hostname;
+      yaml_peer["port"] = peer.Port;
+      yaml_peer["public-key"] = peer.PublicKey;
+      if (!peer.PreSharedKey.empty())
+        yaml_peer["pre-shared-key"] = peer.PreSharedKey;
+      if (!peer.AllowedIPs.empty())
+        for (const std::string &allowed : split(peer.AllowedIPs, ","))
+          yaml_peer["allowed-ips"].push_back(trim(allowed));
+      if (!peer.Reserved.empty())
+        for (const std::string &value : split(peer.Reserved, ","))
+          yaml_peer["reserved"].push_back(to_int(trim(value), 0));
+      if (peer.KeepAlive > 0)
+        yaml_peer["persistent-keepalive"] = peer.KeepAlive;
+      singleproxy["peers"].push_back(yaml_peer);
+    }
+  }
+}
+
+void addClashHysteriaTls(YAML::Node &singleproxy, const Proxy &x, tribool scv) {
+  if (!x.ServerName.empty())
+    singleproxy["sni"] = x.ServerName;
+  if (!scv.is_undef())
+    singleproxy["skip-cert-verify"] = scv.get();
+  if (x.Insecure == "1")
+    singleproxy["skip-cert-verify"] = true;
+  if (!x.AlpnList.empty())
+    singleproxy["alpn"] = x.AlpnList;
+  else if (!x.Alpn.empty())
+    singleproxy["alpn"].push_back(x.Alpn);
+}
+
 void forEachClashProxy(
     std::vector<Proxy> &nodes, bool clashR, const extra_settings &ext,
     const std::function<void(const Proxy &, const YAML::Node &)> &emit) {
@@ -486,29 +661,7 @@ void forEachClashProxy(
       singleproxy["type"] = "ss";
       singleproxy["cipher"] = x.EncryptMethod;
       singleproxy["password"] = buildYamlString(x.Password);
-      const auto pluginopts = replaceAllDistinct(x.PluginOption, ";", "&");
-      switch (hash_(x.Plugin)) {
-      case "simple-obfs"_hash:
-      case "obfs-local"_hash:
-        singleproxy["plugin"] = "obfs";
-        singleproxy["plugin-opts"]["mode"] =
-            urlDecode(getUrlArg(pluginopts, "obfs"));
-        singleproxy["plugin-opts"]["host"] =
-            urlDecode(getUrlArg(pluginopts, "obfs-host"));
-        break;
-      case "v2ray-plugin"_hash:
-        singleproxy["plugin"] = "v2ray-plugin";
-        singleproxy["plugin-opts"]["mode"] = getUrlArg(pluginopts, "mode");
-        singleproxy["plugin-opts"]["host"] = getUrlArg(pluginopts, "host");
-        singleproxy["plugin-opts"]["path"] = getUrlArg(pluginopts, "path");
-        singleproxy["plugin-opts"]["tls"] =
-            pluginopts.find("tls") != std::string::npos;
-        singleproxy["plugin-opts"]["mux"] =
-            pluginopts.find("mux") != std::string::npos;
-        if (!scv.is_undef())
-          singleproxy["plugin-opts"]["skip-cert-verify"] = scv.get();
-        break;
-      }
+      addClashShadowsocksPlugin(singleproxy, x, scv);
       break;
     }
     case ProxyType::VMess:
@@ -527,48 +680,8 @@ void forEachClashProxy(
         singleproxy["skip-cert-verify"] = scv.get();
       if (!x.ServerName.empty())
         singleproxy["servername"] = x.ServerName;
-      switch (hash_(x.TransferProtocol)) {
-      case "tcp"_hash:
-        break;
-      case "ws"_hash:
-        singleproxy["network"] = x.TransferProtocol;
-        if (ext.clash_new_field_name) {
-          singleproxy["ws-opts"]["path"] = x.Path;
-          if (!x.Host.empty())
-            singleproxy["ws-opts"]["headers"]["Host"] = x.Host;
-          if (!x.Edge.empty())
-            singleproxy["ws-opts"]["headers"]["Edge"] = x.Edge;
-        } else {
-          singleproxy["ws-path"] = x.Path;
-          if (!x.Host.empty())
-            singleproxy["ws-headers"]["Host"] = x.Host;
-          if (!x.Edge.empty())
-            singleproxy["ws-headers"]["Edge"] = x.Edge;
-        }
-        break;
-      case "http"_hash:
-        singleproxy["network"] = x.TransferProtocol;
-        singleproxy["http-opts"]["method"] = "GET";
-        singleproxy["http-opts"]["path"].push_back(x.Path);
-        if (!x.Host.empty())
-          singleproxy["http-opts"]["headers"]["Host"].push_back(x.Host);
-        if (!x.Edge.empty())
-          singleproxy["http-opts"]["headers"]["Edge"].push_back(x.Edge);
-        break;
-      case "h2"_hash:
-        singleproxy["network"] = x.TransferProtocol;
-        singleproxy["h2-opts"]["path"] = x.Path;
-        if (!x.Host.empty())
-          singleproxy["h2-opts"]["host"].push_back(x.Host);
-        break;
-      case "grpc"_hash:
-        singleproxy["network"] = x.TransferProtocol;
-        singleproxy["servername"] = x.Host;
-        singleproxy["grpc-opts"]["grpc-service-name"] = x.Path;
-        break;
-      default:
+      if (!addClashV2RayTransport(singleproxy, x, ext.clash_new_field_name))
         continue;
-      }
       break;
     case ProxyType::ShadowsocksR:
       // ignoring all nodes with unsupported obfs, protocols and encryption
@@ -663,26 +776,7 @@ void forEachClashProxy(
         singleproxy["reuse"] = x.SnellReuse.get();
       if (udp && x.SnellVersion >= 3 && x.SnellVersion <= 5)
         singleproxy["udp"] = true;
-      {
-        const std::string snell_obfs =
-            !x.ShadowTLSPassword.empty() ? "shadow-tls" : x.OBFS;
-        if (!snell_obfs.empty()) {
-          singleproxy["obfs-opts"]["mode"] = snell_obfs;
-          const std::string &snell_host = x.ShadowTLSSNI.empty()
-                                              ? x.Host
-                                              : x.ShadowTLSSNI;
-          if (!snell_host.empty())
-            singleproxy["obfs-opts"]["host"] = snell_host;
-        }
-        if (snell_obfs == "shadow-tls") {
-          if (!x.ShadowTLSPassword.empty())
-            singleproxy["obfs-opts"]["password"] = x.ShadowTLSPassword;
-          if (x.ShadowTLSVersion > 0)
-            singleproxy["obfs-opts"]["version"] = x.ShadowTLSVersion;
-          if (!x.AlpnList.empty())
-            singleproxy["obfs-opts"]["alpn"] = x.AlpnList;
-        }
-      }
+      addClashSnellObfs(singleproxy, x);
       if (!x.Fingerprint.empty())
         singleproxy["client-fingerprint"] = x.Fingerprint;
       break;
@@ -703,40 +797,7 @@ void forEachClashProxy(
           }
         }
       }
-      {
-        const auto peers = wireGuardPeers(x);
-        if (peers.size() == 1) {
-          const WireGuardPeer &peer = peers.front();
-          singleproxy["server"] = peer.Hostname;
-          singleproxy["port"] = peer.Port;
-          singleproxy["public-key"] = peer.PublicKey;
-          if (!peer.PreSharedKey.empty())
-            singleproxy["pre-shared-key"] = peer.PreSharedKey;
-          if (!peer.Reserved.empty())
-            for (const std::string &value : split(peer.Reserved, ","))
-              singleproxy["reserved"].push_back(to_int(trim(value), 0));
-        } else {
-          singleproxy.remove("server");
-          singleproxy.remove("port");
-          for (const WireGuardPeer &peer : peers) {
-            YAML::Node yaml_peer;
-            yaml_peer["server"] = peer.Hostname;
-            yaml_peer["port"] = peer.Port;
-            yaml_peer["public-key"] = peer.PublicKey;
-            if (!peer.PreSharedKey.empty())
-              yaml_peer["pre-shared-key"] = peer.PreSharedKey;
-            if (!peer.AllowedIPs.empty())
-              for (const std::string &allowed : split(peer.AllowedIPs, ","))
-                yaml_peer["allowed-ips"].push_back(trim(allowed));
-            if (!peer.Reserved.empty())
-              for (const std::string &value : split(peer.Reserved, ","))
-                yaml_peer["reserved"].push_back(to_int(trim(value), 0));
-            if (peer.KeepAlive > 0)
-              yaml_peer["persistent-keepalive"] = peer.KeepAlive;
-            singleproxy["peers"].push_back(yaml_peer);
-          }
-        }
-      }
+      addClashWireGuardPeers(singleproxy, x);
       if (!x.DnsServers.empty())
         singleproxy["dns"] = x.DnsServers;
       if (x.Mtu > 0)
@@ -761,16 +822,7 @@ void forEachClashProxy(
       }
       if (!x.FakeType.empty())
         singleproxy["protocol"] = x.FakeType;
-      if (!x.ServerName.empty())
-        singleproxy["sni"] = x.ServerName;
-      if (!scv.is_undef())
-        singleproxy["skip-cert-verify"] = scv.get();
-      if (x.Insecure == "1")
-        singleproxy["skip-cert-verify"] = true;
-      if (!x.AlpnList.empty())
-        singleproxy["alpn"] = x.AlpnList;
-      else if (!x.Alpn.empty())
-        singleproxy["alpn"].push_back(x.Alpn);
+      addClashHysteriaTls(singleproxy, x, scv);
       if (!x.OBFSParam.empty())
         singleproxy["obfs"] = x.OBFSParam;
       break;
@@ -911,69 +963,9 @@ void forEachClashProxy(
       }
       if (!x.Flow.empty())
         singleproxy["flow"] = x.Flow;
-      if (!scv.is_undef())
-        singleproxy["skip-cert-verify"] = scv.get();
-      if (!x.PublicKey.empty()) {
-        singleproxy["reality-opts"]["public-key"] = x.PublicKey;
-      }
-      if (!x.ServerName.empty())
-        singleproxy["servername"] = x.ServerName;
-      if (!x.ShortId.empty()) {
-        singleproxy["reality-opts"]["short-id"] = "" + x.ShortId;
-      }
-      if (!x.PublicKey.empty() || x.Flow == "xtls-rprx-vision") {
-        singleproxy["client-fingerprint"] = "chrome";
-      }
-      if (!x.Fingerprint.empty()) {
-        singleproxy["client-fingerprint"] = x.Fingerprint;
-      }
-      switch (hash_(x.TransferProtocol)) {
-      case "tcp"_hash:
-        singleproxy["network"] = x.TransferProtocol;
-        break;
-      case "ws"_hash:
-        singleproxy["network"] = x.TransferProtocol;
-        if (ext.clash_new_field_name) {
-          singleproxy["ws-opts"]["path"] = x.Path;
-          if (!x.Host.empty())
-            singleproxy["ws-opts"]["headers"]["Host"] = x.Host;
-          if (!x.Edge.empty())
-            singleproxy["ws-opts"]["headers"]["Edge"] = x.Edge;
-          if (!x.V2rayHttpUpgrade.is_undef()) {
-            singleproxy["ws-opts"]["v2ray-http-upgrade"] =
-                x.V2rayHttpUpgrade.get();
-          }
-        } else {
-          singleproxy["ws-path"] = x.Path;
-          if (!x.Host.empty())
-            singleproxy["ws-headers"]["Host"] = x.Host;
-          if (!x.Edge.empty())
-            singleproxy["ws-headers"]["Edge"] = x.Edge;
-        }
-        break;
-      case "http"_hash:
-        singleproxy["network"] = x.TransferProtocol;
-        singleproxy["http-opts"]["method"] = "GET";
-        singleproxy["http-opts"]["path"].push_back(x.Path);
-        if (!x.Host.empty())
-          singleproxy["http-opts"]["headers"]["Host"].push_back(x.Host);
-        if (!x.Edge.empty())
-          singleproxy["http-opts"]["headers"]["Edge"].push_back(x.Edge);
-        break;
-      case "h2"_hash:
-        singleproxy["network"] = x.TransferProtocol;
-        singleproxy["h2-opts"]["path"] = x.Path;
-        if (!x.Host.empty())
-          singleproxy["h2-opts"]["host"].push_back(x.Host);
-        break;
-      case "grpc"_hash:
-        singleproxy["network"] = x.TransferProtocol;
-        singleproxy["grpc-opts"]["grpc-mode"] = x.GRPCMode;
-        singleproxy["grpc-opts"]["grpc-service-name"] = x.GRPCServiceName;
-        break;
-      default:
+      addClashVlessTlsOptions(singleproxy, x, scv);
+      if (!addClashV2RayTransport(singleproxy, x, ext.clash_new_field_name))
         continue;
-      }
       break;
     default:
       continue;
@@ -1395,6 +1387,9 @@ std::string proxyToClash(std::vector<Proxy> &nodes,
       !ext.rule_prepend.empty() || !ext.rule_append.empty();
   const std::string rules_field_name =
       ext.clash_new_field_name ? "rules" : "Rule";
+  // Both generators replace the rule sequence when external rules are set.
+  // Keep a separate copy so the final merge can restore the template rules
+  // exactly once, between the prepended rules and the generated rules.
   string_array original_rules;
   if (has_external_rules &&
       yamlnode[rules_field_name].IsDefined() &&
@@ -1474,6 +1469,8 @@ std::string proxyToClash(std::vector<Proxy> &nodes,
     return dump_document();
   }
 
+  // A bounded response must account for the rules and the rest of the YAML
+  // in one emission. Only unlimited output can append a separate rule string.
   if (max_output_bytes != std::numeric_limits<size_t>::max()) {
     rulesetToClash(yamlnode, ruleset_content_array,
                    ext.overwrite_original_rules, ext.clash_new_field_name,

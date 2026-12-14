@@ -77,7 +77,7 @@ void prepareSchedule(Settings &next, const Settings &previous) {
                                  &info);
         }
         context.eval(script);
-      } catch (qjs::exception) {
+      } catch (const qjs::exception &) {
         script_print_stack(context);
       }
     });

@@ -160,6 +160,50 @@ bool v2rayProfileShadowsocksIsSupported(const Proxy &proxy,
          supported.end();
 }
 
+std::string v2rayHysteria2Obfs(const Proxy &proxy) {
+  return toLower(trim(proxy.OBFSParam.empty() ? proxy.OBFS : proxy.OBFSParam));
+}
+
+bool v2rayProfileHysteria2IsSupported(const Proxy &proxy,
+                                      V2RayClientTarget target) {
+  const std::string obfs = v2rayHysteria2Obfs(proxy);
+  if (proxy.Password.empty() ||
+      (!proxy.OBFS.empty() && !proxy.OBFSParam.empty() &&
+       toLower(trim(proxy.OBFS)) != obfs))
+    return false;
+  if ((!obfs.empty() && obfs != "salamander" && obfs != "gecko") ||
+      (obfs.empty() != proxy.OBFSPassword.empty()))
+    return false;
+  if (!proxy.TLSStr.empty() && toLower(trim(proxy.TLSStr)) != "tls")
+    return false;
+  if (target == V2RayClientTarget::V2RayN &&
+      (!proxy.Alpn.empty() || !proxy.AlpnList.empty()))
+    return false;
+  if (target == V2RayClientTarget::V2RayNG &&
+      (!proxy.Hysteria2RealmUrl.empty() || obfs == "gecko" ||
+       !proxy.PublicKey.empty()))
+    return false;
+  if (obfs == "gecko") {
+    const std::string minimum =
+        proxy.Hysteria2GeckoMinPacketSize.empty()
+            ? std::string("512")
+            : proxy.Hysteria2GeckoMinPacketSize;
+    const std::string maximum =
+        proxy.Hysteria2GeckoMaxPacketSize.empty()
+            ? std::string("1200")
+            : proxy.Hysteria2GeckoMaxPacketSize;
+    if (!regMatch(minimum, "^[1-9][0-9]*$") ||
+        !regMatch(maximum, "^[1-9][0-9]*$") || minimum.size() > 4 ||
+        maximum.size() > 4 || to_int(minimum, 0) > to_int(maximum, 0) ||
+        to_int(maximum, 0) > 2048)
+      return false;
+  } else if (!proxy.Hysteria2GeckoMinPacketSize.empty() ||
+             !proxy.Hysteria2GeckoMaxPacketSize.empty()) {
+    return false;
+  }
+  return true;
+}
+
 void writeV2RayTlsProfile(V2RayProfileWriter &writer, const Proxy &proxy,
                           const extra_settings &ext,
                           const std::string &security) {
@@ -228,10 +272,31 @@ void writeV2RayTransportProfile(V2RayProfileWriter &writer,
   writer.EndObject();
 }
 
+void writeV2RayHysteria2Options(V2RayProfileWriter &writer,
+                               const Proxy &proxy) {
+  writeV2RayProfileString(writer, "SalamanderPass", proxy.OBFSPassword);
+  writeV2RayProfileString(writer, "Hy2RealmUrl",
+                          proxy.Hysteria2RealmUrl);
+  if (v2rayHysteria2Obfs(proxy) == "gecko") {
+    writeV2RayProfileString(
+        writer, "GeckoMinPacketSize",
+        proxy.Hysteria2GeckoMinPacketSize.empty()
+            ? std::string("512")
+            : proxy.Hysteria2GeckoMinPacketSize);
+    writeV2RayProfileString(
+        writer, "GeckoMaxPacketSize",
+        proxy.Hysteria2GeckoMaxPacketSize.empty()
+            ? std::string("1200")
+            : proxy.Hysteria2GeckoMaxPacketSize);
+  }
+}
+
 bool writeV2RayProfilePayload(const Proxy &proxy, V2RayClientTarget target,
                               const extra_settings &ext,
                               const WireGuardPeer *wireguard_peer,
                               std::string &scheme, std::string &payload) {
+  // WireGuard takes its address and port from each peer. Validate those
+  // endpoints in the protocol branch, since the parent may have neither.
   if (!v2rayProfileCommonIsSafe(proxy) && !wireguard_peer)
     return false;
 
@@ -296,41 +361,8 @@ bool writeV2RayProfilePayload(const Proxy &proxy, V2RayClientTarget target,
     xray_transport = true;
     break;
   case ProxyType::Hysteria2:
-    {
-      const std::string obfs = toLower(trim(
-          proxy.OBFSParam.empty() ? proxy.OBFS : proxy.OBFSParam));
-      if (proxy.Password.empty() ||
-          (!proxy.OBFS.empty() && !proxy.OBFSParam.empty() &&
-           toLower(trim(proxy.OBFS)) != toLower(trim(proxy.OBFSParam))) ||
-          (!obfs.empty() && obfs != "salamander" && obfs != "gecko") ||
-          ((obfs == "salamander" || obfs == "gecko") !=
-           !proxy.OBFSPassword.empty()) ||
-          (!proxy.TLSStr.empty() && toLower(trim(proxy.TLSStr)) != "tls") ||
-          (target == V2RayClientTarget::V2RayN &&
-           (!proxy.Alpn.empty() || !proxy.AlpnList.empty())) ||
-          (target == V2RayClientTarget::V2RayNG &&
-           (!proxy.Hysteria2RealmUrl.empty() || obfs == "gecko" ||
-            !proxy.PublicKey.empty())))
-        return false;
-      if (obfs == "gecko") {
-        const std::string minimum =
-            proxy.Hysteria2GeckoMinPacketSize.empty()
-                ? std::string("512")
-                : proxy.Hysteria2GeckoMinPacketSize;
-        const std::string maximum =
-            proxy.Hysteria2GeckoMaxPacketSize.empty()
-                ? std::string("1200")
-                : proxy.Hysteria2GeckoMaxPacketSize;
-        if (!regMatch(minimum, "^[1-9][0-9]*$") ||
-            !regMatch(maximum, "^[1-9][0-9]*$") || minimum.size() > 4 ||
-            maximum.size() > 4 || to_int(minimum, 0) > to_int(maximum, 0) ||
-            to_int(maximum, 0) > 2048)
-          return false;
-      } else if (!proxy.Hysteria2GeckoMinPacketSize.empty() ||
-                 !proxy.Hysteria2GeckoMaxPacketSize.empty()) {
-        return false;
-      }
-    }
+    if (!v2rayProfileHysteria2IsSupported(proxy, target))
+      return false;
     config_type = 7;
     scheme = "hysteria2";
     security = "tls";
@@ -424,15 +456,15 @@ bool writeV2RayProfilePayload(const Proxy &proxy, V2RayClientTarget target,
   writer.Int(config_type);
   writer.Key("ConfigVersion");
   writer.Int(4);
+  // v2rayN needs an explicit core for these profiles. Plain Hysteria2 can
+  // use the default core unless the link requests Realm or Gecko.
   if (target == V2RayClientTarget::V2RayN &&
       (proxy.Type == ProxyType::Shadowsocks ||
        proxy.Type == ProxyType::TUIC || proxy.Type == ProxyType::AnyTLS ||
        proxy.Type == ProxyType::Naive ||
        (proxy.Type == ProxyType::Hysteria2 &&
         (!proxy.Hysteria2RealmUrl.empty() ||
-         toLower(trim(proxy.OBFSParam.empty() ? proxy.OBFS
-                                              : proxy.OBFSParam)) ==
-             "gecko")))) {
+         v2rayHysteria2Obfs(proxy) == "gecko")))) {
     writer.Key("CoreType");
     writer.Int(24);
   }
@@ -481,6 +513,7 @@ bool writeV2RayProfilePayload(const Proxy &proxy, V2RayClientTarget target,
   switch (proxy.Type) {
   case ProxyType::VMess:
     writer.Key("AlterId");
+    // v2rayN stores AlterId as text and v2rayNG stores it as a number.
     if (target == V2RayClientTarget::V2RayN) {
       const std::string alter_id = std::to_string(proxy.AlterId);
       writer.String(alter_id.data(),
@@ -506,22 +539,7 @@ bool writeV2RayProfilePayload(const Proxy &proxy, V2RayClientTarget target,
     writeV2RayProfileString(writer, "Flow", proxy.Flow);
     break;
   case ProxyType::Hysteria2: {
-    writeV2RayProfileString(writer, "SalamanderPass", proxy.OBFSPassword);
-    writeV2RayProfileString(writer, "Hy2RealmUrl",
-                            proxy.Hysteria2RealmUrl);
-    if (toLower(trim(proxy.OBFSParam.empty() ? proxy.OBFS
-                                             : proxy.OBFSParam)) == "gecko") {
-      writeV2RayProfileString(
-          writer, "GeckoMinPacketSize",
-          proxy.Hysteria2GeckoMinPacketSize.empty()
-              ? std::string("512")
-              : proxy.Hysteria2GeckoMinPacketSize);
-      writeV2RayProfileString(
-          writer, "GeckoMaxPacketSize",
-          proxy.Hysteria2GeckoMaxPacketSize.empty()
-              ? std::string("1200")
-              : proxy.Hysteria2GeckoMaxPacketSize);
-    }
+    writeV2RayHysteria2Options(writer, proxy);
     int up_mbps = 0;
     int down_mbps = 0;
     if ((!proxy.UpMbps.empty() && !parseMbpsValue(proxy.UpMbps, up_mbps)) ||

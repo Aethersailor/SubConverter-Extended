@@ -315,6 +315,8 @@ std::string buildExternalConfigFetchPlan(
     return "unknown";
   };
 
+  // An accepted base override sets the fetch context for the whole plan.
+  // The target-specific template is selected after applying the overrides.
   auto applyExternalConfig = [&](const ExternalConfig &extconf,
                                  FetchContext context) {
     const bool requested_config = context == FetchContext::PublicRequest;
@@ -393,6 +395,8 @@ std::string buildExternalConfigFetchPlan(
     parsed.remove_emoji.define(extconf.remove_old_emoji);
   };
 
+  // A resumed conversion already chose a candidate, including any
+  // fallback. Reuse its template variables along with the parsed rules.
   if (resolved_config) {
     policy.template_arguments = resolved_config->template_arguments;
     applyExternalConfig(resolved_config->config,
@@ -631,6 +635,8 @@ std::string buildExternalConfigFetchPlan(
       refresh_mode = policy.generator.clash_classical_ruleset && !policy.generator.managed_config_prefix.empty()
                          ? RulesetRefreshMode::PreferClashClassicalProviders
                          : RulesetRefreshMode::PreferClashProviders;
+    // Cached rulesets below are addressed by position. Matching the count
+    // alone would pair reordered or replaced rules with the wrong content.
     const bool reuse_cached_rulesets =
         !settings.updateRulesetOnRequest && policy.custom_rulesets == settings.customRulesets &&
         settings.rulesetsContent.size() == policy.custom_rulesets.size();
@@ -729,6 +735,8 @@ std::string buildExternalConfigFetchPlan(
     }
   }
 
+  // Only the selected target needs a base. Record unresolved work here
+  // so a resumed generation can consume it without another fetch.
   if (dependency_resolution) {
     const std::string *base = selectedTargetBase(parsed, policy);
     plan.base_path = base ? *base : std::string();
@@ -760,6 +768,8 @@ std::string buildExternalConfigFetchPlan(
   parsed.explain.custom_group_count = policy.custom_proxy_groups.size();
 
   if (settings.emojiEnabled) {
+    // Provider rewrites are opt-in per request. Server-side nodes can
+    // still inherit the configured default when emoji is omitted.
     policy.generator.provider_emoji_enabled = parsed.emoji.get(false);
     if (!parsed.emoji.is_undef()) {
       parsed.add_emoji.set(parsed.emoji);

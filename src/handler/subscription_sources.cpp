@@ -361,6 +361,8 @@ static std::string policyPathCapabilityReason(
     return "unsupported-target-version";
 
   size_t remote_subscription_count = 0;
+  // A policy-path represents a single subscription. Its group index still
+  // counts the direct links that precede it in the original request.
   int remote_group_id = -1;
   std::string remote_source_tag;
   std::string remote_requested_name;
@@ -427,6 +429,7 @@ static std::string policyPathCapabilityReason(
         selects_remote_subscription = true;
       else if (!group_id_selector && !source_selector)
         selects_remote_subscription = true;
+      // A second dynamic selector cannot share the same policy-path filter.
       if (++dynamic_rule_count > 1)
         return "multiple-group-selectors";
     }
@@ -836,6 +839,9 @@ SubStageResponse processSubscriptionNodes(
   size_t source_failures = 0;
   NodeParserStats parser_stats;
 
+  // Selecting a backend precedes parsing. List output and per-node
+  // transforms may need the nodes themselves even for a client that
+  // can normally resolve remote subscriptions.
   const auto target_mode = parsed.target_descriptor->remote_subscription_mode;
   const bool native_remote_target =
       target_mode != RemoteSubscriptionMode::ServerSideParse &&
@@ -981,6 +987,8 @@ SubStageResponse processSubscriptionNodes(
                   "无效请求：某个来源未能提供受支持的节点。请检查订阅链接、节点格式和过滤条件。"};
   };
 
+  // Configured inserts use the trusted fetch context and negative group
+  // IDs. Request sources start again at zero under the public policy.
   if (!settings.insertUrls.empty() && argEnableInsert) {
     groupID = -1;
     urls = split(settings.insertUrls, "|");
@@ -1100,6 +1108,8 @@ SubStageResponse processSubscriptionNodes(
       }
       if (tagged.link.empty())
         tagged.link = std::move(x);
+      // Assign the ID before splitting providers from direct nodes. Group
+      // selectors refer to the original order, including mixed inputs.
       const int source_group_id = groupID++;
       if (!tagged.has_node && mihomo::isHttpSchemeLink(tagged.link)) {
         writeLog(LOG_LEVEL_INFO,
@@ -1118,6 +1128,8 @@ SubStageResponse processSubscriptionNodes(
         *status_code = 400;
         return {true, providerDirectScopeError(index)};
       }
+      // An inline subscription contributes to the subscription count but
+      // its payload must be parsed locally, never emitted as a provider URL.
       const bool inline_subscription = startsWith(tagged.link, "data:");
       if (inline_subscription || tagged.has_node ||
           mihomo::isSupportedNonHttpSchemeLink(tagged.link)) {
@@ -1251,6 +1263,8 @@ SubStageResponse processSubscriptionNodes(
   if (!subInfo.empty() && argAppendUserinfo.get(settings.appendUserinfo))
     response.headers.emplace("Subscription-UserInfo", subInfo);
 
+  // HEAD needs subscription metadata from the sources, but no output
+  // transforms or upload. Stop only after populating the response headers.
   if (request.method == "HEAD")
     return {true, ""};
 
@@ -1286,7 +1300,7 @@ SubStageResponse processSubscriptionNodes(
                 (std::function<bool(const Proxy &)>)ctx.eval("filter");
             nodes.erase(std::remove_if(nodes.begin(), nodes.end(), filter),
                         nodes.end());
-          } catch (qjs::exception) {
+          } catch (const qjs::exception &) {
             script_print_stack(ctx);
           }
         },

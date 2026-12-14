@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <string_view>
 #include <unordered_set>
 #include "config/proxy_provider_user_agent.h"
 #include "handler/settings_view.h"
@@ -326,6 +327,8 @@ static bool parseLinkPrefixes(const std::string &input, TaggedLink &result) {
     std::string next;
     if (extractLinkPrefix(remainder, "tag:", value, next, saw_bracketed)) {
       parsed = true;
+      // For names the first nonempty value wins. Repeated transport
+      // options below are errors even when both values agree.
       if (!value.empty() && !result.has_tag) {
         result.tag = value;
         result.has_tag = true;
@@ -418,6 +421,8 @@ static bool parseLinkPrefixes(const std::string &input, TaggedLink &result) {
   const bool starts_proxy_direct =
       startsWith(lower_remainder, "proxy_direct:") ||
       startsWith(lower_remainder, "<proxy_direct:");
+  // An encoded comma can hide the delimiter until parseTaggedLink
+  // retries with a decoded prefix. Leave that input eligible for retry.
   if (starts_interval && lower_remainder.find("%2c") == std::string::npos) {
     result.error = TaggedLink::Error::InvalidInterval;
     return true;
@@ -456,35 +461,27 @@ static bool parseLinkPrefixes(const std::string &input, TaggedLink &result) {
 }
 
 static bool looksLikeEncodedLinkPrefix(const std::string &input) {
-  std::string lower = toLower(input);
-  return startsWith(lower, "tag%3a") || startsWith(lower, "provider%3a") ||
-         startsWith(lower, "ua%3a") || startsWith(lower, "%3cua%3a") ||
-         startsWith(lower, "%3cua:") ||
-         startsWith(lower, "dialer-proxy%3a") ||
-         startsWith(lower, "%3cdialer-proxy%3a") ||
-         startsWith(lower, "%3cdialer-proxy:") ||
-         startsWith(lower, "interval%3a") ||
-         startsWith(lower, "proxy_direct%3a") ||
-         startsWith(lower, "node%3a") ||
-         startsWith(lower, "%3ctag%3a") ||
-         startsWith(lower, "%3cprovider%3a") || startsWith(lower, "%3ctag:") ||
-         startsWith(lower, "%3cinterval%3a") ||
-         startsWith(lower, "%3cproxy_direct%3a") ||
-         startsWith(lower, "%3cprovider:") ||
-         startsWith(lower, "%3cinterval:") ||
-         startsWith(lower, "%3cproxy_direct:") ||
-         (startsWith(lower, "tag:") &&
-          lower.find("%2c") != std::string::npos) ||
-         (startsWith(lower, "provider:") &&
-          lower.find("%2c") != std::string::npos) ||
-         (startsWith(lower, "interval:") &&
-          lower.find("%2c") != std::string::npos) ||
-         (startsWith(lower, "proxy_direct:") &&
-          lower.find("%2c") != std::string::npos) ||
-         (startsWith(lower, "ua:") &&
-          lower.find("%2c") != std::string::npos) ||
-         (startsWith(lower, "dialer-proxy:") &&
-          lower.find("%2c") != std::string::npos);
+  const std::string lower = toLower(input);
+  if (lower.starts_with("node%3a"))
+    return true;
+
+  // Only decode a whole link when its prefix needs decoding. Escapes in
+  // the URL itself must otherwise survive for the destination parser.
+  std::string_view prefix = lower;
+  const bool bracketed = prefix.starts_with("%3c");
+  if (bracketed)
+    prefix.remove_prefix(3);
+  for (std::string_view name : {"tag", "provider", "interval", "proxy_direct",
+                                "ua", "dialer-proxy"}) {
+    if (!prefix.starts_with(name))
+      continue;
+    const auto delimiter = prefix.substr(name.size());
+    if (delimiter.starts_with("%3a"))
+      return true;
+    return delimiter.starts_with(':') &&
+           (bracketed || delimiter.find("%2c") != std::string_view::npos);
+  }
+  return false;
 }
 
 TaggedLink parseTaggedLink(const std::string &input) {
@@ -626,6 +623,8 @@ static std::string parseSubRequestArguments(Request &request,
   parsed.surge_version = !parsed.surge_version_text.empty()
                              ? to_int(parsed.surge_version_text, 3)
                              : 3;
+  // Resolve the User-Agent before choosing a parser. Keep the requested
+  // target in the report so clients can distinguish auto from an override.
   parsed.target_was_auto = parsed.target == "auto";
   if (parsed.target_was_auto)
     parsed.user_agent_match =
@@ -742,6 +741,8 @@ static std::string parseSubRequestArguments(Request &request,
   parsed.tls13 = getUrlArg(argument, "tls13");
   parsed.provider_proxy_direct =
       getUrlArg(argument, "provider_proxy_direct");
+  // Explain still runs the generator. Disable its upload side effect here
+  // while retaining the original request for the diagnostic response.
   parsed.explain.upload_requested = parsed.upload.get(false);
   if (parsed.explain_mode && parsed.upload) {
     parsed.upload = false;

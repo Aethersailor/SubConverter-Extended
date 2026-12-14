@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <string_view>
 
 #include "handler/cocr_source_url.h"
 #include "handler/curl_transfer.h"
@@ -43,20 +44,21 @@ std::string dataGet(const std::string &url)
             if (ch >= 'a' && ch <= 'f') return ch - 'a' + 10;
             return -1;
         };
-        for (size_t read = comma + 1; read < url.size(); ++read) {
-            if (url[read] == '%' && url.size() - read >= 3) {
-                const int high = hex_digit(url[read + 1]);
-                const int low = hex_digit(url[read + 2]);
+        std::string_view payload(url);
+        payload.remove_prefix(comma + 1);
+        while (!payload.empty()) {
+            char ch = payload.front();
+            payload.remove_prefix(1);
+            if (ch == '%' && payload.size() >= 2) {
+                const int high = hex_digit(payload[0]);
+                const int low = hex_digit(payload[1]);
                 if (high >= 0 && low >= 0) {
-                    const char decoded = static_cast<char>(high * 16 + low);
-                    if (!base64 || (decoded != '\r' && decoded != '\n'))
-                        data.push_back(decoded);
-                    read += 2;
-                    continue;
+                    ch = static_cast<char>(high * 16 + low);
+                    payload.remove_prefix(2);
                 }
             }
-            if (!base64 || (url[read] != '\r' && url[read] != '\n'))
-                data.push_back(url[read]);
+            if (!base64 || (ch != '\r' && ch != '\n'))
+                data.push_back(ch);
         }
     }
     const long max_download_size = effectiveSettings().maxAllowedDownloadSize;

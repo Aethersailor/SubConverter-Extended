@@ -11,6 +11,27 @@
 
 using namespace subexport;
 
+static void appendMellowVMessTransport(const Proxy &node, std::string &proxy) {
+  proxy += "?network=" + node.TransferProtocol;
+  switch (hash_(node.TransferProtocol)) {
+  case "ws"_hash:
+    proxy += "&ws.host=" + urlEncode(node.Host);
+    break;
+  case "http"_hash:
+    if (!node.Host.empty())
+      proxy += "&http.host=" + urlEncode(node.Host);
+    break;
+  case "quic"_hash:
+    if (!node.QUICSecure.empty())
+      proxy += "&quic.security=" + node.QUICSecure +
+               "&quic.key=" + node.QUICSecret;
+    break;
+  case "kcp"_hash:
+  case "tcp"_hash:
+    break;
+  }
+}
+
 std::string proxyToMellow(std::vector<Proxy> &nodes,
                           const std::string &base_conf,
                           std::vector<RulesetContent> &ruleset_content_array,
@@ -53,10 +74,8 @@ void proxyToMellow(std::vector<Proxy> &nodes, INIReader &ini,
     prepareRemark(x, used_remarks, ext.append_proxy_type);
 
     std::string &hostname = x.Hostname, &username = x.Username,
-                &password = x.Password,
-                &id = x.UserId, &transproto = x.TransferProtocol,
-                &host = x.Host, &path = x.Path,
-                &quicsecure = x.QUICSecure, &quicsecret = x.QUICSecret;
+                &password = x.Password, &id = x.UserId, &host = x.Host,
+                &path = x.Path;
     std::string port = std::to_string(x.Port);
     const std::string tlssecure = x.TLSSecure ? "true" : "false";
 
@@ -69,6 +88,7 @@ void proxyToMellow(std::vector<Proxy> &nodes, INIReader &ini,
         continue;
       if (!surgeProxyScalarIsSafe(x.Remark))
         continue;
+      // The endpoint already carries the remark, so omit the URI fragment.
       proxy = x.Remark + ", ss, " + shadowsocksShareLink(x, false, false);
       break;
     case ProxyType::VMess:
@@ -76,23 +96,7 @@ void proxyToMellow(std::vector<Proxy> &nodes, INIReader &ini,
           x.Remark + ", vmess1, vmess1://" + id + "@" + hostname + ":" + port;
       if (!path.empty())
         proxy += path;
-      proxy += "?network=" + transproto;
-      switch (hash_(transproto)) {
-      case "ws"_hash:
-        proxy += "&ws.host=" + urlEncode(host);
-        break;
-      case "http"_hash:
-        if (!host.empty())
-          proxy += "&http.host=" + urlEncode(host);
-        break;
-      case "quic"_hash:
-        if (!quicsecure.empty())
-          proxy += "&quic.security=" + quicsecure + "&quic.key=" + quicsecret;
-        break;
-      case "kcp"_hash:
-      case "tcp"_hash:
-        break;
-      }
+      appendMellowVMessTransport(x, proxy);
       proxy += "&tls=" + tlssecure;
       if (tlssecure == "true") {
         if (!host.empty())
@@ -125,6 +129,7 @@ void proxyToMellow(std::vector<Proxy> &nodes, INIReader &ini,
       continue;
     }
 
+    // Only emitted endpoints can be referenced by name in EndpointGroup.
     ini.set("{NONAME}", proxy);
     remarks_list.emplace_back(x.Remark);
     used_remarks.emplace(x.Remark);
@@ -153,6 +158,7 @@ void proxyToMellow(std::vector<Proxy> &nodes, INIReader &ini,
     for (const auto &y : x.Proxies)
       groupGenerate(y, nodelist, filtered_nodelist, false, ext);
 
+    // An unmatched group falls back to all endpoints before trying DIRECT.
     if (filtered_nodelist.empty()) {
       if (remarks_list.empty())
         filtered_nodelist.emplace_back("DIRECT");

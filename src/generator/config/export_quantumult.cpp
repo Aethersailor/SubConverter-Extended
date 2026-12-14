@@ -166,6 +166,8 @@ void proxyToQuan(std::vector<Proxy> &nodes, INIReader &ini,
   RemarkSet used_remarks;
   used_remarks.reserve(nodes.size());
 
+  // In list mode SERVER holds individual share links. The caller Base64
+  // encodes the entire list after joining them with newlines.
   ini.set_current_section("SERVER");
   ini.erase_section();
   for (Proxy &x : nodes) {
@@ -191,6 +193,7 @@ void proxyToQuan(std::vector<Proxy> &nodes, INIReader &ini,
                  method + ", \"" + id + "\", group=" + x.Group;
       if (tlssecure) {
         proxyStr += ", over-tls=true, tls-host=" + host;
+        // Quantumult's certificate flag inverts skip-cert-verify.
         if (!scv.is_undef())
           proxyStr += ", certificate=" + std::string(scv.get() ? "0" : "1");
       }
@@ -307,6 +310,8 @@ void proxyToQuan(std::vector<Proxy> &nodes, INIReader &ini,
       type = "balance, round-robin";
       break;
     case ProxyGroupType::SSID: {
+      // SSID policies put the default and cellular choices in the header.
+      // Wi-Fi mappings follow on separate lines in the same encoded record.
       singlegroup = x.Name + " : wifi = " + x.Proxies[0];
       std::string content, celluar,
           celluar_matcher = R"(^(.*?),?celluar\s?=\s?(.*?)(,.*)$)", rem_a,
@@ -339,6 +344,7 @@ void proxyToQuan(std::vector<Proxy> &nodes, INIReader &ini,
 
     proxies = join(filtered_nodelist, "\n");
 
+    // A static policy repeats its first member as the initial selection.
     singlegroup = x.Name + " : " + type;
     if (type == "static")
       singlegroup += ", " + filtered_nodelist[0];
@@ -562,6 +568,71 @@ std::string proxyToQuanX(std::vector<Proxy> &nodes,
   return ini.to_string(max_output_bytes);
 }
 
+static bool quanxSupportsPlainXrayOptions(const Proxy &x) {
+  return quanxPlainXrayTransportIsSafe(x) && x.Flow.empty() &&
+         x.Encryption.empty() &&
+         (x.PacketEncoding.empty() || x.PacketEncoding == "none");
+}
+
+static bool quanxSupportsVmessOrVlessTls(const Proxy &x, bool reality) {
+  if (!x.TLSStr.empty() && x.TLSStr != "none" && x.TLSStr != "tls" &&
+      x.TLSStr != "reality")
+    return false;
+  if (x.TLSStr == "none" && x.TLSSecure)
+    return false;
+  return x.ShortId.empty() || reality;
+}
+
+static void appendQuanXV2rayPlugin(Proxy &x, tribool tls13,
+                                    std::string &proxyStr) {
+  std::string &plugin = x.Plugin, &pluginopts = x.PluginOption,
+              &host = x.Host, &path = x.Path;
+  pluginopts = replaceAllDistinct(pluginopts, ";", "&");
+  plugin = getUrlArg(pluginopts, "mode") == "websocket" ? "ws" : "";
+  host = getUrlArg(pluginopts, "host");
+  path = getUrlArg(pluginopts, "path");
+  x.TLSSecure = pluginopts.find("tls") != std::string::npos;
+  if (x.TLSSecure && plugin == "ws") {
+    plugin += 's';
+    if (!tls13.is_undef())
+      proxyStr += ", tls13=" + std::string(tls13 ? "true" : "false");
+  }
+  proxyStr += ", obfs=" + plugin;
+  if (!host.empty())
+    proxyStr += ", obfs-host=" + host;
+  if (!path.empty())
+    proxyStr += ", obfs-uri=" + path;
+}
+
+static bool appendQuanXTrojanTransport(const Proxy &x, bool reality,
+                                       std::string &proxyStr) {
+  if (x.TransferProtocol == "tcp") {
+    if (reality && x.ServerName.empty())
+      return false;
+    if (!quanxProxyScalarIsSafe(x.ServerName))
+      return false;
+    proxyStr += ", over-tls=true";
+    if (!x.ServerName.empty())
+      proxyStr += ", tls-host=" + x.ServerName;
+    return true;
+  }
+
+  // Quantumult X uses one obfs-host for both WebSocket Host and TLS SNI.
+  const std::string http_host = x.Host.empty() ? x.Hostname : x.Host;
+  const std::string tls_host =
+      x.ServerName.empty() ? x.Hostname : x.ServerName;
+  if (!quanxProxyScalarIsSafe(http_host) ||
+      !quanxProxyScalarIsSafe(tls_host) ||
+      !quanxProxyScalarIsSafe(x.Path) || toLower(http_host) != toLower(tls_host))
+    return false;
+  proxyStr += ", obfs=wss";
+  if (!http_host.empty())
+    proxyStr += ", obfs-host=" + http_host;
+  if (!x.Path.empty())
+    proxyStr += ", obfs-uri=" + x.Path;
+  return true;
+}
+
 void proxyToQuanX(std::vector<Proxy> &nodes, INIReader &ini,
                   std::vector<RulesetContent> &ruleset_content_array,
                   const ProxyGroupConfigs &extra_proxy_group,
@@ -580,6 +651,8 @@ void proxyToQuanX(std::vector<Proxy> &nodes, INIReader &ini,
     TargetNodeGenerationTracker generation_tracker(generation_stats, x.Type);
     prepareRemark(x, used_remarks, ext.append_proxy_type);
 
+    // server_local uses the prepared name as an unquoted tag. Validate
+    // it after adding any type prefix and disambiguating duplicate names.
     if (x.Port == 0 || x.Hostname.empty() || x.Remark.empty() ||
         !quanxProxyScalarIsSafe(x.Hostname) ||
         !quanxProxyScalarIsSafe(x.Remark))
@@ -587,7 +660,7 @@ void proxyToQuanX(std::vector<Proxy> &nodes, INIReader &ini,
 
     std::string &hostname = x.Hostname, &method = x.EncryptMethod,
                 &id = x.UserId, &transproto = x.TransferProtocol,
-                &host = x.Host, &path = x.Path, &password = x.Password,
+                &host = x.Host, &password = x.Password,
                 &plugin = x.Plugin, &pluginopts = x.PluginOption,
                 &protocol = x.Protocol, &protoparam = x.ProtocolParam,
                 &obfs = x.OBFS, &obfsparam = x.OBFSParam,
@@ -603,6 +676,29 @@ void proxyToQuanX(std::vector<Proxy> &nodes, INIReader &ini,
     auto scv = resolveNodeOption(ext.skip_cert_verify, x.AllowInsecure);
     const auto tls13 = resolveNodeOption(ext.tls13, x.TLS13);
 
+    // REALITY uses its own key fields and disables fast-open. Only ordinary
+    // TLS emits ALPN and the certificate verification setting below.
+    auto append_xray_security = [&](bool reality, bool tls_active,
+                                    bool vision = false) {
+      if (reality) {
+        if (!appendQuanXRealityFields(x, proxyStr))
+          return false;
+        if (vision)
+          proxyStr += ", vless-flow=xtls-rprx-vision";
+        force_disable_tfo = true;
+        return true;
+      }
+      if (!tls_active)
+        return x.AlpnList.empty();
+      std::string alpn_hex;
+      if (!quanxTlsAlpnHex(x.AlpnList, alpn_hex))
+        return false;
+      if (!alpn_hex.empty())
+        proxyStr += ", tls-alpn=" + alpn_hex;
+      emit_tls_verification = true;
+      return true;
+    };
+
     switch (x.Type) {
     case ProxyType::VMess: {
       const bool reality = x.TLSStr == "reality" || !x.PublicKey.empty();
@@ -612,34 +708,16 @@ void proxyToQuanX(std::vector<Proxy> &nodes, INIReader &ini,
       if (quanx_method.empty() || id.empty() ||
           !quanxProxyScalarIsSafe(quanx_method) ||
           !quanxProxyScalarIsSafe(id) ||
-          !quanxPlainXrayTransportIsSafe(x) || !x.Flow.empty() ||
-          !x.Encryption.empty() ||
-          (!x.PacketEncoding.empty() && x.PacketEncoding != "none") ||
-          (!x.TLSStr.empty() && x.TLSStr != "none" && x.TLSStr != "tls" &&
-           x.TLSStr != "reality") ||
-          (x.TLSStr == "none" && tlssecure) ||
-          (!x.ShortId.empty() && !reality))
+          !quanxSupportsPlainXrayOptions(x) ||
+          !quanxSupportsVmessOrVlessTls(x, reality))
         continue;
       proxyStr = "vmess = " + endpoint + ", method=" + quanx_method +
                  ", password=" + id;
       if (x.AlterId != 0)
         proxyStr += ", aead=false";
-      if (!appendQuanXXrayTransport(x, reality, tls_active, proxyStr))
+      if (!appendQuanXXrayTransport(x, reality, tls_active, proxyStr) ||
+          !append_xray_security(reality, tls_active))
         continue;
-      if (reality) {
-        if (!appendQuanXRealityFields(x, proxyStr))
-          continue;
-        force_disable_tfo = true;
-      } else if (tls_active) {
-        std::string alpn_hex;
-        if (!quanxTlsAlpnHex(x.AlpnList, alpn_hex))
-          continue;
-        if (!alpn_hex.empty())
-          proxyStr += ", tls-alpn=" + alpn_hex;
-        emit_tls_verification = true;
-      } else if (!x.AlpnList.empty()) {
-        continue;
-      }
       break;
     }
     case ProxyType::VLESS: {
@@ -647,37 +725,22 @@ void proxyToQuanX(std::vector<Proxy> &nodes, INIReader &ini,
       const bool tls_active = reality || tlssecure;
       const bool vision = x.Flow == "xtls-rprx-vision";
       if (id.empty() || !quanxProxyScalarIsSafe(id) ||
-          !quanxPlainXrayTransportIsSafe(x) ||
-          (!x.Encryption.empty() && x.Encryption != "none") ||
-          (!x.PacketEncoding.empty() && x.PacketEncoding != "none") ||
-          (!x.Flow.empty() && !vision) ||
-          (vision && (!reality || transproto != "tcp" ||
-                      x.FakeType == "http")) ||
-          (!x.TLSStr.empty() && x.TLSStr != "none" && x.TLSStr != "tls" &&
-           x.TLSStr != "reality") ||
-          (x.TLSStr == "none" && tlssecure) ||
-          (!x.ShortId.empty() && !reality))
+          !quanxPlainXrayTransportIsSafe(x))
+        continue;
+      if ((!x.Encryption.empty() && x.Encryption != "none") ||
+          (!x.PacketEncoding.empty() && x.PacketEncoding != "none"))
+        continue;
+      if (!x.Flow.empty() && !vision)
+        continue;
+      if (vision && (!reality || transproto != "tcp" || x.FakeType == "http"))
+        continue;
+      if (!quanxSupportsVmessOrVlessTls(x, reality))
         continue;
       proxyStr =
           "vless = " + endpoint + ", method=none, password=" + id;
-      if (!appendQuanXXrayTransport(x, reality, tls_active, proxyStr))
+      if (!appendQuanXXrayTransport(x, reality, tls_active, proxyStr) ||
+          !append_xray_security(reality, tls_active, vision))
         continue;
-      if (reality) {
-        if (!appendQuanXRealityFields(x, proxyStr))
-          continue;
-        if (vision)
-          proxyStr += ", vless-flow=xtls-rprx-vision";
-        force_disable_tfo = true;
-      } else if (tls_active) {
-        std::string alpn_hex;
-        if (!quanxTlsAlpnHex(x.AlpnList, alpn_hex))
-          continue;
-        if (!alpn_hex.empty())
-          proxyStr += ", tls-alpn=" + alpn_hex;
-        emit_tls_verification = true;
-      } else if (!x.AlpnList.empty()) {
-        continue;
-      }
       break;
     }
     case ProxyType::Shadowsocks:
@@ -691,21 +754,7 @@ void proxyToQuanX(std::vector<Proxy> &nodes, INIReader &ini,
             proxyStr += ", " + replaceAllDistinct(pluginopts, ";", ", ");
           break;
         case "v2ray-plugin"_hash:
-          pluginopts = replaceAllDistinct(pluginopts, ";", "&");
-          plugin = getUrlArg(pluginopts, "mode") == "websocket" ? "ws" : "";
-          host = getUrlArg(pluginopts, "host");
-          path = getUrlArg(pluginopts, "path");
-          tlssecure = pluginopts.find("tls") != std::string::npos;
-          if (tlssecure && plugin == "ws") {
-            plugin += 's';
-            if (!tls13.is_undef())
-              proxyStr += ", tls13=" + std::string(tls13 ? "true" : "false");
-          }
-          proxyStr += ", obfs=" + plugin;
-          if (!host.empty())
-            proxyStr += ", obfs-host=" + host;
-          if (!path.empty())
-            proxyStr += ", obfs-uri=" + path;
+          appendQuanXV2rayPlugin(x, tls13, proxyStr);
           break;
         default:
           continue;
@@ -742,84 +791,39 @@ void proxyToQuanX(std::vector<Proxy> &nodes, INIReader &ini,
       const bool tls_active = reality || tlssecure;
       if (!tls_active || password.empty() ||
           !quanxProxyScalarIsSafe(password) ||
-          !quanxPlainXrayTransportIsSafe(x) || !x.Flow.empty() ||
-          !x.Encryption.empty() ||
-          (!x.PacketEncoding.empty() && x.PacketEncoding != "none") ||
-          (!x.FakeType.empty() && x.FakeType != "none") ||
-          (transproto != "tcp" && transproto != "ws") ||
-          (!x.TLSStr.empty() && x.TLSStr != "tls" &&
-           x.TLSStr != "reality") ||
+          !quanxSupportsPlainXrayOptions(x))
+        continue;
+      if ((!x.FakeType.empty() && x.FakeType != "none") ||
+          (transproto != "tcp" && transproto != "ws"))
+        continue;
+      if ((!x.TLSStr.empty() && x.TLSStr != "tls" && x.TLSStr != "reality") ||
           (!x.ShortId.empty() && !reality))
         continue;
       proxyStr = "trojan = " + endpoint + ", password=" + password;
-      if (transproto == "tcp") {
-        if (reality && x.ServerName.empty())
-          continue;
-        if (!quanxProxyScalarIsSafe(x.ServerName))
-          continue;
-        proxyStr += ", over-tls=true";
-        if (!x.ServerName.empty())
-          proxyStr += ", tls-host=" + x.ServerName;
-      } else {
-        const std::string http_host = host.empty() ? hostname : host;
-        const std::string tls_host =
-            x.ServerName.empty() ? hostname : x.ServerName;
-        if (!quanxProxyScalarIsSafe(http_host) ||
-            !quanxProxyScalarIsSafe(tls_host) ||
-            !quanxProxyScalarIsSafe(path) ||
-            toLower(http_host) != toLower(tls_host))
-          continue;
-        proxyStr += ", obfs=wss";
-        if (!http_host.empty())
-          proxyStr += ", obfs-host=" + http_host;
-        if (!path.empty())
-          proxyStr += ", obfs-uri=" + path;
-      }
-      if (reality) {
-        if (!appendQuanXRealityFields(x, proxyStr))
-          continue;
-        force_disable_tfo = true;
-      } else {
-        std::string alpn_hex;
-        if (!quanxTlsAlpnHex(x.AlpnList, alpn_hex))
-          continue;
-        if (!alpn_hex.empty())
-          proxyStr += ", tls-alpn=" + alpn_hex;
-        emit_tls_verification = true;
-      }
+      if (!appendQuanXTrojanTransport(x, reality, proxyStr) ||
+          !append_xray_security(reality, tls_active))
+        continue;
       break;
     }
     case ProxyType::AnyTLS: {
       const bool reality = x.TLSStr == "reality" || !x.PublicKey.empty();
       if (password.empty() || !quanxProxyScalarIsSafe(password) ||
-          !quanxPlainXrayTransportIsSafe(x) || !x.Flow.empty() ||
-          !x.Encryption.empty() ||
-          (!x.PacketEncoding.empty() && x.PacketEncoding != "none") ||
-          (!transproto.empty() && transproto != "tcp") ||
-          (!x.FakeType.empty() && x.FakeType != "none") ||
-          !x.Path.empty() ||
-          (!x.TLSStr.empty() && x.TLSStr != "tls" &&
-           x.TLSStr != "reality") ||
-          !quanxProxyScalarIsSafe(x.ServerName) ||
-          (!x.ShortId.empty() && !reality) ||
-          (reality && x.ServerName.empty()))
+          !quanxSupportsPlainXrayOptions(x))
+        continue;
+      if ((!transproto.empty() && transproto != "tcp") ||
+          (!x.FakeType.empty() && x.FakeType != "none") || !x.Path.empty())
+        continue;
+      if ((!x.TLSStr.empty() && x.TLSStr != "tls" && x.TLSStr != "reality") ||
+          !quanxProxyScalarIsSafe(x.ServerName))
+        continue;
+      if ((!x.ShortId.empty() && !reality) || (reality && x.ServerName.empty()))
         continue;
       proxyStr =
           "anytls = " + endpoint + ", password=" + password + ", over-tls=true";
       if (!x.ServerName.empty())
         proxyStr += ", tls-host=" + x.ServerName;
-      if (reality) {
-        if (!appendQuanXRealityFields(x, proxyStr))
-          continue;
-        force_disable_tfo = true;
-      } else {
-        std::string alpn_hex;
-        if (!quanxTlsAlpnHex(x.AlpnList, alpn_hex))
-          continue;
-        if (!alpn_hex.empty())
-          proxyStr += ", tls-alpn=" + alpn_hex;
-        emit_tls_verification = true;
-      }
+      if (!append_xray_security(reality, true))
+        continue;
       break;
     }
     case ProxyType::SOCKS5:
@@ -906,6 +910,8 @@ void proxyToQuanX(std::vector<Proxy> &nodes, INIReader &ini,
         has_remote_selector = true;
       }
 
+      // Remote members are resolved by the client. A selector alone keeps
+      // the requested policy type even when no local nodes matched.
       if (filtered_nodelist.empty() && !has_remote_selector)
         filtered_nodelist.emplace_back("direct");
 
@@ -914,6 +920,7 @@ void proxyToQuanX(std::vector<Proxy> &nodes, INIReader &ini,
         type = "static";
     }
 
+    // Match the group name in the value because the INI key is the policy type.
     auto iter =
         std::find_if(original_groups.begin(), original_groups.end(),
                      [&](const string_multimap::value_type &n) {
@@ -924,6 +931,7 @@ void proxyToQuanX(std::vector<Proxy> &nodes, INIReader &ini,
                        else
                          return false;
                      });
+    // A trailing img-url belongs to the template and survives member changes.
     if (iter != original_groups.end()) {
       string_array vArray = split(iter->second, ",");
       if (vArray.size() > 1) {

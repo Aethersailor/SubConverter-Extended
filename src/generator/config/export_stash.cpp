@@ -243,8 +243,255 @@ std::string stashHysteriaPorts(const Proxy &node) {
   return node.Ports;
 }
 
+bool stashShadowsocksCipherIsSupported(const std::string &cipher) {
+  static const std::unordered_set<std::string> ciphers = {
+      "aes-128-gcm", "aes-192-gcm", "aes-256-gcm", "aes-128-cfb",
+      "aes-192-cfb", "aes-256-cfb", "aes-128-ctr", "aes-192-ctr",
+      "aes-256-ctr", "rc4-md5", "chacha20", "chacha20-ietf",
+      "xchacha20", "chacha20-ietf-poly1305",
+      "xchacha20-ietf-poly1305", "2022-blake3-aes-128-gcm",
+      "2022-blake3-aes-256-gcm"};
+  return stashStringIn(cipher, ciphers);
+}
+
+bool addStashShadowsocksPlugin(YAML::Node &out, const Proxy &node,
+                               tribool insecure) {
+  const std::string options =
+      replaceAllDistinct(node.PluginOption, ";", "&");
+  const std::string plugin = toLower(node.Plugin);
+  std::unordered_map<std::string, std::string> parsed_options;
+  for (const std::string &raw_option : split(options, "&")) {
+    if (raw_option.empty())
+      continue;
+    const size_t equals = raw_option.find('=');
+    const std::string key =
+        toLower(trim(raw_option.substr(0, equals)));
+    const std::string value =
+        equals == std::string::npos ? std::string()
+                                    : raw_option.substr(equals + 1);
+    if (key.empty() || !parsed_options.emplace(key, value).second)
+      return false;
+  }
+  // A bare flag enables its option. Keep absence separate from explicit
+  // false so the caller can distinguish a default from a conflict.
+  auto flag_value = [&](const std::string &key, bool &present,
+                        bool &value) {
+    const auto found = parsed_options.find(key);
+    present = found != parsed_options.end();
+    if (!present)
+      return true;
+    const std::string normalized = toLower(trim(found->second));
+    if (normalized.empty() || normalized == "true" || normalized == "1") {
+      value = true;
+      return true;
+    }
+    if (normalized == "false" || normalized == "0") {
+      value = false;
+      return true;
+    }
+    return false;
+  };
+  if (plugin == "simple-obfs" || plugin == "obfs-local") {
+    if (std::any_of(parsed_options.begin(), parsed_options.end(),
+                    [](const auto &option) {
+                      return option.first != "obfs" &&
+                             option.first != "obfs-host";
+                    }))
+      return false;
+    const std::string mode =
+        urlDecode(parsed_options.count("obfs") ? parsed_options["obfs"]
+                                                : std::string());
+    if (mode != "http" && mode != "tls")
+      return false;
+    out["plugin"] = "obfs";
+    out["plugin-opts"]["mode"] = mode;
+    const std::string host =
+        urlDecode(parsed_options.count("obfs-host")
+                      ? parsed_options["obfs-host"]
+                      : std::string());
+    if (!host.empty())
+      out["plugin-opts"]["host"] = host;
+  } else if (plugin == "v2ray-plugin") {
+    if (std::any_of(parsed_options.begin(), parsed_options.end(),
+                    [](const auto &option) {
+                      return option.first != "mode" &&
+                             option.first != "host" &&
+                             option.first != "path" &&
+                             option.first != "tls" &&
+                             option.first != "skip-cert-verify";
+                    }))
+      return false;
+    const std::string mode = parsed_options["mode"];
+    if (!mode.empty() && mode != "websocket")
+      return false;
+    bool tls_present = false, tls_enabled = false;
+    bool scv_present = false, scv_enabled = false;
+    if (!flag_value("tls", tls_present, tls_enabled) ||
+        !flag_value("skip-cert-verify", scv_present, scv_enabled))
+      return false;
+    // Stash reads certificate verification from the plugin options here.
+    // Reject contradictory settings instead of silently changing one.
+    if (!insecure.is_undef()) {
+      if (scv_present && insecure.get() != scv_enabled)
+        return false;
+      scv_present = true;
+      scv_enabled = insecure.get();
+    }
+    out["plugin"] = "v2ray-plugin";
+    out["plugin-opts"]["mode"] = "websocket";
+    const std::string host = parsed_options["host"];
+    const std::string path = parsed_options["path"];
+    if (!host.empty())
+      out["plugin-opts"]["host"] = host;
+    if (!path.empty())
+      out["plugin-opts"]["path"] = path;
+    if (tls_present)
+      out["plugin-opts"]["tls"] = tls_enabled;
+    if (scv_present)
+      out["plugin-opts"]["skip-cert-verify"] = scv_enabled;
+    if (tls_present && tls_enabled)
+      out["plugin-opts"]["tls"] = true;
+  } else {
+    return false;
+  }
+  return true;
+}
+
+bool addStashVless(YAML::Node &out, const Proxy &node, tribool insecure) {
+  static const std::unordered_set<std::string> flows = {
+      "xtls-rprx-origin", "xtls-rprx-direct", "xtls-rprx-splice",
+      "xtls-rprx-vision"};
+  const std::string network = toLower(node.TransferProtocol);
+  const std::string flow = toLower(trim(node.Flow));
+  const std::string tls_state = toLower(trim(node.TLSStr));
+  const bool tls_active = node.TLSSecure || !node.PublicKey.empty() ||
+                          tls_state == "tls" || tls_state == "xtls" ||
+                          tls_state == "reality";
+  if (node.UserId.empty() ||
+      (!node.Encryption.empty() && node.Encryption != "none") ||
+      (!node.PacketEncoding.empty() && node.PacketEncoding != "none"))
+    return false;
+  if (!flow.empty() &&
+      (!stashStringIn(flow, flows) || (!network.empty() && network != "tcp") ||
+       !tls_active))
+    return false;
+  if (!stashTlsStateIsValid(node, true, true) ||
+      !addStashV2RayTransport(out, node, true, true, true, true))
+    return false;
+  out["type"] = "vless";
+  out["uuid"] = node.UserId;
+  if (!flow.empty())
+    out["flow"] = flow;
+  addStashTlsFields(out, node, insecure, true);
+  if (!node.PublicKey.empty()) {
+    out["tls"] = true;
+    out["reality-opts"]["public-key"] = node.PublicKey;
+    if (!node.ShortId.empty())
+      out["reality-opts"]["short-id"] = node.ShortId;
+  } else if (!node.ShortId.empty()) {
+    return false;
+  }
+  if (!node.Fingerprint.empty()) {
+    if (!tls_active)
+      return false;
+    out["client-fingerprint"] = node.Fingerprint;
+  }
+  return true;
+}
+
+bool addStashQuicOptions(YAML::Node &out, const Proxy &node, tribool insecure) {
+  addStashTlsFields(out, node, insecure, false, true);
+  if (node.Type == ProxyType::TUIC && !out["alpn"].IsDefined())
+    out["alpn"].push_back("h3");
+  const std::string ports = stashHysteriaPorts(node);
+  int hop_interval = 0;
+  if (!stashPortSpecIsValid(ports) ||
+      !stashHopIntervalSeconds(node.HysteriaHopInterval, hop_interval) ||
+      (node.Type != ProxyType::TUIC && !node.TLSStr.empty() &&
+       node.TLSStr != "tls"))
+    return false;
+  if (!ports.empty())
+    out["ports"] = ports;
+  if (hop_interval > 0)
+    out["hop-interval"] = hop_interval;
+  return true;
+}
+
+bool addStashHysteria2Speed(YAML::Node &out, const char *key,
+                            const std::string &speed) {
+  if (speed.empty())
+    return true;
+  int bandwidth = 0;
+  if (!parseMbpsValue(speed, bandwidth) || bandwidth <= 0)
+    return false;
+  out[key] = bandwidth;
+  return true;
+}
+
+bool addStashWireGuard(YAML::Node &out, const Proxy &node) {
+  if (!wireGuardStructuredConfigIsSafe(node) ||
+      !node.WireGuardInterfaceName.empty() || node.WireGuardSystem.get(false) ||
+      node.WireGuardListenPort != 0 || node.WireGuardWorkers != 0 ||
+      (!node.ClientId.empty() && node.WireGuardPeers.size() == 1 &&
+       node.ClientId != node.WireGuardPeers.front().Reserved))
+    return false;
+  const auto peers = wireGuardPeers(node);
+  const auto addresses = wireGuardLocalAddresses(node);
+  std::unordered_set<std::string> allowed_ips;
+  for (std::string value : split(peers.empty() ? std::string()
+                                                : peers[0].AllowedIPs,
+                                 ",")) {
+    value = trim(value);
+    if (!value.empty())
+      allowed_ips.insert(value);
+  }
+  if (peers.size() != 1 || addresses.empty() || addresses.size() > 2 ||
+      allowed_ips !=
+          std::unordered_set<std::string>{"0.0.0.0/0", "::/0"})
+    return false;
+  out["type"] = "wireguard";
+  out["server"] = peers[0].Hostname;
+  out["port"] = peers[0].Port;
+  out["private-key"] = node.PrivateKey;
+  out["public-key"] = peers[0].PublicKey;
+  if (!peers[0].PreSharedKey.empty())
+    out["preshared-key"] = peers[0].PreSharedKey;
+  size_t ipv4_count = 0, ipv6_count = 0;
+  for (const std::string &address : addresses) {
+    const std::string value = wireGuardAddressWithoutPrefix(address);
+    if (isIPv4(value)) {
+      if (++ipv4_count > 1)
+        return false;
+      out["ip"] = value;
+    } else if (isIPv6(value)) {
+      if (++ipv6_count > 1)
+        return false;
+      out["ipv6"] = value;
+    } else
+      return false;
+  }
+  if (ipv4_count != 1)
+    return false;
+  if (!node.DnsServers.empty())
+    out["dns"] = node.DnsServers;
+  if (node.Mtu > 0)
+    out["mtu"] = node.Mtu;
+  if (!peers[0].Reserved.empty()) {
+    const string_array values = split(peers[0].Reserved, ",");
+    if (values.size() != 3)
+      return false;
+    for (const std::string &value : values)
+      out["reserved"].push_back(to_int(trim(value), -1));
+  }
+  if (peers[0].KeepAlive > 0)
+    out["keepalive"] = peers[0].KeepAlive;
+  return true;
+}
+
 bool buildStashNode(const Proxy &node, YAML::Node &out, tribool udp,
                     tribool tfo, tribool insecure, tribool tls13) {
+  // Mieru allows a port range in place of the scalar port. Keep the field
+  // absent for that case and validate the range in the Mieru branch.
   const bool mieru_port_range =
       node.Type == ProxyType::Mieru && node.Port == 0 && !node.Ports.empty();
   if (node.Hostname.empty() || (node.Port == 0 && !mieru_port_range) ||
@@ -261,129 +508,23 @@ bool buildStashNode(const Proxy &node, YAML::Node &out, tribool udp,
 
   switch (node.Type) {
   case ProxyType::Shadowsocks: {
-    static const std::unordered_set<std::string> ciphers = {
-        "aes-128-gcm", "aes-192-gcm", "aes-256-gcm", "aes-128-cfb",
-        "aes-192-cfb", "aes-256-cfb", "aes-128-ctr", "aes-192-ctr",
-        "aes-256-ctr", "rc4-md5", "chacha20", "chacha20-ietf",
-        "xchacha20", "chacha20-ietf-poly1305",
-        "xchacha20-ietf-poly1305", "2022-blake3-aes-128-gcm",
-        "2022-blake3-aes-256-gcm"};
     std::string cipher = toLower(trim(node.EncryptMethod));
     if (cipher == "aead_chacha20_poly1305")
       cipher = "chacha20-ietf-poly1305";
-    if (node.Password.empty() || !stashStringIn(cipher, ciphers) ||
+    if (node.Password.empty() || !stashShadowsocksCipherIsSupported(cipher) ||
         (!node.Plugin.empty() && node.PluginOption.empty()))
       return false;
     out["type"] = "ss";
     out["cipher"] = cipher;
     out["password"] = node.Password;
     if (!node.Plugin.empty()) {
-      const std::string options =
-          replaceAllDistinct(node.PluginOption, ";", "&");
-      const std::string plugin = toLower(node.Plugin);
-      std::unordered_map<std::string, std::string> parsed_options;
-      for (const std::string &raw_option : split(options, "&")) {
-        if (raw_option.empty())
-          continue;
-        const size_t equals = raw_option.find('=');
-        const std::string key =
-            toLower(trim(raw_option.substr(0, equals)));
-        const std::string value =
-            equals == std::string::npos ? std::string()
-                                        : raw_option.substr(equals + 1);
-        if (key.empty() || !parsed_options.emplace(key, value).second)
-          return false;
-      }
-      auto flag_value = [&](const std::string &key, bool &present,
-                            bool &value) {
-        const auto found = parsed_options.find(key);
-        present = found != parsed_options.end();
-        if (!present)
-          return true;
-        const std::string normalized = toLower(trim(found->second));
-        if (normalized.empty() || normalized == "true" || normalized == "1") {
-          value = true;
-          return true;
-        }
-        if (normalized == "false" || normalized == "0") {
-          value = false;
-          return true;
-        }
+      if (!addStashShadowsocksPlugin(out, node, insecure))
         return false;
-      };
-      if (plugin == "simple-obfs" || plugin == "obfs-local") {
-        if (std::any_of(parsed_options.begin(), parsed_options.end(),
-                        [](const auto &option) {
-                          return option.first != "obfs" &&
-                                 option.first != "obfs-host";
-                        }))
-          return false;
-        const std::string mode =
-            urlDecode(parsed_options.count("obfs") ? parsed_options["obfs"]
-                                                    : std::string());
-        if (mode != "http" && mode != "tls")
-          return false;
-        out["plugin"] = "obfs";
-        out["plugin-opts"]["mode"] = mode;
-        const std::string host =
-            urlDecode(parsed_options.count("obfs-host")
-                          ? parsed_options["obfs-host"]
-                          : std::string());
-        if (!host.empty())
-          out["plugin-opts"]["host"] = host;
-      } else if (plugin == "v2ray-plugin") {
-        if (std::any_of(parsed_options.begin(), parsed_options.end(),
-                        [](const auto &option) {
-                          return option.first != "mode" &&
-                                 option.first != "host" &&
-                                 option.first != "path" &&
-                                 option.first != "tls" &&
-                                 option.first != "skip-cert-verify";
-                        }))
-          return false;
-        const std::string mode = parsed_options["mode"];
-        if (!mode.empty() && mode != "websocket")
-          return false;
-        bool tls_present = false, tls_enabled = false;
-        bool scv_present = false, scv_enabled = false;
-        if (!flag_value("tls", tls_present, tls_enabled) ||
-            !flag_value("skip-cert-verify", scv_present, scv_enabled))
-          return false;
-        if (!insecure.is_undef()) {
-          if (scv_present && insecure.get() != scv_enabled)
-            return false;
-          scv_present = true;
-          scv_enabled = insecure.get();
-        }
-        out["plugin"] = "v2ray-plugin";
-        out["plugin-opts"]["mode"] = "websocket";
-        const std::string host = parsed_options["host"];
-        const std::string path = parsed_options["path"];
-        if (!host.empty())
-          out["plugin-opts"]["host"] = host;
-        if (!path.empty())
-          out["plugin-opts"]["path"] = path;
-        if (tls_present)
-          out["plugin-opts"]["tls"] = tls_enabled;
-        if (scv_present)
-          out["plugin-opts"]["skip-cert-verify"] = scv_enabled;
-        if (tls_present && tls_enabled)
-          out["plugin-opts"]["tls"] = true;
-      } else {
-        return false;
-      }
     } else if (!node.PluginOption.empty() || insecure.get(false))
       return false;
     break;
   }
   case ProxyType::ShadowsocksR: {
-    static const std::unordered_set<std::string> ciphers = {
-        "aes-128-gcm", "aes-192-gcm", "aes-256-gcm", "aes-128-cfb",
-        "aes-192-cfb", "aes-256-cfb", "aes-128-ctr", "aes-192-ctr",
-        "aes-256-ctr", "rc4-md5", "chacha20", "chacha20-ietf",
-        "xchacha20", "chacha20-ietf-poly1305",
-        "xchacha20-ietf-poly1305", "2022-blake3-aes-128-gcm",
-        "2022-blake3-aes-256-gcm"};
     static const std::unordered_set<std::string> protocols = {
         "origin", "auth_sha1_v4", "auth_aes128_md5", "auth_aes128_sha1",
         "auth_chain_a", "auth_chain_b"};
@@ -395,7 +536,7 @@ bool buildStashNode(const Proxy &node, YAML::Node &out, tribool udp,
       cipher = "chacha20-ietf-poly1305";
     const std::string protocol = toLower(trim(node.Protocol));
     const std::string obfs = toLower(trim(node.OBFS));
-    if (node.Password.empty() || !stashStringIn(cipher, ciphers) ||
+    if (node.Password.empty() || !stashShadowsocksCipherIsSupported(cipher) ||
         (!protocol.empty() && !stashStringIn(protocol, protocols)) ||
         (!obfs.empty() && !stashStringIn(obfs, obfs_values)) ||
         insecure.get(false))
@@ -467,46 +608,10 @@ bool buildStashNode(const Proxy &node, YAML::Node &out, tribool udp,
     out["password"] = node.Password;
     addStashTlsFields(out, node, insecure, false, true);
     break;
-  case ProxyType::VLESS: {
-    static const std::unordered_set<std::string> flows = {
-        "xtls-rprx-origin", "xtls-rprx-direct", "xtls-rprx-splice",
-        "xtls-rprx-vision"};
-    const std::string network = toLower(node.TransferProtocol);
-    const std::string flow = toLower(trim(node.Flow));
-    const std::string tls_state = toLower(trim(node.TLSStr));
-    const bool tls_active = node.TLSSecure || !node.PublicKey.empty() ||
-                            tls_state == "tls" || tls_state == "xtls" ||
-                            tls_state == "reality";
-    if (node.UserId.empty() ||
-        (!node.Encryption.empty() && node.Encryption != "none") ||
-        (!node.PacketEncoding.empty() && node.PacketEncoding != "none") ||
-        (!flow.empty() &&
-         (!stashStringIn(flow, flows) ||
-          (!network.empty() && network != "tcp") ||
-           !tls_active)) ||
-        !stashTlsStateIsValid(node, true, true) ||
-        !addStashV2RayTransport(out, node, true, true, true, true))
+  case ProxyType::VLESS:
+    if (!addStashVless(out, node, insecure))
       return false;
-    out["type"] = "vless";
-    out["uuid"] = node.UserId;
-    if (!flow.empty())
-      out["flow"] = flow;
-    addStashTlsFields(out, node, insecure, true);
-    if (!node.PublicKey.empty()) {
-      out["tls"] = true;
-      out["reality-opts"]["public-key"] = node.PublicKey;
-      if (!node.ShortId.empty())
-        out["reality-opts"]["short-id"] = node.ShortId;
-    } else if (!node.ShortId.empty()) {
-      return false;
-    }
-    if (!node.Fingerprint.empty()) {
-      if (!tls_active)
-        return false;
-      out["client-fingerprint"] = node.Fingerprint;
-    }
     break;
-  }
   case ProxyType::Snell:
     if (node.Password.empty() || node.SnellVersion == 0 ||
         node.SnellVersion > 5 ||
@@ -545,6 +650,7 @@ bool buildStashNode(const Proxy &node, YAML::Node &out, tribool udp,
     addStashTlsFields(out, node, insecure, false, true);
     break;
   case ProxyType::Hysteria: {
+    // Hysteria requires both rates. Hysteria2 permits either to be omitted.
     int up = 0, down = 0;
     if (!parseMbpsValue(node.UpMbps, up) || !parseMbpsValue(node.DownMbps, down) ||
         up <= 0 || down <= 0 ||
@@ -568,17 +674,8 @@ bool buildStashNode(const Proxy &node, YAML::Node &out, tribool udp,
       out["protocol"] = node.FakeType;
     if (!node.OBFSParam.empty())
       out["obfs"] = node.OBFSParam;
-    addStashTlsFields(out, node, insecure, false, true);
-    const std::string ports = stashHysteriaPorts(node);
-    int hop_interval = 0;
-    if (!stashPortSpecIsValid(ports) ||
-        !stashHopIntervalSeconds(node.HysteriaHopInterval, hop_interval) ||
-        (!node.TLSStr.empty() && node.TLSStr != "tls"))
+    if (!addStashQuicOptions(out, node, insecure))
       return false;
-    if (!ports.empty())
-      out["ports"] = ports;
-    if (hop_interval > 0)
-      out["hop-interval"] = hop_interval;
     break;
   }
   case ProxyType::Hysteria2: {
@@ -597,31 +694,16 @@ bool buildStashNode(const Proxy &node, YAML::Node &out, tribool udp,
       out["obfs"] = node.OBFSParam;
       out["obfs-password"] = node.OBFSPassword;
     }
-    int bandwidth = 0;
-    if (!node.UpMbps.empty() &&
-        (!parseMbpsValue(node.UpMbps, bandwidth) || bandwidth <= 0))
+    if (!addStashHysteria2Speed(out, "up-speed", node.UpMbps) ||
+        !addStashHysteria2Speed(out, "down-speed", node.DownMbps))
       return false;
-    if (!node.UpMbps.empty())
-      out["up-speed"] = bandwidth;
-    if (!node.DownMbps.empty() &&
-        (!parseMbpsValue(node.DownMbps, bandwidth) || bandwidth <= 0))
+    if (!addStashQuicOptions(out, node, insecure))
       return false;
-    if (!node.DownMbps.empty())
-      out["down-speed"] = bandwidth;
-    addStashTlsFields(out, node, insecure, false, true);
-    const std::string ports = stashHysteriaPorts(node);
-    int hop_interval = 0;
-    if (!stashPortSpecIsValid(ports) ||
-        !stashHopIntervalSeconds(node.HysteriaHopInterval, hop_interval) ||
-        (!node.TLSStr.empty() && node.TLSStr != "tls"))
-      return false;
-    if (!ports.empty())
-      out["ports"] = ports;
-    if (hop_interval > 0)
-      out["hop-interval"] = hop_interval;
     break;
   }
   case ProxyType::TUIC: {
+    // Token and UUID/password identify different TUIC versions. A mixed
+    // credential set would silently lose one identity on export.
     const bool v4 = !node.token.empty() && node.UserId.empty() &&
                     node.Password.empty();
     const bool v5 = node.token.empty() && !node.UserId.empty() &&
@@ -645,31 +727,23 @@ bool buildStashNode(const Proxy &node, YAML::Node &out, tribool udp,
       out["uuid"] = node.UserId;
       out["password"] = node.Password;
     }
-    addStashTlsFields(out, node, insecure, false, true);
-    if (!out["alpn"].IsDefined())
-      out["alpn"].push_back("h3");
-    const std::string ports = stashHysteriaPorts(node);
-    int hop_interval = 0;
-    if (!stashPortSpecIsValid(ports) ||
-        !stashHopIntervalSeconds(node.HysteriaHopInterval, hop_interval))
+    if (!addStashQuicOptions(out, node, insecure))
       return false;
-    if (!ports.empty())
-      out["ports"] = ports;
-    if (hop_interval > 0)
-      out["hop-interval"] = hop_interval;
     break;
   }
   case ProxyType::Mieru: {
     const std::string transport = toLower(trim(node.TransferProtocol));
     if (node.Username.empty() || node.Password.empty() ||
-        (transport != "tcp" && transport != "udp") ||
-        (!node.MieruProfile.empty() && node.MieruProfile != "default") ||
+        (transport != "tcp" && transport != "udp"))
+      return false;
+    if ((!node.MieruProfile.empty() && node.MieruProfile != "default") ||
         node.Mtu != 0 ||
         (!node.Multiplexing.empty() &&
          node.Multiplexing != "MULTIPLEXING_LOW") ||
         !node.MieruHandshakeMode.empty() || !node.MieruTrafficPattern.empty() ||
-        node.MieruHasUnknownParameters ||
-        (node.Port == 0 && !stashSinglePortRangeIsValid(node.Ports)) ||
+        node.MieruHasUnknownParameters)
+      return false;
+    if ((node.Port == 0 && !stashSinglePortRangeIsValid(node.Ports)) ||
         (node.Port != 0 && !node.Ports.empty()))
       return false;
     out["type"] = "mieru";
@@ -680,65 +754,10 @@ bool buildStashNode(const Proxy &node, YAML::Node &out, tribool udp,
       out["port-range"] = node.Ports;
     break;
   }
-  case ProxyType::WireGuard: {
-    if (!wireGuardStructuredConfigIsSafe(node) ||
-        !node.WireGuardInterfaceName.empty() || node.WireGuardSystem.get(false) ||
-        node.WireGuardListenPort != 0 || node.WireGuardWorkers != 0 ||
-        (!node.ClientId.empty() && node.WireGuardPeers.size() == 1 &&
-         node.ClientId != node.WireGuardPeers.front().Reserved))
+  case ProxyType::WireGuard:
+    if (!addStashWireGuard(out, node))
       return false;
-    const auto peers = wireGuardPeers(node);
-    const auto addresses = wireGuardLocalAddresses(node);
-    std::unordered_set<std::string> allowed_ips;
-    for (std::string value : split(peers.empty() ? std::string()
-                                                  : peers[0].AllowedIPs,
-                                   ",")) {
-      value = trim(value);
-      if (!value.empty())
-        allowed_ips.insert(value);
-    }
-    if (peers.size() != 1 || addresses.empty() || addresses.size() > 2 ||
-        allowed_ips !=
-            std::unordered_set<std::string>{"0.0.0.0/0", "::/0"})
-      return false;
-    out["type"] = "wireguard";
-    out["server"] = peers[0].Hostname;
-    out["port"] = peers[0].Port;
-    out["private-key"] = node.PrivateKey;
-    out["public-key"] = peers[0].PublicKey;
-    if (!peers[0].PreSharedKey.empty())
-      out["preshared-key"] = peers[0].PreSharedKey;
-    size_t ipv4_count = 0, ipv6_count = 0;
-    for (const std::string &address : addresses) {
-      const std::string value = wireGuardAddressWithoutPrefix(address);
-      if (isIPv4(value)) {
-        if (++ipv4_count > 1)
-          return false;
-        out["ip"] = value;
-      } else if (isIPv6(value)) {
-        if (++ipv6_count > 1)
-          return false;
-        out["ipv6"] = value;
-      } else
-        return false;
-    }
-    if (ipv4_count != 1)
-      return false;
-    if (!node.DnsServers.empty())
-      out["dns"] = node.DnsServers;
-    if (node.Mtu > 0)
-      out["mtu"] = node.Mtu;
-    if (!peers[0].Reserved.empty()) {
-      const string_array values = split(peers[0].Reserved, ",");
-      if (values.size() != 3)
-        return false;
-      for (const std::string &value : values)
-        out["reserved"].push_back(to_int(trim(value), -1));
-    }
-    if (peers[0].KeepAlive > 0)
-      out["keepalive"] = peers[0].KeepAlive;
     break;
-  }
   case ProxyType::Naive:
   case ProxyType::Unknown:
   default:
@@ -962,6 +981,8 @@ static std::string proxyToStashImpl(
     }
   }
 
+  // RemarkSet holds string views. Finish collecting template and group
+  // names before inserting views so vector growth cannot invalidate them.
   std::vector<std::string> base_remark_storage;
   base_remark_storage.reserve(generated_nodes.size() + base_groups.size());
   std::unordered_set<std::string> base_remark_keys;
@@ -1015,6 +1036,8 @@ static std::string proxyToStashImpl(
       return fail_base_schema("custom proxy-group name"), std::string();
     base_remark_storage.push_back(group.Name);
   }
+  // GroupNodes also borrows references. Reserve room for every accepted
+  // node before adding the first group member.
   std::vector<Proxy> emitted_nodes;
   emitted_nodes.reserve(nodes.size());
   GroupNodes group_nodes;
@@ -1030,6 +1053,9 @@ static std::string proxyToStashImpl(
     TargetNodeGenerationTracker tracker(stats, original.Type);
     Proxy node = original;
     prepareRemark(node, used_remarks, ext.append_proxy_type, false);
+    // Some protocols lack UDP or fast-open switches. For those, only an
+    // explicit request or node option should constrain export. Applying
+    // global defaults would discard otherwise compatible nodes.
     const bool stash_udp_field =
         node.Type == ProxyType::Shadowsocks ||
         node.Type == ProxyType::SOCKS5 || node.Type == ProxyType::Snell ||
@@ -1120,6 +1146,9 @@ static std::string proxyToStashImpl(
   std::unordered_set<std::string> generated_group_names;
   std::string preferred_entry_group;
   bool preferred_entry_has_provider = false;
+  // Without custom groups, extend the template's Proxy selector in place.
+  // With custom groups, replace the group list and keep Proxy as an entry
+  // point for rules that still refer to it by name.
   if (extra_proxy_group.empty() &&
       (!emitted_nodes.empty() || !ext.stash_proxy_providers.empty())) {
     bool attached = false;
@@ -1236,6 +1265,8 @@ static std::string proxyToStashImpl(
     string_array local_members;
     for (const std::string &rule : group.Proxies)
       groupGenerate(rule, group_nodes, local_members, true, ext);
+    // A provider-only group can resolve its members at runtime. Adding
+    // DIRECT here would introduce an unintended bypass option.
     if (local_members.empty() && remote.providers.empty())
       local_members.emplace_back("DIRECT");
     if (!local_members.empty())
@@ -1486,6 +1517,8 @@ static std::string proxyToStashImpl(
     if (has_group_cycle(name))
       return fail_reference_graph();
 
+  // Logical rules can reference providers or shortcuts inside nested
+  // expressions. Checking only the outer rule type misses those names.
   auto embedded_rule_references_are_closed =
       [&](const std::string &rule) {
         const string_array references = regGetAllMatch(

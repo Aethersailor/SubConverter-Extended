@@ -218,7 +218,7 @@ int addNodes(std::string link, std::vector<Proxy> &allNodes, int groupID,
                                           ? string_array(args.begin() + 2, args.end())
                                           : string_array{};
             link = parse(args.size() > 1 ? args[1] : "", rest);
-          } catch (qjs::exception) {
+          } catch (const qjs::exception &) {
             script_print_stack(ctx);
           }
         },
@@ -241,6 +241,8 @@ int addNodes(std::string link, std::vector<Proxy> &allNodes, int groupID,
   const bool use_mihomo_parser =
       parse_set.parser_mode == NodeParserMode::MihomoOnly;
   bool explicit_http_node = false;
+  // The node: prefix selects a direct HTTP proxy. Without it, Mihomo
+  // also accepts HTTP URLs as subscription sources.
   if (startsWith(link, "node:")) {
     link.erase(0, 5);
     if (!use_mihomo_parser || !mihomo::isExplicitHttpNodeUri(link))
@@ -314,6 +316,8 @@ int addNodes(std::string link, std::vector<Proxy> &allNodes, int groupID,
     recordParserInvocation(parse_set);
     writeLog(LOG_LEVEL_VERBOSE,
              "NODE_PARSER_INVOKE parser=legacy branch=direct");
+    // A Mieru link can yield one node per port binding. The single-node
+    // parser would discard a profile with multiple bindings.
     if (startsWith(link, "mierus://")) {
       std::vector<Proxy> parsed_nodes;
       explodeMierusNodes(link, parsed_nodes);

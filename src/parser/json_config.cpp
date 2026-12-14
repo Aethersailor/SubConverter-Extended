@@ -356,6 +356,8 @@ bool parseNetchNode(const rapidjson::Value &json, Proxy &node) {
             return false;
         const auto protocol = GetMember(json, "Protocol");
         const auto obfs = GetMember(json, "OBFS");
+        // Netch can label a plain SS profile as SSR. Check the cipher
+        // before treating origin/plain as ordinary Shadowsocks.
         if (type == "ss" || isPlainShadowsocks(method, protocol, obfs)) {
             if (group.empty())
                 group = SS_DEFAULT_GROUP;
@@ -375,6 +377,8 @@ bool parseNetchNode(const rapidjson::Value &json, Proxy &node) {
         std::string transport = normalizeXrayTransport(
             GetMember(json, "TransferProtocol"));
         const std::string fake_type = GetMember(json, "FakeType");
+        // The shared Xray constructors pass QUIC security and secret
+        // through the host and path arguments.
         const std::string transport_host = GetMember(json, transport == "quic" ? "QUICSecure" : "Host");
         const std::string transport_path = GetMember(json, transport == "quic" ? "QUICSecret" : "Path");
         const std::string tls = normalizeNetchTLS(json, "none");

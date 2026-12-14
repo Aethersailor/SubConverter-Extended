@@ -176,55 +176,54 @@ ProxyLineResult parseLoonProxyLine(const std::vector<std::string> &configs,
         !proxyBoolOption(options, "skip-cert-verify", "skip-cert-verify", scv))
         return ProxyLineResult::Invalid;
 
-    if (kind == "vmess") {
-        if (!optionsAreKnown(options, {"transport", "alterid", "path", "host", "over-tls",
-                                            "sni", "tls-name", "skip-cert-verify", "tls-profile",
-                                            "fast-open", "tfo", "udp", "udp-relay"}))
-            return ProxyLineResult::Invalid;
-        ProxyOption method_value;
+    if (kind == "vmess" || kind == "vless") {
+        // Both Xray forms require explicit transport and TLS settings.
+        // Only WebSocket and HTTP can carry a path or a Host header.
         std::string transport, path, host, over_tls;
-        const auto alter_id_option = options.find("alterid");
-        // An omitted alterId defaults to AEAD; an explicit empty value is invalid.
-        const std::string alter_id = alter_id_option == options.end()
-            ? "0" : alter_id_option->second.value;
-        if (!parseLoonValue(configs[3], method_value) || method_value.quoted ||
-            method_value.value.empty() || !isXrayUuid(credential_value.value) ||
-            !readOption(options, "transport", transport) ||
-            !readOption(options, "path", path) || !readOption(options, "host", host) ||
-            !readOption(options, "over-tls", over_tls) ||
+        readOption(options, "transport", transport);
+        readOption(options, "path", path);
+        readOption(options, "host", host);
+        readOption(options, "over-tls", over_tls);
+        if (!isXrayUuid(credential_value.value) ||
             (transport != "tcp" && transport != "ws" && transport != "http") ||
-            (over_tls != "true" && over_tls != "false") ||
-            !validLoonAlterId(alter_id) ||
-            (transport == "tcp" && (!path.empty() || !host.empty())) ||
-            (!fingerprint.empty() && over_tls != "true") ||
-            (!sni.empty() && over_tls != "true"))
+            (transport == "tcp" && (!path.empty() || !host.empty())))
             return ProxyLineResult::Invalid;
-        vmessConstruct(node, V2RAY_DEFAULT_GROUP, remark_value.value, server, port, "",
-                       credential_value.value, alter_id, transport, method_value.value,
-                       path, host, "", over_tls == "true" ? "tls" : "", sni,
-                       {}, udp, tfo, scv);
-        node.Fingerprint = fingerprint;
-        return ProxyLineResult::Parsed;
-    }
+        if ((over_tls != "true" && over_tls != "false") ||
+            (!fingerprint.empty() && over_tls != "true"))
+            return ProxyLineResult::Invalid;
 
-    if (kind == "vless") {
+        if (kind == "vmess") {
+            if (!optionsAreKnown(options, {"transport", "alterid", "path", "host", "over-tls",
+                                          "sni", "tls-name", "skip-cert-verify", "tls-profile",
+                                          "fast-open", "tfo", "udp", "udp-relay"}))
+                return ProxyLineResult::Invalid;
+            ProxyOption method_value;
+            const auto alter_id_option = options.find("alterid");
+            // An omitted alterId defaults to AEAD. An explicit empty value is invalid.
+            const std::string alter_id = alter_id_option == options.end()
+                ? "0" : alter_id_option->second.value;
+            if (!parseLoonValue(configs[3], method_value) || method_value.quoted ||
+                method_value.value.empty() || !validLoonAlterId(alter_id) ||
+                (!sni.empty() && over_tls != "true"))
+                return ProxyLineResult::Invalid;
+            vmessConstruct(node, V2RAY_DEFAULT_GROUP, remark_value.value, server, port, "",
+                           credential_value.value, alter_id, transport, method_value.value,
+                           path, host, "", over_tls == "true" ? "tls" : "", sni,
+                           {}, udp, tfo, scv);
+            node.Fingerprint = fingerprint;
+            return ProxyLineResult::Parsed;
+        }
+
         if (!optionsAreKnown(options, {"transport", "path", "host", "flow", "public-key", "short-id",
                                             "over-tls", "sni", "tls-name", "skip-cert-verify",
                                             "tls-profile", "fast-open", "tfo", "udp", "udp-relay"}))
             return ProxyLineResult::Invalid;
-        std::string transport, path, host, flow, public_key, short_id, over_tls;
-        if (!isXrayUuid(credential_value.value) ||
-            !readOption(options, "transport", transport) ||
-            !readOption(options, "path", path) || !readOption(options, "host", host) ||
-            !readOption(options, "flow", flow) ||
-            !readOption(options, "public-key", public_key, true) ||
-            !readOption(options, "short-id", short_id) ||
-            !readOption(options, "over-tls", over_tls) ||
-            (transport != "tcp" && transport != "ws" && transport != "http") ||
-            (over_tls != "true" && over_tls != "false") ||
-            (transport == "tcp" && (!path.empty() || !host.empty())) ||
-            (!fingerprint.empty() && over_tls != "true"))
+        std::string flow, public_key, short_id;
+        readOption(options, "flow", flow);
+        readOption(options, "short-id", short_id);
+        if (!readOption(options, "public-key", public_key, true))
             return ProxyLineResult::Invalid;
+        // Reject partial Reality settings before they can become an ordinary TLS node.
         const bool reality = !public_key.empty() || !flow.empty() || !short_id.empty();
         if (reality && (transport != "tcp" || over_tls != "true" ||
                         flow != "xtls-rprx-vision" || public_key.empty() || sni.empty()))
@@ -419,6 +418,8 @@ ProxyLineResult parseQuanXProxyLine(const std::vector<std::string> &configs,
         return ProxyLineResult::Unrecognized;
     if (configs.size() < 2)
         return ProxyLineResult::Invalid;
+    // A Surge proxy can be named "vmess" or "trojan". A protocol in the
+    // first field belongs to Surge, where QuanX expects a host and port.
     const std::string first = toLower(trim(configs.front()));
     if (first == "vmess" || first == "vless" || first == "trojan" ||
         first == "anytls" || first == "ss" || first == "socks5" ||
@@ -450,6 +451,8 @@ ProxyLineResult parseQuanXProxyLine(const std::vector<std::string> &configs,
         !proxyBoolOption(options, "tls-verification", "tls-verification", tls_verification) ||
         (reality && !tfo.is_undef() && tfo.get()))
         return ProxyLineResult::Invalid;
+    // QuanX expresses verification positively. Leave skip-cert-verify
+    // unset when the source relies on the client's default.
     tribool scv;
     if (!tls_verification.is_undef())
         scv = !tls_verification.get();

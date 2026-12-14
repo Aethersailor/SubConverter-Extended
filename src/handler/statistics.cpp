@@ -268,6 +268,8 @@ void persistenceWorker(bool needs_history) {
       const bool heartbeat_due = steady_now >= next_heartbeat;
       if (g_engine.store && g_engine.store->ready() &&
           (stopping || flush_due || heartbeat_due)) {
+        // Keep a failed patch across retries. A successful recovery checkpoint
+        // already includes its counters and clears pending above.
         if (!pending) {
           std::lock_guard<std::mutex> lock(g_engine.mutex);
           if (stopping || g_engine.core.hasDirty()) {

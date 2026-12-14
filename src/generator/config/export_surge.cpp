@@ -230,6 +230,162 @@ static bool surgeVlessPolicy(const Proxy &node, tribool insecure, std::string &p
          appendSurgeVlessTransport(node, policy);
 }
 
+static bool appendSurgeShadowsocksPlugin(const Proxy &x, std::string &proxy) {
+  if (x.Plugin.empty())
+    return true;
+  if (!surgeProxyScalarIsSafe(x.PluginOption))
+    return false;
+  switch (hash_(x.Plugin)) {
+  case "simple-obfs"_hash:
+  case "obfs-local"_hash:
+    if (!x.PluginOption.empty())
+      proxy += "," + replaceAllDistinct(x.PluginOption, ";", ",");
+    return true;
+  default:
+    return false;
+  }
+}
+
+static void appendSurgeVMessWebSocket(const Proxy &x, std::string &proxy) {
+  proxy += ", ws=true, ws-path=" + x.Path + ", sni=" +
+           (x.Host.empty() ? x.Hostname : x.Host);
+  string_array headers;
+  if (!x.Host.empty())
+    headers.push_back("Host:" + x.Host);
+  if (!x.Edge.empty())
+    headers.push_back("Edge:" + x.Edge);
+  if (!headers.empty())
+    proxy += ", ws-headers=" + join(headers, "|");
+}
+
+static bool surgeSnellPolicy(const Proxy &x, const std::string &port,
+                             std::string &proxy) {
+  const uint16_t version = x.SnellVersion == 0 ? 1 : x.SnellVersion;
+  if (version > 6 || x.Password.empty() || !x.SnellUserKey.empty() ||
+      !x.SnellNetwork.empty())
+    return false;
+
+  if (version == 6 && (!x.OBFS.empty() || !x.Host.empty() || !x.Path.empty()))
+    return false;
+  if (!x.OBFS.empty() && x.OBFS != "http" && x.OBFS != "tls" &&
+      x.OBFS != "shadow-tls")
+    return false;
+  if ((version >= 4 && x.OBFS == "tls") ||
+      (!x.Path.empty() && x.OBFS != "http") ||
+      (x.SnellUDPPort != 0 && version < 3))
+    return false;
+  if (version == 6) {
+    if (!x.SnellMode.empty() && x.SnellMode != "default" &&
+        x.SnellMode != "unshaped" && x.SnellMode != "unsafe-raw")
+      return false;
+  } else if (!x.SnellMode.empty()) {
+    return false;
+  }
+
+  if (!x.ShadowTLSPassword.empty() || !x.ShadowTLSSNI.empty() ||
+      x.ShadowTLSVersion != 0) {
+    if (x.ShadowTLSPassword.empty() ||
+        (!x.OBFS.empty() && x.OBFS != "shadow-tls"))
+      return false;
+    if (x.ShadowTLSVersion != 0 && x.ShadowTLSVersion != 2 &&
+        x.ShadowTLSVersion != 3)
+      return false;
+    if (x.ShadowTLSVersion == 3 && x.ShadowTLSSNI.empty())
+      return false;
+  }
+  if (!surgeProxyScalarIsSafe(x.Hostname) ||
+      !surgeProxyScalarIsSafe(x.Password) || !surgeProxyScalarIsSafe(x.OBFS) ||
+      !surgeProxyScalarIsSafe(x.Host) || !surgeProxyScalarIsSafe(x.Path) ||
+      !surgeProxyScalarIsSafe(x.ShadowTLSPassword) ||
+      !surgeProxyScalarIsSafe(x.ShadowTLSSNI))
+    return false;
+
+  proxy = "snell, " + x.Hostname + ", " + port + ", psk=" + x.Password;
+  if (x.OBFS == "http" || x.OBFS == "tls") {
+    proxy += ", obfs=" + x.OBFS;
+    if (!x.Host.empty())
+      proxy += ", obfs-host=" + x.Host;
+  }
+  if (!x.Path.empty())
+    proxy += ", obfs-uri=" + x.Path;
+  proxy += ", version=" + std::to_string(version);
+  if (!x.SnellReuse.is_undef())
+    proxy += ", reuse=" + x.SnellReuse.get_str();
+  if (x.SnellUDPPort != 0)
+    proxy += ", udp-port=" + std::to_string(x.SnellUDPPort);
+  if (!x.SnellMode.empty())
+    proxy += ", mode=" + x.SnellMode;
+  if (!x.ShadowTLSPassword.empty())
+    proxy += ", shadow-tls-password=" + x.ShadowTLSPassword;
+  if (!x.ShadowTLSSNI.empty())
+    proxy += ", shadow-tls-sni=" + x.ShadowTLSSNI;
+  if (x.ShadowTLSVersion > 0)
+    proxy += ", shadow-tls-version=" + std::to_string(x.ShadowTLSVersion);
+  return true;
+}
+
+static bool surgeHysteria2Policy(const Proxy &x, const std::string &port,
+                                 tribool scv, std::string &proxy) {
+  if (!surgeProxyScalarIsSafe(x.Hostname) ||
+      !surgeProxyScalarIsSafe(x.Password) ||
+      !surgeProxyScalarIsSafe(x.ServerName) ||
+      !surgeProxyScalarIsSafe(x.Fingerprint) ||
+      !surgeProxyScalarIsSafe(x.OBFSPassword) ||
+      !surgeProxyScalarIsSafe(x.Alpn) || !x.Hysteria2RealmUrl.empty() ||
+      !x.Hysteria2GeckoMinPacketSize.empty() ||
+      !x.Hysteria2GeckoMaxPacketSize.empty())
+    return false;
+
+  proxy = "hysteria2, " + x.Hostname + ", " + port + ", password=" + x.Password;
+  int download_bandwidth = 0;
+  if (parseMbpsValue(x.DownMbps, download_bandwidth))
+    proxy += ", download-bandwidth=" + std::to_string(download_bandwidth);
+  if (!scv.is_undef())
+    proxy +=
+        ",skip-cert-verify=" + std::string(scv.get() ? "true" : "false");
+  if (!x.Fingerprint.empty())
+    proxy += ",server-cert-fingerprint-sha256=" + x.Fingerprint;
+  if (!x.ServerName.empty())
+    proxy += ",sni=" + x.ServerName;
+  if (!x.Alpn.empty())
+    proxy += ",alpn=" + trim(split(x.Alpn, ",").front());
+  if (!x.OBFSPassword.empty()) {
+    if (x.OBFSParam == "salamander")
+      proxy += ",salamander-password=" + x.OBFSPassword;
+    else if (x.OBFSParam == "gecko")
+      proxy += ",gecko-password=" + x.OBFSPassword;
+  }
+  if (!x.Ports.empty()) {
+    proxy += ",port-hopping=" +
+             replaceAllDistinct(hysteria2PortSpec(x), ",", ";");
+  }
+  return true;
+}
+
+static void writeSurgeWireGuardSection(INIReader &ini, const Proxy &x,
+                                       const std::string &section) {
+  const std::string real_section = "WireGuard " + section;
+  ini.set(real_section, "private-key", x.PrivateKey);
+  for (const std::string &address : wireGuardLocalAddresses(x)) {
+    const std::string bare = wireGuardAddressWithoutPrefix(address);
+    if (isIPv4(bare))
+      ini.set(real_section, "self-ip", bare);
+    else if (isIPv6(bare))
+      ini.set(real_section, "self-ip-v6", bare);
+  }
+  if (!x.DnsServers.empty())
+    ini.set(real_section, "dns-server", join(x.DnsServers, ","));
+  if (x.Mtu > 0)
+    ini.set(real_section, "mtu", std::to_string(x.Mtu));
+  std::string peer_value;
+  for (const WireGuardPeer &peer : wireGuardPeers(x)) {
+    if (!peer_value.empty())
+      peer_value += ",";
+    peer_value += "(" + generatePeer(peer) + ")";
+  }
+  ini.set(real_section, "peer", peer_value);
+}
+
 std::string proxyToSurge(std::vector<Proxy> &nodes,
                          const std::string &base_conf,
                          std::vector<RulesetContent> &ruleset_content_array,
@@ -242,9 +398,13 @@ std::string proxyToSurge(std::vector<Proxy> &nodes,
   if (ext.nodelist)
     output_nodelist.emplace(max_output_bytes);
   GroupNodes nodelist;
+  // Each external SSR process needs its own local port. The launcher
+  // argument and the policy's local-port must refer to the same listener.
   unsigned short local_port = 1080;
   RemarkSet used_remarks;
   used_remarks.reserve(nodes.size());
+  // The -3 selector shares the Surge renderer. Include Surfboard only in
+  // the version checks for policy formats it can represent.
   const bool surfboard = surge_ver == -3;
   TargetGenerationStats &generation_stats = ext.target_generation_stats;
   generation_stats = TargetGenerationStats{};
@@ -254,7 +414,7 @@ std::string proxyToSurge(std::vector<Proxy> &nodes,
                                   : ext.surge_generation_stats);
 
   ini.store_any_line = true;
-  // filter out sections that requires direct-save
+  // Preserve free-form lines such as scripts and rewrites in the base config.
   ini.add_direct_save_section("General");
   ini.add_direct_save_section("Replica");
   ini.add_direct_save_section("Rule");
@@ -280,6 +440,8 @@ std::string proxyToSurge(std::vector<Proxy> &nodes,
       x.Remark = "[" + type + "] " + x.Remark;
     }
 
+    // Validate VLESS names before processRemark adds quotes around commas.
+    // An unquoted leading comment marker would hide the entire policy.
     if (x.Type == ProxyType::VLESS && (x.Remark.empty() ||
         x.Remark.find_first_of("\"\r\n") != std::string::npos ||
         x.Remark.front() == '#' || x.Remark.front() == ';')) {
@@ -291,14 +453,11 @@ std::string proxyToSurge(std::vector<Proxy> &nodes,
     std::string &hostname = x.Hostname,
                 &username = x.Username, &password = x.Password,
                 &method = x.EncryptMethod, &id = x.UserId,
-                &transproto = x.TransferProtocol, &host = x.Host,
-                &edge = x.Edge, &path = x.Path, &protocol = x.Protocol,
+                &transproto = x.TransferProtocol, &protocol = x.Protocol,
                 &protoparam = x.ProtocolParam, &obfs = x.OBFS,
-                &obfsparam = x.OBFSParam, &plugin = x.Plugin,
-                &pluginopts = x.PluginOption,
+                &obfsparam = x.OBFSParam,
                 &underlying_proxy = x.UnderlyingProxy;
     std::string port = std::to_string(x.Port);
-    ;
     bool &tlssecure = x.TLSSecure;
 
     const auto udp = resolveNodeOption(ext.udp, x.UDP);
@@ -306,8 +465,8 @@ std::string proxyToSurge(std::vector<Proxy> &nodes,
     const auto scv = resolveNodeOption(ext.skip_cert_verify, x.AllowInsecure);
     const auto tls13 = resolveNodeOption(ext.tls13, x.TLS13);
 
-    std::string proxy, section, real_section;
-    string_array args, headers;
+    std::string proxy;
+    string_array args;
     switch (x.Type) {
     case ProxyType::Shadowsocks:
       if (!surgeProxyScalarIsSafe(x.Remark) ||
@@ -327,22 +486,7 @@ std::string proxyToSurge(std::vector<Proxy> &nodes,
             ", "
             "https://github.com/pobizhe/SSEncrypt/raw/master/SSEncrypt.module";
       }
-      if (!plugin.empty()) {
-        if (!surgeProxyScalarIsSafe(pluginopts)) {
-          supported = false;
-          break;
-        }
-        switch (hash_(plugin)) {
-        case "simple-obfs"_hash:
-        case "obfs-local"_hash:
-          if (!pluginopts.empty())
-            proxy += "," + replaceAllDistinct(pluginopts, ";", ",");
-          break;
-        default:
-          supported = false;
-          break;
-        }
-      }
+      supported = appendSurgeShadowsocksPlugin(x, proxy);
       break;
     case ProxyType::VLESS:
       supported = surge_ver >= 6 && surgeVlessPolicy(x, scv, proxy);
@@ -361,16 +505,7 @@ std::string proxyToSurge(std::vector<Proxy> &nodes,
       case "tcp"_hash:
         break;
       case "ws"_hash:
-        if (host.empty())
-          proxy += ", ws=true, ws-path=" + path + ", sni=" + hostname;
-        else
-          proxy += ", ws=true, ws-path=" + path + ", sni=" + host;
-        if (!host.empty())
-          headers.push_back("Host:" + host);
-        if (!edge.empty())
-          headers.push_back("Edge:" + edge);
-        if (!headers.empty())
-          proxy += ", ws-headers=" + join(headers, "|");
+        appendSurgeVMessWebSocket(x, proxy);
         break;
       default:
         supported = false;
@@ -449,105 +584,11 @@ std::string proxyToSurge(std::vector<Proxy> &nodes,
       if (!scv.is_undef())
         proxy += ", skip-cert-verify=" + scv.get_str();
       break;
-    case ProxyType::Snell: {
-      const uint16_t snell_version =
-          x.SnellVersion == 0 ? 1 : x.SnellVersion;
-      if (surge_ver < 3 || snell_version > 6 ||
-          x.Password.empty() ||
-          !x.SnellUserKey.empty() || !x.SnellNetwork.empty() ||
-          (snell_version == 6 &&
-           (!x.OBFS.empty() || !x.Host.empty() || !x.Path.empty())) ||
-          (!x.OBFS.empty() && x.OBFS != "http" &&
-           x.OBFS != "tls" && x.OBFS != "shadow-tls") ||
-          (snell_version >= 4 && x.OBFS == "tls") ||
-          (!x.Path.empty() && x.OBFS != "http") ||
-          (x.SnellUDPPort != 0 && snell_version < 3) ||
-          (snell_version == 6
-               ? (!x.SnellMode.empty() && x.SnellMode != "default" &&
-                  x.SnellMode != "unshaped" &&
-                  x.SnellMode != "unsafe-raw")
-               : !x.SnellMode.empty()) ||
-          ((!x.ShadowTLSPassword.empty() || !x.ShadowTLSSNI.empty() ||
-            x.ShadowTLSVersion != 0) &&
-           (x.ShadowTLSPassword.empty() ||
-            (!x.OBFS.empty() && x.OBFS != "shadow-tls") ||
-            (x.ShadowTLSVersion != 0 && x.ShadowTLSVersion != 2 &&
-             x.ShadowTLSVersion != 3) ||
-            (x.ShadowTLSVersion == 3 && x.ShadowTLSSNI.empty()))) ||
-          !surgeProxyScalarIsSafe(hostname) ||
-          !surgeProxyScalarIsSafe(password) ||
-          !surgeProxyScalarIsSafe(obfs) ||
-          !surgeProxyScalarIsSafe(host) ||
-          !surgeProxyScalarIsSafe(path) ||
-          !surgeProxyScalarIsSafe(x.ShadowTLSPassword) ||
-          !surgeProxyScalarIsSafe(x.ShadowTLSSNI)) {
-        supported = false;
-        break;
-      }
-      proxy = "snell, " + hostname + ", " + port + ", psk=" + password;
-      if (obfs == "http" || obfs == "tls") {
-        proxy += ", obfs=" + obfs;
-        if (!host.empty())
-          proxy += ", obfs-host=" + host;
-      }
-      if (!path.empty())
-        proxy += ", obfs-uri=" + path;
-      proxy += ", version=" + std::to_string(snell_version);
-      if (!x.SnellReuse.is_undef())
-        proxy += ", reuse=" + x.SnellReuse.get_str();
-      if (x.SnellUDPPort != 0)
-        proxy += ", udp-port=" + std::to_string(x.SnellUDPPort);
-      if (!x.SnellMode.empty())
-        proxy += ", mode=" + x.SnellMode;
-      if (!x.ShadowTLSPassword.empty())
-        proxy += ", shadow-tls-password=" + x.ShadowTLSPassword;
-      if (!x.ShadowTLSSNI.empty())
-        proxy += ", shadow-tls-sni=" + x.ShadowTLSSNI;
-      if (x.ShadowTLSVersion > 0)
-        proxy += ", shadow-tls-version=" +
-                 std::to_string(x.ShadowTLSVersion);
+    case ProxyType::Snell:
+      supported = surge_ver >= 3 && surgeSnellPolicy(x, port, proxy);
       break;
-    }
     case ProxyType::Hysteria2:
-      if (surge_ver < 4 || !surgeProxyScalarIsSafe(hostname) ||
-          !surgeProxyScalarIsSafe(password) ||
-          !surgeProxyScalarIsSafe(x.ServerName) ||
-          !surgeProxyScalarIsSafe(x.Fingerprint) ||
-          !surgeProxyScalarIsSafe(x.OBFSPassword) ||
-          !surgeProxyScalarIsSafe(x.Alpn) ||
-          !x.Hysteria2RealmUrl.empty() ||
-          !x.Hysteria2GeckoMinPacketSize.empty() ||
-          !x.Hysteria2GeckoMaxPacketSize.empty()) {
-        supported = false;
-        break;
-      }
-      proxy = "hysteria2, " + hostname + ", " + port + ", password=" + password;
-      {
-        int download_bandwidth = 0;
-        if (parseMbpsValue(x.DownMbps, download_bandwidth))
-          proxy += ", download-bandwidth=" +
-                   std::to_string(download_bandwidth);
-      }
-
-      if (!scv.is_undef())
-        proxy +=
-            ",skip-cert-verify=" + std::string(scv.get() ? "true" : "false");
-      if (!x.Fingerprint.empty())
-        proxy += ",server-cert-fingerprint-sha256=" + x.Fingerprint;
-      if (!x.ServerName.empty())
-        proxy += ",sni=" + x.ServerName;
-      if (!x.Alpn.empty())
-        proxy += ",alpn=" + trim(split(x.Alpn, ",").front());
-      if (!x.OBFSPassword.empty()) {
-        if (x.OBFSParam == "salamander")
-          proxy += ",salamander-password=" + x.OBFSPassword;
-        else if (x.OBFSParam == "gecko")
-          proxy += ",gecko-password=" + x.OBFSPassword;
-      }
-      if (!x.Ports.empty()) {
-        proxy += ",port-hopping=" +
-                 replaceAllDistinct(hysteria2PortSpec(x), ",", ";");
-      }
+      supported = surge_ver >= 4 && surgeHysteria2Policy(x, port, scv, proxy);
       break;
     case ProxyType::TUIC:
       if (surge_ver < 4 || x.token.empty() ||
@@ -587,7 +628,7 @@ std::string proxyToSurge(std::vector<Proxy> &nodes,
       if (!x.AlpnList.empty())
         proxy += ",alpn=" + x.AlpnList.front();
       break;
-    case ProxyType::WireGuard:
+    case ProxyType::WireGuard: {
       if (surge_ver < 4 && surge_ver != -3) {
         supported = false;
         break;
@@ -596,33 +637,13 @@ std::string proxyToSurge(std::vector<Proxy> &nodes,
         supported = false;
         break;
       }
-      section = randomStr(5);
-      real_section = "WireGuard " + section;
+      const std::string section = randomStr(5);
       proxy = "wireguard, section-name=" + section;
       if (!x.TestUrl.empty())
         proxy += ", test-url=" + x.TestUrl;
-      ini.set(real_section, "private-key", x.PrivateKey);
-      for (const std::string &address : wireGuardLocalAddresses(x)) {
-        const std::string bare = wireGuardAddressWithoutPrefix(address);
-        if (isIPv4(bare))
-          ini.set(real_section, "self-ip", bare);
-        else if (isIPv6(bare))
-          ini.set(real_section, "self-ip-v6", bare);
-      }
-      if (!x.DnsServers.empty())
-        ini.set(real_section, "dns-server", join(x.DnsServers, ","));
-      if (x.Mtu > 0)
-        ini.set(real_section, "mtu", std::to_string(x.Mtu));
-      {
-        std::string peer_value;
-        for (const WireGuardPeer &peer : wireGuardPeers(x)) {
-          if (!peer_value.empty())
-            peer_value += ",";
-          peer_value += "(" + generatePeer(peer) + ")";
-        }
-        ini.set(real_section, "peer", peer_value);
-      }
+      writeSurgeWireGuardSection(ini, x, section);
       break;
+    }
     default:
       supported = false;
       break;
@@ -692,6 +713,8 @@ std::string proxyToSurge(std::vector<Proxy> &nodes,
     for (const auto &y : x.Proxies)
       groupGenerate(y, nodelist, filtered_nodelist, true, ext);
 
+    // A policy-path supplies members at load time. Preserve the group when
+    // local matching yields no nodes or only a built-in policy.
     if (filtered_nodelist.empty() && !has_remote_selector)
       filtered_nodelist.emplace_back("DIRECT");
 
@@ -714,6 +737,7 @@ std::string proxyToSurge(std::vector<Proxy> &nodes,
         const SurfboardPolicyPathResource &resource =
             *surfboard_remote_selector.resource;
         group += ",policy-path=" + safePolicyPathUrl(resource.url);
+        // Surfboard needs an explicit substring match around the filter.
         group += ",policy-regex-filter=\"" +
                  surfboardPolicyPattern(
                      surfboard_remote_selector.policy_pattern) +
