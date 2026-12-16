@@ -115,10 +115,14 @@ ln -s /usr/include/boost /usr/include/rapidjson "$prefix/include/"
   # Hand the Go initializer to openwrt/go_start.cpp instead of the musl loader.
   "$host-objcopy" --rename-section .init_array=sce_go_init libmihomo.a
 )
+# The ARMv5 SDK's static atomic locks require text relocations that musl
+# cannot apply when launching a PIE through its ELF interpreter.
+atomic_flags="-Wl,-Bstatic -latomic -Wl,-Bdynamic"
+if [ "$OPENWRT_ARCH" = armel ]; then atomic_flags="-latomic"; fi
 configure app /src -DSCE_OPENWRT_MUSL=ON \
   -DCMAKE_CXX_FLAGS_MINSIZEREL="-Oz -DNDEBUG -fstack-protector-strong -fPIE" \
   -DCMAKE_EXE_LINKER_FLAGS_MINSIZEREL="-pie -Wl,-z,stack-size=2097152 -Wl,--gc-sections" \
-  -DCMAKE_CXX_STANDARD_LIBRARIES="-Wl,-Bstatic -latomic -Wl,-Bdynamic" \
+  -DCMAKE_CXX_STANDARD_LIBRARIES="$atomic_flags" \
   -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON '-DCMAKE_INSTALL_RPATH=$ORIGIN/lib' \
   -DQUICKJS_INCLUDE_DIRS="$src/quickjspp" -DQUICKJS_LIBRARY="$build/quick/quickjs/libquickjs.a" \
   -DLIBCRON_INCLUDE_DIR=/src/include -DDATE_INCLUDE_DIR=/src/include \

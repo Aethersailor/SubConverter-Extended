@@ -27,6 +27,7 @@ OPENWRT_DIR="${SCRIPT_DIR}/../openwrt"
 OVERLAY_DIR="${OPENWRT_DIR}/root"
 APK_SCRIPTS_DIR="${OPENWRT_DIR}/apk-scripts"
 PACKAGE_DEPENDS="luci-base luci-i18n-base-zh-cn curl jsonfilter ca-bundle libc libgcc1 libstdcpp6 libpcre2"
+if [ "$LINUX_ARCH" = armel ]; then PACKAGE_DEPENDS+=" libatomic1"; fi
 
 if [ ! -d "${SOURCE_DIR}" ]; then
   echo "Package source directory not found: ${SOURCE_DIR}" >&2

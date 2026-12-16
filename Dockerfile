@@ -241,12 +241,8 @@ RUN set -xe && \
 # release-only target separately from the glibc Docker and portable binaries.
 FROM ${DEBIAN_TRIXIE_IMAGE} AS openwrt-builder
 ARG OPENWRT_ARCH
-ARG THREADS=4
 ARG QUICKJSPP_REF
 ARG LIBCRON_REF
-ARG VERSION=dev
-ARG BUILD_DATE
-ARG SHA
 WORKDIR /build
 COPY scripts/ci/openwrt-sources.sh /build/
 RUN bash openwrt-sources.sh
@@ -254,6 +250,10 @@ COPY --from=go-sources /usr/local/go /usr/local/go
 ENV PATH=/usr/local/go/bin:${PATH} GOMODCACHE=/go/pkg/mod
 COPY . /src
 COPY --from=go-sources /build/bridge/ /src/bridge/
+ARG THREADS=4
+ARG VERSION=dev
+ARG BUILD_DATE
+ARG SHA
 RUN --mount=type=bind,from=go-sources,source=/go/pkg/mod,target=/go/pkg/mod \
     bash /src/scripts/ci/build-openwrt-runtime.sh
 

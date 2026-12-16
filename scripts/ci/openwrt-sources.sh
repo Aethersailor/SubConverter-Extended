@@ -29,7 +29,11 @@ apt-get install -y --no-install-recommends build-essential cmake ninja-build \
 
 fetch_archive() {
   local url="$1" sha="$2" dir="$3"
-  curl -fsSL --retry 5 --retry-all-errors "$url" -o archive
+  local options=(-fsSL --proto '=https' --connect-timeout 20 --max-time 180 --retry 2 --retry-all-errors)
+  if ! curl "${options[@]}" "$url" -o archive; then
+    [[ "$url" = https://ftp.gnu.org/gnu/* ]] || return 1
+    curl "${options[@]}" "https://ftpmirror.gnu.org/${url#https://ftp.gnu.org/gnu/}" -o archive
+  fi
   echo "$sha  archive" | sha256sum -c -
   mkdir -p "$dir"
   tar -xf archive --strip-components=1 -C "$dir"
