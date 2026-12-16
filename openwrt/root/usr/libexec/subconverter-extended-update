@@ -1216,6 +1216,9 @@ verify_http_runtime() {
 }
 
 verify_packaged_conversion() (
+  # procd preloads musl's libsetlbf for captured output. It breaks the
+  # bundled glibc executable when checking or restoring an older release.
+  unset LD_PRELOAD
   probe="$(mktemp -d "$RUNTIME_DIR/conversion.XXXXXX")" || exit 1
   trap 'rm -rf "$probe"' EXIT
   printf '%s\n' '[common]' 'default_external_config=local.ini' '[advanced]' 'enable_cache=false' > "$probe/pref.ini" || exit 1
