@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Emit the unchanged Linux matrix and image tags used by GitHub Actions."""
+"""Emit the Linux matrix and image tags used by GitHub Actions."""
 
 from __future__ import annotations
 
@@ -19,7 +19,6 @@ AMD64 = {
     "cache_scope": "subconverter-alpine",
     "extract_mode": "shared",
     "extract_generated": "true",
-    "openwrt_arches": "x86_64",
 }
 ARM64 = {
     "arch": "arm64",
@@ -32,7 +31,6 @@ ARM64 = {
     "cache_scope": "subconverter-alpine-arm64",
     "extract_mode": "shared",
     "extract_generated": "false",
-    "openwrt_arches": "aarch64_generic,aarch64_cortex-a53,aarch64_cortex-a72,aarch64_cortex-a76",
 }
 ARMV7 = {
     "arch": "armv7",
@@ -45,11 +43,6 @@ ARMV7 = {
     "cache_scope": "subconverter-armv7-cross",
     "extract_mode": "root",
     "extract_generated": "false",
-    "openwrt_arches": (
-        "arm_cortex-a5_vfpv4,arm_cortex-a7_vfpv4,"
-        "arm_cortex-a7_neon-vfpv4,arm_cortex-a8_vfpv3,"
-        "arm_cortex-a9_neon,arm_cortex-a9_vfpv3-d16,arm_cortex-a15_neon-vfpv4"
-    ),
 }
 MODES = {"dev", "pr", "master", "release"}
 

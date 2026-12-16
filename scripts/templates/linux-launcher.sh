@@ -174,6 +174,19 @@ resolve_openwrt_config() {
   exit 1
 }
 
+if [ "$CONFIG_MODE" = "openwrt" ]; then
+  if [ "${1:-}" = '--preferences' ]; then
+    shift
+    exec "$ROOT/subconverter-preferences" "$@"
+  fi
+  ensure_openwrt_resource_links
+  CONF="$(resolve_openwrt_config)"
+  if [ -n "${SUBCONVERTER_RUNTIME_STATE_FILE:-}" ]; then
+    md5sum < "$CONF" > /tmp/subconverter-extended/active-pref.md5
+  fi
+  exec "$ROOT/subconverter" -f "$CONF"
+fi
+
 if [ -x "$ROOT/lib64/ld-linux-x86-64.so.2" ]; then
   LOADER="$ROOT/lib64/ld-linux-x86-64.so.2"
   LIB_PATH="$ROOT/lib/x86_64-linux-gnu:$ROOT/usr/lib/x86_64-linux-gnu:$ROOT/lib64:$ROOT/lib:$ROOT/usr/lib"
@@ -206,18 +219,5 @@ else
   exit 1
 fi
 
-if [ "$CONFIG_MODE" = "openwrt" ]; then
-  if [ "${1:-}" = '--preferences' ]; then
-    shift
-    exec "$LOADER" --library-path "$LIB_PATH" "$ROOT/subconverter-preferences" "$@"
-  fi
-  ensure_openwrt_resource_links
-  CONF="$(resolve_openwrt_config)"
-  if [ -n "${SUBCONVERTER_RUNTIME_STATE_FILE:-}" ]; then
-    md5sum < "$CONF" > /tmp/subconverter-extended/active-pref.md5
-  fi
-else
-  CONF="$(resolve_portable_config)"
-fi
-
+CONF="$(resolve_portable_config)"
 exec "$LOADER" --library-path "$LIB_PATH" "$ROOT/subconverter" -f "$CONF"

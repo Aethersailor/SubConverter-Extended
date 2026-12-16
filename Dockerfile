@@ -5,7 +5,7 @@ ARG DEBIAN_IMAGE=mirror.gcr.io/library/debian:latest
 ARG ALPINE_IMAGE=mirror.gcr.io/library/alpine:latest
 ARG DEBIAN_TRIXIE_IMAGE=mirror.gcr.io/library/debian:trixie
 ARG DEBIAN_TRIXIE_SLIM_IMAGE=mirror.gcr.io/library/debian:trixie-slim
-FROM ${GO_IMAGE} AS go-builder
+FROM ${GO_IMAGE} AS go-sources
 
 ARG TARGETARCH
 ARG TARGETVARIANT
@@ -67,6 +67,7 @@ COPY scripts/generate_*.go ../scripts/
 COPY scripts/ci/generate-bridge.sh ../scripts/ci/
 RUN bash ../scripts/ci/generate-bridge.sh .
 
+FROM go-sources AS go-builder
 RUN CGO_ENABLED=0 go build \
     -trimpath \
     -ldflags='-s -w' \
@@ -236,13 +237,32 @@ RUN set -xe && \
       cp -aL /etc/nsswitch.conf /runtime-libs/etc/nsswitch.conf; \
     fi
 
-FROM builder AS openwrt-preferences
-RUN ninja -j ${THREADS} subconverter-preferences && strip subconverter-preferences
+# OpenWrt publishes its cross toolchains for x86-64 Linux hosts. Build this
+# release-only target separately from the glibc Docker and portable binaries.
+FROM ${DEBIAN_TRIXIE_IMAGE} AS openwrt-builder
+ARG OPENWRT_ARCH
+ARG QUICKJSPP_REF
+ARG LIBCRON_REF
+WORKDIR /build
+COPY scripts/ci/openwrt-sources.sh /build/
+RUN bash openwrt-sources.sh
+COPY --from=go-sources /usr/local/go /usr/local/go
+ENV PATH=/usr/local/go/bin:${PATH} GOMODCACHE=/go/pkg/mod
+COPY . /src
+COPY --from=go-sources /build/bridge/ /src/bridge/
+ARG THREADS=4
+ARG VERSION=dev
+ARG BUILD_DATE
+ARG SHA
+RUN --mount=type=bind,from=go-sources,source=/go/pkg/mod,target=/go/pkg/mod \
+    bash /src/scripts/ci/build-openwrt-runtime.sh
+
+FROM scratch AS openwrt-export
+COPY --from=openwrt-builder /openwrt-runtime/ /
 
 # Small CI-only export image. It reuses the completed builder cache without
 # loading the full compiler toolchain into the runner's Docker daemon.
 FROM scratch AS ci-export
-COPY --from=openwrt-preferences /src/subconverter-preferences /src/subconverter-preferences
 COPY --from=builder /src/subconverter /src/subconverter
 COPY --from=go-builder /build/bridge/subconverter-update /src/subconverter-update
 COPY --from=builder /runtime-libs /runtime-libs
