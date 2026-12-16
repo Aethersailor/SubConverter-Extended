@@ -973,6 +973,18 @@ std::string serializeDashboard(const DashboardSnapshot &snapshot) {
   writer.Key("max_wait_bytes");
   writer.Uint64(admission.max_wait_bytes);
   writer.EndObject();
+  // Keep the inactive backend's v1.14.0 fields for existing dashboard clients.
+  writer.Key("httplib_execution");
+  writer.StartObject();
+  writer.Key("ready");
+  writer.Bool(false);
+  for (const char *key : {"base_threads", "max_threads", "max_queued_requests",
+                          "normal_active_handlers", "normal_wait_handlers",
+                          "control_handlers"}) {
+    writer.Key(key);
+    writer.Uint64(0);
+  }
+  writer.EndObject();
   const ResourceControlSnapshot resources = resourceControlSnapshot();
   writer.Key("resource_control");
   writer.StartObject();
@@ -1089,6 +1101,15 @@ std::string serializeDashboard(const DashboardSnapshot &snapshot) {
   writer.Uint64(resources.envelope.pids_current);
   writer.Key("pids_max");
   writer.Uint64(resources.envelope.pids_max);
+  // Beast uses one handler per compute worker with no dedicated inbound stack.
+  writer.Key("http_handler_threads_per_compute");
+  writer.Uint64(1);
+  writer.Key("http_handler_control_reserve");
+  writer.Uint64(0);
+  writer.Key("http_handler_stack_bytes");
+  writer.Uint64(0);
+  writer.Key("http_handlers_own_inbound");
+  writer.Bool(false);
   writer.Key("complete");
   writer.Bool(resources.envelope.complete);
   writer.EndObject();
@@ -1265,6 +1286,8 @@ std::string serializeDashboard(const DashboardSnapshot &snapshot) {
   writer.Uint64(calculated.resolver_thread_budget);
   writer.Key("thread_budget_total");
   writer.Uint64(calculated.thread_budget_total);
+  writer.Key("handler_stack_bytes");
+  writer.Uint64(0);
   writer.Key("reserved_memory_bytes");
   writer.Uint64(calculated.reserved_memory_bytes);
   writer.EndObject();

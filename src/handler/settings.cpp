@@ -1116,8 +1116,15 @@ void readEmojiSettings(Settings &settings, const auto &read) {
   read("remove_old_emoji", settings.removeEmoji);
 }
 
-void readRulesetSettings(Settings &settings, const auto &read) {
+template <class Section>
+void readRulesetSettings(Settings &settings, const Section &read) {
   read("enabled", settings.enableRuleGen);
+  // Only TOML keeps its refresh policy when rule generation is disabled.
+  if (!settings.enableRuleGen && !std::is_same_v<Section, TomlSection>) {
+    settings.overwriteOriginalRules = false;
+    settings.updateRulesetOnRequest = false;
+    return;
+  }
   read("overwrite_original_rules", settings.overwriteOriginalRules);
   read("update_ruleset_on_request", settings.updateRulesetOnRequest);
 }
@@ -1537,6 +1544,8 @@ static void readINIConf(Settings &settings, INIReader &ini,
 
   const IniSection rules{
       ini, ini.section_exist("rulesets") ? "rulesets" : "ruleset"};
+  // Legacy INI requires an explicit enabled=true, even when rules are present.
+  settings.enableRuleGen = false;
   readRulesetSettings(settings, rules);
   if (settings.enableRuleGen) {
     const char *prefix = ini.item_prefix_exists(rules.name, "ruleset")
@@ -1626,7 +1635,10 @@ static const char *readPreferenceFile(Settings &settings,
   ini.allow_dup_section_titles = true;
   if (ini.parse(std::move(data)) != INIREADER_EXCEPTION_NONE)
     throw std::invalid_argument(ini.get_last_error());
-  if (ini.section_count() == 0)
+  // v1.14.0 allowed a comment-only INI to start with defaults. Never let
+  // an empty edit replace a running configuration during reload.
+  if (ini.section_count() == 0 &&
+      (settings.configGeneration != 0 || !ini.comments_only()))
     throw std::invalid_argument("INI 偏好设置缺少有效的配置节。");
   failure_event = "PREFERENCE_INI_APPLY_FAILED";
   readINIConf(settings, ini, load);
@@ -1635,10 +1647,6 @@ static const char *readPreferenceFile(Settings &settings,
 
 static void finalizeRuntimeSettings(Settings &settings,
                                     const Settings &previous) {
-  if (!settings.enableRuleGen) {
-    settings.overwriteOriginalRules = false;
-    settings.updateRulesetOnRequest = false;
-  }
   finalizeBasicEnvironmentSettings(settings);
   finalizeManagedConfig(settings);
   finalizeSecuritySettings(settings);

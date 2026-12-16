@@ -39,6 +39,7 @@ private:
     *  @brief Internal parsed flag.
     */
     bool parsed = false;
+    bool has_content = false;
     std::string current_section;
     ini_data_struct ini_content;
     string_array exclude_sections, include_sections, direct_save_sections;
@@ -71,6 +72,11 @@ private:
     inline bool chk_direct_save(const std::string &section)
     {
         return std::find(direct_save_sections.cbegin(), direct_save_sections.cend(), section) != direct_save_sections.cend();
+    }
+
+    static bool is_comment(const std::string &line)
+    {
+        return line.starts_with(';') || line.starts_with('#') || line.starts_with("//");
     }
 
     inline std::string get_err_str(int error)
@@ -212,6 +218,7 @@ public:
         ini_content = src.ini_content;
         //copy status
         parsed = src.parsed;
+        has_content = src.has_content;
         current_section = src.current_section;
         exclude_sections = src.exclude_sections;
         include_sections = src.include_sections;
@@ -306,8 +313,12 @@ public:
         {
             last_error_index++;
             strLine = trimWhitespace(strLine);
-            if(!inDirectSaveSection && (strLine.empty() || strLine[0] == ';' || strLine[0] == '#' || strLine.starts_with("//")))
+            if(!inDirectSaveSection && (strLine.empty() || is_comment(strLine)))
                 continue;
+            // Classify indented comments without changing how the parser
+            // handles assignments or raw lines in other INI consumers.
+            if(!has_content)
+                has_content = inDirectSaveSection || !is_comment(trimWhitespace(strLine, true, false));
             processEscapeChar(strLine);
             const auto pos_equal = strLine.find('=');
             if(strLine.starts_with('[') && strLine.ends_with(']'))
@@ -371,6 +382,11 @@ public:
     unsigned int section_count()
     {
         return ini_content.size();
+    }
+
+    bool comments_only() const
+    {
+        return parsed && !has_content;
     }
 
     /**
@@ -452,6 +468,7 @@ public:
         section_order.clear();
         section_order.shrink_to_fit();
         parsed = false;
+        has_content = false;
     }
 
     const string_multimap *section_items(const std::string &section) const
