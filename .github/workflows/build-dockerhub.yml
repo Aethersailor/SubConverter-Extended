@@ -525,6 +525,10 @@ jobs:
   merge-manifest:
     name: "🔗 Publish Version Docker Images"
     runs-on: ubuntu-latest
+    # Cleanup verifies that published tags keep their digests throughout the job.
+    concurrency:
+      group: container-registry-cleanup
+      queue: max
     needs: [prepare, build-linux, build-windows-amd64]
     if: >-
       always() &&
@@ -1095,6 +1099,9 @@ jobs:
   finalize-release:
     name: "🔒 Freeze Release and Advance latest"
     runs-on: ubuntu-latest
+    concurrency:
+      group: container-registry-cleanup
+      queue: max
     needs: [prepare, merge-manifest, create-release]
     if: >-
       always() &&
@@ -1292,7 +1299,7 @@ jobs:
       packages: write
     concurrency:
       group: container-registry-cleanup
-      cancel-in-progress: false
+      queue: max
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6
