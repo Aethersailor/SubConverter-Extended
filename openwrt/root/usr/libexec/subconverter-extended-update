@@ -1224,7 +1224,7 @@ verify_packaged_conversion() (
     'url=ss://YWVzLTEyOC1nY206cGFzc3dvcmQ@example.com:8388#Smoke' > "$probe/generate.ini" || exit 1
 
   # Historic launchers do not forward CLI arguments. Use the installed
-  # package's glibc loader for a one-shot conversion without a listener.
+  # loader (musl compatibility link or bundled glibc on rollback).
   for loader in "$PROGRAM_ROOT"/lib64/ld-linux*.so* "$PROGRAM_ROOT"/lib/ld-linux*.so* \
                 "$PROGRAM_ROOT"/lib/*/ld-linux*.so* "$PROGRAM_ROOT"/usr/lib/*/ld-linux*.so*; do
     [ ! -x "$loader" ] || break

@@ -4,7 +4,7 @@ set -euo pipefail
 VERSION="${1:?version is required}"
 LINUX_ARCH="${2:?linux arch is required}"
 OPENWRT_ARCHES="${3:?OpenWrt apk arch list is required}"
-SOURCE_DIR="${SOURCE_DIR:-SubConverter-Extended}"
+SOURCE_DIR="${SOURCE_DIR:-build/bridge-output/openwrt-runtime}"
 
 PACKAGE_NAME="subconverter-extended"
 DISPLAY_NAME="SubConverter-Extended"
@@ -26,7 +26,7 @@ RENDER_LAUNCHER="${SCRIPT_DIR}/ci/render-linux-launcher.sh"
 OPENWRT_DIR="${SCRIPT_DIR}/../openwrt"
 OVERLAY_DIR="${OPENWRT_DIR}/root"
 APK_SCRIPTS_DIR="${OPENWRT_DIR}/apk-scripts"
-PACKAGE_DEPENDS="luci-base luci-i18n-base-zh-cn curl jsonfilter ca-bundle"
+PACKAGE_DEPENDS="luci-base luci-i18n-base-zh-cn curl jsonfilter ca-bundle libc libgcc1 libstdcpp6 libpcre2"
 
 if [ ! -d "${SOURCE_DIR}" ]; then
   echo "Package source directory not found: ${SOURCE_DIR}" >&2
@@ -60,7 +60,8 @@ esac
 
 run_mkpkg() {
   local script="$1"
-  if command -v apk >/dev/null 2>&1 && apk mkpkg --help >/dev/null 2>&1; then
+  # apk-tools 3 can return 1 for --help even when mkpkg is available.
+  if [ "$EUID" -eq 0 ] && command -v apk >/dev/null 2>&1 && apk --version | grep -q '^apk-tools 3\.'; then
     sh "$script"
     return
   fi
@@ -75,7 +76,7 @@ run_mkpkg() {
     return
   fi
 
-  echo "apk mkpkg is required. Install apk-tools v3 or run in an environment with Docker." >&2
+  echo "Use apk-tools v3 as root or run in an environment with Docker." >&2
   exit 1
 }
 
@@ -95,25 +96,27 @@ Install or upgrade on opkg-based OpenWrt:
 IPK updates are installed manually. The automatic updater is APK-only.
 
 Install on apk-based OpenWrt:
-  if [ -L /etc/apk/cache ]; then
-    APK_CACHE="$(readlink -f /etc/apk/cache)"
-  elif [ -d /etc/apk/cache ]; then
-    APK_CACHE=/etc/apk/cache
-  elif [ ! -e /etc/apk/cache ]; then
+  if [ ! -e /etc/apk/cache ] && [ ! -L /etc/apk/cache ]; then
     APK_CACHE=/opt/subconverter-extended-update/apk-cache
     mkdir -p "$APK_CACHE"
     ln -s "$APK_CACHE" /etc/apk/cache
-  else
+  elif [ ! -d /etc/apk/cache ]; then
     echo "Unsupported /etc/apk/cache configuration" >&2
     exit 1
   fi
-  cp ./<package>.apk "$APK_CACHE/"
   apk add --allow-untrusted --force-non-repository --cache-packages \
-    "$APK_CACHE/<package>.apk"
+    "/tmp/<package>.apk"
 
 The persistent APK cache is required on OpenWrt apk-based systems so a locally
 installed Release package remains available across reboot. Reuse an existing
-/etc/apk/cache configuration instead of replacing it.
+/etc/apk/cache configuration instead of replacing it. Download the APK to /tmp.
+The --cache-packages option saves a copy in the cache during installation.
+
+The OpenWrt converter uses its own libcurl with mbedTLS. It supports HTTP,
+HTTPS, HTTP/2, IDN, HTTP(S) proxies and SOCKS proxies. Custom scripts that
+fetch URLs through the converter cannot use FTP, LDAP, SSH, Kerberos
+authentication, or Brotli and Zstandard decoding. The updater uses the
+system curl independently.
 
 Start manually:
   subconverter-extended
@@ -252,12 +255,6 @@ for OPENWRT_ARCH in "${ARCH_ARRAY[@]}"; do
     "${PKG_ROOT}/usr/share/doc/${PACKAGE_NAME}"
 
   cp -a "${SOURCE_DIR}/." "${PKG_ROOT}${ROOT_DIR}/"
-  install -m755 build/bridge-output/subconverter-preferences "${PKG_ROOT}${ROOT_DIR}/subconverter-preferences"
-  rm -f \
-    "${PKG_ROOT}${ROOT_DIR}/start.sh" \
-    "${PKG_ROOT}${ROOT_DIR}/subconverter-update" \
-    "${PKG_ROOT}${ROOT_DIR}/update.sh" \
-    "${PKG_ROOT}${ROOT_DIR}/UPDATE-README.txt"
   install_overlay "${PKG_ROOT}"
   create_launcher "${PKG_ROOT}/usr/bin/subconverter-extended"
   create_readme "${PKG_ROOT}/usr/share/doc/${PACKAGE_NAME}/README.OpenWrt"
@@ -267,6 +264,9 @@ for OPENWRT_ARCH in "${ARCH_ARRAY[@]}"; do
   PACKAGE_VERSION="${APK_VERSION}" PACKAGE_DEPENDS="${PACKAGE_DEPENDS}" \
     bash "${SCRIPT_DIR}/package-openwrt-ipk.sh" \
       "${VERSION}" "${OPENWRT_ARCH}" "${PKG_ROOT}" "${PKG_DIR}/ipk"
+  # The running pre-upgrade worker searches for ld-linux*.so* to probe
+  # the newly installed APK. musl's libc is also its dynamic loader.
+  ln -s /lib/libc.so "${PKG_ROOT}${ROOT_DIR}/lib/ld-linux-musl.so.1"
   write_conffile_metadata "${PKG_ROOT}"
   write_package_file_list "${PKG_ROOT}"
   mkdir -p "${PKG_SCRIPT_DIR}"
