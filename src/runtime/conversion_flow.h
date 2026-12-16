@@ -27,8 +27,6 @@ enum class ConversionFlowPhase {
   Completed,
 };
 
-const char *conversionFlowPhaseName(ConversionFlowPhase phase) noexcept;
-
 enum class ConversionFlowTerminalState {
   Completed,
   Cancelled,
@@ -85,8 +83,6 @@ public:
 
   bool post(Event event, uint64_t unaccounted_bytes = 0) const;
   bool valid() const noexcept { return id_ != 0; }
-  uint64_t id() const noexcept { return id_; }
-  uint64_t generation() const noexcept { return generation_; }
 
 private:
   friend class ConversionFlow;

@@ -127,57 +127,42 @@ bool getSubInfoFromHeader(const std::string &header, std::string &result)
     return false;
 }
 
-bool getSubInfoFromNodes(const std::vector<Proxy> &nodes, const RegexMatchConfigs &stream_rules, const RegexMatchConfigs &time_rules, std::string &result)
+// Rules are ordered per node. A replacement that clears the remark skips
+// the remaining rules on this node but still permits a later node to supply it.
+static std::string firstUserInfoField(const std::vector<Proxy> &nodes,
+                                      const RegexMatchConfigs &rules)
 {
-    std::string remarks, stream_info, time_info, retStr;
+    if(nodes.empty() || rules.empty())
+        return {};
 
-    // Quota and expiry can come from different nodes. For each field, the
-    // first rule that changes a remark ends the search on that node.
-    // An empty replacement leaves the field available for later nodes.
-    for(const Proxy &x : nodes)
+    std::vector<CompiledRegex> patterns;
+    patterns.reserve(rules.size());
+    for(const auto &rule : rules)
+        patterns.emplace_back(rule.Match, CompiledRegexMode::FullMatch);
+
+    for(const auto &node : nodes)
     {
-        remarks = x.Remark;
-        if(stream_info.empty())
+        for(size_t i = 0; i < rules.size(); ++i)
         {
-            for(const RegexMatchConfig &y : stream_rules)
-            {
-                if(regMatch(remarks, y.Match))
-                {
-                    retStr = regReplace(remarks, y.Match, y.Replace);
-                    if(retStr != remarks)
-                    {
-                        stream_info = retStr;
-                        break;
-                    }
-                }
-                else
-                    continue;
-            }
+            if(!patterns[i].matches(node.Remark))
+                continue;
+            auto value = regReplace(node.Remark, rules[i].Match, rules[i].Replace);
+            if(value == node.Remark)
+                continue;
+            if(value.empty())
+                break;
+            return value;
         }
-
-        remarks = x.Remark;
-        if(time_info.empty())
-        {
-            for(const RegexMatchConfig &y : time_rules)
-            {
-                if(regMatch(remarks, y.Match))
-                {
-                    retStr = regReplace(remarks, y.Match, y.Replace);
-                    if(retStr != remarks)
-                    {
-                        time_info = retStr;
-                        break;
-                    }
-                }
-                else
-                    continue;
-            }
-        }
-
-        if(!stream_info.empty() && !time_info.empty())
-            break;
     }
+    return {};
+}
 
+bool getSubInfoFromNodes(const std::vector<Proxy> &nodes,
+                         const RegexMatchConfigs &stream_rules,
+                         const RegexMatchConfigs &time_rules, std::string &result)
+{
+    const auto stream_info = firstUserInfoField(nodes, stream_rules);
+    const auto time_info = firstUserInfoField(nodes, time_rules);
     if(stream_info.empty() && time_info.empty())
         return false;
 

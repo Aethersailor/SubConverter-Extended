@@ -7,6 +7,7 @@
 #include <functional>
 #include <future>
 #include <memory>
+#include <optional>
 #include <string>
 #include <map>
 #include <utility>
@@ -117,7 +118,7 @@ struct AsyncFetchResult
     std::string content;
     std::string response_headers;
     std::string cookies;
-    bool used_proxy = false;
+    std::optional<bool> used_proxy = std::nullopt;
     long proxy_error = 0;
 };
 

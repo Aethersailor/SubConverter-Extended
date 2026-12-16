@@ -38,7 +38,6 @@ void setComputeThreadName(std::size_t index) noexcept {
 struct GlobalComputeRuntime {
   std::mutex mutex;
   std::unique_ptr<ComputeExecutor> executor;
-  ComputeExecutorBudget budget;
   bool stopping = false;
 };
 
@@ -460,27 +459,6 @@ void ComputeExecutor::workerLoop(std::size_t worker_index) noexcept {
   current_executor_ = previous_executor;
 }
 
-GlobalComputeExecutorInitStatus initializeGlobalComputeExecutor(
-    ComputeExecutorBudget budget) noexcept {
-  if (budget.workers == 0 || budget.max_queue_entries == 0 ||
-      budget.max_queue_bytes == 0)
-    return GlobalComputeExecutorInitStatus::InvalidBudget;
-  std::lock_guard<std::mutex> lock(global_compute.mutex);
-  if (global_compute.stopping)
-    return GlobalComputeExecutorInitStatus::Stopping;
-  if (global_compute.executor)
-    return global_compute.budget == budget
-               ? GlobalComputeExecutorInitStatus::AlreadyInitialized
-               : GlobalComputeExecutorInitStatus::BudgetMismatch;
-  try {
-    global_compute.executor = std::make_unique<ComputeExecutor>(budget);
-    global_compute.budget = budget;
-    return GlobalComputeExecutorInitStatus::Initialized;
-  } catch (...) {
-    return GlobalComputeExecutorInitStatus::InitializationFailed;
-  }
-}
-
 void ComputeExecutor::executeTask(const std::shared_ptr<TaskBase> &task,
                                   std::size_t worker_index,
                                   bool affinity_hit,
@@ -509,8 +487,7 @@ void ComputeExecutor::executeTask(const std::shared_ptr<TaskBase> &task,
       else
         ++cancelled_total_;
     }
-    // Publish the cancelled future/completion only after its terminal
-    // telemetry is visible to an immediate snapshot by the observer.
+    // The cancellation callback may read the updated counters immediately.
     task->cancel(status);
   }
   if (affinity_hit)
@@ -553,14 +530,12 @@ bool ComputeExecutor::runOnePendingCooperatively() noexcept {
 }
 
 bool publishGlobalComputeExecutor(
-    std::unique_ptr<ComputeExecutor> executor,
-    ComputeExecutorBudget budget) noexcept {
+    std::unique_ptr<ComputeExecutor> executor) noexcept {
   if (!executor || !executor->ready())
     return false;
   std::lock_guard<std::mutex> lock(global_compute.mutex);
   if (global_compute.stopping || global_compute.executor)
     return false;
-  global_compute.budget = budget;
   global_compute.executor = std::move(executor);
   return true;
 }
@@ -573,7 +548,6 @@ bool resetGlobalComputeExecutor() noexcept {
         !global_compute.executor->snapshot().stopping)
       return false;
     retired = std::move(global_compute.executor);
-    global_compute.budget = {};
     global_compute.stopping = false;
   }
   if (retired && !retired->join())

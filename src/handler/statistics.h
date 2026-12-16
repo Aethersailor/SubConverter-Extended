@@ -16,7 +16,6 @@ struct SubscriptionConversionMetadata {
 
 void initialize();
 void shutdown();
-void tick();
 
 void recordSubscriptionConversion(const Request &request,
                                   uint64_t rule_conversions);

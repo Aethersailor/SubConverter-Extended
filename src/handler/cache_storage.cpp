@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <mutex>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -56,15 +57,17 @@ private:
         for (; !ec && it != end; it.increment(ec)) {
             const auto filename = it->path().filename().u8string();
             std::string name(filename.begin(), filename.end());
-            if (name.size() < 32 || name.find_first_not_of("0123456789abcdef") < 32)
+            const auto prefix = name.starts_with(public_cache_prefix) ? sizeof(public_cache_prefix) - 1 : 0;
+            const auto key_size = prefix + 32;
+            if (name.size() < key_size || name.find_first_not_of("0123456789abcdef", prefix) < key_size)
                 continue;
-            const auto suffix = std::find(suffixes.begin(), suffixes.end(), std::string_view(name).substr(32));
+            const auto suffix = std::find(suffixes.begin(), suffixes.end(), std::string_view(name).substr(key_size));
             if (suffix == suffixes.end() || !fs::is_regular_file(it->symlink_status(ec))) continue;
             const auto size = it->file_size(ec);
             if (ec) break;
             const auto modified = it->last_write_time(ec);
             if (ec) break;
-            auto &entry = entries[name.substr(0, 32)];
+            auto &entry = entries[name.substr(0, key_size)];
             const auto part = suffix - suffixes.begin();
             entry.present[part] = true;
             entry.sizes[part] = size;

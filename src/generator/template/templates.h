@@ -30,6 +30,6 @@ int render_template_resolved(
     FetchContext context, const string_map &resolved_fetches,
     string_array &missing_fetches, bool *fetch_failed = nullptr,
     uint64_t max_output_bytes = 0);
-int renderClashScript(YAML::Node &base_rule, std::vector<RulesetContent> &ruleset_content_array, const std::string &remote_path_prefix, bool script, bool overwrite_original_rules, bool clash_classic_ruleset, RuleConversionStats *stats = nullptr);
+std::string renderClashScript(YAML::Node &base_rule, std::vector<RulesetContent> &ruleset_content_array, const std::string &remote_path_prefix, bool script, bool overwrite_original_rules, bool clash_classic_ruleset, RuleConversionStats *stats = nullptr);
 
 #endif // TEMPLATES_H_INCLUDED

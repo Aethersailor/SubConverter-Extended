@@ -1,0 +1,117 @@
+#ifndef SUBCONVERTER_CONVERSION_STAGES_H
+#define SUBCONVERTER_CONVERSION_STAGES_H
+
+#include <limits>
+#include "conversion_pipeline.h"
+#include "conversion_request.h"
+
+namespace subscription {
+
+struct ExternalConfigFetchPlan {
+  bool user_provided_external_config = false;
+  bool config_load_success = false;
+  FetchContext base_fetch_context = FetchContext::TrustedConfig;
+  std::vector<RulesetContent> ruleset_content;
+  std::string base_path;
+  std::string resolved_base_content;
+};
+
+struct ConversionDependencyResolution {
+  std::vector<AsyncConversionResourceRequest> *requests = nullptr;
+  const AsyncConversionResourceBatchResult *resolved = nullptr;
+};
+
+struct ResolvedExternalConfigSelection {
+  ExternalConfig config;
+  template_args template_arguments;
+  FetchContext context = FetchContext::TrustedConfig;
+  bool fallback = false;
+};
+
+struct SubscriptionNodeState {
+  std::vector<Proxy> nodes;
+  std::string subscription_info;
+};
+
+struct SubscriptionResolutionView {
+  ResolvedSubscriptionLookup lookup;
+  std::vector<UnresolvedSubscriptionSource> *missing = nullptr;
+  const string_map *resolved_imports = nullptr;
+  std::vector<UnresolvedImportSource> *missing_imports = nullptr;
+  bool require_resolved = false;
+};
+
+using SubStageResponse = ConversionPipelineStepResult;
+
+struct TargetGenerationState {
+  std::string output;
+  std::string managed_url;
+  bool managed_url_from_profile_data = false;
+  bool managed_url_used = false;
+};
+
+struct PendingUpload {
+  std::string name;
+  std::string path;
+  bool write_manage_url = false;
+};
+
+struct ExternalConfigCandidate {
+  std::string path;
+  FetchContext context;
+  bool fallback;
+};
+
+std::vector<ExternalConfigCandidate> externalConfigCandidates(
+    const ParsedSubRequest &parsed, const Settings &settings);
+
+bool hasEffectiveExternalConfig(const ExternalConfig &extconf,
+                                const template_args &tpl_args,
+                                const string_map &tpl_args_base,
+                                const std::string &target);
+
+bool validateSelectedExternalBase(const ExternalConfig &extconf,
+                                  const std::string &target,
+                                  bool simple_subscription,
+                                  bool nodelist,
+                                  FetchContext context);
+
+void prepareTargetTemplateArguments(
+    const ParsedSubRequest &parsed, EffectiveSubPolicy &policy);
+
+std::string buildExternalConfigFetchPlan(
+    Response &response, const Settings &settings, ParsedSubRequest &parsed,
+    EffectiveSubPolicy &policy, ExternalConfigFetchPlan &plan,
+    const ResolvedExternalConfigSelection *resolved_config = nullptr,
+    ConversionDependencyResolution *dependency_resolution = nullptr);
+
+SubStageResponse processSubscriptionNodes(
+    Request &request, Response &response, const Settings &settings,
+    ParsedSubRequest &parsed, EffectiveSubPolicy &policy,
+    SubscriptionNodeState &state,
+    const SubscriptionResolutionView *resolution = nullptr);
+
+uint64_t forceMaxGenerationWorkingEstimate(
+    const std::vector<Proxy> &nodes,
+    const ProxyGroupConfigs &groups,
+    const std::vector<RulesetContent> &rulesets,
+    const std::string *base_content, bool nodelist) noexcept;
+
+SubStageResponse dispatchTargetGenerator(
+    Request &request, Response &response, const Settings &settings,
+    ParsedSubRequest &parsed, EffectiveSubPolicy &policy,
+    ExternalConfigFetchPlan &fetch_plan,
+    SubscriptionNodeState &subscription, TargetGenerationState &generation,
+    const std::string *resolved_base_content = nullptr,
+    std::vector<PendingUpload> *deferred_uploads = nullptr,
+    size_t max_output_bytes = std::numeric_limits<size_t>::max());
+
+std::string assembleSubResponse(
+    Request &request, Response &response, const Settings &settings,
+    ParsedSubRequest &parsed, EffectiveSubPolicy &policy,
+    ExternalConfigFetchPlan &fetch_plan, TargetGenerationState &generation,
+    size_t max_output_bytes = std::numeric_limits<size_t>::max());
+
+} // namespace subscription
+
+#endif

@@ -4,6 +4,7 @@
 #include <string>
 #include <shared_mutex>
 
+inline constexpr char public_cache_prefix[] = "public-v1-";
 extern std::shared_mutex cache_files_mutex;
 
 enum class CacheUpdateResult {

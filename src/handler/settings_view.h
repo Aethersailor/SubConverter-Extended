@@ -10,7 +10,7 @@ using SettingsSnapshot = std::shared_ptr<const Settings>;
 // Publish one fully finalized Settings generation. Readers retain the returned
 // shared object for their whole request, so a later reload cannot change the
 // values observed by that request.
-void publishSettingsSnapshot(const Settings &settings);
+void publishSettingsSnapshot(SettingsSnapshot settings);
 SettingsSnapshot captureSettingsSnapshot();
 
 // Return the snapshot bound to the current request. Code outside a request

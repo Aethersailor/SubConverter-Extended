@@ -1,6 +1,7 @@
 #ifndef SETTINGS_H_INCLUDED
 #define SETTINGS_H_INCLUDED
 
+#include <memory>
 #include <string>
 
 #include "config/crontask.h"
@@ -11,6 +12,7 @@
 #include "handler/proxy_policy.h"
 #include "generator/config/ruleconvert.h"
 #include "generator/template/templates.h"
+#include "server/client_ip.h"
 #include "utils/logger.h"
 #include "utils/stl_extra.h"
 #include "utils/string.h"
@@ -21,6 +23,8 @@
 #include "config/proxy_provider_interval.h"
 
 inline constexpr char kDefaultStashRuleBase[] = "base/stash.yaml";
+
+struct CronSchedule;
 
 struct SecuritySettingsDiagnostics {
   std::string profileSource = "builtin-default";
@@ -43,7 +47,7 @@ struct Settings {
   std::string listenAddress = "127.0.0.1", defaultUrls, insertUrls,
               managedConfigPrefix;
   int listenPort = 25500, maxPendingConns = 10, maxConcurThreads = 16,
-      maxServerThreads = 128, requestDeadlineMs = 15000;
+      requestDeadlineMs = 15000;
   std::string resourceControl = "compat";
   std::string resourceControlEffective = "compat";
   std::string resourceControlSource = "builtin-default";
@@ -139,6 +143,7 @@ struct Settings {
   std::string dashboardAuthUsername, dashboardAuthPassword;
   std::string dashboardAuthClientIpHeader = "none";
   string_array dashboardAuthTrustedProxyCidrs;
+  client_ip::Policy dashboardClientIpPolicy;
   int dashboardAuthMaxFailures = 5, dashboardAuthWindowSeconds = 300,
       dashboardAuthLockSeconds = 900;
 
@@ -147,8 +152,8 @@ struct Settings {
   bool scriptCleanContext = false;
 
   // cron system
-  bool enableCron = false;
   CronTaskConfigs cronTasks;
+  std::shared_ptr<CronSchedule> cronSchedule;
 };
 
 struct ExternalConfig {

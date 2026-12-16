@@ -3,6 +3,7 @@
 
 #include <cstddef>
 #include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 #include <limits.h>
@@ -17,6 +18,8 @@
 #include "parser/config/proxy.h"
 #include "utils/map_extra.h"
 #include "utils/string.h"
+
+struct extra_settings;
 
 enum class NodeParserMode {
     LegacyOnly,
@@ -35,9 +38,12 @@ struct UnresolvedSubscriptionSource
     string_icase_map request_headers;
 };
 
+struct OwnedWebGetAsyncPayload;
+
+// A resolved failure has no payload but must not trigger another fetch.
 using ResolvedSubscriptionLookup = std::function<bool(
     const std::string &, FetchContext, const string_icase_map &,
-    std::string &, std::string &)>;
+    std::shared_ptr<const OwnedWebGetAsyncPayload> &)>;
 
 inline constexpr int kAddNodesNeedsFetch = -2;
 
@@ -46,8 +52,8 @@ struct parse_settings
     ProxyPolicy *proxy = nullptr;
     string_array *exclude_remarks = nullptr;
     string_array *include_remarks = nullptr;
-    RegexMatchConfigs *stream_rules = nullptr;
-    RegexMatchConfigs *time_rules = nullptr;
+    const RegexMatchConfigs *stream_rules = nullptr;
+    const RegexMatchConfigs *time_rules = nullptr;
     std::string *sub_info = nullptr;
     bool authorized = false;
     NodeParserMode parser_mode = NodeParserMode::LegacyOnly;
@@ -57,8 +63,6 @@ struct parse_settings
     NodeParserStats *parser_stats = nullptr;
     FetchContext fetch_context = FetchContext::TrustedConfig;
     string_icase_map *request_header = nullptr;
-    const std::string *resolved_subscription_content = nullptr;
-    const std::string *resolved_subscription_headers = nullptr;
     ResolvedSubscriptionLookup resolved_subscription_lookup;
     std::vector<UnresolvedSubscriptionSource> *missing_subscription_sources =
         nullptr;
@@ -70,8 +74,6 @@ struct parse_settings
 };
 
 int addNodes(std::string link, std::vector<Proxy> &allNodes, int groupID, parse_settings &parse_set);
-void filterNodes(std::vector<Proxy> &nodes, string_array &exclude_remarks, string_array &include_remarks, int groupID);
-bool applyMatcher(const std::string &rule, std::string &real_rule, const Proxy &node);
 void preprocessNodes(std::vector<Proxy> &nodes, extra_settings &ext);
 
 #endif // NODEMANIP_H_INCLUDED

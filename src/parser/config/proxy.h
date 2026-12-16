@@ -1,6 +1,7 @@
 #ifndef PROXY_H_INCLUDED
 #define PROXY_H_INCLUDED
 
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
@@ -79,6 +80,8 @@ inline String getProxyTypeName(ProxyType type) {
   }
 }
 
+struct CanonicalProxy;
+
 struct Proxy {
   ProxyType Type = ProxyType::Unknown;
   uint32_t Id = 0;
@@ -123,6 +126,8 @@ struct Proxy {
   tribool TCPFastOpen;
   tribool AllowInsecure;
   tribool TLS13;
+  // Stash rejects VLESS nodes with generic TFO enabled.
+  tribool SingBoxVlessTCPFastOpen;
 
   uint16_t SnellVersion = 0;
   tribool SnellReuse;
@@ -185,8 +190,8 @@ struct Proxy {
   bool VlessSurgeCompatible = true;
   bool FlowShow = false;
   tribool DisableSni;
-  uint32_t UpSpeed;
-  uint32_t DownSpeed;
+  uint32_t UpSpeed = 0;
+  uint32_t DownSpeed = 0;
   String SNI;
   tribool ReduceRtt;
   String UdpRelayMode = "native";
@@ -214,10 +219,9 @@ struct Proxy {
   // coupling the generic proxy model to every Xray release.
   std::vector<std::pair<String, String>> XrayLinkOptions;
 
-  // Complete type-preserving mapping returned by Mihomo. Clash output treats
-  // this JSON document as the canonical representation; the fields above are
-  // a compatibility projection for legacy target generators and scripts.
-  String CanonicalProxyJson;
+  // The typed bridge result is immutable. Sorting, filtering and scripts
+  // work on the projected fields above without retaining other proxies.
+  std::shared_ptr<const CanonicalProxy> Canonical;
 };
 
 #define SS_DEFAULT_GROUP "SSProvider"

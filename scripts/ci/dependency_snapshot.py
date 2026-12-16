@@ -44,10 +44,6 @@ GIT_DEPENDENCIES = {
         "repository": "https://github.com/ToruNiina/toml11.git",
         "ref": "HEAD",
     },
-    "cpp_httplib": {
-        "repository": "https://github.com/yhirose/cpp-httplib.git",
-        "ref": "HEAD",
-    },
     "nlohmann_json": {
         "repository": "https://github.com/nlohmann/json.git",
         "ref": "latest-semver-tag",
@@ -75,7 +71,6 @@ EXPORTS = {
     "QUICKJSPP_REF": ("git", "quickjspp", "revision"),
     "LIBCRON_REF": ("git", "libcron", "revision"),
     "TOML11_REF": ("git", "toml11", "revision"),
-    "CPP_HTTPLIB_REF": ("git", "cpp_httplib", "revision"),
     "NLOHMANN_JSON_REF": ("git", "nlohmann_json", "revision"),
     "INJA_REF": ("git", "inja", "revision"),
     "JPCRE2_REF": ("git", "jpcre2", "revision"),

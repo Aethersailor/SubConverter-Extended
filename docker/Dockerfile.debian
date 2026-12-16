@@ -54,11 +54,9 @@ RUN set -xe && \
       retry_go_dependency go mod download; \
     fi
 
-# Copy scripts for scheme generation
-COPY scripts/ ../scripts/
-RUN go run ../scripts/generate_proxy_validation.go -o proxy_validation_generated.go -manifest mihomo_capabilities.json
-RUN go run ../scripts/generate_schemes.go -manifest mihomo_capabilities.json -o mihomo_schemes.h
-RUN go run ../scripts/generate_param_compat.go -manifest mihomo_capabilities.json -o param_compat.h
+COPY scripts/generate_*.go ../scripts/
+COPY scripts/ci/generate-bridge.sh ../scripts/ci/
+RUN bash ../scripts/ci/generate-bridge.sh .
 
 # Build static library (enable CGO for glibc)
 # 根据目标架构自动配置交叉编译环境
@@ -103,7 +101,7 @@ RUN apt-get update && \
     git g++ build-essential cmake python3 python3-pip \
     pkg-config curl \
     libcurl4-openssl-dev libpcre2-dev libboost-dev rapidjson-dev \
-    libyaml-cpp-dev ca-certificates ninja-build ccache && \
+    ca-certificates ninja-build ccache && \
     rm -rf /var/lib/apt/lists/*
 
 # quickjspp
@@ -157,13 +155,10 @@ COPY --from=go-builder /build/bridge/go.sum /src/bridge/go.sum
 WORKDIR /src
 COPY . /src
 COPY --from=go-builder /build/bridge/proxy_validation_generated.go /src/bridge/proxy_validation_generated.go
-COPY --from=go-builder /build/bridge/mihomo_schemes.h /src/src/parser/mihomo_schemes.h
-COPY --from=go-builder /build/bridge/param_compat.h /src/src/parser/param_compat.h
+COPY --from=go-builder /build/bridge/mihomo_schemes.h /build/bridge/param_compat.h /src/src/parser/
 
 RUN set -xe && \
     if [ "${REFRESH_HEADERS}" = "true" ]; then \
-      echo "Downloading latest cpp-httplib..." && \
-      curl --retry 5 --retry-all-errors --retry-delay 5 -fsSL https://raw.githubusercontent.com/yhirose/cpp-httplib/master/httplib.h -o include/httplib.h && \
       echo "Downloading latest nlohmann/json..." && \
       curl --retry 5 --retry-all-errors --retry-delay 5 -fsSL https://github.com/nlohmann/json/releases/latest/download/json.hpp -o include/nlohmann/json.hpp && \
       echo "Downloading latest inja..." && \
@@ -175,8 +170,6 @@ RUN set -xe && \
     else \
       echo "Using committed header-only libraries"; \
     fi
-
-RUN python3 scripts/ci/patch_cpp_httplib_force_max.py include/httplib.h
 
 RUN set -xe && \
     BUILD_ID="$(printf '%.7s' "${SHA}")" && \
@@ -222,7 +215,7 @@ RUN apt-get update && \
       curl_runtime=libcurl4; \
     fi && \
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-    libpcre2-8-0 "$curl_runtime" libyaml-cpp-dev ca-certificates tzdata && \
+    libpcre2-8-0 "$curl_runtime" libstdc++6 ca-certificates tzdata && \
     ln -snf /usr/share/zoneinfo/$TZ /etc/localtime && \
     echo $TZ > /etc/timezone && \
     rm -rf /var/lib/apt/lists/*

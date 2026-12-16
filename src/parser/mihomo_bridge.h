@@ -6,6 +6,7 @@
 #include <string>
 #include <vector>
 
+struct Proxy;
 
 namespace mihomo {
 
@@ -15,26 +16,13 @@ std::string decodeMrsRuleset(const std::string &content, MrsBehavior behavior,
                              std::size_t max_output_bytes, uint64_t workspace_bytes);
 
 /**
- * @brief Proxy node structure parsed from subscription links
- */
-struct ProxyNode {
-  std::string name;
-  std::string type;
-  std::string server;
-  int port;
-  // Complete JSON object returned by Mihomo. Keeping one canonical document
-  // avoids the lossy string map/type sidecar split used by the old bridge.
-  std::string canonical_json;
-};
-
-/**
  * @brief Parse subscription content using mihomo's parser
  *
  * @param subscription Base64-encoded or plain-text subscription data
  * @return Vector of parsed proxy nodes
  * @throws std::runtime_error if parsing fails
  */
-std::vector<ProxyNode> parseSubscription(const std::string &subscription);
+std::vector<Proxy> parseSubscription(const std::string &subscription);
 
 /**
  * @brief Check if mihomo parser is available

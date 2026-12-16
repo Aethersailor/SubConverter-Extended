@@ -402,10 +402,6 @@ struct ResourceControlSnapshot {
   uint64_t self_threads = 0;
   bool resolver_may_use_threads = true;
   uint64_t native_thread_stack_bytes = 0;
-  uint64_t http_handler_threads_per_compute = 4;
-  uint64_t http_handler_control_reserve = 0;
-  uint64_t http_handler_stack_bytes = 0;
-  bool http_handlers_own_inbound = false;
   uint64_t open_fds = 0;
   uint64_t memory_peak_bytes = 0;
   uint64_t memory_events_high = 0;
@@ -424,7 +420,6 @@ struct ResourceControlSnapshot {
   uint64_t suggested_active_flows = 16;
   uint64_t suggested_outbound_connections = 16;
   uint64_t configured_pending_connections = 0;
-  uint64_t configured_server_threads = 0;
   uint64_t configured_deadline_ms = 0;
   std::string hardware_pin;
   bool cpu_pressure_available = false;
@@ -471,7 +466,7 @@ inline bool hardwarePinMatches(
           snapshot.hardware_fingerprint == configured_hardware_pin);
 }
 
-void configureResourceControl(Settings &settings);
+void configureResourceControl(Settings &settings, const Settings &previous);
 ResourceControlSnapshot resourceControlSnapshot();
 ResourceEnvelope probeCurrentResourceEnvelope() noexcept;
 void startResourceControlRuntime();

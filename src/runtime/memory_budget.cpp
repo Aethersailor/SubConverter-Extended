@@ -10,9 +10,6 @@ struct FetchMemoryBudgetState {
   std::atomic<uint64_t> limit{0};
   std::atomic<uint64_t> used{0};
   std::atomic<uint64_t> peak{0};
-  std::atomic<uint64_t> waiters{0};
-  std::atomic<uint64_t> wait_total{0};
-  std::atomic<uint64_t> resumed_total{0};
   std::atomic<uint64_t> capacity_generation{0};
 };
 
@@ -38,14 +35,11 @@ void configureGlobalFetchMemoryBudget(uint64_t limit) noexcept {
 }
 
 bool resetGlobalFetchMemoryBudget() noexcept {
-  if (fetch_memory.used.load(std::memory_order_acquire) != 0 ||
-      fetch_memory.waiters.load(std::memory_order_acquire) != 0)
+  if (fetch_memory.used.load(std::memory_order_acquire) != 0)
     return false;
   fetch_memory.enabled.store(false, std::memory_order_release);
   fetch_memory.limit.store(0, std::memory_order_release);
   fetch_memory.peak.store(0, std::memory_order_relaxed);
-  fetch_memory.wait_total.store(0, std::memory_order_relaxed);
-  fetch_memory.resumed_total.store(0, std::memory_order_relaxed);
   fetch_memory.capacity_generation.fetch_add(1,
                                               std::memory_order_acq_rel);
   return true;
@@ -57,31 +51,8 @@ FetchMemoryBudgetSnapshot globalFetchMemoryBudgetSnapshot() noexcept {
       fetch_memory.limit.load(std::memory_order_acquire),
       fetch_memory.used.load(std::memory_order_relaxed),
       fetch_memory.peak.load(std::memory_order_relaxed),
-      fetch_memory.waiters.load(std::memory_order_relaxed),
-      fetch_memory.wait_total.load(std::memory_order_relaxed),
-      fetch_memory.resumed_total.load(std::memory_order_relaxed),
       fetch_memory.capacity_generation.load(std::memory_order_acquire),
   };
-}
-
-uint64_t globalFetchMemoryCapacityGeneration() noexcept {
-  return fetch_memory.capacity_generation.load(std::memory_order_acquire);
-}
-
-void noteGlobalFetchMemoryWaiterAdded() noexcept {
-  fetch_memory.waiters.fetch_add(1, std::memory_order_relaxed);
-  fetch_memory.wait_total.fetch_add(1, std::memory_order_relaxed);
-}
-
-void noteGlobalFetchMemoryWaiterRemoved(bool resumed) noexcept {
-  uint64_t current = fetch_memory.waiters.load(std::memory_order_acquire);
-  while (current != 0 &&
-         !fetch_memory.waiters.compare_exchange_weak(
-             current, current - 1, std::memory_order_acq_rel,
-             std::memory_order_acquire)) {
-  }
-  if (resumed)
-    fetch_memory.resumed_total.fetch_add(1, std::memory_order_relaxed);
 }
 
 bool FetchMemoryLease::acquire(uint64_t bytes) noexcept {

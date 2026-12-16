@@ -9,7 +9,6 @@ namespace {
 struct BlockingIoRuntime {
   std::mutex mutex;
   std::unique_ptr<ComputeExecutor> executor;
-  BlockingIoExecutorBudget budget;
   bool stopping = false;
 };
 
@@ -17,40 +16,13 @@ BlockingIoRuntime blocking_io;
 
 } // namespace
 
-BlockingIoExecutorInitStatus initializeBlockingIoExecutor(
-    BlockingIoExecutorBudget budget) noexcept {
-  if (budget.workers == 0 || budget.max_queue_entries == 0 ||
-      budget.max_queue_bytes == 0)
-    return BlockingIoExecutorInitStatus::InvalidBudget;
-  std::lock_guard<std::mutex> lock(blocking_io.mutex);
-  if (blocking_io.stopping)
-    return BlockingIoExecutorInitStatus::Stopping;
-  if (blocking_io.executor)
-    return blocking_io.budget == budget
-               ? BlockingIoExecutorInitStatus::AlreadyInitialized
-               : BlockingIoExecutorInitStatus::BudgetMismatch;
-  try {
-    blocking_io.executor = std::make_unique<ComputeExecutor>(
-        ComputeExecutorBudget{budget.workers, budget.max_queue_entries,
-                              budget.max_queue_bytes,
-                              budget.max_queue_entries});
-    blocking_io.budget = budget;
-    return BlockingIoExecutorInitStatus::Initialized;
-  } catch (...) {
-    blocking_io.executor.reset();
-    return BlockingIoExecutorInitStatus::InvalidBudget;
-  }
-}
-
 bool publishBlockingIoExecutor(
-    std::unique_ptr<ComputeExecutor> executor,
-    BlockingIoExecutorBudget budget) noexcept {
+    std::unique_ptr<ComputeExecutor> executor) noexcept {
   if (!executor || !executor->ready())
     return false;
   std::lock_guard<std::mutex> lock(blocking_io.mutex);
   if (blocking_io.stopping || blocking_io.executor)
     return false;
-  blocking_io.budget = budget;
   blocking_io.executor = std::move(executor);
   return true;
 }
@@ -63,7 +35,6 @@ bool resetBlockingIoExecutor() noexcept {
         !blocking_io.executor->snapshot().stopping)
       return false;
     retired = std::move(blocking_io.executor);
-    blocking_io.budget = {};
     blocking_io.stopping = false;
   }
   if (retired && !retired->join())

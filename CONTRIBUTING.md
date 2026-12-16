@@ -8,6 +8,10 @@ SubConverter-Extended 接受缺陷修复、兼容性改进、文档修正和可�
 - `master` 用于正式 Release。`dev` 上的 `Prepare Formal Release` 工作流在打版本标签时更新 `master`。
 - README 和配图只在 `dev` 维护。README、Wiki 和 Docker Hub 说明面向用户，描述当前正式 Release 和与之对应的 Docker `latest`。尚未发布的行为只应出现在贡献说明、代码注释或内部开发文档中。
 
+## 开发版 HTTP 服务迁移
+
+HTTP 服务统一使用 Boost.Beast。升级后可删除旧配置中的 `max_server_threads` 和环境变量 `SUBCONVERTER_MAX_SERVER_THREADS`、`SUBCONVERTER_HTTP_BACKEND`。普通模式通过 `max_concurrent_threads` 设置 HTTP 工作线程数，`force_max` 按可用资源自动计算。启用统计后，可在 `/dashboard/data` 的 `beast_connections.handler_threads` 查看实际线程池大小。
+
 ## 提交流程
 
 1. 从最新 `dev` 创建功能分支。

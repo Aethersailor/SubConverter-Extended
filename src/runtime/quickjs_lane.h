@@ -29,8 +29,6 @@ struct QuickJsLaneBudget {
   uint64_t max_queue_bytes = 0;
   uint64_t heap_bytes_per_worker = 0;
   uint64_t stack_bytes_per_worker = 0;
-
-  bool operator==(const QuickJsLaneBudget &) const = default;
 };
 
 QuickJsLaneBudget quickJsLaneBudgetFromForceMax(
@@ -112,7 +110,6 @@ public:
   bool join() noexcept;
   void shutdown(bool cancel_pending = true) noexcept;
   QuickJsLaneSnapshot snapshot() const noexcept;
-  const QuickJsLaneBudget &budget() const noexcept { return budget_; }
 
 private:
   struct Task;
@@ -146,18 +143,7 @@ private:
   std::atomic<uint64_t> script_error_total_{0};
 };
 
-enum class GlobalQuickJsLaneInitStatus : uint8_t {
-  Initialized,
-  AlreadyInitialized,
-  BudgetMismatch,
-  InvalidBudget,
-  Stopping,
-};
-
-GlobalQuickJsLaneInitStatus initializeGlobalQuickJsLane(
-    QuickJsLaneBudget budget) noexcept;
-bool publishGlobalQuickJsLane(std::unique_ptr<QuickJsLane> lane,
-                              QuickJsLaneBudget budget) noexcept;
+bool publishGlobalQuickJsLane(std::unique_ptr<QuickJsLane> lane) noexcept;
 bool resetGlobalQuickJsLane() noexcept;
 QuickJsLane *globalQuickJsLane() noexcept;
 QuickJsLaneSnapshot globalQuickJsLaneSnapshot() noexcept;

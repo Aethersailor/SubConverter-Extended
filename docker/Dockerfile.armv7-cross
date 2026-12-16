@@ -61,10 +61,9 @@ RUN set -xe && \
       retry_go_dependency go mod download; \
     fi
 
-COPY scripts/ ../scripts/
-RUN go run ../scripts/generate_proxy_validation.go -o proxy_validation_generated.go -manifest mihomo_capabilities.json
-RUN go run ../scripts/generate_schemes.go -manifest mihomo_capabilities.json -o mihomo_schemes.h
-RUN go run ../scripts/generate_param_compat.go -manifest mihomo_capabilities.json -o param_compat.h
+COPY scripts/generate_*.go ../scripts/
+COPY scripts/ci/generate-bridge.sh ../scripts/ci/
+RUN bash ../scripts/ci/generate-bridge.sh .
 
 RUN CGO_ENABLED=0 \
     GOOS=linux \
@@ -106,7 +105,6 @@ ARG SOURCE_DEPS_CACHE_BUST=stable
 ARG QUICKJSPP_REF
 ARG LIBCRON_REF
 ARG TOML11_REF
-ARG CPP_HTTPLIB_REF
 ARG NLOHMANN_JSON_REF
 ARG INJA_REF
 ARG JPCRE2_REF
@@ -127,7 +125,7 @@ RUN dpkg --add-architecture ${ARM_DEB_ARCH} && \
       libboost-dev \
       libcurl4-openssl-dev:${ARM_DEB_ARCH} \
       libpcre2-dev:${ARM_DEB_ARCH} \
-      libyaml-cpp-dev:${ARM_DEB_ARCH} \
+      libstdc++6:${ARM_DEB_ARCH} \
       libatomic1:${ARM_DEB_ARCH} \
       rapidjson-dev && \
     rm -rf /var/lib/apt/lists/*
@@ -185,13 +183,10 @@ COPY . /src
 COPY --from=go-builder /build/bridge/go.mod /src/bridge/go.mod
 COPY --from=go-builder /build/bridge/go.sum /src/bridge/go.sum
 COPY --from=go-builder /build/bridge/proxy_validation_generated.go /src/bridge/proxy_validation_generated.go
-COPY --from=go-builder /build/bridge/mihomo_schemes.h /src/src/parser/mihomo_schemes.h
-COPY --from=go-builder /build/bridge/param_compat.h /src/src/parser/param_compat.h
+COPY --from=go-builder /build/bridge/mihomo_schemes.h /build/bridge/param_compat.h /src/src/parser/
 
 RUN set -xe && \
     if [ "${REFRESH_HEADERS}" = "true" ]; then \
-      echo "Downloading pinned cpp-httplib..." && \
-      curl --retry 5 --retry-all-errors --retry-delay 5 -fsSL "https://raw.githubusercontent.com/yhirose/cpp-httplib/${CPP_HTTPLIB_REF}/httplib.h" -o include/httplib.h && \
       echo "Downloading pinned nlohmann/json..." && \
       curl --retry 5 --retry-all-errors --retry-delay 5 -fsSL "https://raw.githubusercontent.com/nlohmann/json/${NLOHMANN_JSON_REF}/single_include/nlohmann/json.hpp" -o include/nlohmann/json.hpp && \
       echo "Downloading pinned inja..." && \
@@ -211,8 +206,6 @@ RUN set -xe && \
     else \
       echo "Using committed header libraries"; \
     fi
-
-RUN python3 scripts/ci/patch_cpp_httplib_force_max.py include/httplib.h
 
 RUN set -xe && \
     BUILD_ID="$(printf '%.7s' "${SHA}")" && \

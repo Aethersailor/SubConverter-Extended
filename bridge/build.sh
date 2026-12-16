@@ -8,20 +8,8 @@ cd "$(dirname "$0")"
 echo "==> Downloading Go dependencies..."
 go mod download
 
-echo "==> Generating proxy validation metadata..."
-go run ../scripts/generate_proxy_validation.go \
-    -o proxy_validation_generated.go \
-    -manifest mihomo_capabilities.json
-
-echo "==> Generating supported schemes header..."
-go run ../scripts/generate_schemes.go \
-    -manifest mihomo_capabilities.json \
-    -o ../src/parser/mihomo_schemes.h
-
-echo "==> Generating parameter compatibility header..."
-go run ../scripts/generate_param_compat.go \
-    -manifest mihomo_capabilities.json \
-    -o ../src/parser/param_compat.h
+echo "==> Generating proxy validation metadata and parser headers..."
+bash ../scripts/ci/generate-bridge.sh
 
 echo "==> Building static library..."
 CGO_ENABLED=1 go build \

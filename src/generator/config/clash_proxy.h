@@ -1,9 +1,10 @@
 #ifndef CLASH_PROXY_H_INCLUDED
 #define CLASH_PROXY_H_INCLUDED
 
-#include <string>
 #include <cstddef>
+#include <functional>
 #include <limits>
+#include <string>
 
 #include <yaml-cpp/yaml.h>
 
@@ -22,28 +23,21 @@ struct ClashProxyOverlay {
 YAML::Node buildCanonicalClashProxy(const Proxy &proxy,
                                     const ClashProxyOverlay &overlay);
 
+// Preserve string scalars that YAML readers would otherwise resolve as other types.
+YAML::Node buildYamlString(const std::string &value);
+
 // Mark a scalar for quoted emission through dumpCanonicalClashYaml(). Use this
 // when a target syntax requires quotes even though yaml-cpp would emit plain
 // style, such as Stash DoH3 URLs containing a URI fragment.
 YAML::Node buildQuotedYamlString(const std::string &value);
 
-// Serialize Clash YAML while preserving the scalar types carried by Mihomo's
-// canonical JSON. This is the only supported dump path for YAML that may
-// contain nodes returned by buildCanonicalClashProxy().
-std::string dumpCanonicalClashYaml(const YAML::Node &node);
+// Use the same byte budget and scalar quoting for complete documents and
+// independently generated mappings in a proxy list.
+std::string writeClashYaml(std::size_t max_output_bytes,
+                           const std::function<void(YAML::Emitter &)> &write);
+void emitCanonicalYaml(const YAML::Node &node, YAML::Emitter &emitter);
 std::string dumpCanonicalClashYaml(
-    const YAML::Node &node, std::size_t max_output_bytes);
-
-// yaml-cpp's default YAML::Dump owns an unbounded internal std::string. This
-// variant emits directly into a caller-sized stream buffer.
-std::string dumpYamlBounded(
     const YAML::Node &node,
     std::size_t max_output_bytes = std::numeric_limits<std::size_t>::max());
-
-// Finalize an already serialized Clash document. This is used by output paths
-// that compose independently dumped top-level fields.
-std::string finalizeCanonicalClashYaml(const std::string &yaml);
-std::string finalizeCanonicalClashYaml(std::string yaml,
-                                       std::size_t max_output_bytes);
 
 #endif // CLASH_PROXY_H_INCLUDED

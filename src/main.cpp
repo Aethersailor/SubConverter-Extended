@@ -195,10 +195,7 @@ void cron_tick_caller() {
     webServer.stop_web_server();
     return;
   }
-  if (global.enableCron)
-    cron_tick();
-  if (global.statisticsEnabled)
-    statistics::tick();
+  cron_tick();
 }
 
 void begin_runtime_shutdown();
@@ -317,9 +314,8 @@ int main(int argc, char *argv[]) {
   if (!readConf())
     return 1;
   writeLog(LOG_LEVEL_INFO,
-      "并发运行参数：HTTP base/max threads=" +
-          std::to_string(global.maxConcurThreads) + "/" +
-          std::to_string(global.maxServerThreads) +
+      "并发运行参数：HTTP handler threads=" +
+          std::to_string(global.maxConcurThreads) +
           ", ruleset executor workers/queue=" +
           std::to_string(rulesetExecutorWorkerCount()) + "/" +
           std::to_string(rulesetExecutorQueueCapacity()) +
@@ -345,29 +341,7 @@ int main(int argc, char *argv[]) {
     refreshRulesets(global.customRulesets, global.rulesetsContent);
   startResourceControlRuntime();
 
-  auto normalize_managed_prefix = [](const std::string &raw_value) {
-    std::string value = trimWhitespace(raw_value, true, true);
-    while (value.size() > 1 && value.back() == '/' && !endsWith(value, "://"))
-      value.pop_back();
-    return value;
-  };
-  global.managedConfigPrefix = normalize_managed_prefix(global.managedConfigPrefix);
-  std::string env_managed_config_prefix =
-      normalize_managed_prefix(getEnv("MANAGED_CONFIG_PREFIX"));
-  std::string env_managed_prefix =
-      normalize_managed_prefix(getEnv("MANAGED_PREFIX"));
-  if (!env_managed_config_prefix.empty() && !env_managed_prefix.empty() &&
-      env_managed_config_prefix != env_managed_prefix) {
-    writeLog(LOG_LEVEL_WARNING,
-             "同时设置了 MANAGED_CONFIG_PREFIX 和 MANAGED_PREFIX，使用 "
-             "MANAGED_CONFIG_PREFIX。");
-  }
-  if (!env_managed_config_prefix.empty())
-    global.managedConfigPrefix = env_managed_config_prefix;
-  else if (!env_managed_prefix.empty())
-    global.managedConfigPrefix = env_managed_prefix;
-  global.templateVars["managed_config_prefix"] = global.managedConfigPrefix;
-  publishSettingsSnapshot(global);
+  publishSettingsSnapshot(std::make_shared<const Settings>(global));
 
   if (global.generatorMode)
     return simpleGenerator();
@@ -407,33 +381,18 @@ int main(int argc, char *argv[]) {
                               return "ok\n";
                             });
 
-  if (global.resourceControlEffective == "compat") {
-    webServer.append_response(
-        "GET", "/sub", "text/plain;charset=utf-8",
-        global.statisticsEnabled ? subconverterTracked : subconverter);
-    webServer.append_response(
-        "HEAD", "/sub", "text/plain",
-        global.statisticsEnabled ? subconverterTracked : subconverter);
-  } else {
-    webServer.append_async_response(
-        "GET", "/sub", "text/plain;charset=utf-8",
-        global.statisticsEnabled ? subconverterTracked : subconverter,
-        global.statisticsEnabled ? subconverterTrackedAsync
-                                 : subconverterAsync);
-    webServer.append_async_response(
-        "HEAD", "/sub", "text/plain",
-        global.statisticsEnabled ? subconverterTracked : subconverter,
-        global.statisticsEnabled ? subconverterTrackedAsync
-                                 : subconverterAsync);
-  }
+  const auto convert = global.statisticsEnabled ? subconverterTracked : subconverter;
+  async_response_callback convert_async;
+  if (global.resourceControlEffective != "compat")
+    convert_async = global.statisticsEnabled ? subconverterTrackedAsync
+                                             : subconverterAsync;
+  webServer.append_response("GET", "/sub", "text/plain;charset=utf-8",
+                            convert, convert_async);
+  webServer.append_response("HEAD", "/sub", "text/plain", convert, convert_async);
 
   webServer.append_response("GET", "/getruleset", "text/plain;charset=utf-8",
                             getRuleset);
 
-  std::string env_port = getEnv("PORT");
-  if (getEnv("SUBCONVERTER_LISTEN_PORT").empty() && !env_port.empty())
-    global.listenPort = to_int(env_port, global.listenPort);
-  publishSettingsSnapshot(global);
   const std::string runtime_state_path = publishRuntimeState();
   defer(if (!runtime_state_path.empty())
             std::remove(runtime_state_path.c_str());)
@@ -457,9 +416,7 @@ int main(int argc, char *argv[]) {
     const ForceMaxBudget &budget =
         listener_resources.calculated_force_max_budget;
     request_body_limit = forceMaxRequestBodyLimit(
-        budget.transport_active_bytes,
-        1,
-        request_body_limit);
+        budget.transport_active_bytes, request_body_limit);
   }
   listener_args args = {
       global.listenAddress,
@@ -486,6 +443,5 @@ int main(int argc, char *argv[]) {
   writeLog(LOG_LEVEL_INFO,
            "正在启动 HTTP 服务：http://" + global.listenAddress + ":" +
                std::to_string(global.listenPort));
-  int ret = webServer.start_web_server_multi(&args);
-  return ret;
+  return webServer.start_web_server(&args);
 }

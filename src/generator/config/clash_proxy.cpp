@@ -1,18 +1,15 @@
 #include "clash_proxy.h"
 
 #include <cstdint>
-#include <sstream>
-#include <stack>
 #include <stdexcept>
 #include <string>
 #include <unordered_set>
-#include <vector>
 
-#include <nlohmann/json.hpp>
 #include <yaml-cpp/emitter.h>
-#include <yaml-cpp/eventhandler.h>
-#include <yaml-cpp/parser.h>
+#include <yaml-cpp/emitfromevents.h>
+#include "nodeevents.h"
 
+#include "parser/config/canonical_proxy.h"
 #include "parser/param_compat.h"
 #include "utils/bounded_output.h"
 
@@ -20,14 +17,6 @@ namespace {
 
 constexpr const char *kQuotedCanonicalStringTag =
     "tag:aethersailor.github.io,2026:canonical-string";
-
-class StringViewStreambuf final : public std::streambuf {
-public:
-  explicit StringViewStreambuf(const std::string &value) {
-    char *begin = const_cast<char *>(value.data());
-    setg(begin, begin, begin + value.size());
-  }
-};
 
 bool isDigit(char value) { return value >= '0' && value <= '9'; }
 
@@ -165,51 +154,39 @@ YAML::Node stringToYaml(const std::string &value, bool force_quoted = false) {
   return result;
 }
 
-bool requiresCompatibilityQuote(const std::vector<std::string> &path) {
-  // The former formatter always quoted Reality short IDs. Keep that stable
-  // presentation while moving the behavior into the structured serializer.
-  return path.size() == 2 && path[0] == "reality-opts" &&
-         path[1] == "short-id";
-}
-
-YAML::Node jsonToYaml(const nlohmann::json &value,
-                      std::vector<std::string> &path) {
-  if (value.is_null())
+YAML::Node jsonToYaml(const CanonicalProxy::Value &value,
+                      bool reality_options = false) {
+  if (value.IsNull())
     return YAML::Node(YAML::NodeType::Null);
-  if (value.is_boolean())
-    return YAML::Node(value.get<bool>());
-  if (value.is_number_unsigned())
-    return YAML::Node(value.get<std::uint64_t>());
-  if (value.is_number_integer())
-    return YAML::Node(value.get<std::int64_t>());
-  if (value.is_number_float())
-    return YAML::Node(value.get<double>());
-  if (value.is_string())
-    return stringToYaml(value.get<std::string>(),
-                        requiresCompatibilityQuote(path));
+  if (value.IsBool())
+    return YAML::Node(value.GetBool());
+  if (value.IsUint64())
+    return YAML::Node(value.GetUint64());
+  if (value.IsInt64())
+    return YAML::Node(value.GetInt64());
+  if (value.IsDouble())
+    return YAML::Node(value.GetDouble());
+  if (value.IsString())
+    return stringToYaml(std::string(CanonicalProxy::text(value)));
 
-  if (value.is_array()) {
+  if (value.IsArray()) {
     YAML::Node result(YAML::NodeType::Sequence);
-    for (const auto &item : value) {
-      path.push_back("[]");
-      result.push_back(jsonToYaml(item, path));
-      path.pop_back();
-    }
+    for (const auto &item : value.GetArray())
+      result.push_back(jsonToYaml(item));
     return result;
   }
 
-  if (value.is_object()) {
-    YAML::Node result(YAML::NodeType::Map);
-    for (auto item = value.begin(); item != value.end(); ++item) {
-      YAML::Node key = stringToYaml(item.key());
-      path.push_back(item.key());
-      result[key] = jsonToYaml(item.value(), path);
-      path.pop_back();
-    }
-    return result;
+  YAML::Node result(YAML::NodeType::Map);
+  for (const auto &item : value.GetObject()) {
+    const std::string key(CanonicalProxy::text(item.name));
+    const bool quote_id = reality_options && key == "short-id" &&
+                          item.value.IsString();
+    result.force_insert(
+        stringToYaml(key),
+        quote_id ? stringToYaml(std::string(CanonicalProxy::text(item.value)), true)
+                 : jsonToYaml(item.value));
   }
-
-  throw std::runtime_error("unsupported canonical proxy JSON value");
+  return result;
 }
 
 void applyBooleanOverlay(YAML::Node &mapping, const std::string &protocol,
@@ -222,122 +199,32 @@ void applyBooleanOverlay(YAML::Node &mapping, const std::string &protocol,
   mapping[parameter] = requested.get();
 }
 
-class CanonicalStringEventHandler final : public YAML::EventHandler {
+// Use yaml-cpp's normal traversal for aliases, tags and collection styles.
+// Only our private scalar tag changes the emitter's next local format.
+class CanonicalEmitter final : public YAML::EmitFromEvents {
 public:
-  explicit CanonicalStringEventHandler(YAML::Emitter &emitter)
-      : emitter_(emitter) {}
+  explicit CanonicalEmitter(YAML::Emitter &emitter)
+      : YAML::EmitFromEvents(emitter), emitter_(emitter) {}
 
-  void OnDocumentStart(const YAML::Mark &) override {}
-
-  void OnDocumentEnd() override {}
-
-  void OnNull(const YAML::Mark &, YAML::anchor_t anchor) override {
-    beginNode();
-    emitProperties("", anchor);
-    emitter_ << YAML::Null;
-  }
-
-  void OnAlias(const YAML::Mark &, YAML::anchor_t anchor) override {
-    beginNode();
-    emitter_ << YAML::Alias(anchorToString(anchor));
-  }
-
-  void OnScalar(const YAML::Mark &, const std::string &tag,
+  void OnScalar(const YAML::Mark &mark, const std::string &tag,
                 YAML::anchor_t anchor, const std::string &value) override {
-    beginNode();
     if (tag == kQuotedCanonicalStringTag) {
-      ++converted_strings_;
-      emitProperties("", anchor);
-      emitter_ << YAML::DoubleQuoted << value;
-      return;
+      emitter_ << YAML::DoubleQuoted;
+      YAML::EmitFromEvents::OnScalar(mark, "", anchor, value);
+    } else {
+      YAML::EmitFromEvents::OnScalar(mark, tag, anchor, value);
     }
-    emitProperties(tag, anchor);
-    emitter_ << value;
   }
-
-  void OnSequenceStart(const YAML::Mark &, const std::string &tag,
-                       YAML::anchor_t anchor,
-                       YAML::EmitterStyle::value style) override {
-    beginNode();
-    emitProperties(tag, anchor);
-    applyCollectionStyle(style);
-    emitter_.RestoreGlobalModifiedSettings();
-    emitter_ << YAML::BeginSeq;
-    states_.push(State::SequenceEntry);
-  }
-
-  void OnSequenceEnd() override {
-    emitter_ << YAML::EndSeq;
-    if (states_.empty() || states_.top() != State::SequenceEntry)
-      throw std::runtime_error(
-          "canonical Clash YAML sequence event state is invalid");
-    states_.pop();
-  }
-
-  void OnMapStart(const YAML::Mark &, const std::string &tag,
-                  YAML::anchor_t anchor,
-                  YAML::EmitterStyle::value style) override {
-    beginNode();
-    emitProperties(tag, anchor);
-    applyCollectionStyle(style);
-    emitter_.RestoreGlobalModifiedSettings();
-    emitter_ << YAML::BeginMap;
-    states_.push(State::MapKey);
-  }
-
-  void OnMapEnd() override {
-    emitter_ << YAML::EndMap;
-    if (states_.empty() || states_.top() != State::MapKey)
-      throw std::runtime_error(
-          "canonical Clash YAML map event state is invalid");
-    states_.pop();
-  }
-
-  size_t convertedStrings() const { return converted_strings_; }
 
 private:
-  enum class State { SequenceEntry, MapKey, MapValue };
-
-  static std::string anchorToString(YAML::anchor_t anchor) {
-    return std::to_string(anchor);
-  }
-
-  void beginNode() {
-    if (states_.empty())
-      return;
-    if (states_.top() == State::MapKey) {
-      emitter_ << YAML::Key;
-      states_.top() = State::MapValue;
-    } else if (states_.top() == State::MapValue) {
-      emitter_ << YAML::Value;
-      states_.top() = State::MapKey;
-    }
-  }
-
-  void emitProperties(const std::string &tag, YAML::anchor_t anchor) {
-    if (!tag.empty() && tag != "?" && tag != "!") {
-      if (tag.front() == '!')
-        emitter_ << YAML::LocalTag(tag.substr(1));
-      else
-        emitter_ << YAML::VerbatimTag(tag);
-    }
-    if (anchor)
-      emitter_ << YAML::Anchor(anchorToString(anchor));
-  }
-
-  void applyCollectionStyle(YAML::EmitterStyle::value style) {
-    if (style == YAML::EmitterStyle::Block)
-      emitter_ << YAML::Block;
-    else if (style == YAML::EmitterStyle::Flow)
-      emitter_ << YAML::Flow;
-  }
-
   YAML::Emitter &emitter_;
-  std::stack<State> states_;
-  size_t converted_strings_ = 0;
 };
 
 } // namespace
+
+YAML::Node buildYamlString(const std::string &value) {
+  return stringToYaml(value);
+}
 
 YAML::Node buildQuotedYamlString(const std::string &value) {
   return stringToYaml(value, true);
@@ -345,26 +232,33 @@ YAML::Node buildQuotedYamlString(const std::string &value) {
 
 YAML::Node buildCanonicalClashProxy(const Proxy &proxy,
                                     const ClashProxyOverlay &overlay) {
-  const nlohmann::json canonical =
-      nlohmann::json::parse(proxy.CanonicalProxyJson);
-  if (!canonical.is_object())
-    throw std::runtime_error("canonical proxy must be a JSON object");
-
+  const auto &canonical = proxy.Canonical->mapping;
   YAML::Node result(YAML::NodeType::Map);
   result["name"] = stringToYaml(proxy.Remark);
   result["server"] = stringToYaml(proxy.Hostname);
-  if (canonical.contains("port"))
+  if (canonical.HasMember("port"))
     result["port"] = proxy.Port;
 
-  for (auto item = canonical.begin(); item != canonical.end(); ++item) {
-    const std::string &key = item.key();
+  const std::string protocol(CanonicalProxy::text(canonical["type"]));
+  // Explicit node:http links carry a request override even though the
+  // compatibility table treats HTTP certificate verification as hardcoded.
+  bool insert_http_flag = protocol == "http" && !proxy.AllowInsecure.is_undef();
+  for (const auto &item : canonical.GetObject()) {
+    const std::string key(CanonicalProxy::text(item.name));
     if (key == "name" || key == "server" || key == "port")
       continue;
-    std::vector<std::string> path{key};
-    result[stringToYaml(key)] = jsonToYaml(item.value(), path);
+    if (insert_http_flag && key >= "skip-cert-verify") {
+      result["skip-cert-verify"] = proxy.AllowInsecure.get();
+      insert_http_flag = false;
+      if (key == "skip-cert-verify")
+        continue;
+    }
+    result.force_insert(stringToYaml(key),
+                        jsonToYaml(item.value, key == "reality-opts"));
   }
+  if (insert_http_flag)
+    result["skip-cert-verify"] = proxy.AllowInsecure.get();
 
-  const std::string protocol = canonical.value("type", std::string());
   applyBooleanOverlay(result, protocol, "udp", overlay.udp);
   applyBooleanOverlay(result, protocol, "skip-cert-verify",
                       overlay.skip_cert_verify);
@@ -373,81 +267,34 @@ YAML::Node buildCanonicalClashProxy(const Proxy &proxy,
   return result;
 }
 
-std::string finalizeCanonicalClashYaml(const std::string &yaml) {
-  return finalizeCanonicalClashYaml(
-      std::string(yaml), std::numeric_limits<size_t>::max());
+void emitCanonicalYaml(const YAML::Node &node, YAML::Emitter &emitter) {
+  CanonicalEmitter handler(emitter);
+  YAML::NodeEvents(node).Emit(handler);
 }
 
-std::string finalizeCanonicalClashYaml(std::string yaml,
-                                       size_t max_output_bytes) {
-  if (yaml.size() > max_output_bytes)
-    throw BoundedOutputExceeded();
-  const std::string marker =
-      std::string("!<") + kQuotedCanonicalStringTag + ">";
-  if (yaml.find(marker) == std::string::npos)
-    return yaml;
-
-  if (max_output_bytes == std::numeric_limits<size_t>::max()) {
-    StringViewStreambuf input_buffer(yaml);
-    std::istream input(&input_buffer);
-    YAML::Parser parser(input);
-    YAML::Emitter emitter;
-    CanonicalStringEventHandler handler(emitter);
-    if (!parser.HandleNextDocument(handler))
-      throw std::runtime_error("canonical Clash YAML document is empty");
-    if (parser)
-      throw std::runtime_error(
-          "canonical Clash YAML unexpectedly contains multiple documents");
+std::string writeClashYaml(size_t max_output_bytes,
+                           const std::function<void(YAML::Emitter &)> &write) {
+  const auto render = [&](YAML::Emitter &emitter) {
+    write(emitter);
     if (!emitter.good())
-      throw std::runtime_error("canonical Clash YAML emission failed: " +
-                               emitter.GetLastError());
-    if (handler.convertedStrings() == 0)
-      return yaml;
+      throw std::runtime_error("YAML emission failed: " + emitter.GetLastError());
+  };
+  if (max_output_bytes == std::numeric_limits<size_t>::max()) {
+    YAML::Emitter emitter;
+    render(emitter);
     return std::string(emitter.c_str(), emitter.size());
   }
 
-  const size_t input_storage = yaml.capacity();
-  if (input_storage > max_output_bytes)
-    throw BoundedOutputExceeded();
-  StringViewStreambuf input_buffer(yaml);
-  std::istream input(&input_buffer);
-  YAML::Parser parser(input);
-  BoundedOutputSink sink((max_output_bytes - input_storage) / 2);
-  BoundedOutputStream stream(sink);
-  YAML::Emitter emitter(stream);
-  CanonicalStringEventHandler handler(emitter);
-  if (!parser.HandleNextDocument(handler))
-    throw std::runtime_error("canonical Clash YAML document is empty");
-  if (parser)
-    throw std::runtime_error(
-        "canonical Clash YAML unexpectedly contains multiple documents");
-  if (!emitter.good())
-    throw std::runtime_error("canonical Clash YAML emission failed: " +
-                             emitter.GetLastError());
-
-  if (handler.convertedStrings() == 0)
-    return yaml;
-  return sink.release();
-}
-
-std::string dumpCanonicalClashYaml(const YAML::Node &node) {
-  return finalizeCanonicalClashYaml(YAML::Dump(node));
-}
-
-std::string dumpYamlBounded(const YAML::Node &node,
-                            size_t max_output_bytes) {
   BoundedOutputSink sink(max_output_bytes);
   BoundedOutputStream stream(sink);
   YAML::Emitter emitter(stream);
-  emitter << node;
-  if (!emitter.good())
-    throw std::runtime_error("YAML emission failed: " +
-                             emitter.GetLastError());
+  render(emitter);
   return sink.release();
 }
 
 std::string dumpCanonicalClashYaml(const YAML::Node &node,
                                    size_t max_output_bytes) {
-  return finalizeCanonicalClashYaml(
-      dumpYamlBounded(node, max_output_bytes), max_output_bytes);
+  return writeClashYaml(max_output_bytes, [&](YAML::Emitter &out) {
+    emitCanonicalYaml(node, out);
+  });
 }

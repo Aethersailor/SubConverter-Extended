@@ -199,6 +199,16 @@ std::string replaceAllDistinct(std::string str, const std::string &old_value, co
     return str;
 }
 
+std::string truncateUtf8(const std::string &value, size_t max_bytes)
+{
+    if(value.size() <= max_bytes)
+        return value;
+    std::string result = value.substr(0, max_bytes);
+    while(!result.empty() && !isStrUTF8(result))
+        result.pop_back();
+    return result;
+}
+
 bool isStrUTF8(const std::string &data)
 {
     const char *str = data.c_str();

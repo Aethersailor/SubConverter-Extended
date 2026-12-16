@@ -24,19 +24,20 @@ if [ "$CONFIG_MODE" = "portable" ]; then
 
   if [ "${SUBCONVERTER_UPDATE_VALIDATION:-0}" != "1" ] && \
      [ -x "$ROOT/subconverter-update" ]; then
-    if "$ROOT/subconverter-update" recover; then
-      recovery_result=0
-    else
-      recovery_result=$?
-    fi
-    case "$recovery_result" in
-      0) ;;
-      10) exec "$ROOT/start.sh" "$@" ;;
-      *)
-        echo "Portable update recovery failed; refusing to start from an uncertain root." >&2
-        exit "$recovery_result"
-        ;;
-    esac
+    recover_update() {
+      if "$ROOT/subconverter-update" recover; then
+        return 0
+      else
+        recovery_result=$?
+      fi
+      if [ "$recovery_result" -eq 10 ]; then
+        exec "$ROOT/start.sh" "$@"
+      fi
+      echo "Portable update recovery failed; refusing to start from an uncertain root." >&2
+      exit "$recovery_result"
+    }
+
+    recover_update "$@"
 
     if [ "${SUBCONVERTER_SKIP_AUTO_UPDATE:-0}" != "1" ]; then
       if "$ROOT/subconverter-update" auto; then
@@ -48,6 +49,9 @@ if [ "$CONFIG_MODE" = "portable" ]; then
         0) ;;
         10) exec "$ROOT/start.sh" "$@" ;;
         *)
+          if [ -e "$UPDATE_STATE_DIR/pending.json" ]; then
+            recover_update "$@"
+          fi
           echo "Automatic update failed; starting the currently validated portable version." >&2
           ;;
       esac

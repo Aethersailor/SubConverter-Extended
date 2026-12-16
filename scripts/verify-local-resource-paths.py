@@ -64,7 +64,7 @@ def main():
             return error.code, error.read().decode(), dict(error.headers)
 
     def case(name, profile="lan", external=True, rules=None, template=None,
-             include=None, template_scope=True, expected=200, backend="beast",
+             include=None, template_scope=True, expected=200,
              expect_rule=True, expect_template=False, expect_include=False,
              config_outside=False):
         rules = trusted / "rules.list" if rules is None else rules
@@ -94,7 +94,7 @@ def main():
         env.update(SUBCONVERTER_UPDATE_VALIDATION="1", SUBCONVERTER_SKIP_AUTO_UPDATE="1",
                    SUBCONVERTER_LISTEN_ADDRESS="127.0.0.1", SUBCONVERTER_LISTEN_PORT=str(port),
                    PORT=str(port), SUBCONVERTER_SECURITY_PROFILE=profile,
-                   SUBCONVERTER_HTTP_BACKEND=backend, PREF_PATH=str(base / "pref.toml"),
+                   PREF_PATH=str(base / "pref.toml"),
                    SUBCONVERTER_RUNTIME_STATE_FILE=str(work / (name + ".runtime.json")))
         with (work / (name + ".log")).open("w") as log:
             process = subprocess.Popen([str(app / "start.sh")], cwd=app, env=env, stdout=log, stderr=log)
@@ -126,7 +126,7 @@ def main():
                 elif "local ruleset source" in body.lower():
                     assert str(work) not in body, (name, "path disclosure")
                     assert headers.get("Cache-Control") == "private, no-store", name
-                results.append({"case": name, "profile": profile, "backend": backend, "status": status, "result": "PASS"})
+                results.append({"case": name, "profile": profile, "backend": "beast", "status": status, "result": "PASS"})
                 print(name + ": PASS", flush=True)
             finally:
                 process.terminate()
@@ -136,35 +136,33 @@ def main():
                     process.kill()
                     process.wait()
 
-    for backend in ("beast", "httplib"):
-        for profile in ("lan", "public", "strict"):
-            prefix = backend + "-" + profile + "-"
-            common = {"profile": profile, "backend": backend}
-            case(prefix + "trusted-template", template=trusted / "templates/custom.yaml", expect_template=True, **common)
-            case(prefix + "bundled-template", **common)
-            case(prefix + "include-relative", include="fragment.tpl", expect_include=True, **common)
-            case(prefix + "include-absolute", include=trusted / "templates/fragment.tpl", expect_include=True, **common)
-            case(prefix + "rule-outside", rules=outside / "rules.list", expected=400, **common)
-            case(prefix + "rule-symlink", rules=trusted / "escape.list", expected=400, **common)
-            case(prefix + "rule-missing", rules=trusted / "missing.list", expected=400, **common)
-            case(prefix + "rule-empty", rules=trusted / "empty.list", expect_rule=False, **common)
-            case(prefix + "template-outside", template=outside / "custom.yaml", expected=400, **common)
-            case(prefix + "template-symlink", template=trusted / "templates/escape.yaml", expected=400, **common)
-            case(prefix + "include-traversal", include="../../trusted-other/fragment.tpl", expected=400, **common)
-            case(prefix + "include-outside-template-scope", include="../root-fragment.tpl", expected=400, **common)
-            case(prefix + "include-symlink", include="escape.tpl", expected=400, **common)
-            case(prefix + "config-outside", config_outside=True, expected=400, **common)
-        case(backend + "-default-local", external=False, rules=base / "base/rules.list", backend=backend)
-        case(backend + "-default-external-denied", external=False, rules=trusted / "rules.list", expected=400, backend=backend)
-        case(backend + "-lan-cwd", external=False, rules=base / "cwd-rules.list", backend=backend)
-        case(backend + "-public-cwd-denied", external=False, rules=base / "cwd-rules.list", expected=400, profile="public", backend=backend)
-        case(backend + "-remote-failure-compatible", rules="http://127.0.0.1:1/missing", expect_rule=False, backend=backend)
-        case(backend + "-include-default-cwd", include=base / "templates/fragment.tpl", template_scope=False, expect_include=True, backend=backend)
-        case(backend + "-include-default-external-denied", include=trusted / "templates/fragment.tpl", template_scope=False, expected=400, backend=backend)
-        for profile in ("public", "strict"):
-            case(backend + "-" + profile + "-include-untrusted-cwd", include=base / "templates/fragment.tpl", template_scope=False, expected=400, profile=profile, backend=backend)
-        if os.geteuid() != 0:
-            case(backend + "-unreadable", rules=trusted / "unreadable.list", expected=400, backend=backend)
+    for profile in ("lan", "public", "strict"):
+        prefix = "beast-" + profile + "-"
+        case(prefix + "trusted-template", template=trusted / "templates/custom.yaml", expect_template=True, profile=profile)
+        case(prefix + "bundled-template", profile=profile)
+        case(prefix + "include-relative", include="fragment.tpl", expect_include=True, profile=profile)
+        case(prefix + "include-absolute", include=trusted / "templates/fragment.tpl", expect_include=True, profile=profile)
+        case(prefix + "rule-outside", rules=outside / "rules.list", expected=400, profile=profile)
+        case(prefix + "rule-symlink", rules=trusted / "escape.list", expected=400, profile=profile)
+        case(prefix + "rule-missing", rules=trusted / "missing.list", expected=400, profile=profile)
+        case(prefix + "rule-empty", rules=trusted / "empty.list", expect_rule=False, profile=profile)
+        case(prefix + "template-outside", template=outside / "custom.yaml", expected=400, profile=profile)
+        case(prefix + "template-symlink", template=trusted / "templates/escape.yaml", expected=400, profile=profile)
+        case(prefix + "include-traversal", include="../../trusted-other/fragment.tpl", expected=400, profile=profile)
+        case(prefix + "include-outside-template-scope", include="../root-fragment.tpl", expected=400, profile=profile)
+        case(prefix + "include-symlink", include="escape.tpl", expected=400, profile=profile)
+        case(prefix + "config-outside", config_outside=True, expected=400, profile=profile)
+    case("beast-default-local", external=False, rules=base / "base/rules.list")
+    case("beast-default-external-denied", external=False, rules=trusted / "rules.list", expected=400)
+    case("beast-lan-cwd", external=False, rules=base / "cwd-rules.list")
+    case("beast-public-cwd-denied", external=False, rules=base / "cwd-rules.list", expected=400, profile="public")
+    case("beast-remote-failure-compatible", rules="http://127.0.0.1:1/missing", expect_rule=False)
+    case("beast-include-default-cwd", include=base / "templates/fragment.tpl", template_scope=False, expect_include=True)
+    case("beast-include-default-external-denied", include=trusted / "templates/fragment.tpl", template_scope=False, expected=400)
+    for profile in ("public", "strict"):
+        case("beast-" + profile + "-include-untrusted-cwd", include=base / "templates/fragment.tpl", template_scope=False, expected=400, profile=profile)
+    if os.geteuid() != 0:
+        case("beast-unreadable", rules=trusted / "unreadable.list", expected=400)
     (work / "results.json").write_text(json.dumps(results, indent=2) + "\n")
     print("PASS: " + str(len(results)) + " cases; disposable diagnostics retained at " + str(work))
 

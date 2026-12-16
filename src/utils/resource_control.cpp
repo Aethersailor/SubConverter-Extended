@@ -38,7 +38,6 @@
 #include "server/webserver.h"
 #include "utils/logger.h"
 #include "utils/string.h"
-#include "utils/system.h"
 
 namespace {
 
@@ -1020,19 +1019,6 @@ ResourceControlSnapshot discover(const Settings &settings,
       static_cast<uint64_t>(std::llround(effective * 1000.0));
   snapshot.resolver_may_use_threads = outboundResolverMayUseThreads();
   snapshot.native_thread_stack_bytes = defaultNativeThreadStackBytes();
-  const std::string http_backend =
-      toLower(trimWhitespace(getEnv("SUBCONVERTER_HTTP_BACKEND"),
-                             true, true));
-  // httplib owns one blocking request thread for every admitted or waiting
-  // inbound socket. Prepay the full CPU-derived inbound envelope; Beast keeps
-  // its asynchronous one-handler-per-compute topology.
-  snapshot.http_handler_threads_per_compute =
-      http_backend == "httplib" ? 64 : 1;
-  snapshot.http_handler_control_reserve =
-      http_backend == "httplib" ? 2 : 0;
-  snapshot.http_handler_stack_bytes =
-      http_backend == "httplib" ? defaultNativeThreadStackBytes() : 0;
-  snapshot.http_handlers_own_inbound = http_backend == "httplib";
   detectMemory(snapshot);
   detectFileLimits(snapshot);
   const ResourcePermitBudget budget = computeConservativeResourceBudget(
@@ -1046,8 +1032,6 @@ ResourceControlSnapshot discover(const Settings &settings,
       static_cast<uint64_t>(std::max(1, settings.maxConcurThreads));
   snapshot.configured_pending_connections =
       static_cast<uint64_t>(std::max(1, settings.maxPendingConns));
-  snapshot.configured_server_threads =
-      static_cast<uint64_t>(std::max(1, settings.maxServerThreads));
   snapshot.configured_deadline_ms =
       static_cast<uint64_t>(std::max(1, settings.requestDeadlineMs));
   snapshot.hardware_pin = settings.forceMaxCurveFingerprint;
@@ -1632,7 +1616,7 @@ ResourceEnvelope probeCurrentResourceEnvelope() noexcept {
   return resourceEnvelopeFromSnapshot(snapshot);
 }
 
-void configureResourceControl(Settings &settings) {
+void configureResourceControl(Settings &settings, const Settings &previous) {
   const std::string normalized =
       toLower(trimWhitespace(settings.resourceControl, true, true));
   const std::optional<ResourceControlMode> parsed =
@@ -1641,37 +1625,39 @@ void configureResourceControl(Settings &settings) {
     throw std::invalid_argument(
         "advanced.resource_control must be compat, adaptive, or force_max");
   settings.resourceControl = normalized;
+  if (previous.configGeneration != 0) {
+    // Executors retain their startup budgets. A CFW reload must not rebuild
+    // them from current usage or reset the live controller's permits.
+    const auto startup = resourceControlSnapshot();
+    if (startup.mode != normalized ||
+        startup.hardware_pin != settings.forceMaxCurveFingerprint ||
+        startup.configured_cpu_cap != static_cast<uint64_t>(settings.maxConcurThreads) ||
+        startup.configured_pending_connections !=
+            static_cast<uint64_t>(std::max(1, settings.maxPendingConns)) ||
+        startup.configured_deadline_ms != static_cast<uint64_t>(settings.requestDeadlineMs))
+      throw std::invalid_argument(
+          "advanced resource-capacity changes require a process restart");
+    settings.resourceControlEffective = previous.resourceControlEffective;
+    settings.maxConcurThreads = previous.maxConcurThreads;
+    settings.maxPendingConns = previous.maxPendingConns;
+    settings.mrsWorkspaceBytes = previous.mrsWorkspaceBytes;
+    if (*parsed == ResourceControlMode::ForceMax) {
+      const auto &budget = startup.calculated_force_max_budget;
+      if (settings.maxAllowedDownloadSize == 0)
+        settings.maxAllowedDownloadSize = static_cast<long>(forceMaxDerivedDownloadLimit(budget));
+      if (settings.maxAllowedDownloadSize <= 0 ||
+          !validateForceMaxFetchContract(budget, settings.maxAllowedDownloadSize))
+        throw std::invalid_argument("maximum download size exceeds force_max capacity");
+    }
+    return;
+  }
+
   // Include the public DNS workers in the measured startup thread and memory
   // footprint. Slow lookups must not occupy the blocking-I/O lane.
   if (*parsed == ResourceControlMode::ForceMax &&
       (settings.securityProfile == "public" || settings.securityProfile == "strict"))
     preparePublicDnsResolver(settings.maxConcurThreads);
   ResourceControlSnapshot snapshot = discover(settings, *parsed);
-  {
-    std::lock_guard<std::mutex> lock(runtime.mutex);
-    if (runtime.configuration_frozen &&
-        (runtime.snapshot.mode != snapshot.mode ||
-         runtime.snapshot.hardware_pin != snapshot.hardware_pin ||
-         runtime.snapshot.configured_cpu_cap != snapshot.configured_cpu_cap ||
-         runtime.snapshot.configured_pending_connections !=
-             snapshot.configured_pending_connections ||
-         runtime.snapshot.configured_server_threads !=
-             snapshot.configured_server_threads ||
-         runtime.snapshot.configured_deadline_ms !=
-             snapshot.configured_deadline_ms ||
-         runtime.snapshot.http_handler_threads_per_compute !=
-             snapshot.http_handler_threads_per_compute ||
-         runtime.snapshot.http_handler_control_reserve !=
-             snapshot.http_handler_control_reserve ||
-         runtime.snapshot.http_handler_stack_bytes !=
-             snapshot.http_handler_stack_bytes ||
-         runtime.snapshot.http_handlers_own_inbound !=
-             snapshot.http_handlers_own_inbound ||
-         runtime.snapshot.hardware_fingerprint !=
-             snapshot.hardware_fingerprint))
-      throw std::invalid_argument(
-          "advanced resource-capacity changes require a process restart");
-  }
   const bool apply_force_max = *parsed == ResourceControlMode::ForceMax;
   if (apply_force_max &&
       !forceMaxStartupBudgetReady(
@@ -1704,8 +1690,6 @@ void configureResourceControl(Settings &settings) {
     }
     settings.maxConcurThreads = static_cast<int>(
         std::min<uint64_t>(force_max.compute_workers, INT_MAX));
-    settings.maxServerThreads = static_cast<int>(
-        std::min<uint64_t>(force_max.handler_permits, INT_MAX));
     admission_entries = force_max.active_flows;
     admission_bytes = force_max.transport_active_bytes;
     retained_bytes = force_max.retained_response_bytes;

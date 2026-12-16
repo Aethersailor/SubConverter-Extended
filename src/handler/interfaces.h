@@ -2,7 +2,7 @@
 #define INTERFACES_H_INCLUDED
 
 #include <string>
-#include <map>
+#include <vector>
 #include <inja.hpp>
 
 #include "config/ruleset.h"
@@ -22,7 +22,6 @@ bool readConf();
 int simpleGenerator();
 std::string convertRuleset(const std::string &content, int type);
 
-std::string getProfile(RESPONSE_CALLBACK_ARGS);
 std::string getRuleset(RESPONSE_CALLBACK_ARGS);
 
 std::string subconverter(RESPONSE_CALLBACK_ARGS);

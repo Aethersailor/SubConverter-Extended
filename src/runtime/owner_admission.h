@@ -17,8 +17,6 @@ struct OwnerAdmissionBudget {
   uint64_t max_active_bytes = 0;
   uint64_t max_wait_entries = 0;
   uint64_t max_wait_bytes = 0;
-
-  bool operator==(const OwnerAdmissionBudget &) const = default;
 };
 
 OwnerAdmissionBudget ownerAdmissionBudgetFromForceMax(
@@ -131,25 +129,14 @@ public:
   void requestShutdown() noexcept;
   bool join() noexcept;
   OwnerAdmissionSnapshot snapshot() const noexcept;
-  const OwnerAdmissionBudget &budget() const noexcept;
 
 private:
   struct Core;
   std::shared_ptr<Core> core_;
 };
 
-enum class GlobalOwnerAdmissionInitStatus : uint8_t {
-  Initialized,
-  AlreadyInitialized,
-  BudgetMismatch,
-  InvalidBudget,
-  Stopping,
-};
-
-GlobalOwnerAdmissionInitStatus initializeGlobalOwnerAdmission(
-    OwnerAdmissionBudget budget) noexcept;
-bool publishGlobalOwnerAdmission(std::unique_ptr<OwnerAdmission> admission,
-                                 OwnerAdmissionBudget budget) noexcept;
+bool publishGlobalOwnerAdmission(
+    std::unique_ptr<OwnerAdmission> admission) noexcept;
 bool resetGlobalOwnerAdmission() noexcept;
 OwnerAdmission *globalOwnerAdmission() noexcept;
 OwnerAdmissionSnapshot globalOwnerAdmissionSnapshot() noexcept;

@@ -81,30 +81,6 @@ ConversionFlowTerminal cancellationTerminal(
 
 } // namespace
 
-const char *conversionFlowPhaseName(ConversionFlowPhase phase) noexcept {
-  switch (phase) {
-  case ConversionFlowPhase::Preparing:
-    return "preparing";
-  case ConversionFlowPhase::FetchingExternalConfig:
-    return "fetching_external_config";
-  case ConversionFlowPhase::FetchingSubscriptions:
-    return "fetching_subscriptions";
-  case ConversionFlowPhase::FetchingRulesets:
-    return "fetching_rulesets";
-  case ConversionFlowPhase::Parsing:
-    return "parsing";
-  case ConversionFlowPhase::Generating:
-    return "generating";
-  case ConversionFlowPhase::Uploading:
-    return "uploading";
-  case ConversionFlowPhase::Publishing:
-    return "publishing";
-  case ConversionFlowPhase::Completed:
-    return "completed";
-  }
-  return "invalid";
-}
-
 bool ConversionFlowOperation::post(Event event,
                                    uint64_t unaccounted_bytes) const {
   const std::shared_ptr<ConversionFlow> flow = flow_.lock();
