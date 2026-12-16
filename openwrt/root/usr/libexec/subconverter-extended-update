@@ -32,6 +32,7 @@ LOG_FILE="${RUNTIME_DIR}/update.log"
 LOCK_DIR="${RUNTIME_DIR}/update.lock"
 METADATA_DIR="${RUNTIME_DIR}/metadata"
 WORKER_PATH="${RUNTIME_DIR}/updater-worker"
+RELOAD_WORKER="${RUNTIME_DIR}/reload-worker"
 DEFERRED_MAIN_RELOAD="${RUNTIME_DIR}/deferred-main-reload"
 DEFERRED_UPDATER_RELOAD="${RUNTIME_DIR}/deferred-updater-reload"
 
@@ -1050,7 +1051,47 @@ refresh_luci_rpcd() {
   return 1
 }
 
+# setsid detaches the update worker from the terminal, but not from procd's
+# cgroup. Stopping its own daemon would kill the worker mid-commit. Run the
+# reload in a separate instance after the worker publishes its final state.
+defer_updater_reload() {
+  # On rollback the installed script may predate this helper.
+  cp "$0" "$RELOAD_WORKER" && chmod 0700 "$RELOAD_WORKER" || return 1
+  ubus call service add '{
+    "name":"subconverter-extended-reload",
+    "instances":{"reload":{"command":["/tmp/subconverter-extended/reload-worker","__reload_worker"]}}
+  }' >/dev/null || {
+    rm -f "$RELOAD_WORKER"
+    return 1
+  }
+}
+
+reload_after_transaction() {
+  local attempt=0
+  while [ "$attempt" -lt 30 ]; do
+    if [ ! -d "$LOCK_DIR" ] && acquire_lock; then break; fi
+    sleep 1
+    attempt=$((attempt + 1))
+  done
+  if [ "$LOCK_HELD" != 1 ] || ! reload_updater_daemon; then
+    touch "$DEFERRED_UPDATER_RELOAD"
+    log_message err 'Deferred updater reload failed.'
+    if [ "$LOCK_HELD" = 1 ] && [ "$(json_one "$STATE_FILE" '@.state')" = success ]; then
+      refresh_current_version
+      STATE_OPERATION="$(json_one "$STATE_FILE" '@.operation')"
+      set_state updater_error false 100 '' 'Package validated, but automatic updater reload failed.'
+    fi
+  fi
+  rm -f "$RELOAD_WORKER"
+  release_lock
+  ubus call service delete '{"name":"subconverter-extended-reload"}' >/dev/null
+}
+
 reload_updater_daemon() {
+  if grep -q '/services/subconverter-extended-updater/daemon$' /proc/self/cgroup 2>/dev/null; then
+    defer_updater_reload
+    return $?
+  fi
   if [ -x /etc/init.d/subconverter-extended-updater ]; then
     if ! SUBCONVERTER_UPDATE_TRANSACTION=1 \
         /etc/init.d/subconverter-extended-updater reload >/dev/null 2>&1; then
@@ -2193,6 +2234,14 @@ case "$command_name" in
       exit 1
     fi
     daemon_loop
+    ;;
+  __defer_reload)
+    [ "$0" = "$SELF_PATH" ] && [ -d "$LOCK_DIR" ] || exit 1
+    defer_updater_reload
+    ;;
+  __reload_worker)
+    [ "$0" = "$RELOAD_WORKER" ] || exit 1
+    reload_after_transaction
     ;;
   __apply_worker)
     LOCK_HELD=1

@@ -46,6 +46,12 @@ start_service() {
 
 reload_service() {
 	/usr/libexec/subconverter-extended-runtime-dir || return 1
+	# An older update worker can still be running when this package lands.
+	if [ "${SUBCONVERTER_UPDATE_TRANSACTION:-0}" = 1 ] &&
+	   grep -q '/services/subconverter-extended-updater/daemon$' /proc/self/cgroup 2>/dev/null; then
+		"$UPDATER" __defer_reload
+		return $?
+	fi
 	if [ "$1" = config ] && [ -f "$ACTIVE_CONFIG" ] &&
 	   [ "$(uci -q show subconverter-extended.update)" = "$(cat "$ACTIVE_CONFIG")" ]; then
 		return 0
