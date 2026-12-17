@@ -4,7 +4,7 @@ go 1.26.0
 
 require (
 	github.com/enfein/mieru/v3 v3.40.0
-	github.com/klauspost/compress v1.20.5
+	github.com/klauspost/compress v1.21.0
 	github.com/metacubex/mihomo v1.19.35
 	golang.org/x/sys v0.51.0
 	google.golang.org/protobuf v1.36.12
