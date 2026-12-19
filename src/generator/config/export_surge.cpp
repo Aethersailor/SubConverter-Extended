@@ -6,6 +6,8 @@
 
 #include "handler/settings.h"
 #include "handler/settings_view.h"
+#include "policy/group_projection.h"
+#include "policy/surge.h"
 #include "utils/bitwise.h"
 #include "utils/bounded_output.h"
 #include "utils/base64/base64.h"
@@ -444,6 +446,10 @@ std::string proxyToSurge(std::vector<Proxy> &nodes,
       continue;
     }
     processRemark(x.Remark, used_remarks);
+    if (!subscription::surgeVersionSupports(surge_ver, x.Type)) {
+      generation_stats.unsupported_by_type[x.Type]++;
+      continue;
+    }
 
     std::string &hostname = x.Hostname,
                 &username = x.Username, &password = x.Password,
@@ -471,7 +477,7 @@ std::string proxyToSurge(std::vector<Proxy> &nodes,
         supported = false;
         break;
       }
-      if (surge_ver >= 3 || surge_ver == -3) {
+      if (surge_ver >= 3 || surfboard) {
         proxy = "ss, " + hostname + ", " + port + ", encrypt-method=" + method +
                 ", password=" + password;
       } else {
@@ -484,13 +490,9 @@ std::string proxyToSurge(std::vector<Proxy> &nodes,
       supported = appendSurgeShadowsocksPlugin(x, proxy);
       break;
     case ProxyType::VLESS:
-      supported = surge_ver >= 6 && surgeVlessPolicy(x, scv, proxy);
+      supported = surgeVlessPolicy(x, scv, proxy);
       break;
     case ProxyType::VMess:
-      if (surge_ver < 4 && surge_ver != -3) {
-        supported = false;
-        break;
-      }
       proxy = "vmess, " + hostname + ", " + port + ", username=" + id +
               ", tls=" + (tlssecure ? "true" : "false") +
               ", vmess-aead=" + (x.AlterId == 0 ? "true" : "false");
@@ -510,7 +512,7 @@ std::string proxyToSurge(std::vector<Proxy> &nodes,
         proxy += ", skip-cert-verify=" + scv.get_str();
       break;
     case ProxyType::ShadowsocksR:
-      if (ext.surge_ssr_path.empty() || surge_ver < 2) {
+      if (ext.surge_ssr_path.empty()) {
         supported = false;
         break;
       }
@@ -548,7 +550,7 @@ std::string proxyToSurge(std::vector<Proxy> &nodes,
         proxy += ", skip-cert-verify=" + scv.get_str();
       break;
     case ProxyType::HTTPS:
-      if (surge_ver == -3) {
+      if (surfboard) {
         proxy = "https, " + hostname + ", " + port + ", " + username + ", " +
                 password;
         if (!scv.is_undef())
@@ -567,10 +569,6 @@ std::string proxyToSurge(std::vector<Proxy> &nodes,
         proxy += ", skip-cert-verify=" + scv.get_str();
       break;
     case ProxyType::Trojan:
-      if (surge_ver < 4 && surge_ver != -3) {
-        supported = false;
-        break;
-      }
       proxy = "trojan, " + hostname + ", " + port + ", password=" + password;
       if (x.SnellVersion != 0)
         proxy += ", version=" + std::to_string(x.SnellVersion);
@@ -580,13 +578,13 @@ std::string proxyToSurge(std::vector<Proxy> &nodes,
         proxy += ", skip-cert-verify=" + scv.get_str();
       break;
     case ProxyType::Snell:
-      supported = surge_ver >= 3 && surgeSnellPolicy(x, port, proxy);
+      supported = surgeSnellPolicy(x, port, proxy);
       break;
     case ProxyType::Hysteria2:
-      supported = surge_ver >= 4 && surgeHysteria2Policy(x, port, scv, proxy);
+      supported = surgeHysteria2Policy(x, port, scv, proxy);
       break;
     case ProxyType::TUIC:
-      if (surge_ver < 4 || x.token.empty() ||
+      if (x.token.empty() ||
           !surgeProxyScalarIsSafe(hostname) ||
           !surgeProxyScalarIsSafe(x.token) ||
           !surgeProxyScalarIsSafe(x.ServerName) ||
@@ -606,7 +604,7 @@ std::string proxyToSurge(std::vector<Proxy> &nodes,
                  replaceAllDistinct(x.Ports, ",", ";");
       break;
     case ProxyType::AnyTLS:
-      if (surge_ver < 4 || !surgeProxyScalarIsSafe(hostname) ||
+      if (!surgeProxyScalarIsSafe(hostname) ||
           !surgeProxyScalarIsSafe(password) ||
           !surgeProxyScalarIsSafe(x.ServerName) ||
           (!x.AlpnList.empty() &&
@@ -624,10 +622,6 @@ std::string proxyToSurge(std::vector<Proxy> &nodes,
         proxy += ",alpn=" + x.AlpnList.front();
       break;
     case ProxyType::WireGuard: {
-      if (surge_ver < 4 && surge_ver != -3) {
-        supported = false;
-        break;
-      }
       if (!wireGuardStructuredConfigIsSafe(x)) {
         supported = false;
         break;
@@ -675,25 +669,18 @@ std::string proxyToSurge(std::vector<Proxy> &nodes,
   ini.set_current_section("Proxy Group");
   ini.erase_section();
   size_t surfboard_test_url_fallbacks = 0;
+  const auto target = surfboard ? subscription::TargetKind::Surfboard
+                                : subscription::TargetKind::Surge;
   for (const ProxyGroupConfig &x : extra_proxy_group) {
+    const auto projection = subscription::projectGroup(target, x.Type, surge_ver);
+    if (projection.action == subscription::GroupAction::Skip)
+      continue;
     string_array filtered_nodelist;
     std::string group;
-    switch (x.Type) {
-    case ProxyGroupType::Select:
-    case ProxyGroupType::Smart:
-    case ProxyGroupType::URLTest:
-    case ProxyGroupType::Fallback:
-      break;
-    case ProxyGroupType::LoadBalance:
-      if (surge_ver < 1 && surge_ver != -3)
-        continue;
-      break;
-    case ProxyGroupType::SSID:
-      group = x.TypeStr() + ",default=" + x.Proxies[0] + ",";
+    if (projection.action == subscription::GroupAction::SSID) {
+      group = std::string(projection.type) + ",default=" + x.Proxies[0] + ",";
       group += join(x.Proxies.begin() + 1, x.Proxies.end(), ",");
       ini.set("{NONAME}", x.Name + " = " + group); // insert order
-      continue;
-    default:
       continue;
     }
 
@@ -724,7 +711,7 @@ std::string proxyToSurge(std::vector<Proxy> &nodes,
       }
     }
 
-    group = x.TypeStr();
+    group = projection.type;
     if (!filtered_nodelist.empty())
       group += "," + join(filtered_nodelist, ",");
     if (has_remote_selector) {
@@ -749,9 +736,7 @@ std::string proxyToSurge(std::vector<Proxy> &nodes,
       }
       generation_stats.remote_references_emitted++;
     }
-    if (x.Type == ProxyGroupType::URLTest ||
-        x.Type == ProxyGroupType::Fallback ||
-        (!surfboard && x.Type == ProxyGroupType::LoadBalance)) {
+    if (projection.probe) {
       std::string test_url = x.Url;
       // Surfboard only accepts HTTP test URLs; keep this compatibility fallback.
       if (surfboard && !test_url.empty() &&

@@ -11,19 +11,12 @@
 #include "generator/template/templates.h"
 #include "policy/policy.h"
 #include "policy/source.h"
+#include "policy/target.h"
 #include "server/webserver.h"
 #include "settings.h"
 #include "user_agent.h"
 
 namespace subscription {
-
-struct TargetDescriptor {
-  const char *name;
-  NodeParserMode parser_mode;
-  RemoteSubscriptionMode remote_subscription_mode;
-  bool simple_subscription;
-  SingleLinkTypes single_link_types;
-};
 
 struct SubExplainProvider {
   std::string backend = "mihomo";
@@ -124,7 +117,6 @@ struct ParsedSubRequest {
   tribool clash_new_field;
   int surge_version = 3;
   const TargetDescriptor *target_descriptor = nullptr;
-  bool simple_subscription = false;
 
   std::string url;
   std::string group_name;
@@ -175,12 +167,6 @@ struct EffectiveSubPolicy : PolicySpec {
 };
 
 inline std::string boolString(bool value) { return value ? "true" : "false"; }
-
-const TargetDescriptor *findTargetDescriptor(const std::string &name);
-
-const char *nodeParserModeName(NodeParserMode mode);
-
-const char *remoteSubscriptionModeName(RemoteSubscriptionMode mode);
 
 std::string providerUserAgentFromRequest(const Request &request);
 

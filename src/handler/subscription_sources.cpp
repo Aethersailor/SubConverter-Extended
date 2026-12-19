@@ -10,6 +10,7 @@
 #include "parser/mihomo_scheme_utils.h"
 #include "parser/subparser.h"
 #include "parser/subscription_userinfo.h"
+#include "policy/group_projection.h"
 #include "script/script_quickjs.h"
 #include "utils/file.h"
 #include "utils/logger.h"
@@ -307,9 +308,8 @@ static std::string quanxRemoteCapabilityReason(
     return "node-option-override";
 
   for (const ProxyGroupConfig &group : policy.custom_proxy_groups) {
-    if (group.Type == ProxyGroupType::SSID ||
-        group.Type == ProxyGroupType::Relay ||
-        group.Type == ProxyGroupType::Smart)
+    if (projectGroup(parsed.target_descriptor->kind, group.Type).remote ==
+        RemoteGroupPolicy::Skip)
       continue;
 
     size_t dynamic_rule_count = 0;
@@ -403,9 +403,9 @@ static std::string policyPathCapabilityReason(
                     subscription.provider) != group.UsingProvider.end())
         selects_remote_subscription = true;
     }
-    if ((group.Type == ProxyGroupType::SSID ||
-         group.Type == ProxyGroupType::Relay ||
-         group.Type == ProxyGroupType::Smart) &&
+    const auto projection = projectGroup(parsed.target_descriptor->kind, group.Type,
+                                         parsed.surge_version);
+    if (projection.remote == RemoteGroupPolicy::RejectDynamic &&
         (dynamic_rule_count || !group.UsingProvider.empty()))
       return "unsupported-group-type";
   }
@@ -452,9 +452,8 @@ static std::string namedRemoteCapabilityReason(
 
   bool selects_remote = false;
   for (const ProxyGroupConfig &group : policy.custom_proxy_groups) {
-    const bool unsupported_type = group.Type == ProxyGroupType::Smart ||
-                                  group.Type == ProxyGroupType::SSID;
-    if (stash && unsupported_type)
+    const auto projection = projectGroup(parsed.target_descriptor->kind, group.Type);
+    if (projection.remote == RemoteGroupPolicy::Reject)
       return "unsupported-group-type";
     size_t dynamic_selector_count = 0;
     for (const std::string &rule : group.Proxies) {
@@ -488,7 +487,7 @@ static std::string namedRemoteCapabilityReason(
         selects_remote = true;
     }
 
-    if ((unsupported_type || group.Type == ProxyGroupType::Relay) &&
+    if (projection.remote == RemoteGroupPolicy::RejectDynamic &&
         (dynamic_selector_count || !group.UsingProvider.empty()))
       return "unsupported-group-type";
   }
@@ -505,8 +504,7 @@ static SourceDeliveryPlan planSources(SourceCatalog sources,
   const auto mode = parsed.target_descriptor->remote_subscription_mode;
   SourceDeliveryPlan plan;
   plan.mode = mode;
-  plan.native_target = mode != RemoteSubscriptionMode::ServerSideParse &&
-                       mode != RemoteSubscriptionMode::ClashProxyProvider;
+  plan.native_target = parsed.target_descriptor->nativeRemote();
   plan.sources = std::move(sources);
   if (view.target.nodelist) {
     plan.mode = RemoteSubscriptionMode::ServerSideParse;
@@ -592,7 +590,7 @@ static void appendClashProviders(
   const std::string filter = buildProviderRemarkFilter(policy.include_remarks);
   const std::string exclude_filter =
       buildProviderRemarkFilter(policy.exclude_remarks);
-  const bool inherit_user_agent = parsed.target == "clash";
+  const bool inherit_user_agent = parsed.target_descriptor->providerUserAgent();
   std::unordered_set<std::string> provider_names;
   auto reserve_provider_name = [&](const std::string &base) {
     std::string base_name = truncateUtf8(base, kProviderNameMaxLen);
@@ -899,8 +897,9 @@ SubStageResponse processSubscriptionNodes(
   parse_set.stream_rules = &settings.streamNodeRules;
   parse_set.time_rules = &settings.timeNodeRules;
   parse_set.sub_info = &subInfo;
-  parse_set.parser_mode = parsed.target_descriptor->parser_mode;
-  parse_set.surge_vless = parsed.target == "surge" && parsed.surge_version >= 6;
+  parse_set.parser_mode = parsed.target_descriptor->parserMode();
+  parse_set.surge_vless =
+      parsed.target_descriptor->parseSurgeVless(parsed.surge_version);
   parse_set.explicit_http_skip_cert_verify =
       view.target.skip_cert_verify.get(false);
   parse_set.parser_stats = &parser_stats;

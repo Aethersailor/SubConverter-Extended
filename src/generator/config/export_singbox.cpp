@@ -5,6 +5,7 @@
 
 #include "handler/settings.h"
 #include "handler/settings_view.h"
+#include "policy/group_projection.h"
 #include "utils/bitwise.h"
 #include "utils/bounded_output.h"
 #include "utils/logger.h"
@@ -846,24 +847,11 @@ static void buildSingBoxOutbounds(std::vector<Proxy> &nodes,
   }
 
   for (const ProxyGroupConfig &x : extra_proxy_group) {
-    string_array filtered_nodelist;
-    std::string type;
-    switch (x.Type) {
-    case ProxyGroupType::Select: {
-      type = "selector";
-      break;
-    }
-    // The fallback and load-balance groups share the urltest projection.
-    // Only a URLTest group supplies the explicit probe settings below.
-    case ProxyGroupType::URLTest:
-    case ProxyGroupType::Fallback:
-    case ProxyGroupType::LoadBalance: {
-      type = "urltest";
-      break;
-    }
-    default:
+    const auto projection =
+        subscription::projectGroup(subscription::TargetKind::SingBox, x.Type);
+    if (projection.action == subscription::GroupAction::Skip)
       continue;
-    }
+    string_array filtered_nodelist;
     for (const auto &y : x.Proxies)
       groupGenerate(ParsedSelector(y), nodelist, filtered_nodelist, true, ext);
 
@@ -872,7 +860,7 @@ static void buildSingBoxOutbounds(std::vector<Proxy> &nodes,
 
     rapidjson::Value group(rapidjson::kObjectType);
 
-    group.AddMember("type", rapidjson::Value(type.c_str(), allocator),
+    group.AddMember("type", rapidjson::Value(projection.type, allocator),
                     allocator);
     group.AddMember("tag", rapidjson::Value(x.Name.c_str(), allocator),
                     allocator);
@@ -884,7 +872,7 @@ static void buildSingBoxOutbounds(std::vector<Proxy> &nodes,
     }
     group.AddMember("outbounds", group_outbounds, allocator);
 
-    if (x.Type == ProxyGroupType::URLTest) {
+    if (projection.probe) {
       group.AddMember("url", rapidjson::Value(x.Url.c_str(), allocator),
                       allocator);
       group.AddMember("interval",

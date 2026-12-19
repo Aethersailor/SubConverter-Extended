@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cctype>
 
+#include "policy/group_projection.h"
 #include "utils/bitwise.h"
 #include "utils/bounded_output.h"
 #include "utils/base64/base64.h"
@@ -293,26 +294,19 @@ void proxyToQuan(std::vector<Proxy> &nodes, INIReader &ini,
   ini.erase_section();
 
   for (const ProxyGroupConfig &x : extra_proxy_group) {
+    const auto projection =
+        subscription::projectGroup(subscription::TargetKind::Quan, x.Type);
+    if (projection.action == subscription::GroupAction::Skip)
+      continue;
     string_array filtered_nodelist;
-    std::string type;
+    std::string type = projection.type;
     std::string singlegroup;
     std::string proxies;
 
-    switch (x.Type) {
-    case ProxyGroupType::Select:
-    case ProxyGroupType::Fallback:
-      type = "static";
-      break;
-    case ProxyGroupType::URLTest:
-      type = "auto";
-      break;
-    case ProxyGroupType::LoadBalance:
-      type = "balance, round-robin";
-      break;
-    case ProxyGroupType::SSID: {
+    if (projection.action == subscription::GroupAction::SSID) {
       // SSID policies put the default and cellular choices in the header.
       // Wi-Fi mappings follow on separate lines in the same encoded record.
-      singlegroup = x.Name + " : wifi = " + x.Proxies[0];
+      singlegroup = x.Name + " : " + type + " = " + x.Proxies[0];
       std::string content, celluar,
           celluar_matcher = R"(^(.*?),?celluar\s?=\s?(.*?)(,.*)$)", rem_a,
           rem_b;
@@ -327,9 +321,6 @@ void proxyToQuan(std::vector<Proxy> &nodes, INIReader &ini,
         singlegroup += ", celluar = " + celluar;
       singlegroup += "\n" + replaceAllDistinct(trimOf(content, ','), ",", "\n");
       ini.set("{NONAME}", base64Encode(singlegroup)); // insert order
-    }
-      continue;
-    default:
       continue;
     }
 
@@ -406,7 +397,7 @@ static QuanXRemoteSelector quanxRemoteSelectorForGroup(
     const ProxyGroupConfig &group, const GroupSelectors &selectors,
     const std::vector<QuanXServerRemote> &resources) {
   QuanXRemoteSelector selector;
-  if (resources.empty() || group.Type == ProxyGroupType::SSID)
+  if (resources.empty())
     return selector;
 
   for (const QuanXServerRemote &resource : resources)
@@ -854,33 +845,17 @@ void proxyToQuanX(std::vector<Proxy> &nodes, INIReader &ini,
   ini.erase_section();
 
   for (const ProxyGroupConfig &x : extra_proxy_group) {
-    std::string type;
+    const auto projection =
+        subscription::projectGroup(subscription::TargetKind::QuanX, x.Type);
+    if (projection.action == subscription::GroupAction::Skip)
+      continue;
+    std::string type = projection.type;
     string_array filtered_nodelist;
-    bool has_remote_selector = false;
-
-    switch (x.Type) {
-    case ProxyGroupType::Select:
-      type = "static";
-      break;
-    case ProxyGroupType::URLTest:
-      type = "url-latency-benchmark";
-      break;
-    case ProxyGroupType::Fallback:
-      type = "available";
-      break;
-    case ProxyGroupType::LoadBalance:
-      type = "round-robin";
-      break;
-    case ProxyGroupType::SSID:
-      type = "ssid";
+    if (projection.action == subscription::GroupAction::SSID) {
       for (const auto &proxy : x.Proxies)
         filtered_nodelist.emplace_back(replaceAllDistinct(proxy, "=", ":"));
-      break;
-    default:
-      continue;
-    }
-
-    if (x.Type != ProxyGroupType::SSID) {
+    } else {
+      bool has_remote_selector = false;
       const auto selectors = parseGroupSelectors(x.Proxies);
       for (const auto &selector : selectors)
         groupGenerate(selector, nodelist, filtered_nodelist, true, ext);
@@ -929,7 +904,7 @@ void proxyToQuanX(std::vector<Proxy> &nodes, INIReader &ini,
     std::string proxies = join(filtered_nodelist, ", ");
 
     std::string singlegroup = type + "=" + x.Name + ", " + proxies;
-    if (x.Type != ProxyGroupType::Select && x.Type != ProxyGroupType::SSID) {
+    if (projection.probe) {
       singlegroup += ", check-interval=" + std::to_string(x.Interval);
       if (x.Tolerance > 0)
         singlegroup += ", tolerance=" + std::to_string(x.Tolerance);

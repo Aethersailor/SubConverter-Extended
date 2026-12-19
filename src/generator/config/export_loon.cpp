@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <optional>
 
+#include "policy/group_projection.h"
 #include "utils/bitwise.h"
 #include "utils/bounded_output.h"
 #include "utils/logger.h"
@@ -498,23 +499,18 @@ std::string proxyToLoon(std::vector<Proxy> &nodes, const std::string &base_conf,
   size_t generated_remote_filters = 0;
   for (const ProxyGroupConfig &x : extra_proxy_group) {
     const size_t current_group_index = ++loon_group_index;
+    const auto projection =
+        subscription::projectGroup(subscription::TargetKind::Loon, x.Type);
+    if (projection.action == subscription::GroupAction::Skip)
+      continue;
     string_array filtered_nodelist;
-    std::string group;
-
-    switch (x.Type) {
-    case ProxyGroupType::Select:
-    case ProxyGroupType::LoadBalance:
-    case ProxyGroupType::URLTest:
-    case ProxyGroupType::Fallback:
-      break;
-    case ProxyGroupType::SSID:
+    std::string group = projection.type;
+    if (projection.action == subscription::GroupAction::SSID) {
       if (x.Proxies.size() < 2)
         continue;
-      group = x.TypeStr() + ",default=" + x.Proxies[0] + ",";
+      group += ",default=" + x.Proxies[0] + ",";
       group += join(x.Proxies.begin() + 1, x.Proxies.end(), ",");
       ini.set("{NONAME}", x.Name + " = " + group); // insert order
-      continue;
-    default:
       continue;
     }
 
@@ -608,9 +604,9 @@ std::string proxyToLoon(std::vector<Proxy> &nodes, const std::string &base_conf,
       }
     }
 
-    group = x.TypeStr() + ",";
+    group += ",";
     group += join(filtered_nodelist, ",");
-    if (x.Type != ProxyGroupType::Select) {
+    if (projection.probe) {
       group += ",url=" + x.Url + ",interval=" + std::to_string(x.Interval);
       if (x.Type == ProxyGroupType::LoadBalance) {
         group += ",algorithm=" +

@@ -873,7 +873,7 @@ SubStageResponse dispatchTargetGenerator(
 
   // A native remote reference is usable output even when no individual
   // nodes could be serialized for this target.
-  if (parsed.target_descriptor->parser_mode == NodeParserMode::LegacyOnly) {
+  if (parsed.target_descriptor->parserMode() == NodeParserMode::LegacyOnly) {
     const TargetGenerationStats &stats = ext.target_generation_stats;
     recordGenerationStats(parsed.explain, stats,
                           "TARGET_NODE_GENERATION target=" + target);

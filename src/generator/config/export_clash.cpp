@@ -11,6 +11,7 @@
 #include "generator/template/templates.h"
 #include "handler/settings.h"
 #include "handler/settings_view.h"
+#include "policy/group_projection.h"
 #include "utils/bitwise.h"
 #include "utils/bounded_output.h"
 #include "utils/logger.h"
@@ -1161,19 +1162,12 @@ void populateClashConfig(std::vector<Proxy> &nodes, YAML::Node &yamlnode,
     reserveBoundedOutputBytes(extra_proxy_group.size() * name_bytes);
     emitted_group_names.reserve(extra_proxy_group.size());
   }
+  const auto target = clashR ? subscription::TargetKind::ClashR
+                             : subscription::TargetKind::Clash;
   for (const ProxyGroupConfig &x : extra_proxy_group) {
-    // Unsupported types had no observable side effects before the old switch.
-    switch (x.Type) {
-    case ProxyGroupType::Select:
-    case ProxyGroupType::Relay:
-    case ProxyGroupType::LoadBalance:
-    case ProxyGroupType::Smart:
-    case ProxyGroupType::URLTest:
-    case ProxyGroupType::Fallback:
-      break;
-    default:
+    const auto projection = subscription::projectGroup(target, x.Type);
+    if (projection.action == subscription::GroupAction::Skip)
       continue;
-    }
     const bool first = extra_proxy_group.size() == 1 ||
         emitted_group_names.emplace(x.Name).second;
     // All emitted groups share one arena. A duplicate still executes the
@@ -1183,37 +1177,19 @@ void populateClashConfig(std::vector<Proxy> &nodes, YAML::Node &yamlnode,
     string_array filtered_nodelist;
 
     singlegroup["name"] = x.Name;
-    if (x.Type == ProxyGroupType::Smart)
-      singlegroup["type"] = std::string("url-test");
-    else
-      singlegroup["type"] = x.TypeStr();
-
-    switch (x.Type) {
-    case ProxyGroupType::Select:
-      if (!x.Url.empty())
-        singlegroup["url"] = x.Url;
-      break;
-    case ProxyGroupType::Relay:
-      break;
-    case ProxyGroupType::LoadBalance:
-      singlegroup["strategy"] = x.StrategyStr();
-      [[fallthrough]];
-    case ProxyGroupType::Smart:
-      [[fallthrough]];
-    case ProxyGroupType::URLTest:
-      if (!x.Lazy.is_undef())
+    singlegroup["type"] = projection.type;
+    if (projection.probe) {
+      if (x.Type == ProxyGroupType::LoadBalance)
+        singlegroup["strategy"] = x.StrategyStr();
+      if (x.Type != ProxyGroupType::Fallback && !x.Lazy.is_undef())
         setClashBoolean(singlegroup["lazy"], x.Lazy.get());
-      [[fallthrough]];
-    case ProxyGroupType::Fallback:
       singlegroup["url"] = x.Url;
       if (x.Interval > 0)
         setClashInteger(singlegroup["interval"], x.Interval);
       if (x.Tolerance > 0)
         setClashInteger(singlegroup["tolerance"], x.Tolerance);
-      break;
-    default:
-      continue;
-    }
+    } else if (x.Type == ProxyGroupType::Select && !x.Url.empty())
+      singlegroup["url"] = x.Url;
     if (!x.DisableUdp.is_undef())
       setClashBoolean(singlegroup["disable-udp"], x.DisableUdp.get());
 
@@ -1303,7 +1279,8 @@ void populateClashConfig(std::vector<Proxy> &nodes, YAML::Node &yamlnode,
     if (!filtered_nodelist.empty())
       fillClashStringSequence(singlegroup["proxies"], filtered_nodelist);
     if (first && !health_defaults.empty())
-      applyClashHealthDefaults(singlegroup, health_defaults, x);
+      applyClashHealthDefaults(singlegroup, health_defaults, x.Name,
+                               projection.type);
     if (group_block)
       singlegroup.SetStyle(YAML::EmitterStyle::Block);
     else

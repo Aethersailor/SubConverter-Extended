@@ -10,6 +10,7 @@
 #include "generator/config/clash_proxy.h"
 #include "handler/settings.h"
 #include "handler/settings_view.h"
+#include "policy/group_projection.h"
 #include "utils/bounded_output.h"
 #include "utils/logger.h"
 #include "utils/network.h"
@@ -1182,8 +1183,9 @@ static std::string proxyToStashImpl(
     root["proxy-groups"] = base_groups;
   }
   for (const ProxyGroupConfig &group : extra_proxy_group) {
-    if (group.Type == ProxyGroupType::Smart ||
-        group.Type == ProxyGroupType::SSID) {
+    const auto projection =
+        subscription::projectGroup(subscription::TargetKind::Stash, group.Type);
+    if (projection.action == subscription::GroupAction::Reject) {
       ext.external_rule_error =
           "Invalid request: the selected Stash target cannot represent a "
           "Smart or SSID custom proxy group without changing its semantics.\n"
@@ -1210,7 +1212,8 @@ static std::string proxyToStashImpl(
           "无效请求：Stash 策略组包含筛选条件不同的多个远程选择器。";
       return "";
     }
-    if (group.Type == ProxyGroupType::Relay && !remote.providers.empty()) {
+    if (projection.remote == subscription::RemoteGroupPolicy::RejectDynamic &&
+        !remote.providers.empty()) {
       ext.external_rule_error =
           "Invalid request: a Stash relay group cannot preserve the order of "
           "a dynamic proxy-provider.\n"
@@ -1218,31 +1221,18 @@ static std::string proxyToStashImpl(
       return "";
     }
 
+    if (projection.action == subscription::GroupAction::Skip)
+      continue;
     YAML::Node item;
     item["name"] = group.Name;
-    switch (group.Type) {
-    case ProxyGroupType::Select:
-      item["type"] = "select";
-      break;
-    case ProxyGroupType::URLTest:
-      item["type"] = "url-test";
-      break;
-    case ProxyGroupType::Fallback:
-      item["type"] = "fallback";
-      break;
-    case ProxyGroupType::LoadBalance:
-      item["type"] = "load-balance";
+    item["type"] = projection.type;
+    if (group.Type == ProxyGroupType::LoadBalance)
       item["strategy"] = group.StrategyStr();
-      break;
-    case ProxyGroupType::Relay:
-      item["type"] = "relay";
+    if (group.Type == ProxyGroupType::Relay) {
       if (!group.Url.empty())
         item["benchmark-url"] = group.Url;
       if (group.Timeout > 0)
         item["benchmark-timeout"] = group.Timeout;
-      break;
-    default:
-      continue;
     }
     string_array local_members;
     for (const auto &rule : selectors)

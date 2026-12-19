@@ -245,7 +245,7 @@ static const ResolvedConversionResource *findResolvedDependency(
 
 void prepareTargetTemplateArguments(
     const ParsedSubRequest &parsed, EffectiveSubPolicy &policy) {
-  if (parsed.target == "clash" || parsed.target == "clashr") {
+  if (parsed.target_descriptor->mihomo()) {
     policy.template_arguments.local_vars["clash.new_field_name"] =
         policy.generator.clash_new_field_name ? "true" : "false";
   }
@@ -327,7 +327,7 @@ std::string buildExternalConfigFetchPlan(
       if (checkExternalBase(extconf.sssub_rule_base, policy.sssub_base,
                             context))
         plan.base_fetch_context = context;
-      if (!parsed.simple_subscription) {
+      if (!parsed.target_descriptor->simpleSubscription()) {
         if (checkExternalBase(extconf.clash_rule_base, policy.clash_base,
                               context))
           plan.base_fetch_context = context;
@@ -337,7 +337,7 @@ std::string buildExternalConfigFetchPlan(
         if (checkExternalBase(extconf.surfboard_rule_base,
                               policy.surfboard_base, context))
           plan.base_fetch_context = context;
-        if (parsed.target == "stash" &&
+        if (parsed.target_descriptor->kind == TargetKind::Stash &&
             checkExternalBase(extconf.stash_rule_base, policy.stash_base,
                               context))
           plan.base_fetch_context = context;
@@ -426,7 +426,7 @@ std::string buildExternalConfigFetchPlan(
       bool selected_base_valid =
           effective && validateSelectedExternalBase(
                            extconf, parsed.target,
-                           parsed.simple_subscription,
+                           parsed.target_descriptor->simpleSubscription(),
                            policy.generator.nodelist,
                            candidate.context);
       if (loaded.ok() && effective && selected_base_valid) {
@@ -477,7 +477,7 @@ std::string buildExternalConfigFetchPlan(
              "max_allowed_rulesets 限制（" +
              std::to_string(settings.maxAllowedRulesets) + "）。";
     }
-    if (parsed.target != "clash") {
+    if (parsed.target_descriptor->kind != TargetKind::Clash) {
       response.status_code = 400;
       return "Invalid request: ruleprepend and ruleappend are supported only "
              "for target=clash.\n"
@@ -588,7 +588,7 @@ std::string buildExternalConfigFetchPlan(
   }
 
   if (policy.generator.enable_rule_generator &&
-      !policy.generator.nodelist && !parsed.simple_subscription) {
+      !policy.generator.nodelist && !parsed.target_descriptor->simpleSubscription()) {
     // Local rulesets have a deterministic operator/request-selected path.
     // Reject unavailable files instead of returning a partial configuration;
     // retain the historical handling of remote fetch failures and empty files.
@@ -628,9 +628,9 @@ std::string buildExternalConfigFetchPlan(
              "base_path；本次未生成不完整的配置。";
     }
     auto refresh_mode = RulesetRefreshMode::FetchAll;
-    if (parsed.target == "stash")
+    if (parsed.target_descriptor->kind == TargetKind::Stash)
       refresh_mode = RulesetRefreshMode::PreferNativeStashProviders;
-    else if ((parsed.target == "clash" || parsed.target == "clashr") &&
+    else if (parsed.target_descriptor->mihomo() &&
              (!policy.generator.managed_config_prefix.empty() || policy.generator.clash_script))
       refresh_mode = policy.generator.clash_classical_ruleset && !policy.generator.managed_config_prefix.empty()
                          ? RulesetRefreshMode::PreferClashClassicalProviders

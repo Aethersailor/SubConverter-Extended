@@ -834,7 +834,7 @@ private:
       const bool base_valid =
           effective && validateSelectedExternalBase(
                            result.config, parsed_->target,
-                           parsed_->simple_subscription,
+                           parsed_->target_descriptor->simpleSubscription(),
                            policy_->view().target.nodelist,
                            candidate.context);
       if (!loaded || !effective || !base_valid) {

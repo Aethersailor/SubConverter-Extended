@@ -20,6 +20,21 @@ enum class BalanceStrategy
     RoundRobin
 };
 
+constexpr const char *proxyGroupTypeName(ProxyGroupType type)
+{
+    switch(type)
+    {
+        case ProxyGroupType::Select: return "select";
+        case ProxyGroupType::URLTest: return "url-test";
+        case ProxyGroupType::LoadBalance: return "load-balance";
+        case ProxyGroupType::Fallback: return "fallback";
+        case ProxyGroupType::Relay: return "relay";
+        case ProxyGroupType::SSID: return "ssid";
+        case ProxyGroupType::Smart: return "smart";
+    }
+    return "";
+}
+
 struct ProxyGroupConfig
 {
     String Name;
@@ -38,17 +53,7 @@ struct ProxyGroupConfig
 
     String TypeStr() const
     {
-        switch(Type)
-        {
-            case ProxyGroupType::Select: return "select";
-            case ProxyGroupType::URLTest: return "url-test";
-            case ProxyGroupType::LoadBalance: return "load-balance";
-            case ProxyGroupType::Fallback: return "fallback";
-            case ProxyGroupType::Relay: return "relay";
-            case ProxyGroupType::SSID: return "ssid";
-            case ProxyGroupType::Smart: return "smart";
-        }
-        return "";
+        return proxyGroupTypeName(Type);
     }
 
     String StrategyStr() const

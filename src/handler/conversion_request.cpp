@@ -1,7 +1,6 @@
 #include "conversion_request.h"
 
 #include <algorithm>
-#include <array>
 #include <cctype>
 #include <unordered_set>
 #include "config/proxy_provider_user_agent.h"
@@ -13,99 +12,6 @@
 #include "utils/string.h"
 
 namespace subscription {
-
-static constexpr std::array<TargetDescriptor, 22> kTargetDescriptors = {{
-    {"clash", NodeParserMode::MihomoOnly,
-     RemoteSubscriptionMode::ClashProxyProvider, false, 0},
-    {"clashr", NodeParserMode::MihomoOnly,
-     RemoteSubscriptionMode::ClashProxyProvider, false, 0},
-    {"surge", NodeParserMode::LegacyOnly,
-     RemoteSubscriptionMode::SurgePolicyPath, false, 0},
-    {"quan", NodeParserMode::LegacyOnly,
-     RemoteSubscriptionMode::ServerSideParse, false, 0},
-    {"quanx", NodeParserMode::LegacyOnly,
-     RemoteSubscriptionMode::QuanXServerRemote, false, 0},
-    {"loon", NodeParserMode::LegacyOnly,
-     RemoteSubscriptionMode::LoonRemoteProxy, false, 0},
-    {"surfboard", NodeParserMode::LegacyOnly,
-     RemoteSubscriptionMode::SurfboardPolicyPath, false, 0},
-    {"stash", NodeParserMode::LegacyOnly,
-     RemoteSubscriptionMode::StashProxyProvider, false, 0},
-    {"mellow", NodeParserMode::LegacyOnly,
-     RemoteSubscriptionMode::ServerSideParse, false, 0},
-    {"singbox", NodeParserMode::LegacyOnly,
-     RemoteSubscriptionMode::ServerSideParse, false, 0},
-    {"ss", NodeParserMode::LegacyOnly,
-     RemoteSubscriptionMode::ServerSideParse, true,
-     SingleLinkType::Shadowsocks},
-    {"ssd", NodeParserMode::LegacyOnly,
-     RemoteSubscriptionMode::ServerSideParse, true, 0},
-    {"ssr", NodeParserMode::LegacyOnly,
-     RemoteSubscriptionMode::ServerSideParse, true,
-     SingleLinkType::ShadowsocksR},
-    {"sssub", NodeParserMode::LegacyOnly,
-     RemoteSubscriptionMode::ServerSideParse, true, 0},
-    {"v2ray", NodeParserMode::LegacyOnly,
-     RemoteSubscriptionMode::ServerSideParse, true, SingleLinkType::VMess},
-    {"v2rayn", NodeParserMode::LegacyOnly,
-     RemoteSubscriptionMode::ServerSideParse, true, 0},
-    {"v2rayng", NodeParserMode::LegacyOnly,
-     RemoteSubscriptionMode::ServerSideParse, true, 0},
-    {"shadowrocket", NodeParserMode::LegacyOnly,
-     RemoteSubscriptionMode::ServerSideParse, true, 0},
-    {"trojan", NodeParserMode::LegacyOnly,
-     RemoteSubscriptionMode::ServerSideParse, true, SingleLinkType::Trojan},
-    {"vless", NodeParserMode::LegacyOnly,
-     RemoteSubscriptionMode::ServerSideParse, true, SingleLinkType::VLESS},
-    {"hysteria2", NodeParserMode::LegacyOnly,
-     RemoteSubscriptionMode::ServerSideParse, true,
-     SingleLinkType::Hysteria2},
-    {"mixed", NodeParserMode::LegacyOnly,
-     RemoteSubscriptionMode::ServerSideParse, true, SingleLinkType::Mixed},
-}};
-
-const TargetDescriptor *findTargetDescriptor(const std::string &name) {
-  const auto found =
-      std::find_if(kTargetDescriptors.begin(), kTargetDescriptors.end(),
-                   [&](const TargetDescriptor &target) {
-                     return name == target.name;
-                   });
-  return found == kTargetDescriptors.end() ? nullptr : &*found;
-}
-
-const char *nodeParserModeName(NodeParserMode mode) {
-  return mode == NodeParserMode::MihomoOnly ? "mihomo" : "legacy";
-}
-
-const char *remoteSubscriptionModeName(RemoteSubscriptionMode mode) {
-  switch (mode) {
-  case RemoteSubscriptionMode::ClashProxyProvider:
-    return "clash-proxy-provider";
-  case RemoteSubscriptionMode::QuanXServerRemote:
-    return "quanx-server-remote";
-  case RemoteSubscriptionMode::SurgePolicyPath:
-    return "surge-policy-path";
-  case RemoteSubscriptionMode::SurfboardPolicyPath:
-    return "surfboard-policy-path";
-  case RemoteSubscriptionMode::LoonRemoteProxy:
-    return "loon-remote-proxy";
-  case RemoteSubscriptionMode::StashProxyProvider:
-    return "stash-proxy-provider";
-  case RemoteSubscriptionMode::ServerSideParse:
-  default:
-    return "server-side-parse";
-  }
-}
-
-static std::string supportedTargets(const std::string &separator) {
-  std::string result;
-  for (const TargetDescriptor &target : kTargetDescriptors) {
-    if (!result.empty())
-      result += separator;
-    result += target.name;
-  }
-  return result;
-}
 
 static std::string trimProviderUserAgentCandidate(const std::string &ua) {
   size_t begin = ua.find_first_not_of(" \t");
@@ -419,14 +325,14 @@ static std::string parseSubRequestArguments(Request &request,
            supportedTargets(", ") + ".\n" + "支持的 target：" +
            supportedTargets("、") + "。";
   }
-  parsed.simple_subscription = parsed.target_descriptor->simple_subscription;
+  const auto &target = *parsed.target_descriptor;
   parsed.explain.remote_subscription_backend = remoteSubscriptionModeName(
       parsed.target_descriptor->remote_subscription_mode);
   if (parsed.target_was_auto) {
     writeLog(LOG_LEVEL_INFO,
              "AUTO_TARGET_RESOLVED target=" + parsed.target +
                  " parser=" +
-                 nodeParserModeName(parsed.target_descriptor->parser_mode) +
+                 nodeParserModeName(target.parserMode()) +
                  " ua_family=" + parsed.user_agent_match.family);
   }
 
@@ -451,8 +357,7 @@ static std::string parseSubRequestArguments(Request &request,
           response.status_code = 400;
           return providerLinkPrefixError(index, tagged.error);
         }
-        if (parsed.target_descriptor->remote_subscription_mode !=
-                RemoteSubscriptionMode::ClashProxyProvider ||
+        if (!target.mihomo() ||
             parsed.generate_node_list.get(false) || tagged.has_node ||
             !mihomo::isHttpSchemeLink(tagged.link)) {
           response.status_code = 400;
@@ -466,7 +371,7 @@ static std::string parseSubRequestArguments(Request &request,
           response.status_code = 400;
           return providerLinkPrefixError(index, tagged.error);
         }
-        if (parsed.target != "clash" ||
+        if (!target.providerUserAgent() ||
             isTruthyRequestValue(getUrlArg(argument, "list")) ||
             tagged.has_node || !mihomo::isHttpSchemeLink(tagged.link)) {
           response.status_code = 400;
@@ -479,7 +384,7 @@ static std::string parseSubRequestArguments(Request &request,
         response.status_code = 400;
         return providerLinkPrefixError(index, tagged.error);
       }
-      if (parsed.target != "clash" && parsed.target != "clashr") {
+      if (!target.mihomo()) {
         response.status_code = 400;
         return "Invalid request: node: is supported only for Clash/ClashR.\n"
                "无效请求：node: 仅支持 Clash/ClashR。";
@@ -547,7 +452,7 @@ static std::string buildEffectiveSubPolicy(Request &request,
   policy.update_strict = !parsed.update_strict.empty()
                              ? parsed.update_strict == "true"
                              : settings.updateStrict;
-  parsed.explain.simple_subscription = parsed.simple_subscription;
+  parsed.explain.simple_subscription = parsed.target_descriptor->simpleSubscription();
 
   if (parsed.include_remark == "(.*)*" || parsed.exclude_remark == "(.*)*") {
     response.status_code = 400;
@@ -581,15 +486,16 @@ static std::string buildEffectiveSubPolicy(Request &request,
   }
 
   std::string provider_headers_error;
-  if (!parsed.provider_headers.empty() && parsed.target != "clash" &&
-      parsed.target != "stash") {
+  if (!parsed.provider_headers.empty() &&
+      !parsed.target_descriptor->providerHeaders()) {
     response.status_code = 400;
     return "Invalid request: provider_headers is supported only for "
            "target=clash or target=stash.\n"
            "无效请求：provider_headers 仅支持 target=clash 或 "
            "target=stash。";
   }
-  if (parsed.target == "stash" && !parsed.provider_proxy_direct.is_undef()) {
+  if (parsed.target_descriptor->kind == TargetKind::Stash &&
+      !parsed.provider_proxy_direct.is_undef()) {
     response.status_code = 400;
     return "Invalid request: provider_proxy_direct is a Mihomo-only option "
            "and cannot be applied to Stash proxy-providers.\n"

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 
+#include "policy/group_projection.h"
 #include "utils/bitwise.h"
 #include "utils/bounded_output.h"
 #include "utils/logger.h"
@@ -145,15 +146,10 @@ void proxyToMellow(std::vector<Proxy> &nodes, INIReader &ini,
     url.clear();
     proxy.clear();
 
-    switch (x.Type) {
-    case ProxyGroupType::Select:
-    case ProxyGroupType::URLTest:
-    case ProxyGroupType::Fallback:
-    case ProxyGroupType::LoadBalance:
-      break;
-    default:
+    const auto projection =
+        subscription::projectGroup(subscription::TargetKind::Mellow, x.Type);
+    if (projection.action == subscription::GroupAction::Skip)
       continue;
-    }
 
     for (const auto &y : x.Proxies)
       groupGenerate(ParsedSelector(y), nodelist, filtered_nodelist, false, ext);
@@ -169,8 +165,9 @@ void proxyToMellow(std::vector<Proxy> &nodes, INIReader &ini,
 
     proxy = x.Name + ", ";
     proxy += join(filtered_nodelist, ":");
-    proxy +=
-        ", latency, interval=300, timeout=6"; // use hard-coded values for now
+    proxy += ", ";
+    proxy += projection.type;
+    proxy += ", interval=300, timeout=6";
 
     ini.set("{NONAME}", proxy); // insert order
   }
