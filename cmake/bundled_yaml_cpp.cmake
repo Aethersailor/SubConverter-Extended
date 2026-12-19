@@ -88,7 +88,9 @@ function(_sce_prepare_bundled_yaml_cpp)
   if(_build_type STREQUAL "RELEASE" OR _configuration_types MATCHES "(^|;)RELEASE(;|$)")
     set(_release_requested TRUE)
   endif()
-  if(_release_requested)
+  # The CodeQL build traces every translation unit but never ships the library.
+  # Let it keep the analysis flags and avoid the extra link-time optimizer pass.
+  if(_release_requested AND NOT SCE_CODEQL_BUILD)
     check_ipo_supported(RESULT _ipo_ok OUTPUT _ipo_error LANGUAGES CXX)
     if(_ipo_ok)
       set_property(TARGET yaml-cpp PROPERTY INTERPROCEDURAL_OPTIMIZATION_RELEASE TRUE)

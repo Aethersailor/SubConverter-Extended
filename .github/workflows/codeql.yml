@@ -20,6 +20,8 @@ jobs:
     if: github.event_name == 'pull_request' || github.ref == 'refs/heads/dev'
     runs-on: ${{ matrix.os || 'ubuntu-24.04' }}
     timeout-minutes: 90
+    env:
+      THREADS: 4
     permissions:
       contents: read
       actions: read
@@ -104,7 +106,7 @@ jobs:
         $env:PATH = "$env:MSYS2_ROOT\ucrt64\bin;$env:PATH"
         $env:CCACHE_DISABLE = "1"
         foreach ($variant in @("application", "static")) {
-          cmake --build "$env:RUNNER_TEMP/sce-codeql-cpp/$variant" --clean-first --parallel 2
+          cmake --build "$env:RUNNER_TEMP/sce-codeql-cpp/$variant" --clean-first --parallel $env:THREADS
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
         }
     - name: Build all Go platform sources and generators for analysis
