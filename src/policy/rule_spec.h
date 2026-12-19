@@ -30,6 +30,9 @@ enum class RuleSourceKind { Ruleset, Final, LegacyInline };
 // An omitted format and an explicit "surge" have the same syntax but
 // different URLs when a client fetches a converted ruleset later.
 struct PolicyRule {
+  // A document resolves the destination by ID. The renderer needs the
+  // display name only after the target has accepted that group.
+  std::optional<size_t> group_index;
   std::string group;
   RuleSourceKind kind = RuleSourceKind::Ruleset;
   std::string source;

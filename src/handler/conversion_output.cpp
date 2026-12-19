@@ -14,6 +14,7 @@
 #include "handler/policy_explain.h"
 #include "handler/upload.h"
 #include "handler/webget.h"
+#include "policy/document.h"
 #include "utils/base64/base64.h"
 #include "utils/bounded_output.h"
 #include "utils/file.h"
@@ -555,7 +556,7 @@ SubStageResponse dispatchTargetGenerator(
   std::string &output = generation.output;
   auto &outcomes = parsed.explain.policy_outcomes;
   if (outcomes) {
-    const size_t groups = policy.groups->entries().size();
+    const size_t groups = policy.groups->structured() ? policy.document->groups.size() : 0;
     reserveBoundedOutputBytes(groups * sizeof(GroupOutcome) +
                               ruleset_content.size() * sizeof(RuleOutcome));
     outcomes->groups.resize(groups);

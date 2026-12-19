@@ -16,6 +16,7 @@ struct PlannedGroup {
   const ProxyGroupConfig &config;
   GroupProjection projection;
   const GroupSelectors &selectors;
+  size_t input_index;
 };
 
 struct GroupAdjustments {
@@ -51,6 +52,26 @@ private:
   std::vector<PlannedGroup> entries_;
   GroupAdjustments changes_;
 };
+
+enum class GroupPlanError {
+  None,
+  GlobalConflict,
+  UnsupportedType,
+  MappingDisallowed,
+  ProbeLoss,
+  EndpointReference,
+  RejectMember,
+  DanglingReference,
+  RejectDestination,
+};
+
+struct GroupPlanResult {
+  GroupPlanError error;
+  std::shared_ptr<const GroupPlan> groups;
+};
+
+GroupPlanResult planDocumentGroups(const std::shared_ptr<const PolicyDocument> &document,
+                                   TargetKind kind, int version, bool singbox_clash_modes);
 
 } // namespace subscription
 

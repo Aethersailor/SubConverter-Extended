@@ -93,7 +93,7 @@ void writeGroup(Writer &writer, size_t index, const PolicyGroup &input,
   writer.Key("probe_adjusted");
   writer.Bool(planned && !input.config.Url.empty() &&
               (result.form != GroupForm::Planned ||
-               losesProbeOptions(target.client.kind, input.config)));
+               planned->projection.adjusted_probe));
   writer.Key("selectors");
   writer.Uint64(input.members.size());
   writer.Key("local_members");
@@ -179,15 +179,15 @@ void writePolicyPlan(Writer &writer, const TargetPlan &target,
   }
 
   // A structured plan is an ordered subsequence of the original document.
-  // Match the borrowed config, retaining positions for skipped groups too.
+  // Preserve the original positions even when a target skips a group.
   writer.Key("groups");
   writer.StartArray();
   const auto &entries = policy.groups->entries();
   size_t next = 0;
   for (size_t index = 0; index < document.groups.size(); ++index) {
     const auto &input = document.groups[index];
-    if (next < entries.size() && &entries[next].config == &input.config) {
-      writeGroup(writer, index, input, &entries[next], outcomes.groups.at(next), target);
+    if (next < entries.size() && entries[next].input_index == index) {
+      writeGroup(writer, index, input, &entries[next], outcomes.groups.at(index), target);
       ++next;
     } else {
       writeGroup(writer, index, input, nullptr, {}, target);

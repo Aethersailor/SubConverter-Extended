@@ -2,6 +2,7 @@
 
 #include <string_view>
 
+#include "policy/document.h"
 #include "policy/policy.h"
 #include "policy/rule_projection.h"
 #include "utils/string.h"
@@ -38,6 +39,12 @@ std::optional<ruleset_type> ruleFormat(std::string_view name) {
     if (name == std::string_view(prefix).substr(0, prefix.size() - 1))
       return type;
   return std::nullopt;
+}
+
+PlannedRule::PlannedRule(const PolicyRule &rule, const PolicyDocument &document)
+    : PolicyRule(rule) {
+  if (group_index)
+    group = document.groups[*group_index].config.Name;
 }
 
 PlannedRule::PlannedRule(const RulesetConfig &config) {
@@ -95,12 +102,13 @@ RulesetRefreshMode ruleRefreshMode(TargetKind target, const TargetOptions &optio
   return RulesetRefreshMode::FetchAll;
 }
 
-template <class Rules>
-static RulePlan buildRulePlan(const Rules &configs, RulesetRefreshMode mode) {
+template <class Rules, class... Context>
+static RulePlan buildRulePlan(const Rules &configs, RulesetRefreshMode mode,
+                              const Context &...context) {
   RulePlan plan{mode, false, {}};
   plan.entries.reserve(configs.size());
   for (const auto &config : configs) {
-    auto &rule = plan.entries.emplace_back(config);
+    auto &rule = plan.entries.emplace_back(config, context...);
     if (!rule.isInline())
       rule.delivery = rulesetDelivery(mode, rule.type(), rule.source, rule.options);
   }
@@ -114,8 +122,8 @@ RulePlan planRules(const RulesetConfigs &configs, RulesetRefreshMode mode,
   return plan;
 }
 
-RulePlan planRules(const PolicyRules &rules, RulesetRefreshMode mode) {
-  return buildRulePlan(rules, mode);
+RulePlan planRules(const PolicyDocument &document, RulesetRefreshMode mode) {
+  return buildRulePlan(document.rules, mode, document);
 }
 
 } // namespace subscription

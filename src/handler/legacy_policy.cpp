@@ -2,8 +2,8 @@
 
 #include "config/binding.h"
 #include "handler/conversion_stages.h"
-#include "handler/policy_input.h"
 #include "handler/webget.h"
+#include "policy/document.h"
 #include "policy/rule_plan.h"
 #include "utils/file.h"
 #include "utils/network.h"
@@ -53,7 +53,7 @@ bool validateSelectedExternalBase(const ExternalConfig &config,
                                   const TargetDescriptor &target,
                                   bool nodelist, FetchContext context) {
   if (config.document) {
-    const auto *options = policyTarget(*config.document, target.kind);
+    const auto *options = config.document->targetFor(target.kind);
     return nodelist || !options || options->base.empty() ||
            allowedBase(options->base, context);
   }

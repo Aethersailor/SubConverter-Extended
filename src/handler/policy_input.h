@@ -16,8 +16,6 @@ ExternalConfigLoadResult parseExternalPolicy(const std::string &content,
                                              const Settings &settings,
                                              ExternalConfig &config);
 
-const PolicyTarget *policyTarget(const PolicyDocument &document, TargetKind kind);
-
 std::string applyPolicyDocument(const PolicyDocument &document,
                                 const Settings &settings, ParsedSubRequest &request,
                                 EffectiveSubPolicy &policy, PolicyResources &resources);

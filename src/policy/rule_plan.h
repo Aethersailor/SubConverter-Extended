@@ -17,12 +17,13 @@ RulesetDelivery rulesetDelivery(RulesetRefreshMode mode, ruleset_type type,
 namespace subscription {
 
 struct TargetOptions;
+struct PolicyDocument;
 
 // Own the selected rule input. A resumed request rebuilds execution state,
 // so neither the template parser nor the previous policy may own our strings.
 struct PlannedRule : PolicyRule {
   explicit PlannedRule(const RulesetConfig &config);
-  explicit PlannedRule(const PolicyRule &rule) : PolicyRule(rule) {}
+  PlannedRule(const PolicyRule &rule, const PolicyDocument &document);
 
   RulesetDelivery delivery = RulesetDelivery::ServerFetched;
   size_t inline_offset = 0;
@@ -48,7 +49,7 @@ struct RulePlan {
 RulesetRefreshMode ruleRefreshMode(TargetKind target, const TargetOptions &options);
 RulePlan planRules(const RulesetConfigs &configs, RulesetRefreshMode mode,
                    bool reuse_preloaded = false);
-RulePlan planRules(const PolicyRules &rules, RulesetRefreshMode mode);
+RulePlan planRules(const PolicyDocument &document, RulesetRefreshMode mode);
 
 } // namespace subscription
 

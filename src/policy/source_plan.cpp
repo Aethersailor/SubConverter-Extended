@@ -207,12 +207,14 @@ static const char *quanxFallbackReason(
   if (const char *reason = target.transforms.remoteFallbackReason(RemoteTransformScope::Effective))
     return reason;
 
-  for (const auto &[group, projection, selectors] : groups.entries()) {
+  for (const auto &entry : groups.entries()) {
+    const auto &group = entry.config;
+    const auto &projection = entry.projection;
     if (projection.remote == RemoteGroupPolicy::Skip)
       continue;
 
     size_t dynamic_rule_count = 0;
-    for (const auto &selector : selectors) {
+    for (const auto &selector : entry.selectors) {
       if (selector.isRemoteLiteral())
         continue;
       if (const char *reason =
@@ -262,9 +264,11 @@ static const char *policyPathFallbackReason(
   const auto &subscription = sources[remote_index].options();
   const int remote_group_id = static_cast<int>(remote_index);
   bool selects_remote = false;
-  for (const auto &[group, projection, selectors] : groups.entries()) {
+  for (const auto &entry : groups.entries()) {
+    const auto &group = entry.config;
+    const auto &projection = entry.projection;
     size_t dynamic_rule_count = 0;
-    for (const auto &selector : selectors) {
+    for (const auto &selector : entry.selectors) {
       if (selector.isRemoteLiteral())
         continue;
       if (const char *reason =
@@ -334,11 +338,13 @@ static const char *namedRemoteFallbackReason(
     return nullptr;
 
   bool selects_remote = false;
-  for (const auto &[group, projection, selectors] : groups.entries()) {
+  for (const auto &entry : groups.entries()) {
+    const auto &group = entry.config;
+    const auto &projection = entry.projection;
     if (projection.remote == RemoteGroupPolicy::Reject)
       return "unsupported-group-type";
     size_t dynamic_selector_count = 0;
-    for (const auto &selector : selectors) {
+    for (const auto &selector : entry.selectors) {
       if (selector.isRemoteLiteral() || mihomo::isHttpSchemeLink(selector.original))
         continue;
       const auto safe = stash ? remotePolicyRegexIsSafe : policyPathRegexIsSafe;

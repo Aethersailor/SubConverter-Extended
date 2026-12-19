@@ -2,6 +2,8 @@
 
 #include <utility>
 
+#include "policy/document.h"
+
 namespace subscription {
 
 GroupPlan::GroupPlan(const ProxyGroupConfigs &groups, TargetKind kind, int version)
@@ -16,7 +18,7 @@ GroupPlan::GroupPlan(const ProxyGroupConfigs &groups, TargetKind kind, int versi
     // examines their original spelling before deciding whether to fall back.
     const auto &members = legacy_selectors_.emplace_back(
         parseGroupSelectors(group.Proxies));
-    entries_.push_back({group, projection, members});
+    entries_.push_back({group, projection, members, entries_.size()});
   }
 }
 
@@ -29,6 +31,72 @@ GroupPlan::GroupPlan(std::shared_ptr<const PolicyDocument> document,
   configs_.reserve(entries_.size());
   for (const auto &entry : entries_)
     configs_.push_back(entry.config);
+}
+
+GroupPlanResult planDocumentGroups(const std::shared_ptr<const PolicyDocument> &document,
+                                   TargetKind kind, int version, bool singbox_clash_modes) {
+  using Error = GroupPlanError;
+  const auto &groups = document->groups;
+  const auto &limits = document->requirements;
+  GroupAdjustments changes;
+  std::vector<bool> skipped(groups.size());
+  std::vector<PlannedGroup> selected;
+  selected.reserve(groups.size());
+  for (size_t index = 0; index < groups.size(); ++index) {
+    const auto &group = groups[index].config;
+    const auto &members = groups[index].members;
+    if (kind == TargetKind::SingBox && singbox_clash_modes && group.Name == "GLOBAL")
+      return {Error::GlobalConflict, nullptr};
+    auto projection = projectGroup(kind, group.Type, version);
+    if (projection.action == GroupAction::Skip || projection.action == GroupAction::Reject) {
+      if (limits.reject_unsupported_groups)
+        return {Error::UnsupportedType, nullptr};
+      skipped[index] = true;
+      ++changes.skipped;
+      continue;
+    }
+    if (projection.action == GroupAction::Mapped) {
+      if (limits.reject_approximate)
+        return {Error::MappingDisallowed, nullptr};
+      ++changes.mapped;
+    }
+    projection.adjusted_probe = losesProbeOptions(kind, group);
+    if (projection.adjusted_probe) {
+      if (limits.reject_approximate)
+        return {Error::ProbeLoss, nullptr};
+      ++changes.adjusted_probes;
+    }
+    for (const auto &member : members) {
+      if (member.kind != SelectorKind::Literal)
+        continue;
+      if (kind == TargetKind::Mellow)
+        return {Error::EndpointReference, nullptr};
+      if (kind == TargetKind::SingBox && member.literalValue() == "REJECT")
+        return {Error::RejectMember, nullptr};
+    }
+    selected.push_back({group, projection, members, index});
+  }
+
+  // Only surviving groups and rules need a valid destination. Check the
+  // original IDs so a forward reference cannot move when a group is skipped.
+  if (changes.skipped) {
+    if (selected.empty())
+      return {Error::DanglingReference, nullptr};
+    for (const auto &entry : selected)
+      for (const size_t destination : groups[entry.input_index].references)
+        if (skipped[destination])
+          return {Error::DanglingReference, nullptr};
+    for (const auto &rule : document->rules)
+      if (rule.group_index && skipped[*rule.group_index])
+        return {Error::DanglingReference, nullptr};
+  }
+  if (kind == TargetKind::SingBox)
+    for (const auto &rule : document->rules)
+      if (rule.group == "REJECT")
+        return {Error::RejectDestination, nullptr};
+
+  return {Error::None,
+          std::make_shared<const GroupPlan>(document, std::move(selected), changes)};
 }
 
 namespace {

@@ -34,6 +34,9 @@ struct PolicyTarget {
 struct PolicyGroup {
   ProxyGroupConfig config;
   GroupSelectors members;
+  // Group references use input positions, independent of display names and
+  // any target-specific omissions. Multiple edges retain their input order.
+  std::vector<size_t> references;
 };
 
 struct PolicyDocument {
@@ -42,6 +45,7 @@ struct PolicyDocument {
   std::map<TargetKind, PolicyTarget> targets;
   PolicyRequirements requirements;
 
+  const PolicyTarget *targetFor(TargetKind kind) const;
   uint64_t retainedBytes() const noexcept;
 };
 

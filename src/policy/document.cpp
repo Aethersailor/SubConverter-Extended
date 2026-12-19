@@ -182,23 +182,22 @@ void groupOptions(const Node &node, ProxyGroupConfig &group) {
     group.Timeout = number(timeout, 0);
 }
 
-using Edges = std::vector<std::vector<size_t>>;
-
-// Validate by consuming a separate graph. Emission always uses document order.
-void checkAcyclic(const Edges &edges) {
-  std::vector<size_t> incoming(edges.size());
-  for (const auto &references : edges)
-    for (size_t to : references)
+// The work queue is temporary. Keep the graph in document order for target
+// planning and avoid recursion even on a long chain of forward references.
+void checkAcyclic(const std::vector<PolicyGroup> &groups) {
+  std::vector<size_t> incoming(groups.size());
+  for (const auto &group : groups)
+    for (size_t to : group.references)
       ++incoming[to];
   std::vector<size_t> ready;
   for (size_t i = 0; i < incoming.size(); ++i)
     if (!incoming[i])
       ready.push_back(i);
   for (size_t i = 0; i < ready.size(); ++i)
-    for (size_t to : edges[ready[i]])
+    for (size_t to : groups[ready[i]].references)
       if (!--incoming[to])
         ready.push_back(to);
-  require(ready.size() == edges.size());
+  require(ready.size() == groups.size());
 }
 
 class GroupIndex {
@@ -207,15 +206,13 @@ class GroupIndex {
   // Repeated short IDs must not expand to an unbounded volume of long names.
   size_t name_budget = kMaxPolicyBytes;
 
-  const std::string &resolve(const std::string &id, std::vector<size_t> *edges) {
+  size_t resolve(const std::string &id) {
     const auto it = ids.find(id);
     require(it != ids.end());
-    if (edges)
-      edges->push_back(it->second);
     const auto &name = groups[it->second].config.Name;
     require(name.size() <= name_budget);
     name_budget -= name.size();
-    return name;
+    return it->second;
   }
 
 public:
@@ -239,7 +236,6 @@ public:
       groupOptions(node, group);
     }
 
-    Edges edges(groups.size());
     for (size_t i = 0; i < groups.size(); ++i) {
       const auto members = nodes[i]["members"];
       require(members && members.IsSequence() && members.size());
@@ -249,8 +245,9 @@ public:
         require(member.IsMap());
         if (const auto ref = member["group"]) {
           require(member.size() == 1);
-          selectors.emplace_back(SelectorKind::Literal,
-                                 resolve(scalar(ref), &edges[i]));
+          const size_t target = resolve(scalar(ref));
+          groups[i].references.push_back(target);
+          selectors.emplace_back(SelectorKind::Literal, groups[target].config.Name);
         } else if (const auto literal = member["builtin"]) {
           require(member.size() == 1 && builtin(scalar(literal)));
           selectors.emplace_back(SelectorKind::Literal, scalar(literal));
@@ -259,7 +256,7 @@ public:
         }
       }
     }
-    checkAcyclic(edges);
+    checkAcyclic(groups);
   }
 
   void readRules(const Node &rules, size_t max_rulesets, PolicyRules &output) {
@@ -270,7 +267,10 @@ public:
       auto &rule = output.emplace_back();
       const bool final = node["final"].IsDefined();
       const auto policy = scalar(node[final ? "final" : "policy"]);
-      rule.group = builtin(policy) ? policy : resolve(policy, nullptr);
+      if (builtin(policy))
+        rule.group = policy;
+      else
+        rule.group_index = resolve(policy);
       if (final) {
         require(node.size() == 1 && output.size() == rules.size());
         rule.kind = RuleSourceKind::Final;
@@ -344,14 +344,21 @@ void readCompatibility(const Node &node, PolicyRequirements &options) {
 
 } // namespace
 
+const PolicyTarget *PolicyDocument::targetFor(TargetKind kind) const {
+  if (kind == TargetKind::ClashR)
+    kind = TargetKind::Clash;
+  const auto it = targets.find(kind);
+  return it == targets.end() ? nullptr : &it->second;
+}
+
 uint64_t PolicyDocument::retainedBytes() const noexcept {
   // Account for all declared members, including groups omitted by a specific
   // target or list request. They remain alive in the selected document.
   uint64_t bytes = sizeof(PolicyDocument) + groups.capacity() * sizeof(PolicyGroup) +
                    rules.capacity() * sizeof(PolicyRule);
-  for (const auto &[config, selectors] : groups)
+  for (const auto &[config, selectors, references] : groups)
     bytes += config.Name.capacity() + config.Url.capacity() +
-             selectorStorageBytes(selectors);
+             selectorStorageBytes(selectors) + references.capacity() * sizeof(size_t);
   for (const auto &rule : rules)
     bytes += rule.group.capacity() + rule.source.capacity() +
              rule.options.stash_format.capacity();

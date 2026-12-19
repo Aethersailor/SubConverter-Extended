@@ -30,9 +30,7 @@ public:
                    GroupForm form = GroupForm::Planned) const {
     if (!outcomes_)
       return;
-    // Each exporter visits the original entries by reference in input order.
-    const auto index = static_cast<size_t>(&entry - entries().data());
-    outcomes_->groups.at(index) = {local, remote, fallback, form, true};
+    outcomes_->groups.at(entry.input_index) = {local, remote, fallback, form, true};
   }
 
 private:
