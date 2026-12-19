@@ -90,7 +90,7 @@ curl --get 'http://127.0.0.1:25500/v2/sub' \
 
 ### 查看实际转换结果
 
-在上面的请求中增加 `--data-urlencode 'explain=true'`，或者在 `/inspect` 粘贴完整的新版请求。诊断会执行生成器并抑制上传。只有新版入口的成功诊断包含 `policy_plan`。三个数组的 `index` 均从 0 开始，按输入顺序排列。这里不返回原始订阅地址、标签、组名或筛选表达式。
+在上面的请求中增加 `--data-urlencode 'explain=true'`，或者在 `/inspect` 粘贴完整的新版请求。诊断会执行生成器并抑制上传。只有新版入口的成功诊断包含 `policy_plan`。来源、组和规则的 `index` 均从 0 开始，按输入顺序排列。这里不返回原始订阅地址、标签、组名或筛选表达式。
 
 | 数组 | 如何解读 |
 |---|---|
@@ -99,6 +99,12 @@ curl --get 'http://127.0.0.1:25500/v2/sub' \
 | `rules` | `acquisition` 说明输入由服务端读取（含本地文件）、交给客户端、使用内联值或未启用。`emitted` 列出实际写出的内联规则 `inline`、展开规则 `expanded`、原生引用 `direct` 和托管引用 `managed`。一个来源可同时产生多种形式。空数组表示该输入未写出规则，例如被过滤或已达到规则数量上限。 |
 
 `local_members` 包含组引用和内置动作，按自动兜底前的结果统计。`remote_references` 是客户端引用的资源数。若组有远程引用，`membership` 为 `dynamic` 或 `mixed`，实际节点数要等客户端更新后才能确定。选择结果为空时可用 `fallback` 查看生成器是否填入了 `DIRECT` 或全部节点。
+
+当 `clash` 或 `clashr` 为 `udp`、`scv`（`skip-cert-verify`）、`tfo` 设置了覆盖值时，`node_options` 列出各项的配置值及实际写出情况。只统计 Mihomo 解析器生成的本地节点映射。
+
+- `applied`、`fixed`、`unsupported`、`http_specific` 分别统计采用覆盖值、保留协议固定值、协议不支持覆盖和使用 HTTP 专用处理的节点数。
+- `true_count`、`false_count` 和 `no_boolean` 统计写入的布尔值及未提供布尔值的情况。例如 SS 的 UDP 在项目的 Mihomo 能力表中标记为固定值，`udp=false` 时仍可能保留原节点的 `udp: true`。
+- `provider_overrides` 只统计生成的 Provider 覆盖字段。客户端加载远程订阅后才知道各节点的实际值。
 
 ### 文档结构
 

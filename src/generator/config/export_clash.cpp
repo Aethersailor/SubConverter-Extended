@@ -617,6 +617,7 @@ void addClashHysteriaTls(YAML::Node &singleproxy, const Proxy &x, tribool scv) {
 
 void forEachClashProxy(
     std::vector<Proxy> &nodes, bool clashR, const extra_settings &ext,
+    subscription::MihomoOptionOutcomes *outcomes,
     const std::function<void(const Proxy &, const YAML::Node &)> &emit) {
   RemarkSet used_remarks;
   used_remarks.reserve(nodes.size());
@@ -639,8 +640,8 @@ void forEachClashProxy(
     // continue to use the compatibility projection in Proxy.
     if (x.Canonical) {
       try {
-        singleproxy = buildCanonicalClashProxy(
-            x, ClashProxyOverlay{udp, scv, tfo, xudp});
+        singleproxy = buildPlannedClashProxy(
+            x, ClashProxyOverlay{udp, scv, tfo, xudp}, outcomes);
       } catch (const std::exception &e) {
         writeLog(LOG_LEVEL_ERROR, "MIHOMO_CANONICAL_PROXY_INVALID detail=" +
                         summarizeSensitiveTextForLog(e.what()));
@@ -990,13 +991,13 @@ void forEachClashProxy(
 
 std::string dumpClashList(std::vector<Proxy> &nodes, bool clashR,
                           const extra_settings &ext, size_t limit,
-                          ClashExport &output) {
+                          ClashExport &output, subscription::MihomoOptionOutcomes *options) {
   // List entries are built independently, so aliases never cross entries.
   // A full template still needs a single traversal for its shared anchors.
   return writeClashYaml(limit, [&](YAML::Emitter &out) {
     out << YAML::BeginMap << YAML::Key << "proxies" << YAML::Value;
     bool started = false;
-    forEachClashProxy(nodes, clashR, ext, [&](const Proxy &, const YAML::Node &item) {
+    forEachClashProxy(nodes, clashR, ext, options, [&](const Proxy &, const YAML::Node &item) {
       ++output.emitted_nodes;
       if (!started) {
         if (ext.clash_proxies_style == "compact")
@@ -1072,6 +1073,7 @@ void populateClashConfig(std::vector<Proxy> &nodes, YAML::Node &yamlnode,
                          bool clashR, extra_settings &ext,
                          std::string_view base_source, ClashExport &output) {
   const auto &extra_proxy_group = group_plan.configs();
+  auto *options = group_plan.mihomoOptions();
   const char *groups_field = ext.clash_new_field_name
       ? "proxy-groups" : "Proxy Group";
   const auto health_defaults = collectClashHealthDefaults(
@@ -1080,7 +1082,7 @@ void populateClashConfig(std::vector<Proxy> &nodes, YAML::Node &yamlnode,
   const bool group_compact = ext.clash_proxy_groups_style == "compact";
   YAML::Node proxies, original_groups;
   GroupNodes nodelist;
-  forEachClashProxy(nodes, clashR, ext, [&](const Proxy &proxy, const YAML::Node &item) {
+  forEachClashProxy(nodes, clashR, ext, options, [&](const Proxy &proxy, const YAML::Node &item) {
     ++output.emitted_nodes;
     proxies.push_back(item);
     if (!extra_proxy_group.empty())
@@ -1186,11 +1188,15 @@ void populateClashConfig(std::vector<Proxy> &nodes, YAML::Node &yamlnode,
 
       if (!ext.skip_cert_verify.is_undef()) {
         override_node["skip-cert-verify"] = ext.skip_cert_verify.get();
+        if (options)
+          ++options->skip_cert_verify.provider_overrides;
         has_override = true;
       }
 
       if (!ext.udp.is_undef()) {
         override_node["udp"] = ext.udp.get();
+        if (options)
+          ++options->udp.provider_overrides;
         has_override = true;
       }
 
@@ -1410,7 +1416,8 @@ std::string generateClashConfig(std::vector<Proxy> &nodes,
                                 size_t max_output_bytes, ClashExport &output) {
   output.emitted_nodes = 0;
   if (ext.nodelist)
-    return dumpClashList(nodes, clashR, ext, max_output_bytes, output);
+    return dumpClashList(nodes, clashR, ext, max_output_bytes, output,
+                         group_plan.mihomoOptions());
 
   const size_t max_allowed_rules = effectiveSettings().maxAllowedRules;
   YAML::Node yamlnode;

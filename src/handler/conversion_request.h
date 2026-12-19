@@ -3,7 +3,7 @@
 
 #include <cstddef>
 #include <map>
-#include <optional>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -101,7 +101,7 @@ struct SubExplainReport {
   size_t mapped_groups = 0;
   size_t skipped_groups = 0;
   size_t adjusted_probes = 0;
-  std::optional<PolicyOutcomes> policy_outcomes;
+  std::unique_ptr<PolicyOutcomes> policy_outcomes;
   string_array unsupported_protocols;
   size_t ruleset_count = 0;
   size_t rule_provider_count = 0;

@@ -531,7 +531,7 @@ private:
     if (!retain(first_failure_charge_bytes_) ||
         !retain(external_config_charge_bytes_) ||
         (parsed_->explain.policy_outcomes &&
-         !retain(parsed_->explain.policy_outcomes->sources.capacity() * sizeof(SourceOutcome))) ||
+         !retain(parsed_->explain.policy_outcomes->inputBytes())) ||
         !retain(fetch_plan_->resolved_base_content.capacity()) ||
         !retain(total_estimate)) return false;
     for (const auto &[key, content] : resolved_imports_) {

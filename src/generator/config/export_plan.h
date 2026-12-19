@@ -18,6 +18,9 @@ public:
   const std::vector<PlannedGroup> &entries() const { return groups_.entries(); }
   bool structured() const { return groups_.structured(); }
   bool tracing() const { return outcomes_ != nullptr; }
+  MihomoOptionOutcomes *mihomoOptions() const {
+    return outcomes_ ? &outcomes_->mihomo : nullptr;
+  }
   RuleOutcomes *ruleOutcomes() const {
     return outcomes_ ? &outcomes_->rules : nullptr;
   }

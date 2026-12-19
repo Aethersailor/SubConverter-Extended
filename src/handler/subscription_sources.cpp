@@ -566,13 +566,13 @@ SubStageResponse processSubscriptionNodes(
   PolicyOutcomes *outcomes = nullptr;
   if (parsed.explain_mode && policy.document) {
     if (!explain.policy_outcomes) {
-      outcomes = &explain.policy_outcomes.emplace();
-      reserveBoundedOutputBytes(plan.sources.size() * sizeof(SourceOutcome));
-      outcomes->sources.reserve(plan.sources.size());
-    } else {
-      outcomes = &*explain.policy_outcomes;
-      outcomes->sources.clear();
+      reserveBoundedOutputBytes(sizeof(PolicyOutcomes) +
+                                plan.sources.size() * sizeof(SourceOutcome));
+      explain.policy_outcomes = std::make_unique<PolicyOutcomes>();
+      explain.policy_outcomes->sources.reserve(plan.sources.size());
     }
+    outcomes = explain.policy_outcomes.get();
+    outcomes->sources.clear();
   }
   auto recordSource = [outcomes](const SourceSpec &source, SourceAction action) {
     if (outcomes) {

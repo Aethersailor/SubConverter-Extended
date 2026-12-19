@@ -561,7 +561,7 @@ SubStageResponse dispatchTargetGenerator(
     outcomes->groups.resize(groups);
     outcomes->rules.resize(ruleset_content.size());
   }
-  const ExportPlan groups(*policy.groups, outcomes ? &*outcomes : nullptr);
+  const ExportPlan groups(*policy.groups, outcomes.get());
   static const GroupPlan list_groups;
   std::vector<RulesetContent> dummy_ruleset;
   // The async flow supplies an already rendered base. Rendering it twice

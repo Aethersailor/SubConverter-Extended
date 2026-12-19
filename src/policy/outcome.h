@@ -2,6 +2,7 @@
 #define SUBCONVERTER_POLICY_OUTCOME_H
 
 #include <cstddef>
+#include <cstdint>
 #include <vector>
 
 #include "policy/source.h"
@@ -37,10 +38,35 @@ struct RuleOutcome {
 };
 using RuleOutcomes = std::vector<RuleOutcome>;
 
+// Count canonical mappings only. Provider overrides describe resources,
+// whose node values are not visible to the converter.
+struct NodeOptionOutcome {
+  size_t applied = 0;
+  size_t fixed = 0;
+  size_t unsupported = 0;
+  size_t http_specific = 0;
+  size_t true_count = 0;
+  size_t false_count = 0;
+  size_t no_boolean = 0;
+  size_t provider_overrides = 0;
+};
+
+struct MihomoOptionOutcomes {
+  NodeOptionOutcome udp;
+  NodeOptionOutcome skip_cert_verify;
+  NodeOptionOutcome tfo;
+};
+
 struct PolicyOutcomes {
   std::vector<SourceOutcome> sources;
   std::vector<GroupOutcome> groups;
   RuleOutcomes rules;
+  MihomoOptionOutcomes mihomo;
+
+  // Only the source array exists while the owner is waiting for inputs.
+  uint64_t inputBytes() const noexcept {
+    return sizeof(PolicyOutcomes) + sources.capacity() * sizeof(SourceOutcome);
+  }
 };
 
 } // namespace subscription

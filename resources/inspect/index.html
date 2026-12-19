@@ -969,12 +969,17 @@
                 <span data-lang="en">Policy plan</span>
                 <span data-lang="zh">策略计划</span>
             </div>
-            <p>
-                <span data-lang="en">Each list follows input order, starting at 0.</span>
-                <span data-lang="zh">各列表按输入顺序排列，序号从 0 开始。</span>
-            </p>
+            <p id="policy-order"></p>
             <details id="policy-sources">
                 <summary></summary>
+                <div class="table-wrap"><table></table></div>
+            </details>
+            <details id="policy-node-options">
+                <summary></summary>
+                <p>
+                    <span data-lang="en">Settings reflect request overrides and server defaults. Local counts cover standard Mihomo nodes in the output. Provider totals count configured overrides only. Remote node values are unknown.</span>
+                    <span data-lang="zh">开关值取自请求或服务端默认值。本地只计已输出的 Mihomo 标准节点。Provider 仅统计覆盖配置，远程节点实际值未知。</span>
+                </p>
                 <div class="table-wrap"><table></table></div>
             </details>
             <details id="policy-groups">
@@ -1455,19 +1460,17 @@
                 section.querySelector("summary").textContent = title + " (" + entries.length + ")";
                 table.setAttribute("aria-label", title);
                 var header = table.createTHead().insertRow();
-                var titles = ["#"].concat(columns);
-                titles.forEach(function (column) {
+                columns.forEach(function (column) {
                     var th = document.createElement("th");
                     th.textContent = column;
                     header.appendChild(th);
                 });
                 var body = table.createTBody();
                 entries.forEach(function (entry) {
-                    var item = entry || {};
                     var row = body.insertRow();
-                    [planCount(item.index)].concat(cells(item)).forEach(function (value, index) {
+                    cells(entry || {}).forEach(function (value, index) {
                         appendCell(row, value, index === 0 ? "status-text" : "");
-                        row.lastChild.dataset.label = titles[index];
+                        row.lastChild.dataset.label = columns[index];
                     });
                 });
             }
@@ -1518,12 +1521,29 @@
                     return groupTypes.includes(value) ? value : "-";
                 }
 
+                var options = Array.isArray(plan.node_options) ? plan.node_options.filter(function (item) {
+                    return item && ["udp", "scv", "tfo"].includes(item.name) && typeof item.value === "boolean";
+                }) : [];
+                setText("policy-order", options.length
+                    ? text("Sources, groups and rules follow input order, starting at 0.", "输入源、策略组和规则按输入顺序排列，序号从 0 开始。")
+                    : text("Each list follows input order, starting at 0.", "各列表按输入顺序排列，序号从 0 开始。"));
                 renderPlanTable("policy-sources", text("Sources", "输入源"), plan.sources,
-                    [text("Type", "类型"), text("Delivery", "处理方式")], function (item) {
-                        return [label(item.kind), label(item.delivery)];
+                    ["#", text("Type", "类型"), text("Delivery", "处理方式")], function (item) {
+                        return [planCount(item.index), label(item.kind), label(item.delivery)];
+                    });
+                renderPlanTable("policy-node-options", text("Node options", "节点参数"), options,
+                    [text("Option", "参数"), text("Setting", "开关值"), text("Local handling", "本地处理"),
+                        text("Local output", "本地输出"), text("Provider overrides", "Provider 覆盖数")], function (item) {
+                        var handling = text("Applied ", "已应用 ") + planCount(item.applied)
+                            + text(" · Fixed by protocol ", " · 协议固定 ") + planCount(item.fixed)
+                            + text("\nUnsupported ", "\n不支持 ") + planCount(item.unsupported)
+                            + text(" · HTTP-specific ", " · HTTP 专用写入 ") + planCount(item.http_specific);
+                        var output = "true " + planCount(item.true_count) + " · false " + planCount(item.false_count)
+                            + text("\nNo boolean ", "\n无布尔值 ") + planCount(item.no_boolean);
+                        return [item.name, item.value, handling, output, planCount(item.provider_overrides)];
                     });
                 renderPlanTable("policy-groups", text("Policy groups", "策略组"), plan.groups,
-                    [text("Input → plan → output", "输入 → 计划 → 输出"), text("Action", "处理方式"),
+                    ["#", text("Input → plan → output", "输入 → 计划 → 输出"), text("Action", "处理方式"),
                         text("Selectors", "选择器数"), text("Members", "成员构成"), text("Fallback", "兜底")], function (item) {
                         var types = [item.input_type, item.planned_type, item.emitted_type].map(groupType);
                         var action = label(item.action);
@@ -1532,13 +1552,13 @@
                         }
                         var members = label(item.membership) + "\n" + text("Local ", "本地 ") + planCount(item.local_members)
                             + text(" · Remote refs ", " · 远程引用 ") + planCount(item.remote_references);
-                        return [types.join(" → "), action, planCount(item.selectors), members,
+                        return [planCount(item.index), types.join(" → "), action, planCount(item.selectors), members,
                             item.fallback === "direct" ? "DIRECT" : label(item.fallback)];
                     });
                 renderPlanTable("policy-rules", text("Rules", "规则"), plan.rules,
-                    [text("Type", "类型"), text("Acquisition", "获取方式"), text("Output", "输出")], function (item) {
+                    ["#", text("Type", "类型"), text("Acquisition", "获取方式"), text("Output", "输出")], function (item) {
                         var emitted = Array.isArray(item.emitted) ? item.emitted.map(label) : [];
-                        return [label(item.kind), label(item.acquisition), emitted.join(" · ") || text("No output", "未输出")];
+                        return [planCount(item.index), label(item.kind), label(item.acquisition), emitted.join(" · ") || text("No output", "未输出")];
                     });
                 policySection.hidden = !policySection.querySelector("details:not([hidden])");
             }

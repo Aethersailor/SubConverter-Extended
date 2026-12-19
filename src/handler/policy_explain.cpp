@@ -33,6 +33,34 @@ const char *membership(const GroupOutcome &result) {
   return result.local_members ? "local" : "empty";
 }
 
+void writeNodeOption(Writer &writer, const char *name, const tribool &value,
+                     const NodeOptionOutcome &result) {
+  if (value.is_undef())
+    return;
+  writer.StartObject();
+  writer.Key("name");
+  writer.String(name);
+  writer.Key("value");
+  writer.Bool(value.get());
+  writer.Key("applied");
+  writer.Uint64(result.applied);
+  writer.Key("fixed");
+  writer.Uint64(result.fixed);
+  writer.Key("unsupported");
+  writer.Uint64(result.unsupported);
+  writer.Key("http_specific");
+  writer.Uint64(result.http_specific);
+  writer.Key("true_count");
+  writer.Uint64(result.true_count);
+  writer.Key("false_count");
+  writer.Uint64(result.false_count);
+  writer.Key("no_boolean");
+  writer.Uint64(result.no_boolean);
+  writer.Key("provider_overrides");
+  writer.Uint64(result.provider_overrides);
+  writer.EndObject();
+}
+
 void writeGroup(Writer &writer, size_t index, const PolicyGroup &input,
                 const PlannedGroup *planned, const GroupOutcome &result,
                 const TargetPlan &target) {
@@ -138,6 +166,17 @@ void writePolicyPlan(Writer &writer, const TargetPlan &target,
     writer.EndObject();
   }
   writer.EndArray();
+
+  const auto &nodes = target.transforms.nodes;
+  if (target.client.mihomo() &&
+      (!nodes.udp.is_undef() || !nodes.skip_cert_verify.is_undef() || !nodes.tfo.is_undef())) {
+    writer.Key("node_options");
+    writer.StartArray();
+    writeNodeOption(writer, "udp", nodes.udp, outcomes.mihomo.udp);
+    writeNodeOption(writer, "scv", nodes.skip_cert_verify, outcomes.mihomo.skip_cert_verify);
+    writeNodeOption(writer, "tfo", nodes.tfo, outcomes.mihomo.tfo);
+    writer.EndArray();
+  }
 
   // A structured plan is an ordered subsequence of the original document.
   // Match the borrowed config, retaining positions for skipped groups too.
