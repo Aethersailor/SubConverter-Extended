@@ -9,21 +9,12 @@
 #include "generator/config/nodemanip.h"
 #include "generator/config/subexport.h"
 #include "generator/template/templates.h"
+#include "policy/source.h"
 #include "server/webserver.h"
 #include "settings.h"
 #include "user_agent.h"
 
 namespace subscription {
-
-enum class RemoteSubscriptionMode {
-  ServerSideParse,
-  ClashProxyProvider,
-  QuanXServerRemote,
-  SurgePolicyPath,
-  SurfboardPolicyPath,
-  LoonRemoteProxy,
-  StashProxyProvider,
-};
 
 struct TargetDescriptor {
   const char *name;
@@ -31,37 +22,6 @@ struct TargetDescriptor {
   RemoteSubscriptionMode remote_subscription_mode;
   bool simple_subscription;
   SingleLinkTypes single_link_types;
-};
-
-struct TaggedLink {
-  enum class Error {
-    None,
-    InvalidInterval,
-    DuplicateInterval,
-    InvalidProxyDirect,
-    DuplicateProxyDirect,
-    InvalidUserAgent,
-    DuplicateUserAgent,
-    InvalidDialerProxy,
-    DuplicateDialerProxy,
-    InvalidNode,
-  };
-
-  std::string tag;
-  std::string provider;
-  std::string link;
-  std::string user_agent;
-  std::string dialer_proxy;
-  int interval = 0;
-  bool proxy_direct = kDefaultProxyProviderDirect;
-  bool has_tag = false;
-  bool has_provider = false;
-  bool has_interval = false;
-  bool has_proxy_direct = false;
-  bool has_node = false;
-  bool has_user_agent = false;
-  bool link_decoded = false;
-  Error error = Error::None;
 };
 
 struct SubExplainProvider {
@@ -246,8 +206,6 @@ const char *remoteSubscriptionModeName(RemoteSubscriptionMode mode);
 std::string providerUserAgentFromRequest(const Request &request);
 
 void appendVaryHeader(Response &response, const std::string &field);
-
-TaggedLink parseTaggedLink(const std::string &input);
 
 std::string providerLinkPrefixError(
     size_t item_index, TaggedLink::Error error);

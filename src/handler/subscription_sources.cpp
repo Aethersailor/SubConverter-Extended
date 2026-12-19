@@ -207,12 +207,12 @@ struct RemoteResourceNames {
     bool suffixed;
   };
 
-  Name reserve(const TaggedLink &item, RemoteSubscriptionMode mode) {
+  Name reserve(const SourceSpec &source, RemoteSubscriptionMode mode) {
     const bool stash = mode == RemoteSubscriptionMode::StashProxyProvider;
-    std::string base = sanitizeRemoteResourceName(item.provider);
+    std::string base = sanitizeRemoteResourceName(source.options().provider);
     if (base.empty()) {
       if (mode == RemoteSubscriptionMode::QuanXServerRemote)
-        base = defaultProviderName(item.link);
+        base = defaultProviderName(source.link());
       else
         base = std::string(stash ? "SubConverter_Provider_"
                                  : "SubConverter_Remote_") +
@@ -235,23 +235,23 @@ struct RemoteResourceNames {
   }
 };
 
+struct PlannedRemote {
+  size_t index;
+  RemoteResourceNames::Name selection;
+};
+
+struct SourceDeliveryPlan {
+  SourceCatalog sources;
+  std::vector<PlannedRemote> remotes;
+  RemoteSubscriptionMode mode;
+  std::string reason = "target-default";
+  bool native_target;
+};
+
 static bool hasUnsafeRemoteUrlChar(const std::string &url) {
   return std::any_of(url.begin(), url.end(), [](unsigned char ch) {
     return ch <= 0x20 || ch == 0x7f;
   });
-}
-
-static bool isHttpSubscriptionLink(const std::string &link,
-                                   bool explicitly_remote) {
-  if (!mihomo::isHttpSchemeLink(link))
-    return false;
-  const std::string lower_link = toLower(link);
-  if (startsWith(lower_link, "https://t.me/socks") ||
-      startsWith(lower_link, "https://t.me/http"))
-    return false;
-  if (isLegacyHttpProxyUri(link))
-    return false;
-  return explicitly_remote || mihomo::httpHasSubscriptionPath(link);
 }
 
 static bool remotePolicyRegexIsSafe(const std::string &pattern) {
@@ -286,14 +286,10 @@ static const char *remoteSelectorError(const ParsedSelector &selector,
 
 static std::string quanxRemoteCapabilityReason(
     const ParsedSubRequest &parsed, const EffectiveSubPolicy &policy,
-    const Settings &settings) {
+    const Settings &settings, const SourceCatalog &sources) {
   const extra_settings &ext = policy.generator;
-  if (ext.nodelist)
-    return "list-mode";
-  for (const std::string &raw_item : split(parsed.url, "|")) {
-    const TaggedLink tagged = parseTaggedLink(regTrim(raw_item));
-    const std::string &link = tagged.link.empty() ? raw_item : tagged.link;
-    if (startsWith(regTrim(link), "!!import:"))
+  for (const auto &source : sources) {
+    if (source.kind == SourceKind::Import)
       return "imported-source-list";
   }
   if (!policy.include_remarks.empty() || !policy.exclude_remarks.empty())
@@ -349,40 +345,28 @@ static const char *remoteNodeFallbackReason(const ParsedSubRequest &parsed,
 
 static std::string policyPathCapabilityReason(
     const ParsedSubRequest &parsed, const EffectiveSubPolicy &policy,
-    const Settings &settings, RemoteSubscriptionMode mode) {
-  const extra_settings &ext = policy.generator;
+    const Settings &settings, RemoteSubscriptionMode mode,
+    const SourceCatalog &sources) {
   const bool surfboard = mode == RemoteSubscriptionMode::SurfboardPolicyPath;
   if ((surfboard && !settings.surfboardPolicyPath) ||
       (!surfboard && !settings.surgePolicyPath))
     return "disabled-by-config";
-  if (ext.nodelist)
-    return "list-mode";
   if (!surfboard && parsed.surge_version < 3)
     return "unsupported-target-version";
 
   size_t remote_subscription_count = 0;
-  // A policy-path represents a single subscription. Its group index still
-  // counts the direct links that precede it in the original request.
   int remote_group_id = -1;
-  std::string remote_source_tag;
-  std::string remote_requested_name;
-  int item_group_id = 0;
-  for (const std::string &raw_item : split(parsed.url, "|")) {
-    const TaggedLink tagged = parseTaggedLink(regTrim(raw_item));
-    const std::string &link = tagged.link.empty() ? raw_item : tagged.link;
-    if (startsWith(regTrim(link), "!!import:"))
+  for (size_t index = 0; index < sources.size(); ++index) {
+    const auto &source = sources[index];
+    if (source.kind == SourceKind::Import)
       return "imported-source-list";
-    if (surfboard && tagged.has_interval)
+    if (surfboard && source.options().has_interval)
       return "unsupported-update-interval";
-    if (tagged.error == TaggedLink::Error::None &&
-        isHttpSubscriptionLink(
-            link, tagged.has_provider || (!surfboard && tagged.has_interval))) {
-      remote_subscription_count++;
-      remote_group_id = item_group_id;
-      remote_source_tag = tagged.tag;
-      remote_requested_name = tagged.provider;
+    if (source.options().error == TaggedLink::Error::None &&
+        source.kind == SourceKind::RemoteSubscription) {
+      ++remote_subscription_count;
+      remote_group_id = static_cast<int>(index);
     }
-    item_group_id++;
   }
   if (remote_subscription_count == 0)
     return "no-remote-subscription";
@@ -392,6 +376,7 @@ static std::string policyPathCapabilityReason(
   if (const char *reason = remoteNodeFallbackReason(parsed, policy))
     return reason;
 
+  const auto &subscription = sources[remote_group_id].options();
   bool selects_remote_subscription = false;
   for (const ProxyGroupConfig &group : policy.custom_proxy_groups) {
     size_t dynamic_rule_count = 0;
@@ -402,7 +387,7 @@ static std::string policyPathCapabilityReason(
       if (const char *reason =
               remoteSelectorError(selector, policyPathRegexIsSafe))
         return reason;
-      if (matchesRemoteSource(selector, remote_group_id, remote_source_tag))
+      if (matchesRemoteSource(selector, remote_group_id, subscription.tag))
         selects_remote_subscription = true;
       // A second dynamic selector cannot share the same policy-path filter.
       if (++dynamic_rule_count > 1)
@@ -412,9 +397,9 @@ static std::string policyPathCapabilityReason(
     if (!group.UsingProvider.empty()) {
       if (dynamic_rule_count)
         return "provider-and-rule-selectors";
-      if (!remote_requested_name.empty() &&
+      if (!subscription.provider.empty() &&
           std::find(group.UsingProvider.begin(), group.UsingProvider.end(),
-                    remote_requested_name) != group.UsingProvider.end())
+                    subscription.provider) != group.UsingProvider.end())
         selects_remote_subscription = true;
     }
     if ((group.Type == ProxyGroupType::SSID ||
@@ -428,29 +413,21 @@ static std::string policyPathCapabilityReason(
                                      : "no-remote-policy-group";
 }
 
-struct ProspectiveRemote {
-  int group_id;
-  std::string source_tag;
-  std::string requested_name;
-  RemoteResourceNames::Name selection;
-};
-
 static std::string namedRemoteCapabilityReason(
     const ParsedSubRequest &parsed, const EffectiveSubPolicy &policy,
-    const Settings &settings, RemoteSubscriptionMode mode) {
-  const bool stash = mode == RemoteSubscriptionMode::StashProxyProvider;
+    const Settings &settings, SourceDeliveryPlan &plan) {
+  const bool stash = plan.mode == RemoteSubscriptionMode::StashProxyProvider;
   if (!stash && !settings.loonRemoteProxy)
     return "disabled-by-config";
   if (stash && parsed.provider_proxy_direct.get(false))
     return "unsupported-provider-proxy";
 
-  std::vector<ProspectiveRemote> remotes;
+  auto &remotes = plan.remotes;
   RemoteResourceNames names;
-  int item_group_id = 0;
-  for (const std::string &raw_item : split(parsed.url, "|")) {
-    TaggedLink tagged = parseTaggedLink(regTrim(raw_item));
-    const std::string &link = tagged.link.empty() ? raw_item : tagged.link;
-    if (startsWith(regTrim(link), "!!import:"))
+  for (size_t index = 0; index < plan.sources.size(); ++index) {
+    const auto &source = plan.sources[index];
+    const auto &tagged = source.options();
+    if (source.kind == SourceKind::Import)
       return "imported-source-list";
     if (stash && tagged.has_proxy_direct)
       return "unsupported-provider-proxy";
@@ -459,13 +436,8 @@ static std::string namedRemoteCapabilityReason(
     if (tagged.has_interval && tagged.interval <= 0)
       return "invalid-update-interval";
     if (tagged.error == TaggedLink::Error::None &&
-        isHttpSubscriptionLink(
-            link, tagged.has_provider || tagged.has_interval)) {
-      auto selection_name = names.reserve(tagged, mode);
-      remotes.push_back({item_group_id, std::move(tagged.tag),
-                         std::move(tagged.provider), std::move(selection_name)});
-    }
-    ++item_group_id;
+        source.kind == SourceKind::RemoteSubscription)
+      remotes.push_back({index, names.reserve(source, plan.mode)});
   }
   if (remotes.empty())
     return "no-remote-subscription";
@@ -494,8 +466,8 @@ static std::string namedRemoteCapabilityReason(
       if (++dynamic_selector_count > 1 && stash)
         return "multiple-group-selectors";
       if (std::any_of(remotes.begin(), remotes.end(), [&](const auto &remote) {
-            return matchesRemoteSource(selector, remote.group_id,
-                                       remote.source_tag);
+            return matchesRemoteSource(selector, static_cast<int>(remote.index),
+                                       plan.sources[remote.index].options().tag);
           }))
         selects_remote = true;
     }
@@ -507,7 +479,7 @@ static std::string namedRemoteCapabilityReason(
       if (std::any_of(remotes.begin(), remotes.end(), [&](const auto &remote) {
             // A generated Loon suffix is addressable only by its exact
             // spelling. Sanitizing a different selector can create a false hit.
-            return provider == remote.requested_name ||
+            return provider == plan.sources[remote.index].options().provider ||
                    provider == remote.selection.value ||
                    ((stash || !remote.selection.suffixed) &&
                     sanitized == remote.selection.value);
@@ -523,10 +495,79 @@ static std::string namedRemoteCapabilityReason(
   return selects_remote ? "native-capable" : "no-remote-policy-group";
 }
 
-struct SubscriptionLinkItem {
-  TaggedLink link;
-  int group_id;
-};
+// Plan with the original group indexes. A native fallback still needs the
+// original spellings for imports and the legacy provider-prefix rules.
+static SourceDeliveryPlan planSources(SourceCatalog sources,
+                                      const ParsedSubRequest &parsed,
+                                      const EffectiveSubPolicy &policy,
+                                      const Settings &settings) {
+  const auto mode = parsed.target_descriptor->remote_subscription_mode;
+  SourceDeliveryPlan plan;
+  plan.mode = mode;
+  plan.native_target = mode != RemoteSubscriptionMode::ServerSideParse &&
+                       mode != RemoteSubscriptionMode::ClashProxyProvider;
+  plan.sources = std::move(sources);
+  if (policy.generator.nodelist) {
+    plan.mode = RemoteSubscriptionMode::ServerSideParse;
+    plan.reason = "list-mode";
+    return plan;
+  }
+
+  if (plan.native_target) {
+    if (mode == RemoteSubscriptionMode::QuanXServerRemote)
+      plan.reason =
+          quanxRemoteCapabilityReason(parsed, policy, settings, plan.sources);
+    else if (mode == RemoteSubscriptionMode::SurgePolicyPath ||
+             mode == RemoteSubscriptionMode::SurfboardPolicyPath)
+      plan.reason = policyPathCapabilityReason(parsed, policy, settings, mode,
+                                               plan.sources);
+    else
+      plan.reason = namedRemoteCapabilityReason(parsed, policy, settings, plan);
+    if (plan.reason != "native-capable") {
+      plan.mode = RemoteSubscriptionMode::ServerSideParse;
+      plan.remotes.clear();
+      return plan;
+    }
+  }
+
+  // Loon and Stash already reserved names while resolving group references.
+  if (mode != RemoteSubscriptionMode::ServerSideParse &&
+      mode != RemoteSubscriptionMode::LoonRemoteProxy &&
+      mode != RemoteSubscriptionMode::StashProxyProvider) {
+    for (size_t index = 0; index < plan.sources.size(); ++index)
+      if (plan.sources[index].kind == SourceKind::RemoteSubscription)
+        plan.remotes.push_back({index, {}});
+  }
+  return plan;
+}
+
+// Scope and syntax errors here follow configured inserts. The special UA,
+// dialer-proxy and node checks in prepareConversionRequest remain earlier.
+static std::string validateSource(const SourceSpec &source, size_t index,
+                                  RemoteSubscriptionMode mode) {
+  const auto &tagged = source.options();
+  if (tagged.error != TaggedLink::Error::None)
+    return providerLinkPrefixError(index, tagged.error);
+  const bool remote = mode != RemoteSubscriptionMode::ServerSideParse &&
+                      source.kind == SourceKind::RemoteSubscription;
+  if (remote && mode == RemoteSubscriptionMode::ClashProxyProvider)
+    return {};
+  if (tagged.has_interval &&
+      (!remote || mode == RemoteSubscriptionMode::LoonRemoteProxy))
+    return providerIntervalScopeError(index);
+  if (tagged.has_proxy_direct)
+    return providerDirectScopeError(index);
+  if (remote) {
+    if (mode == RemoteSubscriptionMode::SurfboardPolicyPath && tagged.has_interval)
+      return providerIntervalScopeError(index);
+    if (mode != RemoteSubscriptionMode::QuanXServerRemote &&
+        tagged.has_interval && tagged.interval <= 0)
+      return surgePolicyPathIntervalError(index);
+    if (hasUnsafeRemoteUrlChar(source.link()))
+      return remoteSourceError(index, mode);
+  }
+  return {};
+}
 
 struct RemoteNodeLinkItem {
   std::string url;
@@ -535,11 +576,11 @@ struct RemoteNodeLinkItem {
 };
 
 static void appendClashProviders(
-    std::vector<SubscriptionLinkItem> &subscription_urls,
-    const std::string &selected_user_agent, const Settings &settings,
+    SourceDeliveryPlan &plan, const std::string &selected_user_agent,
+    const Settings &settings,
     ParsedSubRequest &parsed, EffectiveSubPolicy &policy) {
   extra_settings &ext = policy.generator;
-  if (subscription_urls.empty()) {
+  if (plan.remotes.empty()) {
     writeLog(LOG_LEVEL_INFO, "未检测到订阅 URL，禁用 proxy-provider 模式。");
     ext.use_proxy_provider = false;
     return;
@@ -577,8 +618,10 @@ static void appendClashProviders(
   };
 
   size_t generated_explain_provider_index = 0;
-  ext.providers.reserve(ext.providers.size() + subscription_urls.size());
-  for (auto &[item, group_id] : subscription_urls) {
+  ext.providers.reserve(ext.providers.size() + plan.remotes.size());
+  for (const auto &remote : plan.remotes) {
+    auto item = plan.sources[remote.index].takeLink();
+    const int group_id = static_cast<int>(remote.index);
     ProxyProvider &provider = ext.providers.emplace_back();
     std::string base_name = sanitizeProviderName(item.provider);
     const bool generated_provider_name = base_name.empty();
@@ -654,16 +697,22 @@ static void appendClashProviders(
   }
 }
 
-static void appendNativeRemotes(std::vector<SubscriptionLinkItem> &subscriptions,
-                                RemoteSubscriptionMode mode,
+static void appendNativeRemotes(SourceDeliveryPlan &plan,
                                 ParsedSubRequest &parsed,
                                 EffectiveSubPolicy &policy) {
   extra_settings &ext = policy.generator;
+  const auto mode = plan.mode;
   RemoteResourceNames names;
-  for (auto &[item, group_id] : subscriptions) {
+  for (auto &[index, selection] : plan.remotes) {
+    // QuanX has no name-based preflight. Allocate aliases only once all
+    // sources have passed validation, including any preceding inserts.
+    if (mode == RemoteSubscriptionMode::QuanXServerRemote)
+      selection = names.reserve(plan.sources[index], mode);
+    auto item = plan.sources[index].takeLink();
+    const int group_id = static_cast<int>(index);
     if (mode == RemoteSubscriptionMode::QuanXServerRemote) {
       auto &remote = ext.quanx_server_remotes.emplace_back();
-      remote.resource_tag = names.reserve(item, mode).value;
+      remote.resource_tag = std::move(selection.value);
       remote.requested_resource_tag = std::move(item.provider);
       remote.selection_resource_tag = remote.resource_tag;
       remote.source_tag = std::move(item.tag);
@@ -680,7 +729,7 @@ static void appendNativeRemotes(std::vector<SubscriptionLinkItem> &subscriptions
                    " source=" + summarizeUrlForLog(remote.url));
     } else if (mode == RemoteSubscriptionMode::StashProxyProvider) {
       auto &provider = ext.stash_proxy_providers.emplace_back();
-      provider.name = names.reserve(item, mode).value;
+      provider.name = std::move(selection.value);
       provider.requested_name = std::move(item.provider);
       provider.selection_name = provider.name;
       provider.source_tag = std::move(item.tag);
@@ -710,7 +759,7 @@ static void appendNativeRemotes(std::vector<SubscriptionLinkItem> &subscriptions
       }
     } else if (mode == RemoteSubscriptionMode::LoonRemoteProxy) {
       auto &remote = ext.loon_remote_proxies.emplace_back();
-      remote.resource_name = names.reserve(item, mode).value;
+      remote.resource_name = std::move(selection.value);
       remote.requested_name = std::move(item.provider);
       remote.selection_name = remote.resource_name;
       remote.source_tag = std::move(item.tag);
@@ -766,7 +815,6 @@ SubStageResponse processSubscriptionNodes(
     import_resolution.emplace(resolution->resolved_imports,
                               resolution->missing_imports);
   int *status_code = &response.status_code;
-  std::string &argUrl = parsed.url;
   std::string &argGroupName = parsed.group_name;
   std::string &argProviderHeaders = parsed.provider_headers;
   tribool &argUpload = parsed.upload;
@@ -790,31 +838,12 @@ SubStageResponse processSubscriptionNodes(
   size_t source_failures = 0;
   NodeParserStats parser_stats;
 
-  // Selecting a backend precedes parsing. List output and per-node
-  // transforms may need the nodes themselves even for a client that
-  // can normally resolve remote subscriptions.
-  const auto target_mode = parsed.target_descriptor->remote_subscription_mode;
-  const bool native_remote_target =
-      target_mode != RemoteSubscriptionMode::ServerSideParse &&
-      target_mode != RemoteSubscriptionMode::ClashProxyProvider;
-  RemoteSubscriptionMode remote_mode = target_mode;
-  std::string remote_reason = "target-default";
-  if (ext.nodelist) {
-    remote_mode = RemoteSubscriptionMode::ServerSideParse;
-    remote_reason = "list-mode";
-  } else if (native_remote_target) {
-    if (target_mode == RemoteSubscriptionMode::QuanXServerRemote)
-      remote_reason = quanxRemoteCapabilityReason(parsed, policy, settings);
-    else if (target_mode == RemoteSubscriptionMode::SurgePolicyPath ||
-             target_mode == RemoteSubscriptionMode::SurfboardPolicyPath)
-      remote_reason =
-          policyPathCapabilityReason(parsed, policy, settings, target_mode);
-    else
-      remote_reason =
-          namedRemoteCapabilityReason(parsed, policy, settings, target_mode);
-    if (remote_reason != "native-capable")
-      remote_mode = RemoteSubscriptionMode::ServerSideParse;
-  }
+  auto plan = planSources(
+      classifySources(parsed.url, parsed.target_descriptor->remote_subscription_mode),
+      parsed, policy, settings);
+  const bool native_remote_target = plan.native_target;
+  auto remote_mode = plan.mode;
+  std::string remote_reason = plan.reason;
   explain.remote_subscription_backend = remoteSubscriptionModeName(remote_mode);
   explain.remote_subscription_reason = remote_reason;
 
@@ -963,10 +992,16 @@ SubStageResponse processSubscriptionNodes(
       groupID--;
     }
   }
-  urls = split(argUrl, "|");
-  explain.raw_url_count = urls.size();
+  explain.raw_url_count = plan.sources.size();
   parse_set.fetch_context = FetchContext::PublicRequest;
   groupID = 0;
+  for (size_t index = 0; index < plan.sources.size(); ++index) {
+    std::string error = validateSource(plan.sources[index], index, remote_mode);
+    if (!error.empty()) {
+      *status_code = 400;
+      return {true, std::move(error)};
+    }
+  }
 
   auto parseDirectLinks = [&](const std::vector<RemoteNodeLinkItem> &links) {
     const bool clash = remote_mode == RemoteSubscriptionMode::ClashProxyProvider;
@@ -1003,26 +1038,20 @@ SubStageResponse processSubscriptionNodes(
   };
 
   if (remote_mode == RemoteSubscriptionMode::ServerSideParse) {
-    for (size_t index = 0; index < urls.size(); ++index) {
-      TaggedLink tagged = parseTaggedLink(regTrim(urls[index]));
-      if (tagged.error != TaggedLink::Error::None) {
-        *status_code = 400;
-        return {true, providerLinkPrefixError(index, tagged.error)};
-      }
-      if (tagged.has_interval) {
-        *status_code = 400;
-        return {true, providerIntervalScopeError(index)};
-      }
-      if (tagged.has_proxy_direct) {
-        *status_code = 400;
-        return {true, providerDirectScopeError(index)};
-      }
+    urls.clear();
+    urls.reserve(plan.sources.size());
+    bool has_imports = false;
+    for (auto &source : plan.sources) {
+      const auto &tagged = source.options();
       if (native_remote_target && tagged.has_provider) {
         std::string normalized = tagged.link;
         if (tagged.has_tag)
           normalized = "tag:" + tagged.tag + "," + normalized;
-        urls[index] = std::move(normalized);
+        urls.push_back(std::move(normalized));
+      } else {
+        urls.push_back(std::move(source.original));
       }
+      has_imports = has_imports || import_lines::hasMarker(urls.back());
     }
     if (importItems(urls, true, FetchContext::PublicRequest) != 0 &&
         !settings.skipFailedLinks)
@@ -1033,9 +1062,16 @@ SubStageResponse processSubscriptionNodes(
       source_calls++;
       parse_settings item_parse_set = parse_set;
       if (native_remote_target) {
-        const TaggedLink tagged = parseTaggedLink(x);
-        item_parse_set.force_direct_link =
-            isLegacyHttpProxyUri(tagged.link.empty() ? x : tagged.link);
+        // Whole-list expansion changes positions. Prefix removal can also
+        // expose a different link, so only reuse unchanged classifications.
+        if (has_imports || plan.sources[groupID].options().has_provider) {
+          const TaggedLink tagged = parseTaggedLink(x);
+          item_parse_set.force_direct_link =
+              isLegacyHttpProxyUri(tagged.link.empty() ? x : tagged.link);
+        } else {
+          item_parse_set.force_direct_link =
+              plan.sources[groupID].kind == SourceKind::LegacyHttpNode;
+        }
       }
       if (addNodes(x, nodes, groupID, item_parse_set) == -1) {
         source_failures++;
@@ -1045,128 +1081,54 @@ SubStageResponse processSubscriptionNodes(
       }
       groupID++;
     }
-  } else if (remote_mode == RemoteSubscriptionMode::ClashProxyProvider) {
-    std::vector<SubscriptionLinkItem> subscription_urls;
+  } else {
+    const bool clash = remote_mode == RemoteSubscriptionMode::ClashProxyProvider;
     std::vector<RemoteNodeLinkItem> node_urls;
-
-    for (size_t index = 0; index < urls.size(); ++index) {
-      std::string &x = urls[index];
-      x = regTrim(x);
-      TaggedLink tagged = parseTaggedLink(x);
-      if (tagged.error != TaggedLink::Error::None) {
-        *status_code = 400;
-        return {true, providerLinkPrefixError(index, tagged.error)};
-      }
-      if (tagged.link.empty())
-        tagged.link = std::move(x);
-      // Assign the ID before splitting providers from direct nodes. Group
-      // selectors refer to the original order, including mixed inputs.
-      const int source_group_id = groupID++;
-      if (!tagged.has_node && mihomo::isHttpSchemeLink(tagged.link)) {
-        writeLog(LOG_LEVEL_INFO,
-                 "检测到订阅链接：" + summarizeUrlForLog(tagged.link) +
-                     "，将创建 provider。");
-        subscription_urls.push_back({std::move(tagged), source_group_id});
-        explain.subscription_url_count++;
+    node_urls.reserve(plan.sources.size() - plan.remotes.size());
+    for (size_t index = 0; index < plan.sources.size(); ++index) {
+      auto &source = plan.sources[index];
+      if (source.kind == SourceKind::RemoteSubscription) {
+        if (clash)
+          writeLog(LOG_LEVEL_INFO, "检测到订阅链接：" +
+                      summarizeUrlForLog(source.link()) + "，将创建 provider。");
+        else
+          writeLog(LOG_LEVEL_INFO,
+                   std::string("检测到 ") + remoteResourceLabel(remote_mode) +
+                       " 远程订阅：" + summarizeUrlForLog(source.link()) +
+                       "，将由客户端更新。");
+        ++explain.subscription_url_count;
         continue;
       }
-
-      if (tagged.has_interval) {
-        *status_code = 400;
-        return {true, providerIntervalScopeError(index)};
+      auto tagged = source.takeLink();
+      if (clash) {
+        if (source.kind == SourceKind::Unknown) {
+          writeLog(LOG_LEVEL_WARNING, "未知 URL 类型：" +
+                      summarizeUrlForLog(tagged.link) + "，按节点链接处理。");
+          ++explain.unknown_node_link_count;
+        } else {
+          writeLog(LOG_LEVEL_INFO, "检测到节点链接：" +
+                      summarizeUrlForLog(tagged.link) + "，将直接解析。");
+        }
+        if (tagged.has_node)
+          tagged.link = "node:" + tagged.link;
       }
-      if (tagged.has_proxy_direct) {
-        *status_code = 400;
-        return {true, providerDirectScopeError(index)};
-      }
-      // An inline subscription contributes to the subscription count but
-      // its payload must be parsed locally, never emitted as a provider URL.
-      const bool inline_subscription = startsWith(tagged.link, "data:");
-      if (inline_subscription || tagged.has_node ||
-          mihomo::isSupportedNonHttpSchemeLink(tagged.link)) {
-        writeLog(LOG_LEVEL_INFO,
-                 "检测到节点链接：" + summarizeUrlForLog(tagged.link) +
-                     "，将直接解析。");
-      } else {
-        writeLog(LOG_LEVEL_WARNING,
-                 "未知 URL 类型：" + summarizeUrlForLog(tagged.link) +
-                     "，按节点链接处理。");
-        explain.unknown_node_link_count++;
-      }
-      if (inline_subscription)
-        explain.subscription_url_count++;
+      if (source.kind == SourceKind::InlineSubscription)
+        ++explain.subscription_url_count;
       else
-        explain.node_link_count++;
-      if (tagged.has_node)
-        tagged.link = "node:" + tagged.link;
+        ++explain.node_link_count;
       if (tagged.has_tag)
         tagged.link = "tag:" + tagged.tag + "," + tagged.link;
-      node_urls.push_back({std::move(tagged.link), source_group_id});
+      node_urls.push_back({std::move(tagged.link), static_cast<int>(index),
+                           source.kind == SourceKind::LegacyHttpNode});
     }
 
-    appendClashProviders(subscription_urls, selected_user_agent, settings,
-                         parsed, policy);
+    if (clash)
+      appendClashProviders(plan, selected_user_agent, settings, parsed, policy);
+    else
+      appendNativeRemotes(plan, parsed, policy);
     parseDirectLinks(node_urls);
-  } else {
-    std::vector<SubscriptionLinkItem> subscription_urls;
-    std::vector<RemoteNodeLinkItem> node_urls;
-    const bool loon = remote_mode == RemoteSubscriptionMode::LoonRemoteProxy;
-    const bool surfboard =
-        remote_mode == RemoteSubscriptionMode::SurfboardPolicyPath;
-    const bool quanx = remote_mode == RemoteSubscriptionMode::QuanXServerRemote;
-    for (size_t index = 0; index < urls.size(); ++index) {
-      std::string trimmed = regTrim(urls[index]);
-      TaggedLink tagged = parseTaggedLink(trimmed);
-      if (tagged.error != TaggedLink::Error::None) {
-        *status_code = 400;
-        return {true, providerLinkPrefixError(index, tagged.error)};
-      }
-      if (tagged.link.empty())
-        tagged.link = std::move(trimmed);
-      const int item_group_id = groupID++;
-      const bool remote = isHttpSubscriptionLink(
-          tagged.link, tagged.has_provider ||
-                           (!loon && !surfboard && tagged.has_interval));
-      if (tagged.has_interval && (!remote || loon)) {
-        *status_code = 400;
-        return {true, providerIntervalScopeError(index)};
-      }
-      if (tagged.has_proxy_direct) {
-        *status_code = 400;
-        return {true, providerDirectScopeError(index)};
-      }
-      if (!remote) {
-        const bool direct = isLegacyHttpProxyUri(tagged.link);
-        if (tagged.has_tag)
-          tagged.link = "tag:" + tagged.tag + "," + tagged.link;
-        node_urls.push_back({std::move(tagged.link), item_group_id, direct});
-        explain.node_link_count++;
-        continue;
-      }
-
-      if (surfboard && tagged.has_interval) {
-        *status_code = 400;
-        return {true, providerIntervalScopeError(index)};
-      }
-      if (!quanx && tagged.has_interval && tagged.interval <= 0) {
-        *status_code = 400;
-        return {true, surgePolicyPathIntervalError(index)};
-      }
-      if (hasUnsafeRemoteUrlChar(tagged.link)) {
-        *status_code = 400;
-        return {true, remoteSourceError(index, remote_mode)};
-      }
-      writeLog(LOG_LEVEL_INFO,
-               std::string("检测到 ") + remoteResourceLabel(remote_mode) +
-                   " 远程订阅：" + summarizeUrlForLog(tagged.link) +
-                   "，将由客户端更新。");
-      subscription_urls.push_back({std::move(tagged), item_group_id});
-      explain.subscription_url_count++;
-    }
-
-    appendNativeRemotes(subscription_urls, remote_mode, parsed, policy);
-    parseDirectLinks(node_urls);
-    if (quanx && subscription_urls.empty()) {
+    if (remote_mode == RemoteSubscriptionMode::QuanXServerRemote &&
+        plan.remotes.empty()) {
       remote_mode = RemoteSubscriptionMode::ServerSideParse;
       remote_reason = "no-remote-subscription";
       explain.remote_subscription_backend =

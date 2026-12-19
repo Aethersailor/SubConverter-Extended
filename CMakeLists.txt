@@ -156,6 +156,7 @@ SET(SUBCONVERTER_RUNTIME_SOURCES
     src/handler/response_micro_cache.cpp
     src/handler/subscription_flow.cpp
     src/handler/subscription_response.cpp
+    src/policy/source.cpp
     src/handler/subscription_sources.cpp
     src/handler/conversion_resource_async.cpp
     src/handler/curl_handle_pool.cpp
