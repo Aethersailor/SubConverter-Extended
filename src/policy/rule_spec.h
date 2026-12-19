@@ -8,6 +8,21 @@
 
 #include "config/ruleset.h"
 
+enum class RulesetDelivery
+{
+    ServerFetched,
+    NativeStashProvider,
+    ClashProvider
+};
+
+enum class RulesetRefreshMode
+{
+    FetchAll,
+    PreferNativeStashProviders,
+    PreferClashProviders,
+    PreferClashClassicalProviders
+};
+
 namespace subscription {
 
 enum class RuleSourceKind { Ruleset, Final, LegacyInline };

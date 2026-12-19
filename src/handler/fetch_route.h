@@ -2,20 +2,12 @@
 #define SUBCONVERTER_FETCH_ROUTE_H
 
 #include <string>
-#include <curl/curl.h>
 
 #include "handler/fetch_context.h"
 #include "handler/proxy_policy.h"
+#include "utils/http_url.h"
 
 inline constexpr char kFetchUserAgent[] = "clash.meta";
-
-struct HttpUrlTarget
-{
-    bool valid = false;
-    std::string host;
-    bool https = false;
-    unsigned port = 0;
-};
 
 enum class NoProxyDirective
 {
@@ -57,9 +49,6 @@ struct ResolvedProxyRoute
     }
 };
 
-CURLcode initializeFetchCurl();
-bool hasUrlControlCharacter(const std::string &value);
-HttpUrlTarget parseHttpUrlTarget(const std::string &url);
 ResolvedProxyRoute resolveProxyRoute(const ResolvedProxyPolicy &snapshot,
                                      const std::string &url,
                                      FetchContext context);

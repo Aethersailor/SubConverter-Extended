@@ -9,6 +9,7 @@
 #include "generator/config/nodemanip.h"
 #include "generator/config/subexport.h"
 #include "generator/template/templates.h"
+#include "handler/generator_bindings.h"
 #include "handler/subscription_route.h"
 #include "policy/group_plan.h"
 #include "policy/policy.h"
@@ -165,7 +166,7 @@ struct EffectiveSubPolicy : PolicySpec {
   template_args template_arguments;
   ProxyPolicy subscription_proxy;
 
-  const TargetOptions options{generator};
+  const TargetOptions options = bindTargetOptions(generator);
   ExecutionState execution_state{generator};
 
   PolicyView view() const & { return {*this, options}; }

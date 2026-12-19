@@ -5,70 +5,37 @@
 #include <memory>
 #include <string>
 
-#include "generator/config/subexport.h"
+#include "config/regmatch.h"
+#include "config/ruleset.h"
 
 namespace subscription {
 
 // Reference only fields needed to plan a target. The legacy exporter still
 // owns its options, so pref, template and request overrides stay visible.
 struct TargetOptions {
-private:
-  const extra_settings &generator;
-
-public:
-  explicit TargetOptions(const extra_settings &settings) : generator(settings) {}
-  TargetOptions(extra_settings &&) = delete;
-
-  const bool &enable_rule_generator = generator.enable_rule_generator;
-  const bool &overwrite_original_rules = generator.overwrite_original_rules;
-  const RegexMatchConfigs &rename_array = generator.rename_array;
-  const RegexMatchConfigs &emoji_array = generator.emoji_array;
-  const bool &add_emoji = generator.add_emoji;
-  const bool &remove_emoji = generator.remove_emoji;
-  const bool &provider_emoji_enabled = generator.provider_emoji_enabled;
-  const bool &append_proxy_type = generator.append_proxy_type;
-  const bool &nodelist = generator.nodelist;
-  const bool &sort_flag = generator.sort_flag;
-  const bool &filter_deprecated = generator.filter_deprecated;
-  const bool &clash_new_field_name = generator.clash_new_field_name;
-  const bool &clash_script = generator.clash_script;
-  const std::string &managed_config_prefix = generator.managed_config_prefix;
-  const std::string &quanx_dev_id = generator.quanx_dev_id;
-  const tribool &udp = generator.udp;
-  const tribool &tfo = generator.tfo;
-  const tribool &skip_cert_verify = generator.skip_cert_verify;
-  const tribool &tls13 = generator.tls13;
-  const bool &clash_classical_ruleset = generator.clash_classical_ruleset;
-  const std::string &sort_script = generator.sort_script;
-  const bool &provider_proxy_direct = generator.provider_proxy_direct;
-  const bool &authorized = generator.authorized;
-};
-
-// Mutable output bindings for one conversion. QuickJS ownership remains
-// with extra_settings or the lending lane, never with the policy view.
-struct ExecutionState {
-private:
-  extra_settings &generator;
-
-public:
-  explicit ExecutionState(extra_settings &settings) : generator(settings) {}
-
-  string_array &rule_prepend = generator.rule_prepend;
-  string_array &rule_append = generator.rule_append;
-  bool &use_proxy_provider = generator.use_proxy_provider;
-  std::vector<ProxyProvider> &providers = generator.providers;
-  std::vector<QuanXServerRemote> &quanx_server_remotes = generator.quanx_server_remotes;
-  std::vector<SurgePolicyPathResource> &surge_policy_paths = generator.surge_policy_paths;
-  std::vector<SurfboardPolicyPathResource> &surfboard_policy_paths = generator.surfboard_policy_paths;
-  std::vector<LoonRemoteProxyResource> &loon_remote_proxies = generator.loon_remote_proxies;
-  std::vector<StashProxyProvider> &stash_proxy_providers = generator.stash_proxy_providers;
-  bool &force_max_group_script_limited = generator.force_max_group_script_limited;
-  std::size_t &force_max_group_script_remaining_bytes = generator.force_max_group_script_remaining_bytes;
-  RuleConversionStats *&rule_stats = generator.rule_stats;
-#ifndef NO_JS_RUNTIME
-  qjs::Runtime *&js_runtime = generator.js_runtime;
-  qjs::Context *&js_context = generator.js_context;
-#endif
+  const bool &enable_rule_generator;
+  const bool &overwrite_original_rules;
+  const RegexMatchConfigs &rename_array;
+  const RegexMatchConfigs &emoji_array;
+  const bool &add_emoji;
+  const bool &remove_emoji;
+  const bool &provider_emoji_enabled;
+  const bool &append_proxy_type;
+  const bool &nodelist;
+  const bool &sort_flag;
+  const bool &filter_deprecated;
+  const bool &clash_new_field_name;
+  const bool &clash_script;
+  const std::string &managed_config_prefix;
+  const std::string &quanx_dev_id;
+  const tribool &udp;
+  const tribool &tfo;
+  const tribool &skip_cert_verify;
+  const tribool &tls13;
+  const bool &clash_classical_ruleset;
+  const std::string &sort_script;
+  const bool &provider_proxy_direct;
+  const bool &authorized;
 };
 
 struct PolicyDocument;

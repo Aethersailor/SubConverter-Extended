@@ -7,6 +7,30 @@
 #include <utility>
 #include <vector>
 
+class NodeRange {
+public:
+  explicit NodeRange(const std::string &range);
+  bool matches(int target) const;
+
+private:
+  enum class TermKind {
+    Equal,
+    Range,
+    NotEqual,
+    NotRange,
+    LessOrEqual,
+    GreaterOrEqual,
+  };
+
+  struct Term {
+    TermKind kind;
+    int first;
+    int second;
+  };
+
+  std::vector<Term> terms_;
+};
+
 enum class SelectorKind {
   Remark,
   Literal,
@@ -59,6 +83,10 @@ struct ParsedSelector {
 // The plan owns its expressions, so reordering the source storage cannot
 // invalidate them. A group retains every occurrence in document order.
 using GroupSelectors = std::vector<ParsedSelector>;
+
+bool matchRange(const std::string &range, int target);
+bool matchesRemoteSource(const ParsedSelector &selector, int group_id,
+                         const std::string &tag);
 GroupSelectors parseGroupSelectors(const std::vector<std::string> &rules);
 uint64_t selectorStorageBytes(const GroupSelectors &selectors) noexcept;
 

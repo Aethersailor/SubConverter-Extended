@@ -1,81 +1,9 @@
 #include "node_matcher.h"
 
-#include <climits>
 #include <map>
 
 #include "parser/config/proxy.h"
 #include "utils/string.h"
-
-NodeRange::NodeRange(const std::string &range) {
-  const string_array values = split(range, ",");
-  std::string range_begin_str, range_end_str;
-  static const std::string reg_num = "-?\\d+",
-                           reg_range = "(\\d+)-(\\d+)",
-                           reg_not = "\\!-?(\\d+)",
-                           reg_not_range = "\\!(\\d+)-(\\d+)",
-                           reg_less = "(\\d+)-",
-                           reg_more = "(\\d+)\\+";
-  for (const std::string &value : values) {
-    if (regMatch(value, reg_num)) {
-      terms_.push_back({TermKind::Equal, to_int(value, INT_MAX), 0});
-    } else if (regMatch(value, reg_range)) {
-      regExtract(value, reg_range, {nullptr, &range_begin_str, &range_end_str});
-      terms_.push_back({TermKind::Range,
-                        to_int(range_begin_str, INT_MAX),
-                        to_int(range_end_str, INT_MIN)});
-    } else if (regMatch(value, reg_not)) {
-      terms_.push_back({TermKind::NotEqual,
-                        to_int(regReplace(value, reg_not, "$1"), INT_MAX),
-                        0});
-    } else if (regMatch(value, reg_not_range)) {
-      // Preserve the historical two-step parse and ordered overwrite
-      // behavior instead of redefining the range grammar in this change.
-      regExtract(value, reg_range, {nullptr, &range_begin_str, &range_end_str});
-      terms_.push_back({TermKind::NotRange,
-                        to_int(range_begin_str, INT_MAX),
-                        to_int(range_end_str, INT_MIN)});
-    } else if (regMatch(value, reg_less)) {
-      terms_.push_back({TermKind::LessOrEqual,
-                        to_int(regReplace(value, reg_less, "$1"), INT_MAX),
-                        0});
-    } else if (regMatch(value, reg_more)) {
-      terms_.push_back({TermKind::GreaterOrEqual,
-                        to_int(regReplace(value, reg_more, "$1"), INT_MIN),
-                        0});
-    }
-  }
-}
-
-bool NodeRange::matches(int target) const {
-  bool match = false;
-  for (const Term &term : terms_) {
-    switch (term.kind) {
-    case TermKind::Equal:
-      if (term.first == target)
-        match = true;
-      break;
-    case TermKind::Range:
-      if (target >= term.first && target <= term.second)
-        match = true;
-      break;
-    case TermKind::NotEqual:
-      match = term.first != target;
-      break;
-    case TermKind::NotRange:
-      match = !(target >= term.first && target <= term.second);
-      break;
-    case TermKind::LessOrEqual:
-      if (term.first >= target)
-        match = true;
-      break;
-    case TermKind::GreaterOrEqual:
-      if (term.first <= target)
-        match = true;
-      break;
-    }
-  }
-  return match;
-}
 
 NodeMatcher::NodeMatcher(const std::string &rule, CompiledRegexMode mode)
     : NodeMatcher(ParsedSelector(rule), mode) {}
@@ -144,17 +72,4 @@ bool NodeMatcher::matchesSelector(const Proxy &node) {
     return selector_regex_ && selector_regex_->matches(node.Hostname);
   }
   return false;
-}
-
-bool matchRange(const std::string &range, int target) {
-  return NodeRange(range).matches(target);
-}
-
-bool matchesRemoteSource(const ParsedSelector &selector, int group_id,
-                         const std::string &tag) {
-  if (!selector.isSource())
-    return selector.kind == SelectorKind::Remark;
-  if (selector.kind == SelectorKind::GroupId)
-    return matchRange(selector.target, group_id);
-  return !tag.empty() && regFind(tag, selector.target);
 }

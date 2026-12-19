@@ -10,33 +10,6 @@
 
 struct Proxy;
 
-bool matchesRemoteSource(const ParsedSelector &selector, int group_id,
-                         const std::string &tag);
-
-class NodeRange {
-public:
-  explicit NodeRange(const std::string &range);
-  bool matches(int target) const;
-
-private:
-  enum class TermKind {
-    Equal,
-    Range,
-    NotEqual,
-    NotRange,
-    LessOrEqual,
-    GreaterOrEqual,
-  };
-
-  struct Term {
-    TermKind kind;
-    int first;
-    int second;
-  };
-
-  std::vector<Term> terms_;
-};
-
 class NodeMatcher {
 public:
   explicit NodeMatcher(const std::string &rule,

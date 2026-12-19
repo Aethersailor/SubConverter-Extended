@@ -6,7 +6,6 @@
 #include <string_view>
 #include <vector>
 
-#include "generator/config/ruleconvert.h"
 #include "policy/rule_spec.h"
 #include "policy/target_kind.h"
 

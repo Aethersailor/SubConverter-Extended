@@ -4,8 +4,7 @@
 #include <string>
 #include <string_view>
 
-#include "generator/config/nodemanip.h"
-#include "generator/config/subexport.h"
+#include "policy/node.h"
 #include "policy/source.h"
 #include "policy/surge.h"
 #include "policy/target_kind.h"

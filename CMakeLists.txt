@@ -163,6 +163,7 @@ SET(SUBCONVERTER_RUNTIME_SOURCES
     src/policy/document.cpp
     src/policy/rule_plan.cpp
     src/policy/source.cpp
+    src/policy/source_plan.cpp
     src/policy/target.cpp
     src/handler/subscription_sources.cpp
     src/handler/conversion_resource_async.cpp
@@ -204,6 +205,7 @@ SET(SUBCONVERTER_RUNTIME_SOURCES
     src/utils/base64/base64.cpp
     src/utils/codepage.cpp
     src/utils/file.cpp
+    src/utils/http_url.cpp
     src/utils/logger.cpp
     src/utils/md5/md5.cpp
     src/utils/network.cpp

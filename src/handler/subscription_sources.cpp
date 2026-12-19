@@ -2,15 +2,14 @@
 
 #include <algorithm>
 #include <iterator>
-#include <unordered_set>
-#include "generator/config/node_matcher.h"
+#include <utility>
+
 #include "handler/import_lines.h"
 #include "handler/settings_view.h"
 #include "handler/webget.h"
-#include "parser/mihomo_scheme_utils.h"
 #include "parser/subparser.h"
 #include "parser/subscription_userinfo.h"
-#include "policy/group_projection.h"
+#include "policy/source_plan.h"
 #include "script/script_quickjs.h"
 #include "utils/file.h"
 #include "utils/logger.h"
@@ -19,8 +18,7 @@
 #include "utils/redact.h"
 #include "utils/regexp.h"
 #include "utils/stl_extra.h"
-#include "utils/string_hash.h"
-#include "utils/urlencode.h"
+#include "utils/string.h"
 
 namespace subscription {
 
@@ -43,10 +41,6 @@ static std::string buildProviderRemarkFilter(const string_array &rules) {
     return valid_rules.front();
 
   return "(" + join(valid_rules, ")|(") + ")";
-}
-
-static std::string defaultProviderName(const std::string &decoded_url) {
-  return "Provider_" + toUpper(getMD5(decoded_url).substr(0, 6));
 }
 
 static std::string providerIntervalScopeError(size_t item_index) {
@@ -108,459 +102,23 @@ static std::string surgePolicyPathIntervalError(size_t item_index) {
          " 个 Surge policy-path 项的 interval: 必须大于 0；省略该前缀可使用客户端默认值。";
 }
 
-static constexpr size_t kProviderNameMaxLen = 64;
-
-static bool isWindowsReservedName(const std::string &name) {
-  if (name.empty())
-    return false;
-  std::string trimmed = trimWhitespace(name, true, true);
-  trimmed = trimOf(trimmed, '.', true, true);
-  if (trimmed.empty())
-    return false;
-  std::string upper = toUpper(trimmed);
-  string_size dot_pos = upper.find('.');
-  std::string base =
-      dot_pos == std::string::npos ? upper : upper.substr(0, dot_pos);
-  static const std::unordered_set<std::string> reserved = {
-      "CON",  "PRN",  "AUX",  "NUL",  "COM1", "COM2", "COM3", "COM4",
-      "COM5", "COM6", "COM7", "COM8", "COM9", "LPT1", "LPT2", "LPT3",
-      "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9"};
-  return reserved.find(base) != reserved.end();
-}
-
-static std::string sanitizeProviderName(const std::string &input) {
-  std::string name = trimWhitespace(input, true, true);
-  if (name.empty())
-    return "";
-
-  std::string cleaned;
-  cleaned.reserve(name.size());
-  bool last_was_underscore = false;
-  char last_out = '\0';
-
-  for (unsigned char c : name) {
-    bool invalid = false;
-    if (c < 0x20 || c == 0x7F)
-      invalid = true;
-    if (!invalid) {
-      switch (c) {
-      case '<':
-      case '>':
-      case ':':
-      case '"':
-      case '/':
-      case '\\':
-      case '|':
-      case '?':
-      case '*':
-        invalid = true;
-        break;
-      default:
-        break;
-      }
-    }
-    if (!invalid && c == '.' && last_out == '.')
-      invalid = true;
-    if (!invalid && c == '_')
-      invalid = true;
-
-    if (invalid) {
-      if (!last_was_underscore) {
-        cleaned.push_back('_');
-        last_was_underscore = true;
-        last_out = '_';
-      }
-      continue;
-    }
-
-    cleaned.push_back(static_cast<char>(c));
-    last_was_underscore = false;
-    last_out = static_cast<char>(c);
-  }
-
-  cleaned = trimWhitespace(cleaned, true, true);
-  cleaned = trimOf(cleaned, '.', true, true);
-  if (cleaned.empty() || isWindowsReservedName(cleaned))
-    return "";
-
-  cleaned = truncateUtf8(cleaned, kProviderNameMaxLen);
-  cleaned = trimOf(cleaned, '.', true, true);
-  if (cleaned.empty() || isWindowsReservedName(cleaned))
-    return "";
-
-  return cleaned;
-}
-
-static std::string sanitizeRemoteResourceName(const std::string &input) {
-  std::string tag = sanitizeProviderName(input);
-  std::replace(tag.begin(), tag.end(), ',', '_');
-  std::replace(tag.begin(), tag.end(), '=', '_');
-  tag = trimWhitespace(tag, true, true);
-  return tag;
-}
-
-struct RemoteResourceNames {
-  std::unordered_set<std::string> reserved;
-  size_t generated_index = 0;
-
-  struct Name {
-    std::string value;
-    bool suffixed;
-  };
-
-  Name reserve(const SourceSpec &source, RemoteSubscriptionMode mode) {
-    const bool stash = mode == RemoteSubscriptionMode::StashProxyProvider;
-    std::string base = sanitizeRemoteResourceName(source.options().provider);
-    if (base.empty()) {
-      if (mode == RemoteSubscriptionMode::QuanXServerRemote)
-        base = defaultProviderName(source.link());
-      else
-        base = std::string(stash ? "SubConverter_Provider_"
-                                 : "SubConverter_Remote_") +
-               std::to_string(++generated_index);
-    }
-
-    const auto try_reserve = [&](const std::string &name) {
-      return stash ? reserved.insert(toLower(name)).second
-                   : reserved.insert(name).second;
-    };
-    if (try_reserve(base))
-      return {std::move(base), false};
-    for (size_t index = 1;; ++index) {
-      const std::string suffix = "_" + std::to_string(index);
-      std::string candidate =
-          truncateUtf8(base, kProviderNameMaxLen - suffix.size()) + suffix;
-      if (try_reserve(candidate))
-        return {std::move(candidate), true};
-    }
-  }
-};
-
-struct PlannedRemote {
-  size_t index;
-  RemoteResourceNames::Name selection;
-};
-
-struct SourceDeliveryPlan {
-  SourceCatalog sources;
-  std::vector<PlannedRemote> remotes;
-  RemoteSubscriptionMode mode;
-  std::string reason = "target-default";
-  bool native_target;
-};
-
-static bool hasUnsafeRemoteUrlChar(const std::string &url) {
-  return std::any_of(url.begin(), url.end(), [](unsigned char ch) {
-    return ch <= 0x20 || ch == 0x7f;
-  });
-}
-
-static bool remotePolicyRegexIsSafe(const std::string &pattern) {
-  return pattern.find(',') == std::string::npos &&
-         std::none_of(pattern.begin(), pattern.end(), [](unsigned char ch) {
-           return ch < 0x20 || ch == 0x7f;
-         });
-}
-
-static bool policyPathRegexIsSafe(const std::string &pattern) {
-  return pattern.find('"') == std::string::npos &&
-         std::none_of(pattern.begin(), pattern.end(), [](unsigned char ch) {
-           return ch < 0x20 || ch == 0x7f;
-         });
-}
-
-static const char *remoteSelectorError(const ParsedSelector &selector,
-                                       bool (*safe)(const std::string &)) {
-  if (selector.isSource()) {
-    if (selector.kind == SelectorKind::Group && !regValid(selector.target))
-      return "invalid-group-regex";
-    if (selector.pattern.empty())
-      return nullptr;
-  } else if (selector.kind != SelectorKind::Remark) {
-    return "unsupported-group-selector";
-  }
-  const auto &pattern = selector.remarkPattern();
-  if (!safe(pattern) || !regValid(pattern))
-    return "unsafe-group-regex";
-  return nullptr;
-}
-
-static std::string quanxRemoteCapabilityReason(
-    const TargetPlan &target, const GroupPlan &groups,
-    const Settings &settings, const SourceCatalog &sources) {
-  const auto &policy = target.policy.spec;
-  const auto &ext = target.policy.target;
-  for (const auto &source : sources) {
-    if (source.kind == SourceKind::Import)
-      return "imported-source-list";
-  }
-  if (!policy.include_remarks.empty() || !policy.exclude_remarks.empty())
-    return "node-filters";
-  if (!ext.rename_array.empty())
-    return "provider-rename";
-  if (target.group_override)
-    return "group-override";
-  if (ext.add_emoji || ext.remove_emoji || ext.append_proxy_type ||
-      ext.sort_flag || ext.filter_deprecated || !settings.filterScript.empty())
-    return "node-transform";
-  if (!ext.udp.is_undef() || !ext.tfo.is_undef() ||
-      !ext.skip_cert_verify.is_undef() || !ext.tls13.is_undef())
-    return "node-option-override";
-
-  for (const auto &[group, projection, selectors] : groups.entries()) {
-    if (projection.remote == RemoteGroupPolicy::Skip)
-      continue;
-
-    size_t dynamic_rule_count = 0;
-    for (const auto &selector : selectors) {
-      if (selector.isRemoteLiteral())
-        continue;
-      if (const char *reason =
-              remoteSelectorError(selector, remotePolicyRegexIsSafe))
-        return reason;
-      if (++dynamic_rule_count > 1)
-        return "multiple-group-selectors";
-    }
-    if (!group.UsingProvider.empty() && dynamic_rule_count)
-      return "provider-and-rule-selectors";
-  }
-  return "native-capable";
-}
-
-static const char *remoteNodeFallbackReason(const TargetPlan &target) {
-  const auto &policy = target.policy.spec;
-  if (policy.requested_remote_node_filter)
-    return "node-filters";
-  if (policy.requested_remote_node_rename)
-    return "provider-rename";
-  if (target.group_override)
-    return "group-override";
-  if (policy.requested_remote_node_transform)
-    return "node-transform";
-  if (policy.requested_remote_node_option_override)
-    return "node-option-override";
-  return nullptr;
-}
-
-static std::string policyPathCapabilityReason(
-    const TargetPlan &target, const GroupPlan &groups,
-    const Settings &settings, const SourceCatalog &sources) {
-  const auto mode = target.client.remote_subscription_mode;
-  const bool surfboard = mode == RemoteSubscriptionMode::SurfboardPolicyPath;
-  if ((surfboard && !settings.surfboardPolicyPath) ||
-      (!surfboard && !settings.surgePolicyPath))
-    return "disabled-by-config";
-  if (!surfboard && target.version < 3)
-    return "unsupported-target-version";
-
-  size_t remote_subscription_count = 0;
-  int remote_group_id = -1;
-  for (size_t index = 0; index < sources.size(); ++index) {
-    const auto &source = sources[index];
-    if (source.kind == SourceKind::Import)
-      return "imported-source-list";
-    if (surfboard && source.options().has_interval)
-      return "unsupported-update-interval";
-    if (source.options().error == TaggedLink::Error::None &&
-        source.kind == SourceKind::RemoteSubscription) {
-      ++remote_subscription_count;
-      remote_group_id = static_cast<int>(index);
-    }
-  }
-  if (remote_subscription_count == 0)
-    return "no-remote-subscription";
-  if (remote_subscription_count > 1)
-    return "multiple-remote-subscriptions";
-
-  if (const char *reason = remoteNodeFallbackReason(target))
-    return reason;
-
-  const auto &subscription = sources[remote_group_id].options();
-  bool selects_remote_subscription = false;
-  for (const auto &[group, projection, selectors] : groups.entries()) {
-    size_t dynamic_rule_count = 0;
-    for (const auto &selector : selectors) {
-      if (selector.isRemoteLiteral())
-        continue;
-      if (const char *reason =
-              remoteSelectorError(selector, policyPathRegexIsSafe))
-        return reason;
-      if (matchesRemoteSource(selector, remote_group_id, subscription.tag))
-        selects_remote_subscription = true;
-      // A second dynamic selector cannot share the same policy-path filter.
-      if (++dynamic_rule_count > 1)
-        return "multiple-group-selectors";
-    }
-
-    if (!group.UsingProvider.empty()) {
-      if (dynamic_rule_count)
-        return "provider-and-rule-selectors";
-      if (!subscription.provider.empty() &&
-          std::find(group.UsingProvider.begin(), group.UsingProvider.end(),
-                    subscription.provider) != group.UsingProvider.end())
-        selects_remote_subscription = true;
-    }
-    if (projection.remote == RemoteGroupPolicy::RejectDynamic &&
-        (dynamic_rule_count || !group.UsingProvider.empty()))
-      return "unsupported-group-type";
-  }
-
-  return selects_remote_subscription ? "native-capable"
-                                     : "no-remote-policy-group";
-}
-
-static std::string namedRemoteCapabilityReason(
-    const TargetPlan &target, const GroupPlan &groups,
-    const Settings &settings, SourceDeliveryPlan &plan) {
-  const bool stash = plan.mode == RemoteSubscriptionMode::StashProxyProvider;
-  if (!stash && !settings.loonRemoteProxy)
-    return "disabled-by-config";
-  if (stash && target.explicit_provider_direct)
-    return "unsupported-provider-proxy";
-
-  auto &remotes = plan.remotes;
-  RemoteResourceNames names;
-  for (size_t index = 0; index < plan.sources.size(); ++index) {
-    const auto &source = plan.sources[index];
-    const auto &tagged = source.options();
-    if (source.kind == SourceKind::Import)
-      return "imported-source-list";
-    if (stash && tagged.has_proxy_direct)
-      return "unsupported-provider-proxy";
-    if (tagged.has_interval && !stash)
-      return "unsupported-update-interval";
-    if (tagged.has_interval && tagged.interval <= 0)
-      return "invalid-update-interval";
-    if (tagged.error == TaggedLink::Error::None &&
-        source.kind == SourceKind::RemoteSubscription)
-      remotes.push_back({index, names.reserve(source, plan.mode)});
-  }
-  if (remotes.empty())
-    return "no-remote-subscription";
-
-  if (const char *reason = remoteNodeFallbackReason(target))
-    return reason;
-
-  // The built-in Stash base attaches all providers to its Proxy selector.
-  if (stash && groups.entries().empty())
-    return "native-capable";
-
-  bool selects_remote = false;
-  for (const auto &[group, projection, selectors] : groups.entries()) {
-    if (projection.remote == RemoteGroupPolicy::Reject)
-      return "unsupported-group-type";
-    size_t dynamic_selector_count = 0;
-    for (const auto &selector : selectors) {
-      if (selector.isRemoteLiteral() || mihomo::isHttpSchemeLink(selector.original))
-        continue;
-      const auto safe = stash ? remotePolicyRegexIsSafe : policyPathRegexIsSafe;
-      if (const char *reason = remoteSelectorError(selector, safe))
-        return reason;
-      if (++dynamic_selector_count > 1 && stash)
-        return "multiple-group-selectors";
-      if (std::any_of(remotes.begin(), remotes.end(), [&](const auto &remote) {
-            return matchesRemoteSource(selector, static_cast<int>(remote.index),
-                                       plan.sources[remote.index].options().tag);
-          }))
-        selects_remote = true;
-    }
-
-    if (stash && !group.UsingProvider.empty() && dynamic_selector_count)
-      return "provider-and-rule-selectors";
-    for (const std::string &provider : group.UsingProvider) {
-      const std::string sanitized = sanitizeRemoteResourceName(provider);
-      if (std::any_of(remotes.begin(), remotes.end(), [&](const auto &remote) {
-            // A generated Loon suffix is addressable only by its exact
-            // spelling. Sanitizing a different selector can create a false hit.
-            return provider == plan.sources[remote.index].options().provider ||
-                   provider == remote.selection.value ||
-                   ((stash || !remote.selection.suffixed) &&
-                    sanitized == remote.selection.value);
-          }))
-        selects_remote = true;
-    }
-
-    if (projection.remote == RemoteGroupPolicy::RejectDynamic &&
-        (dynamic_selector_count || !group.UsingProvider.empty()))
-      return "unsupported-group-type";
-  }
-
-  return selects_remote ? "native-capable" : "no-remote-policy-group";
-}
-
-// Plan with the original group indexes. A native fallback still needs the
-// original spellings for imports and the legacy provider-prefix rules.
-static SourceDeliveryPlan planSources(SourceCatalog sources,
-                                      const TargetPlan &target,
-                                      const GroupPlan &groups,
-                                      const Settings &settings) {
-  const auto mode = target.client.remote_subscription_mode;
-  SourceDeliveryPlan plan;
-  plan.mode = mode;
-  plan.native_target = target.client.nativeRemote();
-  plan.sources = std::move(sources);
-  if (target.policy.target.nodelist) {
-    plan.mode = RemoteSubscriptionMode::ServerSideParse;
-    plan.reason = "list-mode";
-    return plan;
-  }
-
-  if (!target.policy.spec.prefer_native) {
-    plan.mode = RemoteSubscriptionMode::ServerSideParse;
-    plan.reason = "disabled-by-policy";
-    return plan;
-  }
-
-  if (plan.native_target) {
-    if (mode == RemoteSubscriptionMode::QuanXServerRemote)
-      plan.reason = quanxRemoteCapabilityReason(target, groups, settings, plan.sources);
-    else if (mode == RemoteSubscriptionMode::SurgePolicyPath ||
-             mode == RemoteSubscriptionMode::SurfboardPolicyPath)
-      plan.reason = policyPathCapabilityReason(target, groups, settings, plan.sources);
-    else
-      plan.reason = namedRemoteCapabilityReason(target, groups, settings, plan);
-    if (plan.reason != "native-capable") {
-      plan.mode = RemoteSubscriptionMode::ServerSideParse;
-      plan.remotes.clear();
-      return plan;
-    }
-  }
-
-  // Loon and Stash already reserved names while resolving group references.
-  if (mode != RemoteSubscriptionMode::ServerSideParse &&
-      mode != RemoteSubscriptionMode::LoonRemoteProxy &&
-      mode != RemoteSubscriptionMode::StashProxyProvider) {
-    for (size_t index = 0; index < plan.sources.size(); ++index)
-      if (plan.sources[index].kind == SourceKind::RemoteSubscription)
-        plan.remotes.push_back({index, {}});
-  }
-  return plan;
-}
-
 // Scope and syntax errors here follow configured inserts. The special UA,
 // dialer-proxy and node checks in prepareConversionRequest remain earlier.
-static std::string validateSource(const SourceSpec &source, size_t index,
-                                  RemoteSubscriptionMode mode) {
-  const auto &tagged = source.options();
-  if (tagged.error != TaggedLink::Error::None)
-    return providerLinkPrefixError(index, tagged.error);
-  const bool remote = mode != RemoteSubscriptionMode::ServerSideParse &&
-                      source.kind == SourceKind::RemoteSubscription;
-  if (remote && mode == RemoteSubscriptionMode::ClashProxyProvider)
-    return {};
-  if (tagged.has_interval &&
-      (!remote || mode == RemoteSubscriptionMode::LoonRemoteProxy))
+static std::string sourceErrorMessage(SourceError error, const SourceSpec &source,
+                                      size_t index, RemoteSubscriptionMode mode) {
+  switch (error) {
+  case SourceError::Prefix:
+    return providerLinkPrefixError(index, source.options().error);
+  case SourceError::IntervalScope:
     return providerIntervalScopeError(index);
-  if (tagged.has_proxy_direct)
+  case SourceError::ProxyDirectScope:
     return providerDirectScopeError(index);
-  if (remote) {
-    if (mode == RemoteSubscriptionMode::SurfboardPolicyPath && tagged.has_interval)
-      return providerIntervalScopeError(index);
-    if (mode != RemoteSubscriptionMode::QuanXServerRemote &&
-        tagged.has_interval && tagged.interval <= 0)
-      return surgePolicyPathIntervalError(index);
-    if (hasUnsafeRemoteUrlChar(source.link()))
-      return remoteSourceError(index, mode);
+  case SourceError::PolicyPathInterval:
+    return surgePolicyPathIntervalError(index);
+  case SourceError::UnsafeRemoteUrl:
+    return remoteSourceError(index, mode);
+  case SourceError::None:
+    return {};
   }
   return {};
 }
@@ -588,46 +146,14 @@ static void appendClashProviders(
   const std::string exclude_filter =
       buildProviderRemarkFilter(policy.exclude_remarks);
   const bool inherit_user_agent = parsed.target_descriptor->providerUserAgent();
-  std::unordered_set<std::string> provider_names;
-  auto reserve_provider_name = [&](const std::string &base) {
-    std::string base_name = truncateUtf8(base, kProviderNameMaxLen);
-    base_name = trimOf(base_name, '.', true, true);
-    if (base_name.empty())
-      base_name = "Provider";
-    if (provider_names.insert(base_name).second)
-      return base_name;
-    int index = 1;
-    while (true) {
-      std::string suffix = "_" + std::to_string(index);
-      size_t max_base = kProviderNameMaxLen > suffix.size()
-                            ? kProviderNameMaxLen - suffix.size()
-                            : 0;
-      std::string prefix = truncateUtf8(base_name, max_base);
-      prefix = trimOf(prefix, '.', true, true);
-      if (prefix.empty())
-        prefix = truncateUtf8("Provider", max_base);
-      std::string candidate = prefix + suffix;
-      if (provider_names.insert(candidate).second)
-        return candidate;
-      index++;
-    }
-  };
 
   size_t generated_explain_provider_index = 0;
   ext.providers.reserve(ext.providers.size() + plan.remotes.size());
-  for (const auto &remote : plan.remotes) {
+  for (auto &remote : plan.remotes) {
     auto item = plan.sources[remote.index].takeLink();
     const int group_id = static_cast<int>(remote.index);
     ProxyProvider &provider = ext.providers.emplace_back();
-    std::string base_name = sanitizeProviderName(item.provider);
-    const bool generated_provider_name = base_name.empty();
-    // Trimming dots can expose whitespace. Preserve the second normalization.
-    if (!generated_provider_name && base_name != item.provider)
-      base_name = sanitizeProviderName(base_name);
-    if (base_name.empty())
-      base_name = item.link_decoded ? defaultProviderName(item.link)
-                                    : defaultProviderName(urlDecode(item.link));
-    provider.name = reserve_provider_name(base_name);
+    provider.name = std::move(remote.selection.value);
     provider.tag = std::move(item.tag);
     provider.dialer_proxy = std::move(item.dialer_proxy);
     // Transport and prefix decoding is complete; preserve URL escapes.
@@ -666,8 +192,8 @@ static void appendClashProviders(
 
     if (parsed.explain_mode) {
       SubExplainProvider explain_provider;
-      explain_provider.name_generated = generated_provider_name;
-      if (generated_provider_name) {
+      explain_provider.name_generated = remote.selection.generated;
+      if (explain_provider.name_generated) {
         // Generated names can contain URL details that explain mode redacts.
         const std::string safe_name =
             "Provider_Auto_" +
@@ -697,12 +223,7 @@ static void appendNativeRemotes(SourceDeliveryPlan &plan,
                                 ParsedSubRequest &parsed,
                                 const PolicySpec &policy, ExecutionState &ext) {
   const auto mode = plan.mode;
-  RemoteResourceNames names;
   for (auto &[index, selection] : plan.remotes) {
-    // QuanX has no name-based preflight. Allocate aliases only once all
-    // sources have passed validation, including any preceding inserts.
-    if (mode == RemoteSubscriptionMode::QuanXServerRemote)
-      selection = names.reserve(plan.sources[index], mode);
     auto item = plan.sources[index].takeLink();
     const int group_id = static_cast<int>(index);
     if (mode == RemoteSubscriptionMode::QuanXServerRemote) {
@@ -835,12 +356,14 @@ SubStageResponse processSubscriptionNodes(
   size_t source_failures = 0;
   NodeParserStats parser_stats;
 
-  auto plan = planSources(
-      classifySources(target.sources, target.client.remote_subscription_mode),
-      target, *policy.groups, settings);
+  auto plan = planSources(target, *policy.groups,
+                          {.surge_policy_path = settings.surgePolicyPath,
+                           .surfboard_policy_path = settings.surfboardPolicyPath,
+                           .loon_remote_proxy = settings.loonRemoteProxy,
+                           .has_filter_script = !settings.filterScript.empty()});
   const bool native_remote_target = plan.native_target;
-  auto remote_mode = plan.mode;
-  std::string remote_reason = plan.reason;
+  auto &remote_mode = plan.mode;
+  auto &remote_reason = plan.reason;
   explain.remote_subscription_backend = remoteSubscriptionModeName(remote_mode);
   explain.remote_subscription_reason = remote_reason;
 
@@ -1023,10 +546,10 @@ SubStageResponse processSubscriptionNodes(
       return {true, "Provider options require native subscription delivery.\n"
                     "指定的 Provider 选项需要启用客户端原生订阅。"};
     }
-    std::string error = validateSource(source, index, remote_mode);
-    if (!error.empty()) {
+    const auto error = validateSource(source, remote_mode);
+    if (error != SourceError::None) {
       *status_code = 400;
-      return {true, std::move(error)};
+      return {true, sourceErrorMessage(error, source, index, remote_mode)};
     }
   }
 
@@ -1151,6 +674,7 @@ SubStageResponse processSubscriptionNodes(
                            source.kind == SourceKind::LegacyHttpNode});
     }
 
+    assignRemoteNames(plan);
     if (clash)
       appendClashProviders(plan, selected_user_agent, settings, parsed, view, ext);
     else

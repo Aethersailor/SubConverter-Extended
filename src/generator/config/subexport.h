@@ -16,6 +16,7 @@
 #include "config/proxy_provider_direct.h"
 #include "config/regmatch.h"
 #include "parser/config/proxy.h"
+#include "policy/node.h"
 #include "ruleconvert.h"
 #include "utils/ini_reader/ini_reader.h"
 #include "utils/string.h"
@@ -104,18 +105,6 @@ struct TargetGenerationStats {
     return count;
   }
 };
-
-using SingleLinkTypes = std::uint32_t;
-namespace SingleLinkType {
-constexpr SingleLinkTypes Shadowsocks = 1U << 0;
-constexpr SingleLinkTypes ShadowsocksR = 1U << 1;
-constexpr SingleLinkTypes VMess = 1U << 2;
-constexpr SingleLinkTypes Trojan = 1U << 3;
-constexpr SingleLinkTypes Hysteria2 = 1U << 4;
-constexpr SingleLinkTypes VLESS = 1U << 5;
-constexpr SingleLinkTypes Mixed = Shadowsocks | ShadowsocksR | VMess | Trojan |
-                                  Hysteria2 | VLESS;
-} // namespace SingleLinkType
 
 enum class V2RayClientTarget { V2RayN, V2RayNG };
 

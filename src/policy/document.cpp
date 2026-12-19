@@ -9,7 +9,7 @@
 #include <yaml-cpp/eventhandler.h>
 #include <yaml-cpp/yaml.h>
 
-#include "handler/fetch_route.h"
+#include "utils/http_url.h"
 #include "utils/regexp.h"
 
 namespace subscription {
@@ -115,7 +115,7 @@ std::string location(const Node &node, bool allow_local = false) {
     const auto end = value.find_first_of("/?#", host);
     const auto authority = std::string_view(value).substr(host, end - host);
     require(!authority.empty() && !authority.ends_with(':') &&
-            value.find(' ') == std::string::npos && parseHttpUrlTarget(value).valid);
+            value.find(' ') == std::string::npos && isValidHttpUrl(value));
   } else {
     require(allow_local && value.front() != '/' && value.back() != '/' &&
             value.find(':') == std::string::npos && !value.starts_with("!!") &&

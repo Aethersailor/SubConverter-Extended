@@ -14,22 +14,8 @@
 #include <rapidjson/document.h>
 
 #include "config/ruleset.h"
+#include "policy/rule_spec.h"
 #include "utils/ini_reader/ini_reader.h"
-
-enum class RulesetDelivery
-{
-    ServerFetched,
-    NativeStashProvider,
-    ClashProvider
-};
-
-enum class RulesetRefreshMode
-{
-    FetchAll,
-    PreferNativeStashProviders,
-    PreferClashProviders,
-    PreferClashClassicalProviders
-};
 
 struct RulesetContent
 {

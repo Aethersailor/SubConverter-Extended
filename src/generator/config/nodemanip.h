@@ -16,15 +16,11 @@
 #include "handler/fetch_context.h"
 #include "handler/proxy_policy.h"
 #include "parser/config/proxy.h"
+#include "policy/node.h"
 #include "utils/map_extra.h"
 #include "utils/string.h"
 
 struct extra_settings;
-
-enum class NodeParserMode {
-    LegacyOnly,
-    MihomoOnly,
-};
 
 struct NodeParserStats {
     std::size_t invocations = 0;
