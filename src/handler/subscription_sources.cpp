@@ -285,9 +285,10 @@ static const char *remoteSelectorError(const ParsedSelector &selector,
 }
 
 static std::string quanxRemoteCapabilityReason(
-    const ParsedSubRequest &parsed, const EffectiveSubPolicy &policy,
-    const Settings &settings, const SourceCatalog &sources) {
-  const extra_settings &ext = policy.generator;
+    const ParsedSubRequest &parsed, PolicyView view, const Settings &settings,
+    const SourceCatalog &sources) {
+  const auto &policy = view.spec;
+  const auto &ext = view.target;
   for (const auto &source : sources) {
     if (source.kind == SourceKind::Import)
       return "imported-source-list";
@@ -329,7 +330,7 @@ static std::string quanxRemoteCapabilityReason(
 }
 
 static const char *remoteNodeFallbackReason(const ParsedSubRequest &parsed,
-                                            const EffectiveSubPolicy &policy) {
+                                            const PolicySpec &policy) {
   if (policy.requested_remote_node_filter)
     return "node-filters";
   if (policy.requested_remote_node_rename)
@@ -344,7 +345,7 @@ static const char *remoteNodeFallbackReason(const ParsedSubRequest &parsed,
 }
 
 static std::string policyPathCapabilityReason(
-    const ParsedSubRequest &parsed, const EffectiveSubPolicy &policy,
+    const ParsedSubRequest &parsed, const PolicySpec &policy,
     const Settings &settings, RemoteSubscriptionMode mode,
     const SourceCatalog &sources) {
   const bool surfboard = mode == RemoteSubscriptionMode::SurfboardPolicyPath;
@@ -414,7 +415,7 @@ static std::string policyPathCapabilityReason(
 }
 
 static std::string namedRemoteCapabilityReason(
-    const ParsedSubRequest &parsed, const EffectiveSubPolicy &policy,
+    const ParsedSubRequest &parsed, const PolicySpec &policy,
     const Settings &settings, SourceDeliveryPlan &plan) {
   const bool stash = plan.mode == RemoteSubscriptionMode::StashProxyProvider;
   if (!stash && !settings.loonRemoteProxy)
@@ -499,7 +500,7 @@ static std::string namedRemoteCapabilityReason(
 // original spellings for imports and the legacy provider-prefix rules.
 static SourceDeliveryPlan planSources(SourceCatalog sources,
                                       const ParsedSubRequest &parsed,
-                                      const EffectiveSubPolicy &policy,
+                                      PolicyView view,
                                       const Settings &settings) {
   const auto mode = parsed.target_descriptor->remote_subscription_mode;
   SourceDeliveryPlan plan;
@@ -507,7 +508,7 @@ static SourceDeliveryPlan planSources(SourceCatalog sources,
   plan.native_target = mode != RemoteSubscriptionMode::ServerSideParse &&
                        mode != RemoteSubscriptionMode::ClashProxyProvider;
   plan.sources = std::move(sources);
-  if (policy.generator.nodelist) {
+  if (view.target.nodelist) {
     plan.mode = RemoteSubscriptionMode::ServerSideParse;
     plan.reason = "list-mode";
     return plan;
@@ -516,13 +517,13 @@ static SourceDeliveryPlan planSources(SourceCatalog sources,
   if (plan.native_target) {
     if (mode == RemoteSubscriptionMode::QuanXServerRemote)
       plan.reason =
-          quanxRemoteCapabilityReason(parsed, policy, settings, plan.sources);
+          quanxRemoteCapabilityReason(parsed, view, settings, plan.sources);
     else if (mode == RemoteSubscriptionMode::SurgePolicyPath ||
              mode == RemoteSubscriptionMode::SurfboardPolicyPath)
-      plan.reason = policyPathCapabilityReason(parsed, policy, settings, mode,
+      plan.reason = policyPathCapabilityReason(parsed, view.spec, settings, mode,
                                                plan.sources);
     else
-      plan.reason = namedRemoteCapabilityReason(parsed, policy, settings, plan);
+      plan.reason = namedRemoteCapabilityReason(parsed, view.spec, settings, plan);
     if (plan.reason != "native-capable") {
       plan.mode = RemoteSubscriptionMode::ServerSideParse;
       plan.remotes.clear();
@@ -578,8 +579,8 @@ struct RemoteNodeLinkItem {
 static void appendClashProviders(
     SourceDeliveryPlan &plan, const std::string &selected_user_agent,
     const Settings &settings,
-    ParsedSubRequest &parsed, EffectiveSubPolicy &policy) {
-  extra_settings &ext = policy.generator;
+    ParsedSubRequest &parsed, PolicyView view, ExecutionState &ext) {
+  const auto &policy = view.spec;
   if (plan.remotes.empty()) {
     writeLog(LOG_LEVEL_INFO, "未检测到订阅 URL，禁用 proxy-provider 模式。");
     ext.use_proxy_provider = false;
@@ -640,7 +641,7 @@ static void appendClashProviders(
         item.has_interval ? item.interval : settings.proxyProviderInterval);
     provider.proxy_direct =
         item.has_proxy_direct ? item.proxy_direct
-                              : ext.provider_proxy_direct;
+                              : view.target.provider_proxy_direct;
     provider.groupId = group_id;
     provider.user_agent_explicit = item.has_user_agent;
     if (item.has_user_agent) {
@@ -699,8 +700,7 @@ static void appendClashProviders(
 
 static void appendNativeRemotes(SourceDeliveryPlan &plan,
                                 ParsedSubRequest &parsed,
-                                EffectiveSubPolicy &policy) {
-  extra_settings &ext = policy.generator;
+                                const PolicySpec &policy, ExecutionState &ext) {
   const auto mode = plan.mode;
   RemoteResourceNames names;
   for (auto &[index, selection] : plan.remotes) {
@@ -799,7 +799,7 @@ static void appendNativeRemotes(SourceDeliveryPlan &plan,
   }
 }
 
-static size_t nativeRemoteCount(const extra_settings &ext) {
+static size_t nativeRemoteCount(const ExecutionState &ext) {
   return ext.quanx_server_remotes.size() + ext.surge_policy_paths.size() +
          ext.surfboard_policy_paths.size() + ext.loon_remote_proxies.size() +
          ext.stash_proxy_providers.size();
@@ -827,7 +827,8 @@ SubStageResponse processSubscriptionNodes(
   std::map<std::string, std::string> &provider_headers =
       policy.provider_headers;
   ProxyPolicy &proxy = policy.subscription_proxy;
-  extra_settings &ext = policy.generator;
+  const PolicyView view = policy.view();
+  ExecutionState &ext = policy.execution();
 
   string_array urls;
   std::vector<Proxy> &nodes = state.nodes;
@@ -840,7 +841,7 @@ SubStageResponse processSubscriptionNodes(
 
   auto plan = planSources(
       classifySources(parsed.url, parsed.target_descriptor->remote_subscription_mode),
-      parsed, policy, settings);
+      parsed, view, settings);
   const bool native_remote_target = plan.native_target;
   auto remote_mode = plan.mode;
   std::string remote_reason = plan.reason;
@@ -854,19 +855,19 @@ SubStageResponse processSubscriptionNodes(
     const size_t configured_filter_count =
         policy.include_remarks.size() + policy.exclude_remarks.size();
     const size_t configured_node_transform_count =
-        static_cast<size_t>(policy.generator.add_emoji) +
-        static_cast<size_t>(policy.generator.remove_emoji) +
-        static_cast<size_t>(policy.generator.append_proxy_type) +
-        static_cast<size_t>(policy.generator.sort_flag) +
-        static_cast<size_t>(policy.generator.filter_deprecated) +
+        static_cast<size_t>(view.target.add_emoji) +
+        static_cast<size_t>(view.target.remove_emoji) +
+        static_cast<size_t>(view.target.append_proxy_type) +
+        static_cast<size_t>(view.target.sort_flag) +
+        static_cast<size_t>(view.target.filter_deprecated) +
         static_cast<size_t>(!settings.filterScript.empty());
     const size_t configured_node_option_count =
-        static_cast<size_t>(!policy.generator.udp.is_undef()) +
-        static_cast<size_t>(!policy.generator.tfo.is_undef()) +
+        static_cast<size_t>(!view.target.udp.is_undef()) +
+        static_cast<size_t>(!view.target.tfo.is_undef()) +
         static_cast<size_t>(
-            !policy.generator.skip_cert_verify.is_undef()) +
-        static_cast<size_t>(!policy.generator.tls13.is_undef());
-    if (configured_filter_count || !policy.generator.rename_array.empty() ||
+            !view.target.skip_cert_verify.is_undef()) +
+        static_cast<size_t>(!view.target.tls13.is_undef());
+    if (configured_filter_count || !view.target.rename_array.empty() ||
         configured_node_transform_count || configured_node_option_count) {
       writeLog(
           LOG_LEVEL_INFO,
@@ -883,7 +884,7 @@ SubStageResponse processSubscriptionNodes(
           "direct_nodes=server configured_filters=" +
               std::to_string(configured_filter_count) +
               " configured_rename_rules=" +
-              std::to_string(policy.generator.rename_array.size()) +
+              std::to_string(view.target.rename_array.size()) +
               " configured_node_transforms=" +
               std::to_string(configured_node_transform_count) +
               " configured_node_option_overrides=" +
@@ -901,7 +902,7 @@ SubStageResponse processSubscriptionNodes(
   parse_set.parser_mode = parsed.target_descriptor->parser_mode;
   parse_set.surge_vless = parsed.target == "surge" && parsed.surge_version >= 6;
   parse_set.explicit_http_skip_cert_verify =
-      ext.skip_cert_verify.get(false);
+      view.target.skip_cert_verify.get(false);
   parse_set.parser_stats = &parser_stats;
   string_icase_map subscription_headers = buildSubscriptionRequestHeaders();
   const std::string selected_user_agent = providerUserAgentFromRequest(request);
@@ -1123,9 +1124,9 @@ SubStageResponse processSubscriptionNodes(
     }
 
     if (clash)
-      appendClashProviders(plan, selected_user_agent, settings, parsed, policy);
+      appendClashProviders(plan, selected_user_agent, settings, parsed, view, ext);
     else
-      appendNativeRemotes(plan, parsed, policy);
+      appendNativeRemotes(plan, parsed, view.spec, ext);
     parseDirectLinks(node_urls);
     if (remote_mode == RemoteSubscriptionMode::QuanXServerRemote &&
         plan.remotes.empty()) {
@@ -1154,7 +1155,7 @@ SubStageResponse processSubscriptionNodes(
   logRouteSelection();
   if (!settings.skipFailedLinks && source_failures != 0)
     return failedSourceResponse();
-  if (!argProviderHeaders.empty() && !ext.nodelist && ext.providers.empty() &&
+  if (!argProviderHeaders.empty() && !view.target.nodelist && ext.providers.empty() &&
       ext.stash_proxy_providers.empty()) {
     *status_code = 400;
     return {true,
@@ -1224,7 +1225,7 @@ SubStageResponse processSubscriptionNodes(
     for (Proxy &node : nodes)
       node.Group = argGroupName;
 
-  preprocessNodes(nodes, ext);
+  preprocessNodes(nodes, policy.generator);
   explain.total_node_count = nodes.size();
   return {};
 }

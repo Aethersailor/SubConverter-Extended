@@ -539,7 +539,7 @@ static std::string buildEffectiveSubPolicy(Request &request,
   policy.custom_rulesets = settings.customRulesets;
   policy.include_remarks = settings.includeRemarks;
   policy.exclude_remarks = settings.excludeRemarks;
-  policy.generator.rule_stats = rule_stats;
+  policy.execution().rule_stats = rule_stats;
   policy.update_interval =
       !parsed.update_interval.empty()
           ? to_int(parsed.update_interval, settings.updateInterval)

@@ -9,6 +9,7 @@
 #include "generator/config/nodemanip.h"
 #include "generator/config/subexport.h"
 #include "generator/template/templates.h"
+#include "policy/policy.h"
 #include "policy/source.h"
 #include "server/webserver.h"
 #include "settings.h"
@@ -160,39 +161,17 @@ struct ParsedSubRequest {
   tribool provider_proxy_direct;
 };
 
-struct EffectiveSubPolicy {
-  ProxyGroupConfigs custom_proxy_groups;
-  RulesetConfigs custom_rulesets;
-  string_array include_remarks;
-  string_array exclude_remarks;
+struct EffectiveSubPolicy : PolicySpec {
   extra_settings generator;
-  int update_interval = 0;
-  bool update_strict = false;
-
-  std::string clash_base;
-  std::string surge_base;
-  std::string mellow_base;
-  std::string surfboard_base;
-  std::string stash_base;
-  std::string quan_base;
-  std::string quanx_base;
-  std::string loon_base;
-  std::string sssub_base;
-  std::string singbox_base;
-
-  std::map<std::string, std::string> provider_headers;
   template_args template_arguments;
   ProxyPolicy subscription_proxy;
 
-  // Client-managed remote resources cannot consume server-side node
-  // transformations. Preserve explicit request semantics by selecting the
-  // Legacy route, while configured defaults remain applicable to direct
-  // nodes without disabling native remote subscriptions for existing
-  // deployments.
-  bool requested_remote_node_filter = false;
-  bool requested_remote_node_rename = false;
-  bool requested_remote_node_transform = false;
-  bool requested_remote_node_option_override = false;
+  const TargetOptions options{generator};
+  ExecutionState execution_state{generator};
+
+  PolicyView view() const & { return {*this, options}; }
+  PolicyView view() const && = delete;
+  ExecutionState &execution() { return execution_state; }
 };
 
 inline std::string boolString(bool value) { return value ? "true" : "false"; }

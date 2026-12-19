@@ -501,11 +501,11 @@ std::string buildExternalConfigFetchPlan(
       std::string external_rule_error;
       if (!fetchExternalRuleSources(rulePrependSources, "ruleprepend",
                                     externalRuleFetchContext,
-                                    policy.generator.rule_prepend,
+                                    policy.execution().rule_prepend,
                                     external_rule_error) ||
           !fetchExternalRuleSources(ruleAppendSources, "ruleappend",
                                     externalRuleFetchContext,
-                                    policy.generator.rule_append,
+                                    policy.execution().rule_append,
                                     external_rule_error)) {
         response.status_code = 400;
         return external_rule_error;
@@ -575,11 +575,11 @@ std::string buildExternalConfigFetchPlan(
       };
       std::string external_rule_error = resolve_external_rules(
           rulePrependSources, ConversionResourceKind::RulePrepend,
-          "ruleprepend", policy.generator.rule_prepend);
+          "ruleprepend", policy.execution().rule_prepend);
       if (external_rule_error.empty())
         external_rule_error = resolve_external_rules(
             ruleAppendSources, ConversionResourceKind::RuleAppend,
-            "ruleappend", policy.generator.rule_append);
+            "ruleappend", policy.execution().rule_append);
       if (!external_rule_error.empty()) {
         response.status_code = 400;
         return external_rule_error;

@@ -489,11 +489,11 @@ private:
             : nullptr;
     const uint64_t estimate = forceMaxGenerationWorkingEstimate(
         subscription_->nodes, policy_->custom_proxy_groups,
-        fetch_plan_->ruleset_content, base, policy_->generator.nodelist);
+        fetch_plan_->ruleset_content, base, policy_->view().target.nodelist);
     const uint64_t structural_partition = remainingWorkingBytes() / 2;
     uint64_t script_native_limit = 0;
     bool group_script = false;
-    if (policy_->generator.authorized) {
+    if (policy_->view().target.authorized) {
       for (const ProxyGroupConfig &group : policy_->custom_proxy_groups) {
         if (std::any_of(group.Proxies.begin(), group.Proxies.end(),
                         [](const std::string &rule) {
@@ -535,8 +535,8 @@ private:
     // transient estimates with the retained graph and generation allowance.
     if (!working_admission_.resize(persistent)) return false;
     working_source_charge_bytes_ = working_reservation_bytes_ = persistent;
-    policy_->generator.force_max_group_script_limited = group_script;
-    policy_->generator.force_max_group_script_remaining_bytes =
+    policy_->execution().force_max_group_script_limited = group_script;
+    policy_->execution().force_max_group_script_remaining_bytes =
         static_cast<size_t>(std::min<uint64_t>(
             script_native_limit, std::numeric_limits<size_t>::max()));
     generation_structure_charge_bytes_ = total_estimate;
@@ -598,7 +598,7 @@ private:
 #else
     if (!parsed_ || !policy_)
       return false;
-    const extra_settings &generator = policy_->generator;
+    const TargetOptions &generator = policy_->view().target;
     if (!settings_->filterScript.empty())
       return true;
     if (generator.authorized && generator.sort_flag &&
@@ -642,7 +642,7 @@ private:
     SettingsSnapshot lane_snapshot =
         std::make_shared<const Settings>(std::move(lane_settings));
     ScopedSettingsView lane_view(lane_snapshot);
-    extra_settings &generator = policy_->generator;
+    ExecutionState &generator = policy_->execution();
     generator.js_runtime = nullptr;
     generator.js_context = &context;
     defer(generator.js_context = nullptr;)
@@ -835,7 +835,7 @@ private:
           effective && validateSelectedExternalBase(
                            result.config, parsed_->target,
                            parsed_->simple_subscription,
-                           policy_->generator.nodelist,
+                           policy_->view().target.nodelist,
                            candidate.context);
       if (!loaded || !effective || !base_valid) {
         writeLog(LOG_LEVEL_WARNING,

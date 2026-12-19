@@ -945,7 +945,8 @@ std::string assembleSubResponse(
   tribool &argProviderProxyDirect = parsed.provider_proxy_direct;
   string_array &lIncludeRemarks = policy.include_remarks;
   string_array &lExcludeRemarks = policy.exclude_remarks;
-  extra_settings &ext = policy.generator;
+  const TargetOptions &ext = policy.view().target;
+  const ExecutionState &execution = policy.execution();
   int interval = policy.update_interval;
   bool strict = policy.update_strict;
   std::map<std::string, std::string> &provider_headers =
@@ -1135,7 +1136,7 @@ std::string assembleSubResponse(
     // A provider-only response has no local node names to transform.
     // Report the provider switch separately from the node defaults.
     const bool only_clash_providers =
-        !ext.providers.empty() && explain.total_node_count == 0;
+        !execution.providers.empty() && explain.total_node_count == 0;
     if (!settings.emojiEnabled) {
       for (const char *name : {"emoji", "add_emoji", "remove_emoji"})
         addParameter(name, "false", "ignored",
@@ -1146,7 +1147,7 @@ std::string assembleSubResponse(
           "emoji", boolString(only_clash_providers ? ext.provider_emoji_enabled
                                                   : ext.add_emoji),
           "applied",
-          ext.providers.empty()
+          execution.providers.empty()
               ? "Sets add_emoji and remove_emoji together."
               : "Clash providers require explicit emoji=true; server-parsed "
                 "nodes keep the original emoji behavior.");
