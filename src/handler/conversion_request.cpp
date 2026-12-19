@@ -4,6 +4,7 @@
 #include <cctype>
 #include <unordered_set>
 #include "config/proxy_provider_user_agent.h"
+#include "handler/legacy_policy.h"
 #include "handler/settings_view.h"
 #include "parser/mihomo_scheme_utils.h"
 #include "utils/logger.h"
@@ -440,20 +441,7 @@ static std::string buildEffectiveSubPolicy(Request &request,
                                            RuleConversionStats *rule_stats,
                                            ParsedSubRequest &parsed,
                                            EffectiveSubPolicy &policy) {
-  policy.custom_proxy_groups = settings.customProxyGroups;
-  policy.custom_rulesets = settings.customRulesets;
-  policy.include_remarks = settings.includeRemarks;
-  policy.exclude_remarks = settings.excludeRemarks;
   policy.execution().rule_stats = rule_stats;
-  policy.update_interval =
-      !parsed.update_interval.empty()
-          ? to_int(parsed.update_interval, settings.updateInterval)
-          : settings.updateInterval;
-  policy.update_strict = !parsed.update_strict.empty()
-                             ? parsed.update_strict == "true"
-                             : settings.updateStrict;
-  parsed.explain.simple_subscription = parsed.target_descriptor->simpleSubscription();
-
   if (parsed.include_remark == "(.*)*" || parsed.exclude_remark == "(.*)*") {
     response.status_code = 400;
     return "Invalid request: include or exclude filter is not allowed.\n"
@@ -461,17 +449,6 @@ static std::string buildEffectiveSubPolicy(Request &request,
            "Please remove blocked filter patterns and try again.\n"
            "请移除被拦截的过滤表达式后重试。";
   }
-
-  policy.clash_base = settings.clashBase;
-  policy.surge_base = settings.surgeBase;
-  policy.mellow_base = settings.mellowBase;
-  policy.surfboard_base = settings.surfboardBase;
-  policy.stash_base = settings.stashBase;
-  policy.quan_base = settings.quanBase;
-  policy.quanx_base = settings.quanXBase;
-  policy.loon_base = settings.loonBase;
-  policy.sssub_base = settings.SSSubBase;
-  policy.singbox_base = settings.singBoxBase;
 
   parsed.enable_insert.define(settings.enableInsert);
   if ((parsed.url.empty() &&
@@ -521,78 +498,7 @@ static std::string buildEffectiveSubPolicy(Request &request,
   policy.template_arguments.global_vars = settings.templateVars;
   policy.template_arguments.request_params = std::move(req_arg_map);
 
-  policy.subscription_proxy =
-      parseProxy(settings.proxySubscription, settings.proxyBypass);
-  policy.requested_remote_node_filter =
-      !parsed.include_remark.empty() || !parsed.exclude_remark.empty();
-  policy.requested_remote_node_rename = !parsed.renames.empty();
-  policy.requested_remote_node_transform =
-      (settings.emojiEnabled &&
-       (!parsed.emoji.is_undef() || parsed.add_emoji.get(false) ||
-        parsed.remove_emoji.get(false))) ||
-      parsed.append_type.get(false) || parsed.sort.get(false) ||
-      parsed.filter_deprecated.get(false);
-  policy.requested_remote_node_option_override =
-      !parsed.tfo.is_undef() || !parsed.udp.is_undef() ||
-      !parsed.skip_cert_verify.is_undef() || !parsed.tls13.is_undef();
-  policy.generator.append_proxy_type =
-      parsed.append_type.get(settings.appendType);
-  // 上游项目默认在 clash 目标下自动把 expand 设为 true
-  // 本项目默认 expand=false（使用 rule-provider 模式不展开规则集）
-  // 若用户主动传入 expand=true，则按照用户意愿内联展开规则集
-  parsed.expand_rulesets.define(false);
-
-  policy.generator.clash_proxies_style = settings.clashProxiesStyle;
-  policy.generator.clash_proxy_groups_style = settings.clashProxyGroupsStyle;
-  policy.generator.stash_request_tfo = parsed.tfo;
-  policy.generator.stash_request_udp = parsed.udp;
-  policy.generator.stash_request_tls13 = parsed.tls13;
-  policy.generator.tfo.define(parsed.tfo).define(settings.TFOFlag);
-  policy.generator.udp.define(parsed.udp).define(settings.UDPFlag);
-  policy.generator.skip_cert_verify
-      .define(parsed.skip_cert_verify)
-      .define(settings.skipCertVerify);
-  policy.generator.tls13.define(parsed.tls13).define(settings.TLS13Flag);
-
-  policy.generator.sort_flag = parsed.sort.get(settings.enableSort);
-  parsed.use_sort_script.define(!settings.sortScript.empty());
-  if (policy.generator.sort_flag && parsed.use_sort_script)
-    policy.generator.sort_script = settings.sortScript;
-  policy.generator.filter_deprecated =
-      parsed.filter_deprecated.get(settings.filterDeprecated);
-  policy.generator.clash_new_field_name =
-      parsed.clash_new_field.get(settings.clashUseNewField);
-  policy.generator.clash_script = parsed.generate_clash_script.get();
-  policy.generator.clash_classical_ruleset =
-      parsed.generate_classical_rule_provider.get();
-  policy.generator.provider_proxy_direct =
-      parsed.provider_proxy_direct.get(settings.proxyProviderDirect);
-  policy.generator.provider_health_check_url =
-      settings.proxyProviderHealthCheckUrl;
-  // 无论 expand 取何值，均强制使用 Mihomo 新字段名（proxy-groups / rules）
-  // 避免因全局配置为旧字段名而导致 Mihomo 无法识别
-  policy.generator.clash_new_field_name = true;
-  if (parsed.expand_rulesets)
-    policy.generator.clash_script = false;
-  parsed.explain.expand_rulesets = parsed.expand_rulesets.get(false);
-
-  // Clash defaults to proxy-provider mode, while an explicit list=true keeps
-  // the traditional expanded-node behavior.
-  policy.generator.nodelist = parsed.generate_node_list.get(false);
-  parsed.explain.nodelist = policy.generator.nodelist;
-  policy.generator.surge_ssr_path = settings.surgeSSRPath;
-  policy.generator.quanx_dev_id = !parsed.device_id.empty()
-                                        ? parsed.device_id
-                                        : settings.quanXDevID;
-  policy.generator.enable_rule_generator = settings.enableRuleGen;
-  policy.generator.overwrite_original_rules = settings.overwriteOriginalRules;
-  if (!parsed.expand_rulesets)
-    policy.generator.managed_config_prefix = settings.managedConfigPrefix;
-  parsed.explain.rule_generator_enabled =
-      policy.generator.enable_rule_generator;
-  parsed.explain.managed_config =
-      !policy.generator.managed_config_prefix.empty();
-
+  LegacyPolicyAdapter{settings, parsed, policy}.initialize();
   return "";
 }
 

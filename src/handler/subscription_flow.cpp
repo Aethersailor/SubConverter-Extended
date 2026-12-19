@@ -830,11 +830,10 @@ private:
       const bool effective =
           loaded && hasEffectiveExternalConfig(
                         result.config, result.template_arguments,
-                        template_local_base_, parsed_->target);
+                        template_local_base_, *parsed_->target_descriptor);
       const bool base_valid =
           effective && validateSelectedExternalBase(
-                           result.config, parsed_->target,
-                           parsed_->target_descriptor->simpleSubscription(),
+                           result.config, *parsed_->target_descriptor,
                            policy_->view().target.nodelist,
                            candidate.context);
       if (!loaded || !effective || !base_valid) {

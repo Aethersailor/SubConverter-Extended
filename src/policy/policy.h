@@ -78,17 +78,7 @@ struct PolicySpec {
   int update_interval = 0;
   bool update_strict = false;
 
-  std::string clash_base;
-  std::string surge_base;
-  std::string mellow_base;
-  std::string surfboard_base;
-  std::string stash_base;
-  std::string quan_base;
-  std::string quanx_base;
-  std::string loon_base;
-  std::string sssub_base;
-  std::string singbox_base;
-
+  std::string base_template;
   std::map<std::string, std::string> provider_headers;
 
   // Client-managed remote resources cannot consume server-side node

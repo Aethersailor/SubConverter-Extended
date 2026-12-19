@@ -286,10 +286,9 @@ static const char *remoteSelectorError(const ParsedSelector &selector,
 }
 
 static std::string quanxRemoteCapabilityReason(
-    const ParsedSubRequest &parsed, PolicyView view, const Settings &settings,
-    const SourceCatalog &sources) {
-  const auto &policy = view.spec;
-  const auto &ext = view.target;
+    const TargetPlan &target, const Settings &settings, const SourceCatalog &sources) {
+  const auto &policy = target.policy.spec;
+  const auto &ext = target.policy.target;
   for (const auto &source : sources) {
     if (source.kind == SourceKind::Import)
       return "imported-source-list";
@@ -298,7 +297,7 @@ static std::string quanxRemoteCapabilityReason(
     return "node-filters";
   if (!ext.rename_array.empty())
     return "provider-rename";
-  if (!parsed.group_name.empty())
+  if (target.group_override)
     return "group-override";
   if (ext.add_emoji || ext.remove_emoji || ext.append_proxy_type ||
       ext.sort_flag || ext.filter_deprecated || !settings.filterScript.empty())
@@ -308,7 +307,7 @@ static std::string quanxRemoteCapabilityReason(
     return "node-option-override";
 
   for (const ProxyGroupConfig &group : policy.custom_proxy_groups) {
-    if (projectGroup(parsed.target_descriptor->kind, group.Type).remote ==
+    if (projectGroup(target.client.kind, group.Type).remote ==
         RemoteGroupPolicy::Skip)
       continue;
 
@@ -329,13 +328,13 @@ static std::string quanxRemoteCapabilityReason(
   return "native-capable";
 }
 
-static const char *remoteNodeFallbackReason(const ParsedSubRequest &parsed,
-                                            const PolicySpec &policy) {
+static const char *remoteNodeFallbackReason(const TargetPlan &target) {
+  const auto &policy = target.policy.spec;
   if (policy.requested_remote_node_filter)
     return "node-filters";
   if (policy.requested_remote_node_rename)
     return "provider-rename";
-  if (!parsed.group_name.empty())
+  if (target.group_override)
     return "group-override";
   if (policy.requested_remote_node_transform)
     return "node-transform";
@@ -345,14 +344,14 @@ static const char *remoteNodeFallbackReason(const ParsedSubRequest &parsed,
 }
 
 static std::string policyPathCapabilityReason(
-    const ParsedSubRequest &parsed, const PolicySpec &policy,
-    const Settings &settings, RemoteSubscriptionMode mode,
-    const SourceCatalog &sources) {
+    const TargetPlan &target, const Settings &settings, const SourceCatalog &sources) {
+  const auto &policy = target.policy.spec;
+  const auto mode = target.client.remote_subscription_mode;
   const bool surfboard = mode == RemoteSubscriptionMode::SurfboardPolicyPath;
   if ((surfboard && !settings.surfboardPolicyPath) ||
       (!surfboard && !settings.surgePolicyPath))
     return "disabled-by-config";
-  if (!surfboard && parsed.surge_version < 3)
+  if (!surfboard && target.version < 3)
     return "unsupported-target-version";
 
   size_t remote_subscription_count = 0;
@@ -374,7 +373,7 @@ static std::string policyPathCapabilityReason(
   if (remote_subscription_count > 1)
     return "multiple-remote-subscriptions";
 
-  if (const char *reason = remoteNodeFallbackReason(parsed, policy))
+  if (const char *reason = remoteNodeFallbackReason(target))
     return reason;
 
   const auto &subscription = sources[remote_group_id].options();
@@ -403,8 +402,7 @@ static std::string policyPathCapabilityReason(
                     subscription.provider) != group.UsingProvider.end())
         selects_remote_subscription = true;
     }
-    const auto projection = projectGroup(parsed.target_descriptor->kind, group.Type,
-                                         parsed.surge_version);
+    const auto projection = projectGroup(target.client.kind, group.Type, target.version);
     if (projection.remote == RemoteGroupPolicy::RejectDynamic &&
         (dynamic_rule_count || !group.UsingProvider.empty()))
       return "unsupported-group-type";
@@ -415,12 +413,12 @@ static std::string policyPathCapabilityReason(
 }
 
 static std::string namedRemoteCapabilityReason(
-    const ParsedSubRequest &parsed, const PolicySpec &policy,
-    const Settings &settings, SourceDeliveryPlan &plan) {
+    const TargetPlan &target, const Settings &settings, SourceDeliveryPlan &plan) {
+  const auto &policy = target.policy.spec;
   const bool stash = plan.mode == RemoteSubscriptionMode::StashProxyProvider;
   if (!stash && !settings.loonRemoteProxy)
     return "disabled-by-config";
-  if (stash && parsed.provider_proxy_direct.get(false))
+  if (stash && target.explicit_provider_direct)
     return "unsupported-provider-proxy";
 
   auto &remotes = plan.remotes;
@@ -443,7 +441,7 @@ static std::string namedRemoteCapabilityReason(
   if (remotes.empty())
     return "no-remote-subscription";
 
-  if (const char *reason = remoteNodeFallbackReason(parsed, policy))
+  if (const char *reason = remoteNodeFallbackReason(target))
     return reason;
 
   // The built-in Stash base attaches all providers to its Proxy selector.
@@ -452,7 +450,7 @@ static std::string namedRemoteCapabilityReason(
 
   bool selects_remote = false;
   for (const ProxyGroupConfig &group : policy.custom_proxy_groups) {
-    const auto projection = projectGroup(parsed.target_descriptor->kind, group.Type);
+    const auto projection = projectGroup(target.client.kind, group.Type);
     if (projection.remote == RemoteGroupPolicy::Reject)
       return "unsupported-group-type";
     size_t dynamic_selector_count = 0;
@@ -498,15 +496,14 @@ static std::string namedRemoteCapabilityReason(
 // Plan with the original group indexes. A native fallback still needs the
 // original spellings for imports and the legacy provider-prefix rules.
 static SourceDeliveryPlan planSources(SourceCatalog sources,
-                                      const ParsedSubRequest &parsed,
-                                      PolicyView view,
+                                      const TargetPlan &target,
                                       const Settings &settings) {
-  const auto mode = parsed.target_descriptor->remote_subscription_mode;
+  const auto mode = target.client.remote_subscription_mode;
   SourceDeliveryPlan plan;
   plan.mode = mode;
-  plan.native_target = parsed.target_descriptor->nativeRemote();
+  plan.native_target = target.client.nativeRemote();
   plan.sources = std::move(sources);
-  if (view.target.nodelist) {
+  if (target.policy.target.nodelist) {
     plan.mode = RemoteSubscriptionMode::ServerSideParse;
     plan.reason = "list-mode";
     return plan;
@@ -514,14 +511,12 @@ static SourceDeliveryPlan planSources(SourceCatalog sources,
 
   if (plan.native_target) {
     if (mode == RemoteSubscriptionMode::QuanXServerRemote)
-      plan.reason =
-          quanxRemoteCapabilityReason(parsed, view, settings, plan.sources);
+      plan.reason = quanxRemoteCapabilityReason(target, settings, plan.sources);
     else if (mode == RemoteSubscriptionMode::SurgePolicyPath ||
              mode == RemoteSubscriptionMode::SurfboardPolicyPath)
-      plan.reason = policyPathCapabilityReason(parsed, view.spec, settings, mode,
-                                               plan.sources);
+      plan.reason = policyPathCapabilityReason(target, settings, plan.sources);
     else
-      plan.reason = namedRemoteCapabilityReason(parsed, view.spec, settings, plan);
+      plan.reason = namedRemoteCapabilityReason(target, settings, plan);
     if (plan.reason != "native-capable") {
       plan.mode = RemoteSubscriptionMode::ServerSideParse;
       plan.remotes.clear();
@@ -825,7 +820,8 @@ SubStageResponse processSubscriptionNodes(
   std::map<std::string, std::string> &provider_headers =
       policy.provider_headers;
   ProxyPolicy &proxy = policy.subscription_proxy;
-  const PolicyView view = policy.view();
+  const TargetPlan target = policy.planFor(parsed);
+  const auto &view = target.policy;
   ExecutionState &ext = policy.execution();
 
   string_array urls;
@@ -838,8 +834,8 @@ SubStageResponse processSubscriptionNodes(
   NodeParserStats parser_stats;
 
   auto plan = planSources(
-      classifySources(parsed.url, parsed.target_descriptor->remote_subscription_mode),
-      parsed, view, settings);
+      classifySources(target.sources, target.client.remote_subscription_mode),
+      target, settings);
   const bool native_remote_target = plan.native_target;
   auto remote_mode = plan.mode;
   std::string remote_reason = plan.reason;
@@ -897,9 +893,8 @@ SubStageResponse processSubscriptionNodes(
   parse_set.stream_rules = &settings.streamNodeRules;
   parse_set.time_rules = &settings.timeNodeRules;
   parse_set.sub_info = &subInfo;
-  parse_set.parser_mode = parsed.target_descriptor->parserMode();
-  parse_set.surge_vless =
-      parsed.target_descriptor->parseSurgeVless(parsed.surge_version);
+  parse_set.parser_mode = target.client.parserMode();
+  parse_set.surge_vless = target.client.parseSurgeVless(target.version);
   parse_set.explicit_http_skip_cert_verify =
       view.target.skip_cert_verify.get(false);
   parse_set.parser_stats = &parser_stats;

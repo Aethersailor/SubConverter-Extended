@@ -12,6 +12,7 @@
 #include "policy/policy.h"
 #include "policy/source.h"
 #include "policy/target.h"
+#include "policy/target_plan.h"
 #include "server/webserver.h"
 #include "settings.h"
 #include "user_agent.h"
@@ -164,6 +165,14 @@ struct EffectiveSubPolicy : PolicySpec {
   PolicyView view() const & { return {*this, options}; }
   PolicyView view() const && = delete;
   ExecutionState &execution() { return execution_state; }
+
+  TargetPlan planFor(const ParsedSubRequest &request) const & {
+    return {view(), *request.target_descriptor, request.surge_version,
+            request.url, !request.group_name.empty(),
+            request.provider_proxy_direct.get(false)};
+  }
+  TargetPlan planFor(const ParsedSubRequest &&) const & = delete;
+  TargetPlan planFor(const ParsedSubRequest &) const && = delete;
 };
 
 inline std::string boolString(bool value) { return value ? "true" : "false"; }

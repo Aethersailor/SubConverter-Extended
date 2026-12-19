@@ -523,13 +523,13 @@ SubStageResponse dispatchTargetGenerator(
   std::vector<RulesetContent> dummy_ruleset;
   // The async flow supplies an already rendered base. Rendering it twice
   // could reinterpret template syntax introduced by a substitution.
-  auto renderBase = [&](const std::string &path) {
+  auto renderBase = [&]() {
     if (resolved_base_content) {
       base_content = *resolved_base_content;
       return 0;
     }
     return render_template(
-        fetchFile(path, proxy, settings.cacheConfig, true, base_context),
+        fetchFile(policy.base_template, proxy, settings.cacheConfig, true, base_context),
         template_arguments, base_content, settings.templatePath,
         base_context);
   };
@@ -584,7 +584,7 @@ SubStageResponse dispatchTargetGenerator(
     writeLog(LOG_LEVEL_INFO, target == "clashr" ? "生成目标：ClashR" : "生成目标：Clash");
     response.headers["profile-update-interval"] =
         std::to_string(policy.update_interval / 3600);
-    if (!ext.nodelist && renderBase(policy.clash_base) != 0) {
+    if (!ext.nodelist && renderBase() != 0) {
       *status_code = 400;
       return {true, base_content};
     }
@@ -608,7 +608,7 @@ SubStageResponse dispatchTargetGenerator(
 
   case "surge"_hash:
     writeLog(LOG_LEVEL_INFO, "生成目标：Surge " + std::to_string(parsed.surge_version));
-    if (!ext.nodelist && renderBase(policy.surge_base) != 0) {
+    if (!ext.nodelist && renderBase() != 0) {
       *status_code = 400;
       return {true, base_content};
     }
@@ -635,7 +635,7 @@ SubStageResponse dispatchTargetGenerator(
 
   case "surfboard"_hash:
     writeLog(LOG_LEVEL_INFO, "生成目标：Surfboard");
-    if (renderBase(policy.surfboard_base) != 0) {
+    if (renderBase() != 0) {
       *status_code = 400;
       return {true, base_content};
     }
@@ -660,7 +660,7 @@ SubStageResponse dispatchTargetGenerator(
 
   case "stash"_hash: {
     writeLog(LOG_LEVEL_INFO, "生成目标：Stash");
-    if (renderBase(policy.stash_base) != 0) {
+    if (renderBase() != 0) {
       *status_code = 400;
       return {true, base_content};
     }
@@ -691,7 +691,7 @@ SubStageResponse dispatchTargetGenerator(
 
   case "mellow"_hash:
     writeLog(LOG_LEVEL_INFO, "生成目标：Mellow");
-    if (renderBase(policy.mellow_base) != 0) {
+    if (renderBase() != 0) {
       *status_code = 400;
       return {true, base_content};
     }
@@ -703,7 +703,7 @@ SubStageResponse dispatchTargetGenerator(
 
   case "sssub"_hash:
     writeLog(LOG_LEVEL_INFO, "生成目标：SS Subscription");
-    if (renderBase(policy.sssub_base) != 0) {
+    if (renderBase() != 0) {
       *status_code = 400;
       return {true, base_content};
     }
@@ -788,7 +788,7 @@ SubStageResponse dispatchTargetGenerator(
   case "quan"_hash:
     writeLog(LOG_LEVEL_INFO, "生成目标：Quantumult");
     if (!ext.nodelist) {
-      if (renderBase(policy.quan_base) != 0) {
+      if (renderBase() != 0) {
         *status_code = 400;
         return {true, base_content};
       }
@@ -802,7 +802,7 @@ SubStageResponse dispatchTargetGenerator(
   case "quanx"_hash:
     writeLog(LOG_LEVEL_INFO, "生成目标：Quantumult X");
     if (!ext.nodelist) {
-      if (renderBase(policy.quanx_base) != 0) {
+      if (renderBase() != 0) {
         *status_code = 400;
         return {true, base_content};
       }
@@ -816,7 +816,7 @@ SubStageResponse dispatchTargetGenerator(
   case "loon"_hash:
     writeLog(LOG_LEVEL_INFO, "生成目标：Loon");
     if (!ext.nodelist) {
-      if (renderBase(policy.loon_base) != 0) {
+      if (renderBase() != 0) {
         *status_code = 400;
         return {true, base_content};
       }
@@ -848,7 +848,7 @@ SubStageResponse dispatchTargetGenerator(
   case "singbox"_hash:
     writeLog(LOG_LEVEL_INFO, "生成目标：sing-box");
     if (!ext.nodelist) {
-      if (renderBase(policy.singbox_base) != 0) {
+      if (renderBase() != 0) {
         *status_code = 400;
         return {true, base_content};
       }

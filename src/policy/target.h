@@ -2,6 +2,7 @@
 #define SUBCONVERTER_POLICY_TARGET_H
 
 #include <string>
+#include <string_view>
 
 #include "generator/config/nodemanip.h"
 #include "generator/config/subexport.h"
@@ -21,6 +22,7 @@ struct TargetDescriptor {
   SingleLinkTypes single_link_types = 0;
 
   constexpr bool simpleSubscription() const { return kind == TargetKind::Simple; }
+  constexpr bool ssSub() const { return std::string_view(name) == "sssub"; }
 
   constexpr bool mihomo() const {
     return kind == TargetKind::Clash || kind == TargetKind::ClashR;

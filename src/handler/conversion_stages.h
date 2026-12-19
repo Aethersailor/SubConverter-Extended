@@ -9,7 +9,6 @@ namespace subscription {
 
 struct ExternalConfigFetchPlan {
   bool user_provided_external_config = false;
-  bool config_load_success = false;
   FetchContext base_fetch_context = FetchContext::TrustedConfig;
   std::vector<RulesetContent> ruleset_content;
   std::string base_path;
@@ -85,11 +84,10 @@ std::vector<ExternalConfigCandidate> externalConfigCandidates(
 bool hasEffectiveExternalConfig(const ExternalConfig &extconf,
                                 const template_args &tpl_args,
                                 const string_map &tpl_args_base,
-                                const std::string &target);
+                                const TargetDescriptor &target);
 
 bool validateSelectedExternalBase(const ExternalConfig &extconf,
-                                  const std::string &target,
-                                  bool simple_subscription,
+                                  const TargetDescriptor &target,
                                   bool nodelist,
                                   FetchContext context);
 
