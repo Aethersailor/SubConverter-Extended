@@ -221,11 +221,9 @@ write_package_file_list() {
   mv -f "${temporary_list}" "${metadata_dir}/${PACKAGE_NAME}.list"
 }
 
-rm -rf "${WORK_DIR}"
-mkdir -p "${WORK_DIR}"
-
 IFS=',' read -r -a ARCH_ARRAY <<< "${OPENWRT_ARCHES}"
-built_arches=0
+arches=()
+declare -A selected=()
 for OPENWRT_ARCH in "${ARCH_ARRAY[@]}"; do
   OPENWRT_ARCH="$(printf '%s' "${OPENWRT_ARCH}" | xargs)"
   if [ -z "${OPENWRT_ARCH}" ]; then
@@ -243,13 +241,27 @@ for OPENWRT_ARCH in "${ARCH_ARRAY[@]}"; do
       ;;
   esac
 
+  if [[ ! ${selected[$OPENWRT_ARCH]+set} ]]; then
+    selected[$OPENWRT_ARCH]=1
+    arches+=("$OPENWRT_ARCH")
+  fi
+done
+
+if [ "${#arches[@]}" -eq 0 ]; then
+  echo "No OpenWrt APK architecture was selected." >&2
+  exit 1
+fi
+
+# An architecture owns its staging tree. IPK must finish copying that tree
+# before APK adds its loader symlink, metadata and ownership changes.
+package_arch() (
+  OPENWRT_ARCH="$1"
   PKG_DIR="${WORK_DIR}/${OPENWRT_ARCH}"
   PKG_ROOT="${PKG_DIR}/root"
   PKG_SCRIPT_DIR="${PKG_DIR}/apk-scripts"
   OUT_FILE="${DISPLAY_NAME}-${VERSION}-openwrt-${OPENWRT_ARCH}.apk"
   MKPKG_SCRIPT="${PKG_DIR}/mkpkg.sh"
 
-  rm -rf "${PKG_DIR}"
   mkdir -p \
     "${PKG_ROOT}${ROOT_DIR}" \
     "${PKG_ROOT}/usr/bin" \
@@ -330,10 +342,21 @@ EOF
   rm -f "${OUT_FILE}"
   run_mkpkg "${MKPKG_SCRIPT}"
   test -s "${OUT_FILE}"
-  built_arches=$((built_arches + 1))
-done
+)
 
-if [ "${built_arches}" -eq 0 ]; then
-  echo "No OpenWrt APK architecture was selected." >&2
-  exit 1
-fi
+rm -rf "${WORK_DIR}"
+mkdir -p "${WORK_DIR}"
+
+# At most four packagers per runner. Reap every worker, including failures.
+for ((i = 0; i < ${#arches[@]}; i += 4)); do
+  pids=()
+  for arch in "${arches[@]:i:4}"; do
+    package_arch "$arch" &
+    pids+=("$!")
+  done
+  status=0
+  for pid in "${pids[@]}"; do
+    wait "$pid" || status=$?
+  done
+  if ((status != 0)); then exit "$status"; fi
+done

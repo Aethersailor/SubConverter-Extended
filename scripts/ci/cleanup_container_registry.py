@@ -249,7 +249,7 @@ class GhcrManifestClient:
     def manifests(self, references: list[str]) -> list[tuple[str, dict[str, Any]]]:
         # Parallelize GETs only. Each verification pass must read the registry
         # again, and a failed lookup must abort the pass before any deletion.
-        with ThreadPoolExecutor(max_workers=8) as pool:
+        with ThreadPoolExecutor(max_workers=16) as pool:
             return list(pool.map(self.manifest, references))
 
     def reachable(self, allowed_tags: list[str]) -> set[str]:

@@ -97,6 +97,16 @@ build_static() (
     make install
   fi
 )
+# These two archives have no dependencies on the HTTP stack. Build them
+# during its serial configure checks, without installing into the sysroot.
+(
+  configure quick "$src/quickjspp" -DBUILD_TESTING=OFF
+  ninja -C quick -j "$threads" quickjs
+  configure cron "$src/libcron/libcron"
+  ninja -C cron -j "$threads" libcron
+) &
+native_pid=$!
+
 build_static unistring
 build_static idn --disable-doc --disable-nls --with-libunistring-prefix="$prefix"
 build_static psl --enable-runtime=libidn2 --disable-nls --with-psl-file=/usr/share/publicsuffix/public_suffix_list.dat
@@ -113,10 +123,7 @@ configure http "${curl_src[0]}" \
 ninja -C http -j "$threads" libcurl_shared
 "$STRIP" --strip-unneeded -o "$out/lib/libsce-curl.so.4" http/lib/libsce-curl.so.4
 
-configure quick "$src/quickjspp" -DBUILD_TESTING=OFF
-ninja -C quick -j "$threads" quickjs
-configure cron "$src/libcron/libcron"
-ninja -C cron -j "$threads" libcron
+wait "$native_pid"
 ln -s /usr/include/boost /usr/include/rapidjson "$prefix/include/"
 wait "$bridge_pid"
 # The ARMv5 SDK's static atomic locks require text relocations that musl

@@ -13,7 +13,7 @@ AMD64 = {
     "runner": "ubuntu-latest",
     "dockerfile": "./Dockerfile",
     "image_platform": "linux/amd64",
-    "threads": "16",
+    "threads": "6",
     "extract_mode": "shared",
     "extract_generated": "true",
 }

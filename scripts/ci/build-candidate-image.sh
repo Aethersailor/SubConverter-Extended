@@ -19,7 +19,8 @@ if [ "${CACHE_CPP:-false}" = true ]; then
   seed="$(mktemp -d build/ccache.XXXXXXXX)"
   trap 'rm -rf -- "$seed"' EXIT
   mv build/ci-export/ccache "$seed/ccache"
-  args+=(--set "*.contexts.ccache-seed=$seed/ccache" --set files.target=ci-export-with-cache)
+  args+=(--set "*.contexts.ccache-seed=$seed/ccache" --set "*.args.CACHE_CPP=true"
+         --set files.target=ci-export-with-cache)
 fi
 
 while IFS= read -r arg; do
