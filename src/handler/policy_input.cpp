@@ -7,6 +7,7 @@
 #include "handler/import_lines.h"
 #include "handler/legacy_policy.h"
 #include "policy/group_projection.h"
+#include "policy/rule_plan.h"
 #include "utils/bounded_output.h"
 #include "utils/file.h"
 
@@ -154,7 +155,7 @@ std::string applyPolicyDocument(const PolicyDocument &document,
       (kind == TargetKind::Stash || kind == TargetKind::Mellow))
     return "This policy target does not support list output.\n"
            "该策略目标不支持仅输出节点列表。";
-  policy.custom_rulesets.clear();
+  policy.configured_rule_count = document.rules.size();
   if (target.client.simpleSubscription() || target.policy.target.nodelist) {
     if (!policy.groups)
       policy.groups = std::make_shared<const GroupPlan>(ProxyGroupConfigs{}, kind);
@@ -183,6 +184,10 @@ std::string applyPolicyDocument(const PolicyDocument &document,
            "REJECT 不是可引用的 sing-box 路由出站。";
   policy.generator.enable_rule_generator = !document.rules.empty();
   policy.generator.overwrite_original_rules = false;
+  if (!policy.rules && target.generateRules()) {
+    const auto mode = ruleRefreshMode(kind, target.policy.target);
+    policy.rules = std::make_shared<const RulePlan>(planRules(document.rules, mode));
+  }
   resources.ruleset_context = FetchContext::PublicRequest;
   return {};
 }

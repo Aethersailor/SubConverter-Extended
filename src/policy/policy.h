@@ -40,11 +40,13 @@ struct TargetOptions {
 
 struct PolicyDocument;
 class GroupPlan;
+struct RulePlan;
 
 struct PolicySpec {
   std::shared_ptr<const PolicyDocument> document;
   std::shared_ptr<const GroupPlan> groups;
-  RulesetConfigs custom_rulesets;
+  std::shared_ptr<const RulePlan> rules;
+  size_t configured_rule_count = 0;
   string_array include_remarks;
   string_array exclude_remarks;
   int update_interval = 0;

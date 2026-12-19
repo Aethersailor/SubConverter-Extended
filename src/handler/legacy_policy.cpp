@@ -4,6 +4,7 @@
 #include "handler/conversion_stages.h"
 #include "handler/policy_input.h"
 #include "handler/webget.h"
+#include "policy/rule_plan.h"
 #include "utils/file.h"
 #include "utils/network.h"
 #include "utils/regexp.h"
@@ -89,7 +90,6 @@ bool hasEffectiveExternalConfig(const ExternalConfig &extconf,
 }
 
 void LegacyPolicyAdapter::initialize() const {
-  policy.custom_rulesets = settings.customRulesets;
   policy.include_remarks = settings.includeRemarks;
   policy.exclude_remarks = settings.excludeRemarks;
   policy.update_interval =
@@ -180,15 +180,22 @@ void LegacyPolicyAdapter::initialize() const {
 
 const ProxyGroupConfigs &LegacyPolicyAdapter::selectedGroups(
     const ExternalConfig &config) const {
-  if (!policy.generator.nodelist && !parsed.target_descriptor->simpleSubscription() &&
-      !config.custom_proxy_group.empty())
+  if (policy.planFor(parsed).fullConfig() && !config.custom_proxy_group.empty())
     return config.custom_proxy_group;
   return settings.customProxyGroups;
+}
+
+const RulesetConfigs &LegacyPolicyAdapter::selectedRules(
+    const ExternalConfig &config) const {
+  if (policy.planFor(parsed).fullConfig() && !config.surge_ruleset.empty())
+    return config.surge_ruleset;
+  return settings.customRulesets;
 }
 
 PolicyResources LegacyPolicyAdapter::apply(const ExternalConfig &extconf,
                                            FetchContext context) const {
   PolicyResources resources;
+  const auto &rules = selectedRules(extconf);
   const bool requested_config = context == FetchContext::PublicRequest;
   const auto &target = *parsed.target_descriptor;
   resources.prepend_sources = extconf.rule_prepend_sources;
@@ -208,15 +215,24 @@ PolicyResources LegacyPolicyAdapter::apply(const ExternalConfig &extconf,
       }
     }
     if (!target.simpleSubscription()) {
-      if (!extconf.surge_ruleset.empty()) {
-        policy.custom_rulesets = extconf.surge_ruleset;
+      if (!extconf.surge_ruleset.empty())
         resources.ruleset_context = context;
-      }
       policy.generator.enable_rule_generator =
           extconf.enable_rule_generator;
       policy.generator.overwrite_original_rules =
           extconf.overwrite_original_rules;
     }
+  }
+  // The cost classifier also counts configured rules for list-only output.
+  policy.configured_rule_count = rules.size();
+  if (!policy.rules && policy.planFor(parsed).generateRules()) {
+    const auto mode = ruleRefreshMode(target.kind, policy.options);
+    // Preload slots are positional. Preserve the legacy exact-list check,
+    // including an explicit template identical to the user's preferences.
+    const bool reuse = !settings.updateRulesetOnRequest &&
+                       settings.rulesetsContent.size() == rules.size() &&
+                       (&rules == &settings.customRulesets || rules == settings.customRulesets);
+    policy.rules = std::make_shared<const RulePlan>(planRules(rules, mode, reuse));
   }
   if (!policy.groups) {
     const auto &groups = selectedGroups(extconf);

@@ -1,6 +1,7 @@
 #ifndef SUBCONVERTER_POLICY_RULE_PLAN_H
 #define SUBCONVERTER_POLICY_RULE_PLAN_H
 
+#include <cstdint>
 #include <map>
 #include <string>
 #include <string_view>
@@ -17,35 +18,37 @@ namespace subscription {
 
 struct TargetOptions;
 
-// One ordered slot per input. Metadata and legacy text are borrowed until
-// the handler binds the plan to owned RulesetContent instances.
-struct PlannedRule {
+// Own the selected rule input. A resumed request rebuilds execution state,
+// so neither the template parser nor the previous policy may own our strings.
+struct PlannedRule : PolicyRule {
   explicit PlannedRule(const RulesetConfig &config);
-  explicit PlannedRule(const PolicyRule &rule);
-  PlannedRule(RulesetConfig &&) = delete;
-  PlannedRule(PolicyRule &&) = delete;
+  explicit PlannedRule(const PolicyRule &rule) : PolicyRule(rule) {}
 
-  const std::string &group;
-  const RulesetOptions &options;
-  Integer interval;
-  RuleSourceKind kind = RuleSourceKind::Ruleset;
-  std::string path;
-  std::optional<ruleset_type> format;
   RulesetDelivery delivery = RulesetDelivery::ServerFetched;
-  std::string_view legacy_url;
-  std::string_view legacy_inline;
+  size_t inline_offset = 0;
 
   bool isInline() const { return kind != RuleSourceKind::Ruleset; }
   ruleset_type type() const { return format.value_or(RULESET_SURGE); }
+  std::string_view literal() const {
+    if (kind == RuleSourceKind::Final)
+      return "FINAL";
+    return std::string_view(source).substr(inline_offset);
+  }
 };
 
-using RulePlan = std::vector<PlannedRule>;
+struct RulePlan {
+  RulesetRefreshMode mode;
+  bool reuse_preloaded = false;
+  std::vector<PlannedRule> entries;
+
+  static uint64_t minimumLegacyBytes(const RulesetConfigs &rules) noexcept;
+  uint64_t retainedBytes() const noexcept;
+};
 
 RulesetRefreshMode ruleRefreshMode(TargetKind target, const TargetOptions &options);
-RulePlan planRules(const RulesetConfigs &configs, RulesetRefreshMode mode);
-RulePlan planRules(RulesetConfigs &&, RulesetRefreshMode) = delete;
+RulePlan planRules(const RulesetConfigs &configs, RulesetRefreshMode mode,
+                   bool reuse_preloaded = false);
 RulePlan planRules(const PolicyRules &rules, RulesetRefreshMode mode);
-RulePlan planRules(PolicyRules &&, RulesetRefreshMode) = delete;
 
 } // namespace subscription
 

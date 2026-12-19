@@ -84,6 +84,7 @@ std::string buildExternalConfigFetchPlan(
   plan.user_provided_external_config = !parsed.external_config.empty();
   plan.structured = parsed.dialect == ConfigDialect::Policy;
   policy.groups = resolved_config ? resolved_config->groups : nullptr;
+  policy.rules = resolved_config ? resolved_config->rules : nullptr;
   const LegacyPolicyAdapter adapter{settings, parsed, policy};
   std::optional<PolicyResources> selected;
   auto apply = [&](const ExternalConfig &config, FetchContext context) -> std::string {
@@ -257,7 +258,7 @@ std::string buildExternalConfigFetchPlan(
   const auto target = policy.planFor(parsed);
   if (target.generateRules()) {
     std::string error = resolveRuleResources(
-        settings, target.client.kind, target.policy, resources.ruleset_context,
+        settings, *policy.rules, resources.ruleset_context,
         plan, response, dependency_resolution);
     if (!error.empty())
       return error;

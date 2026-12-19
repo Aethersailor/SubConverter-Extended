@@ -28,7 +28,7 @@ const ResolvedConversionResource *resolveOrPlanDependency(
 std::string fetchContextName(FetchContext context);
 
 std::string resolveRuleResources(
-    const Settings &settings, TargetKind target, PolicyView policy,
+    const Settings &settings, const RulePlan &rules,
     FetchContext context,
     ExternalConfigFetchPlan &plan, Response &response,
     ConversionDependencyResolution *resolution);
@@ -41,6 +41,7 @@ std::string resolveExternalRules(
 struct ResolvedExternalConfigSelection {
   ExternalConfig config;
   std::shared_ptr<const GroupPlan> groups;
+  std::shared_ptr<const RulePlan> rules;
   template_args template_arguments;
   FetchContext context = FetchContext::TrustedConfig;
   bool fallback = false;

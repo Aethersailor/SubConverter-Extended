@@ -40,29 +40,46 @@ std::optional<ruleset_type> ruleFormat(std::string_view name) {
   return std::nullopt;
 }
 
-PlannedRule::PlannedRule(const PolicyRule &rule)
-    : group(rule.group), options(rule.options), interval(rule.interval),
-      kind(rule.kind), path(rule.source), format(rule.format) {}
-
-PlannedRule::PlannedRule(const RulesetConfig &config)
-    : group(config.Group), options(config.Options), interval(config.Interval),
-      legacy_url(config.Url) {
-  // The legacy marker takes precedence over a type prefix, even mid-string.
-  const auto offset = legacy_url.find("[]");
-  if (offset != std::string_view::npos) {
+PlannedRule::PlannedRule(const RulesetConfig &config) {
+  group = config.Group;
+  options = config.Options;
+  interval = config.Interval;
+  // Legacy markers win over type prefixes, even mid-string. Retain the
+  // complete spelling for the asynchronous renderer and the literal offset.
+  const auto offset = config.Url.find("[]");
+  if (offset != std::string::npos) {
     kind = RuleSourceKind::LegacyInline;
-    legacy_inline = legacy_url.substr(offset + 2);
+    source = config.Url;
+    inline_offset = offset + 2;
     return;
   }
-  auto source = legacy_url;
+  std::string_view path = config.Url;
   for (const auto &[prefix, type] : RulesetTypes) {
-    if (source.starts_with(prefix)) {
-      source.remove_prefix(prefix.size());
+    if (path.starts_with(prefix)) {
+      path.remove_prefix(prefix.size());
       format = type;
       break;
     }
   }
-  path = source;
+  source = path;
+}
+
+uint64_t RulePlan::minimumLegacyBytes(const RulesetConfigs &rules) noexcept {
+  uint64_t bytes = sizeof(RulePlan) + rules.size() * sizeof(PlannedRule);
+  for (const auto &rule : rules)
+    for (const auto *text : {&rule.Group, &rule.Url, &rule.Options.stash_format})
+      if (text->size() > std::string().capacity())
+        bytes += text->size() + 1;
+  return bytes;
+}
+
+uint64_t RulePlan::retainedBytes() const noexcept {
+  uint64_t bytes = sizeof(RulePlan) + entries.capacity() * sizeof(PlannedRule);
+  for (const auto &rule : entries)
+    for (const auto *text : {&rule.group, &rule.source, &rule.options.stash_format})
+      if (text->capacity() > std::string().capacity())
+        bytes += text->capacity() + 1;
+  return bytes;
 }
 
 RulesetRefreshMode ruleRefreshMode(TargetKind target, const TargetOptions &options) {
@@ -80,18 +97,21 @@ RulesetRefreshMode ruleRefreshMode(TargetKind target, const TargetOptions &optio
 
 template <class Rules>
 static RulePlan buildRulePlan(const Rules &configs, RulesetRefreshMode mode) {
-  RulePlan plan;
-  plan.reserve(configs.size());
+  RulePlan plan{mode, false, {}};
+  plan.entries.reserve(configs.size());
   for (const auto &config : configs) {
-    auto &rule = plan.emplace_back(config);
+    auto &rule = plan.entries.emplace_back(config);
     if (!rule.isInline())
-      rule.delivery = rulesetDelivery(mode, rule.type(), rule.path, rule.options);
+      rule.delivery = rulesetDelivery(mode, rule.type(), rule.source, rule.options);
   }
   return plan;
 }
 
-RulePlan planRules(const RulesetConfigs &configs, RulesetRefreshMode mode) {
-  return buildRulePlan(configs, mode);
+RulePlan planRules(const RulesetConfigs &configs, RulesetRefreshMode mode,
+                   bool reuse_preloaded) {
+  auto plan = buildRulePlan(configs, mode);
+  plan.reuse_preloaded = reuse_preloaded;
+  return plan;
 }
 
 RulePlan planRules(const PolicyRules &rules, RulesetRefreshMode mode) {

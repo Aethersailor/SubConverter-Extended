@@ -16,15 +16,17 @@ struct TargetPlan {
   bool group_override;
   bool explicit_provider_direct;
 
+  bool fullConfig() const {
+    return !policy.target.nodelist && !client.simpleSubscription();
+  }
+
   bool generateRules() const {
-    return policy.target.enable_rule_generator && !policy.target.nodelist &&
-           !client.simpleSubscription();
+    return policy.target.enable_rule_generator && fullConfig();
   }
 
   bool resolveBase() const {
     // SSSub needs its JSON base even for list output.
-    return client.ssSub() ||
-           (!policy.target.nodelist && !client.simpleSubscription());
+    return client.ssSub() || fullConfig();
   }
 };
 

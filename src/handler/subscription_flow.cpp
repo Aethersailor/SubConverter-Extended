@@ -13,6 +13,7 @@
 #include "handler/legacy_policy.h"
 #include "handler/webget.h"
 #include "policy/document.h"
+#include "policy/rule_plan.h"
 #include "import_lines.h"
 #include "runtime/runtime_coordinator.h"
 #include "script/script_quickjs.h"
@@ -893,20 +894,21 @@ private:
 
   void preparePlan(ConversionFlow &flow) {
     try {
-      // Short legacy selectors can be much larger than their wire text.
-      // Admit the group and selector arrays before constructing them.
-      uint64_t group_reservation = 0;
-      if (!selected_config_->config.document) {
+      // The public document has already been admitted, including its typed
+      // arrays. Legacy preferences can select large arrays even for a tiny URL.
+      const auto &config = selected_config_->config;
+      uint64_t reservation = 0;
+      if (!config.document) {
         const LegacyPolicyAdapter adapter{*settings_, *parsed_, *policy_};
-        group_reservation = GroupPlan::minimumLegacyBytes(
-            adapter.selectedGroups(selected_config_->config),
-            parsed_->target_descriptor->kind);
-        if (!chargeWorkingBytes(group_reservation)) {
+        reservation = GroupPlan::minimumLegacyBytes(
+            adapter.selectedGroups(config), parsed_->target_descriptor->kind);
+        if (config.enable_rule_generator && policy_->planFor(*parsed_).fullConfig())
+          reservation += RulePlan::minimumLegacyBytes(adapter.selectedRules(config));
+        if (!chargeWorkingBytes(reservation)) {
           finishWorkingCapacity(flow);
           return;
         }
       }
-
       std::vector<AsyncConversionResourceRequest> requests;
       ConversionDependencyResolution planning;
       planning.requests = &requests;
@@ -920,15 +922,16 @@ private:
           return;
         }
       }
-      // Retain one immutable plan for this selected configuration. Rebuilds
-      // reset mutable resources but must not parse or charge the groups again.
-      const uint64_t group_bytes = policy_->groups->retainedBytes();
-      if (group_bytes > group_reservation &&
-          !chargeWorkingBytes(group_bytes - group_reservation)) {
+      // Rebuilds refresh mutable resources and local path checks. Retain
+      // the selected groups and rule inputs only once across suspensions.
+      const uint64_t retained = policy_->groups->retainedBytes() +
+                                (policy_->rules ? policy_->rules->retainedBytes() : 0);
+      if (retained > reservation && !chargeWorkingBytes(retained - reservation)) {
         finishWorkingCapacity(flow);
         return;
       }
-      external_config_charge_bytes_ += std::max(group_bytes, group_reservation);
+      external_config_charge_bytes_ += std::max(retained, reservation);
+      selected_config_->rules = policy_->rules;
       selected_config_->groups = policy_->groups;
       if (!planRequestImports(flow, requests))
         return;
