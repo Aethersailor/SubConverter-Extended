@@ -9,6 +9,7 @@
 #include <thread>
 
 #include "conversion_stages.h"
+#include "policy/document.h"
 #include "settings.h"
 #include "utils/bounded_executor.h"
 #include "utils/logger.h"
@@ -310,7 +311,9 @@ std::string runPipeline(Request &request, Response &response,
         if (request.context) {
           const bool high_cost =
               parsed_request.explain.subscription_url_count > 1 ||
-              effective_policy.custom_rulesets.size() > 1 ||
+              (effective_policy.document
+                   ? effective_policy.document->rules.size()
+                   : effective_policy.custom_rulesets.size()) > 1 ||
               parsed_request.generate_clash_script.get(false) ||
               !parsed_request.external_config.empty();
           request.context->setCostClass(

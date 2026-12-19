@@ -3,9 +3,11 @@
 
 #include <map>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "generator/config/ruleconvert.h"
+#include "policy/rule_spec.h"
 #include "policy/target_kind.h"
 
 extern const std::map<std::string, ruleset_type> RulesetTypes;
@@ -16,19 +18,26 @@ namespace subscription {
 
 struct TargetOptions;
 
-// A rule may emit several resources or inline rules. Delivery only specifies
-// whether the converter needs the source bytes. Keep one slot per input.
+// One ordered slot per input. Metadata and legacy text are borrowed until
+// the handler binds the plan to owned RulesetContent instances.
 struct PlannedRule {
-  explicit PlannedRule(const RulesetConfig &source) : config(source) {}
+  explicit PlannedRule(const RulesetConfig &config);
+  explicit PlannedRule(const PolicyRule &rule);
+  PlannedRule(RulesetConfig &&) = delete;
+  PlannedRule(PolicyRule &&) = delete;
 
-  const RulesetConfig &config;
+  const std::string &group;
+  const RulesetOptions &options;
+  Integer interval;
+  RuleSourceKind kind = RuleSourceKind::Ruleset;
   std::string path;
-  ruleset_type type = RULESET_SURGE;
+  std::optional<ruleset_type> format;
   RulesetDelivery delivery = RulesetDelivery::ServerFetched;
-  size_t inline_offset = std::string::npos;
+  std::string_view legacy_url;
+  std::string_view legacy_inline;
 
-  bool isInline() const { return inline_offset != std::string::npos; }
-  std::string inlineRule() const { return config.Url.substr(inline_offset); }
+  bool isInline() const { return kind != RuleSourceKind::Ruleset; }
+  ruleset_type type() const { return format.value_or(RULESET_SURGE); }
 };
 
 using RulePlan = std::vector<PlannedRule>;
@@ -36,6 +45,8 @@ using RulePlan = std::vector<PlannedRule>;
 RulesetRefreshMode ruleRefreshMode(TargetKind target, const TargetOptions &options);
 RulePlan planRules(const RulesetConfigs &configs, RulesetRefreshMode mode);
 RulePlan planRules(RulesetConfigs &&, RulesetRefreshMode) = delete;
+RulePlan planRules(const PolicyRules &rules, RulesetRefreshMode mode);
+RulePlan planRules(PolicyRules &&, RulesetRefreshMode) = delete;
 
 } // namespace subscription
 

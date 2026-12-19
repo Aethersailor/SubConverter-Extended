@@ -33,6 +33,38 @@ RulesetDelivery rulesetDelivery(RulesetRefreshMode mode, ruleset_type type,
 
 namespace subscription {
 
+std::optional<ruleset_type> ruleFormat(std::string_view name) {
+  for (const auto &[prefix, type] : RulesetTypes)
+    if (name == std::string_view(prefix).substr(0, prefix.size() - 1))
+      return type;
+  return std::nullopt;
+}
+
+PlannedRule::PlannedRule(const PolicyRule &rule)
+    : group(rule.group), options(rule.options), interval(rule.interval),
+      kind(rule.kind), path(rule.source), format(rule.format) {}
+
+PlannedRule::PlannedRule(const RulesetConfig &config)
+    : group(config.Group), options(config.Options), interval(config.Interval),
+      legacy_url(config.Url) {
+  // The legacy marker takes precedence over a type prefix, even mid-string.
+  const auto offset = legacy_url.find("[]");
+  if (offset != std::string_view::npos) {
+    kind = RuleSourceKind::LegacyInline;
+    legacy_inline = legacy_url.substr(offset + 2);
+    return;
+  }
+  auto source = legacy_url;
+  for (const auto &[prefix, type] : RulesetTypes) {
+    if (source.starts_with(prefix)) {
+      source.remove_prefix(prefix.size());
+      format = type;
+      break;
+    }
+  }
+  path = source;
+}
+
 RulesetRefreshMode ruleRefreshMode(TargetKind target, const TargetOptions &options) {
   if (target == TargetKind::Stash)
     return RulesetRefreshMode::PreferNativeStashProviders;
@@ -46,28 +78,24 @@ RulesetRefreshMode ruleRefreshMode(TargetKind target, const TargetOptions &optio
   return RulesetRefreshMode::FetchAll;
 }
 
-RulePlan planRules(const RulesetConfigs &configs, RulesetRefreshMode mode) {
+template <class Rules>
+static RulePlan buildRulePlan(const Rules &configs, RulesetRefreshMode mode) {
   RulePlan plan;
   plan.reserve(configs.size());
   for (const auto &config : configs) {
     auto &rule = plan.emplace_back(config);
-    // The legacy marker takes precedence over a type prefix, even mid-string.
-    rule.inline_offset = config.Url.find("[]");
-    if (rule.isInline())
-      continue;
-
-    std::string_view path = config.Url;
-    for (const auto &[prefix, type] : RulesetTypes) {
-      if (path.starts_with(prefix)) {
-        path.remove_prefix(prefix.size());
-        rule.type = type;
-        break;
-      }
-    }
-    rule.path = path;
-    rule.delivery = rulesetDelivery(mode, rule.type, rule.path, config.Options);
+    if (!rule.isInline())
+      rule.delivery = rulesetDelivery(mode, rule.type(), rule.path, rule.options);
   }
   return plan;
+}
+
+RulePlan planRules(const RulesetConfigs &configs, RulesetRefreshMode mode) {
+  return buildRulePlan(configs, mode);
+}
+
+RulePlan planRules(const PolicyRules &rules, RulesetRefreshMode mode) {
+  return buildRulePlan(rules, mode);
 }
 
 } // namespace subscription

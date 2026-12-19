@@ -9,6 +9,7 @@
 #include "handler/multithread.h"
 #include "handler/settings_view.h"
 #include "handler/webget.h"
+#include "policy/document.h"
 #include "policy/rule_plan.h"
 #include "policy/rule_projection.h"
 #include "utils/file.h"
@@ -46,6 +47,18 @@ void resolveRuleContent(RulesetContent &content, size_t index,
           : std::string());
 }
 
+// Only the existing renderers and their /getruleset links use legacy spelling.
+// Keep explicitly typed Surge sources distinct from untyped sources.
+std::string typedRuleUrl(const PlannedRule &rule) {
+  if (!rule.legacy_url.empty())
+    return std::string(rule.legacy_url);
+  if (rule.format)
+    for (const auto &[prefix, type] : RulesetTypes)
+      if (type == *rule.format)
+        return prefix + rule.path;
+  return rule.path;
+}
+
 void bindRules(RulePlan rules, const Settings &settings, FetchContext context,
                const std::vector<RulesetContent> *cached,
                std::vector<RulesetContent> &contents,
@@ -55,7 +68,6 @@ void bindRules(RulePlan rules, const Settings &settings, FetchContext context,
   const ProxyPolicy proxy = parseProxy(settings.proxyRuleset, settings.proxyBypass);
   for (size_t index = 0; index < rules.size(); ++index) {
     PlannedRule &rule = rules[index];
-    const RulesetConfig &config = rule.config;
     if (resolution && cached) {
       // Even a cached inline rule can carry a future. Its empty URL and
       // original slot identify that future on the blocking I/O lane.
@@ -66,19 +78,21 @@ void bindRules(RulePlan rules, const Settings &settings, FetchContext context,
       continue;
     }
 
-    if (!rule.isInline() && config.Options.no_resolve &&
-        rule.type != RULESET_CLASH_IPCIDR)
+    if (!rule.isInline() && rule.options.no_resolve &&
+        rule.type() != RULESET_CLASH_IPCIDR)
       writeLog(LOG_LEVEL_WARNING,
                "规则集选项 no-resolve 仅适用于 clash-ipcidr，已对策略组 '" +
-                   config.Group + "' 安全忽略。");
+                   rule.group + "' 安全忽略。");
 
+    const std::string_view literal = rule.kind == RuleSourceKind::Final
+                                         ? "FINAL" : rule.legacy_inline;
     if (!resolution) {
       if (rule.isInline())
         writeLog(LOG_LEVEL_INFO, "正在添加规则：'" +
-                 config.Url.substr(rule.inline_offset + 2) + "," + config.Group + "'。");
+                 std::string(literal) + "," + rule.group + "'。");
       else
         writeLog(LOG_LEVEL_INFO, "正在更新规则集 URL：'" +
-                 summarizeUrlForLog(rule.path) + "'，策略组：'" + config.Group + "'。");
+                 summarizeUrlForLog(rule.path) + "'，策略组：'" + rule.group + "'。");
       if (cached && rule.delivery == RulesetDelivery::ServerFetched) {
         contents.push_back((*cached)[index]);
         continue;
@@ -86,22 +100,29 @@ void bindRules(RulePlan rules, const Settings &settings, FetchContext context,
     }
 
     auto &content = contents.emplace_back();
-    content.rule_group = config.Group;
-    content.rule_type = rule.type;
-    content.options = config.Options;
+    content.rule_group = rule.group;
+    content.rule_type = rule.type();
+    content.options = rule.options;
     content.delivery = rule.delivery;
-    if (!resolution && rule.isInline()) {
-      // The legacy synchronous inline representation has no typed URL or TTL.
-      content.rule_content = makeReadyStringFuture(rule.inlineRule());
+    if (rule.isInline()) {
+      std::string text = "[]";
+      text += literal;
+      if (resolution) {
+        // Legacy inline markers may have leading text in the original URL.
+        content.rule_path_typed = rule.kind == RuleSourceKind::Final
+                                      ? std::string_view(text) : rule.legacy_url;
+        content.update_interval = rule.interval;
+        content.resolved_content = std::make_shared<const std::string>(std::move(text));
+      } else {
+        // The synchronous inline representation has no typed URL or TTL.
+        content.rule_content = makeReadyStringFuture(std::move(text));
+      }
       continue;
     }
-    content.rule_path_typed = config.Url;
-    content.update_interval = config.Interval;
+    content.rule_path_typed = typedRuleUrl(rule);
+    content.update_interval = rule.interval;
     content.rule_path = std::move(rule.path);
-    if (rule.isInline()) {
-      content.resolved_content =
-          std::make_shared<const std::string>(rule.inlineRule());
-    } else if (resolution) {
+    if (resolution) {
       resolveRuleContent(content, index, proxy, settings.cacheRuleset, context,
                          resolution);
     } else if (content.delivery == RulesetDelivery::ServerFetched) {
@@ -118,9 +139,10 @@ std::string resolveRuleResources(
     const Settings &settings, TargetKind target, PolicyView policy,
     FetchContext context, ExternalConfigFetchPlan &plan, Response &response,
     ConversionDependencyResolution *resolution) {
-  const auto &configs = policy.spec.custom_rulesets;
+  const auto &spec = policy.spec;
   const auto mode = ruleRefreshMode(target, policy.target);
-  auto rules = planRules(configs, mode);
+  auto rules = spec.document ? planRules(spec.document->rules, mode)
+                             : planRules(spec.custom_rulesets, mode);
 
   // /sub validates all local paths before dispatching any ruleset fetch.
   // Preload and /getruleset keep their own entry-point semantics.
@@ -129,7 +151,7 @@ std::string resolveRuleResources(
     const auto &path = rule.path;
     if (rule.isInline() || isLink(path) || startsWith(path, "data:"))
       continue;
-    if (plan.structured && isClashRuleset(rule.type) &&
+    if (spec.document && isClashRuleset(rule.type()) &&
         (mode == RulesetRefreshMode::PreferClashProviders ||
          mode == RulesetRefreshMode::PreferClashClassicalProviders)) {
       response.status_code = 400;
@@ -163,9 +185,9 @@ std::string resolveRuleResources(
   // A cached slot is meaningful only for an identical ordered source list.
   // Global preload uses TrustedConfig. Explicit policy sources are public
   // inputs even when the same URLs occur in the operator's configuration.
-  const bool reuse = !plan.structured && !settings.updateRulesetOnRequest &&
-                     configs == settings.customRulesets &&
-                     settings.rulesetsContent.size() == configs.size();
+  const bool reuse = !spec.document && !settings.updateRulesetOnRequest &&
+                     spec.custom_rulesets == settings.customRulesets &&
+                     settings.rulesetsContent.size() == rules.size();
   const auto *cached = reuse ? &settings.rulesetsContent : nullptr;
   if (resolution) {
     bindRules(std::move(rules), settings, context, cached,

@@ -2,6 +2,7 @@
 #define SUBCONVERTER_POLICY_H
 
 #include <map>
+#include <memory>
 #include <string>
 
 #include "generator/config/subexport.h"
@@ -70,8 +71,12 @@ public:
 #endif
 };
 
+struct PolicyDocument;
+class GroupPlan;
+
 struct PolicySpec {
-  ProxyGroupConfigs custom_proxy_groups;
+  std::shared_ptr<const PolicyDocument> document;
+  std::shared_ptr<const GroupPlan> groups;
   RulesetConfigs custom_rulesets;
   string_array include_remarks;
   string_array exclude_remarks;

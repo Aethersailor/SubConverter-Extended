@@ -145,12 +145,12 @@ void prepareRemark(Proxy &node, const RemarkSet &used_remarks,
 void groupGenerate(const ParsedSelector &selector, const GroupNodes &nodelist,
                    string_array &filtered_nodelist, bool add_direct,
                    [[maybe_unused]] extra_settings &ext) {
-  const std::string &rule = selector.original;
   if (selector.kind == SelectorKind::Literal && add_direct) {
-    filtered_nodelist.emplace_back(rule.substr(2));
+    filtered_nodelist.emplace_back(selector.literalValue());
   }
 #ifndef NO_JS_RUNTIME
   else if (selector.kind == SelectorKind::Script && ext.authorized) {
+    const auto &rule = selector.original;
     script_safe_runner(
         ext.js_runtime, ext.js_context,
         [&](qjs::Context &ctx) {

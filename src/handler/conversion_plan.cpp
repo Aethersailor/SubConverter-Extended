@@ -83,11 +83,13 @@ std::string buildExternalConfigFetchPlan(
     ConversionDependencyResolution *dependency_resolution) {
   plan.user_provided_external_config = !parsed.external_config.empty();
   plan.structured = parsed.dialect == ConfigDialect::Policy;
+  policy.groups = resolved_config ? resolved_config->groups : nullptr;
   const LegacyPolicyAdapter adapter{settings, parsed, policy};
   std::optional<PolicyResources> selected;
   auto apply = [&](const ExternalConfig &config, FetchContext context) -> std::string {
     if (config.document) {
       selected.emplace();
+      policy.document = config.document;
       auto error = applyPolicyDocument(*config.document, settings, parsed,
                                        policy, *selected);
       if (!error.empty()) {
@@ -297,7 +299,11 @@ std::string buildExternalConfigFetchPlan(
   parsed.explain.ruleset_fetch_context =
       fetchContextName(resources.ruleset_context);
   parsed.explain.ruleset_count = plan.ruleset_content.size();
-  parsed.explain.custom_group_count = policy.custom_proxy_groups.size();
+  parsed.explain.custom_group_count = policy.groups->configs().size();
+  const auto &changes = policy.groups->adjustments();
+  parsed.explain.mapped_groups = changes.mapped;
+  parsed.explain.skipped_groups = changes.skipped;
+  parsed.explain.adjusted_probes = changes.adjusted_probes;
 
   adapter.finish();
   return "";

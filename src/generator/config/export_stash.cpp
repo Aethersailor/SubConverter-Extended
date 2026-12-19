@@ -8,9 +8,9 @@
 
 #include "external_rules.h"
 #include "generator/config/clash_proxy.h"
+#include "generator/config/planned_export.h"
 #include "handler/settings.h"
 #include "handler/settings_view.h"
-#include "policy/group_projection.h"
 #include "utils/bounded_output.h"
 #include "utils/logger.h"
 #include "utils/network.h"
@@ -860,7 +860,7 @@ StashGroupProviderSelection stashProvidersForGroup(
 static std::string proxyToStashImpl(
     std::vector<Proxy> &nodes, const std::string &base_conf,
     std::vector<RulesetContent> &ruleset_content_array,
-    const ProxyGroupConfigs &extra_proxy_group, extra_settings &ext,
+    const subscription::GroupPlan &group_plan, extra_settings &ext,
     size_t max_output_bytes) {
   YAML::Node root;
   try {
@@ -1011,7 +1011,9 @@ static std::string proxyToStashImpl(
     }
   }
   std::unordered_set<std::string> planned_custom_group_names;
-  for (const ProxyGroupConfig &group : extra_proxy_group) {
+  const auto &planned_groups = group_plan.entries();
+  for (const auto &entry : planned_groups) {
+    const auto &group = entry.config;
     if (group.Name.empty() || is_built_in_policy_name(group.Name) ||
         base_remark_keys.find(group.Name) != base_remark_keys.end() ||
         !planned_custom_group_names.insert(group.Name).second)
@@ -1066,7 +1068,7 @@ static std::string proxyToStashImpl(
       continue;
     generated_nodes.push_back(generated);
     emitted_nodes.push_back(std::move(node));
-    if (!extra_proxy_group.empty())
+    if (!planned_groups.empty())
       group_nodes.emplace_back(emitted_nodes.back());
     used_remarks.emplace(emitted_nodes.back().Remark);
     tracker.markEmitted();
@@ -1117,7 +1119,10 @@ static std::string proxyToStashImpl(
         headers[name] = value;
       item["headers"] = headers;
     }
-    providers[provider.name] = item;
+    if (group_plan.structured())
+      providers.force_insert(buildYamlString(provider.name), item);
+    else
+      providers[provider.name] = item;
   }
   providers.SetStyle(providers.size() == 0 ? YAML::EmitterStyle::Flow
                                            : YAML::EmitterStyle::Block);
@@ -1131,7 +1136,7 @@ static std::string proxyToStashImpl(
   // Without custom groups, extend the template's Proxy selector in place.
   // With custom groups, replace the group list and keep Proxy as an entry
   // point for rules that still refer to it by name.
-  if (extra_proxy_group.empty() &&
+  if (planned_groups.empty() &&
       (!emitted_nodes.empty() || !ext.stash_proxy_providers.empty())) {
     bool attached = false;
     if (base_groups.IsSequence()) {
@@ -1182,9 +1187,9 @@ static std::string proxyToStashImpl(
     }
     root["proxy-groups"] = base_groups;
   }
-  for (const ProxyGroupConfig &group : extra_proxy_group) {
-    const auto projection =
-        subscription::projectGroup(subscription::TargetKind::Stash, group.Type);
+  for (const auto &entry : planned_groups) {
+    const auto &group = entry.config;
+    const auto &projection = entry.projection;
     if (projection.action == subscription::GroupAction::Reject) {
       ext.external_rule_error =
           "Invalid request: the selected Stash target cannot represent a "
@@ -1202,7 +1207,7 @@ static std::string proxyToStashImpl(
           "无效请求：Stash 目标无法表示一个或多个已启用的自定义策略组选项。";
       return "";
     }
-    const auto selectors = parseGroupSelectors(group.Proxies);
+    const auto &selectors = entry.selectors;
     const StashGroupProviderSelection remote =
         stashProvidersForGroup(group, selectors, ext.stash_proxy_providers);
     if (!remote.valid) {
@@ -1224,7 +1229,8 @@ static std::string proxyToStashImpl(
     if (projection.action == subscription::GroupAction::Skip)
       continue;
     YAML::Node item;
-    item["name"] = group.Name;
+    item["name"] = group_plan.structured() ? buildYamlString(group.Name)
+                                           : YAML::Node(group.Name);
     item["type"] = projection.type;
     if (group.Type == ProxyGroupType::LoadBalance)
       item["strategy"] = group.StrategyStr();
@@ -1241,14 +1247,26 @@ static std::string proxyToStashImpl(
     // DIRECT here would introduce an unintended bypass option.
     if (local_members.empty() && remote.providers.empty())
       local_members.emplace_back("DIRECT");
-    if (!local_members.empty())
-      item["proxies"] = local_members;
+    if (!local_members.empty()) {
+      if (group_plan.structured()) {
+        for (const auto &member : local_members)
+          item["proxies"].push_back(buildYamlString(member));
+      } else {
+        item["proxies"] = local_members;
+      }
+    }
     for (const StashProxyProvider *provider : remote.providers) {
-      item["use"].push_back(provider->name);
+      if (group_plan.structured()) {
+        reserveBoundedOutputBytes(512 + 4 * provider->name.size());
+        item["use"].push_back(buildYamlString(provider->name));
+      } else {
+        item["use"].push_back(provider->name);
+      }
       referenced_providers.insert(provider->name);
     }
     if (!remote.providers.empty() && !remote.filter.empty())
-      item["filter"] = remote.filter;
+      item["filter"] = group_plan.structured() ? buildYamlString(remote.filter)
+                                               : YAML::Node(remote.filter);
     if (group.Interval != 0)
       item["interval"] = group.Interval;
     if (!group.Lazy.is_undef())
@@ -1263,9 +1281,12 @@ static std::string proxyToStashImpl(
   if (groups.size() > 0 &&
       generated_group_names.find("Proxy") == generated_group_names.end()) {
     bool references_proxy = false;
-    for (const ProxyGroupConfig &group : extra_proxy_group)
-      if (std::find(group.Proxies.begin(), group.Proxies.end(), "[]Proxy") !=
-          group.Proxies.end())
+    for (const auto &entry : planned_groups)
+      if (std::any_of(entry.selectors.begin(), entry.selectors.end(),
+                      [](const ParsedSelector &selector) {
+                        return selector.kind == SelectorKind::Literal &&
+                               selector.literalValue() == "Proxy";
+                      }))
         references_proxy = true;
     if (references_proxy) {
       ext.external_rule_error =
@@ -1277,15 +1298,19 @@ static std::string proxyToStashImpl(
     YAML::Node entry;
     entry["name"] = "Proxy";
     entry["type"] = "select";
-    entry["proxies"].push_back(preferred_entry_group.empty()
-                                   ? std::string("DIRECT")
-                                   : preferred_entry_group);
+    const auto &preferred = preferred_entry_group.empty()
+                                ? std::string("DIRECT") : preferred_entry_group;
+    if (group_plan.structured())
+      entry["proxies"].push_back(buildYamlString(preferred));
+    else
+      entry["proxies"].push_back(preferred);
     groups.push_back(entry);
   }
   if (groups.size() > 0) {
     const bool ignored_benchmark_tuning =
-        std::any_of(extra_proxy_group.begin(), extra_proxy_group.end(),
-                    [](const ProxyGroupConfig &group) {
+        std::any_of(planned_groups.begin(), planned_groups.end(),
+                    [](const subscription::PlannedGroup &entry) {
+                      const auto &group = entry.config;
                       return group.Type != ProxyGroupType::Relay &&
                              (!group.Url.empty() || group.Timeout != 0 ||
                               group.Tolerance != 0);
@@ -1575,9 +1600,20 @@ std::string proxyToStash(std::vector<Proxy> &nodes,
                          std::vector<RulesetContent> &ruleset_content_array,
                          const ProxyGroupConfigs &extra_proxy_group,
                          extra_settings &ext, size_t max_output_bytes) {
+  const subscription::GroupPlan group_plan(extra_proxy_group,
+                                           subscription::TargetKind::Stash);
+  return generateStashConfig(nodes, base_conf, ruleset_content_array,
+                             group_plan, ext, max_output_bytes);
+}
+
+std::string generateStashConfig(
+    std::vector<Proxy> &nodes, const std::string &base_conf,
+    std::vector<RulesetContent> &ruleset_content_array,
+    const subscription::GroupPlan &group_plan, extra_settings &ext,
+    size_t max_output_bytes) {
   try {
     return proxyToStashImpl(nodes, base_conf, ruleset_content_array,
-                            extra_proxy_group, ext, max_output_bytes);
+                            group_plan, ext, max_output_bytes);
   } catch (const BoundedOutputExceeded &) {
     throw;
   } catch (const RulesetConversionError &) {

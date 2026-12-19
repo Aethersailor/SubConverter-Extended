@@ -9,6 +9,7 @@
 #include "parser/config/canonical_proxy.h"
 #include "generator/config/ruleconvert.h"
 #include "generator/config/clash_export.h"
+#include "generator/config/planned_export.h"
 #include "handler/multithread.h"
 #include "handler/upload.h"
 #include "handler/webget.h"
@@ -301,7 +302,7 @@ static std::string serializeSubExplainReport(const SubExplainReport &report,
 
 uint64_t forceMaxGenerationWorkingEstimate(
     const std::vector<Proxy> &nodes,
-    const ProxyGroupConfigs &groups,
+    const GroupPlan &group_plan,
     const std::vector<RulesetContent> &rulesets,
     const std::string *base_content, bool nodelist) noexcept {
   // Saturate on overflow. Wrapping would make an oversized conversion
@@ -429,6 +430,7 @@ uint64_t forceMaxGenerationWorkingEstimate(
       return UINT64_MAX;
   }
 
+  const auto &groups = group_plan.configs();
   for (const ProxyGroupConfig &group : groups) {
     uint64_t bytes = sizeof(ProxyGroupConfig);
     (void)add_to(bytes, string_bytes(group.Name));
@@ -437,6 +439,21 @@ uint64_t forceMaxGenerationWorkingEstimate(
     add_string_array(bytes, group.UsingProvider);
     if (!add(scaled(bytes, 8)) || !add(2048))
       return UINT64_MAX;
+  }
+
+  // Structured members bypass Proxies. Budget their generated references
+  // separately from the immutable input retained across suspensions.
+  if (group_plan.structured()) {
+    for (const auto &entry : group_plan.entries()) {
+      uint64_t bytes = scaled(entry.selectors.size(), sizeof(std::string));
+      for (const auto &selector : entry.selectors) {
+        if (!add_to(bytes, string_bytes(selector.original)) ||
+            !add_to(bytes, string_bytes(selector.target)))
+          return UINT64_MAX;
+      }
+      if (!add(scaled(bytes, 8)))
+        return UINT64_MAX;
+    }
   }
 
   // A node name may be repeated in every group. List output omits these
@@ -520,7 +537,9 @@ SubStageResponse dispatchTargetGenerator(
   const FetchContext base_context = fetch_plan.base_fetch_context;
   std::string base_content;
   std::string &output = generation.output;
-  ProxyGroupConfigs dummy_group;
+  const auto &groups = *policy.groups;
+  const ProxyGroupConfigs empty_groups;
+  const GroupPlan list_groups(empty_groups, TargetKind::Surge);
   std::vector<RulesetContent> dummy_ruleset;
   // The async flow supplies an already rendered base. Rendering it twice
   // could reinterpret template syntax introduced by a substitution.
@@ -600,8 +619,7 @@ SubStageResponse dispatchTargetGenerator(
 
   proxy = parseProxy(settings.proxyConfig, settings.proxyBypass);
   prepareTargetTemplateArguments(parsed, policy);
-  ClashExport clash_output{policy.provider_health_interval,
-                           parsed.dialect == ConfigDialect::Policy};
+  ClashExport clash_output{policy.provider_health_interval};
   switch (hash_(target)) {
   case "clash"_hash:
   case "clashr"_hash:
@@ -613,7 +631,7 @@ SubStageResponse dispatchTargetGenerator(
       return {true, base_content};
     }
     output = generateClashConfig(nodes, base_content, ruleset_content,
-                                 policy.custom_proxy_groups, target == "clashr",
+                                 groups, target == "clashr",
                                  ext, max_output_bytes, clash_output);
     if (structured) {
       parsed.explain.generated_node_count = clash_output.emitted_nodes;
@@ -640,9 +658,9 @@ SubStageResponse dispatchTargetGenerator(
       *status_code = 400;
       return {true, base_content};
     }
-    output = proxyToSurge(nodes, base_content,
+    output = generateSurgeConfig(nodes, base_content,
                           ext.nodelist ? dummy_ruleset : ruleset_content,
-                          ext.nodelist ? dummy_group : policy.custom_proxy_groups,
+                          ext.nodelist ? list_groups : groups,
                           parsed.surge_version, ext, max_output_bytes);
     recordGenerationStats(parsed.explain, ext.surge_generation_stats,
                           "SURGE_NODE_GENERATION");
@@ -667,8 +685,8 @@ SubStageResponse dispatchTargetGenerator(
       *status_code = 400;
       return {true, base_content};
     }
-    output = proxyToSurge(nodes, base_content, ruleset_content,
-                          policy.custom_proxy_groups, -3, ext,
+    output = generateSurgeConfig(nodes, base_content, ruleset_content,
+                          groups, -3, ext,
                           max_output_bytes);
     recordGenerationStats(parsed.explain, ext.surfboard_generation_stats,
                           "SURFBOARD_NODE_GENERATION");
@@ -692,8 +710,8 @@ SubStageResponse dispatchTargetGenerator(
       *status_code = 400;
       return {true, base_content};
     }
-    output = proxyToStash(nodes, base_content, ruleset_content,
-                          policy.custom_proxy_groups, ext, max_output_bytes);
+    output = generateStashConfig(nodes, base_content, ruleset_content,
+                          groups, ext, max_output_bytes);
     const auto &rules = ext.stash_rule_stats;
     parsed.explain.rule_provider_count = rules.final_provider_count;
     parsed.explain.inline_rule_source_count = rules.inline_sources;
@@ -723,8 +741,8 @@ SubStageResponse dispatchTargetGenerator(
       *status_code = 400;
       return {true, base_content};
     }
-    output = proxyToMellow(nodes, base_content, ruleset_content,
-                           policy.custom_proxy_groups, ext, max_output_bytes);
+    output = generateMellowConfig(nodes, base_content, ruleset_content,
+                           groups, ext, max_output_bytes);
     if (upload)
       recordUpload("mellow", upload_path, output, true);
     break;
@@ -821,8 +839,8 @@ SubStageResponse dispatchTargetGenerator(
         return {true, base_content};
       }
     }
-    output = proxyToQuan(nodes, base_content, ruleset_content,
-                         policy.custom_proxy_groups, ext, max_output_bytes);
+    output = generateQuanConfig(nodes, base_content, ruleset_content,
+                         groups, ext, max_output_bytes);
     if (upload)
       recordUpload("quan", upload_path, output, false);
     break;
@@ -835,8 +853,8 @@ SubStageResponse dispatchTargetGenerator(
         return {true, base_content};
       }
     }
-    output = proxyToQuanX(nodes, base_content, ruleset_content,
-                          policy.custom_proxy_groups, ext, max_output_bytes);
+    output = generateQuanXConfig(nodes, base_content, ruleset_content,
+                          groups, ext, max_output_bytes);
     if (upload)
       recordUpload("quanx", upload_path, output, false);
     break;
@@ -849,8 +867,8 @@ SubStageResponse dispatchTargetGenerator(
         return {true, base_content};
       }
     }
-    output = proxyToLoon(nodes, base_content, ruleset_content,
-                         policy.custom_proxy_groups, ext, max_output_bytes);
+    output = generateLoonConfig(nodes, base_content, ruleset_content,
+                         groups, ext, max_output_bytes);
     recordGenerationStats(parsed.explain, ext.loon_generation_stats,
                           "LOON_NODE_GENERATION");
     if (!ext.loon_remote_proxies.empty() &&
@@ -881,8 +899,8 @@ SubStageResponse dispatchTargetGenerator(
         return {true, base_content};
       }
     }
-    output = proxyToSingBox(nodes, base_content, ruleset_content,
-                            policy.custom_proxy_groups, ext,
+    output = generateSingBoxConfig(nodes, base_content, ruleset_content,
+                            groups, ext,
                             max_output_bytes);
     if (upload)
       recordUpload("singbox", upload_path, output, false);

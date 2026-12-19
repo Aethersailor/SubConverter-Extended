@@ -10,7 +10,9 @@
 #include <utility>
 
 #include "conversion_stages.h"
+#include "handler/legacy_policy.h"
 #include "handler/webget.h"
+#include "policy/document.h"
 #include "import_lines.h"
 #include "runtime/runtime_coordinator.h"
 #include "script/script_quickjs.h"
@@ -488,13 +490,13 @@ private:
             ? &resolved_base_content_
             : nullptr;
     const uint64_t estimate = forceMaxGenerationWorkingEstimate(
-        subscription_->nodes, policy_->custom_proxy_groups,
+        subscription_->nodes, *policy_->groups,
         fetch_plan_->ruleset_content, base, policy_->view().target.nodelist);
     const uint64_t structural_partition = remainingWorkingBytes() / 2;
     uint64_t script_native_limit = 0;
     bool group_script = false;
     if (policy_->view().target.authorized) {
-      for (const ProxyGroupConfig &group : policy_->custom_proxy_groups) {
+      for (const ProxyGroupConfig &group : policy_->groups->configs()) {
         if (std::any_of(group.Proxies.begin(), group.Proxies.end(),
                         [](const std::string &rule) {
                           return startsWith(rule, "script:");
@@ -604,7 +606,7 @@ private:
     if (generator.authorized && generator.sort_flag &&
         !generator.sort_script.empty())
       return true;
-    if (generator.authorized) {
+    if (generator.authorized && policy_->groups) {
       const auto scripted_match = [](const RegexMatchConfigs &entries) {
         return std::any_of(
             entries.begin(), entries.end(),
@@ -615,7 +617,7 @@ private:
       if (scripted_match(generator.rename_array) ||
           scripted_match(generator.emoji_array))
         return true;
-      for (const ProxyGroupConfig &group : policy_->custom_proxy_groups)
+      for (const ProxyGroupConfig &group : policy_->groups->configs())
         if (std::any_of(group.Proxies.begin(), group.Proxies.end(),
                         [](const std::string &rule) {
                           return startsWith(regTrim(rule), "script:");
@@ -852,6 +854,14 @@ private:
         return;
       }
       external_config_charge_bytes_ += result.working_source_bytes * 4;
+      if (result.config.document) {
+        const auto retained = result.config.document->retainedBytes();
+        if (!chargeWorkingBytes(retained)) {
+          finishWorkingCapacity(flow);
+          return;
+        }
+        external_config_charge_bytes_ += retained;
+      }
       selected_config_.emplace();
       selected_config_->config = std::move(result.config);
       selected_config_->template_arguments =
@@ -883,6 +893,20 @@ private:
 
   void preparePlan(ConversionFlow &flow) {
     try {
+      // Short legacy selectors can be much larger than their wire text.
+      // Admit the group and selector arrays before constructing them.
+      uint64_t group_reservation = 0;
+      if (!selected_config_->config.document) {
+        const LegacyPolicyAdapter adapter{*settings_, *parsed_, *policy_};
+        group_reservation = GroupPlan::minimumLegacyBytes(
+            adapter.selectedGroups(selected_config_->config),
+            parsed_->target_descriptor->kind);
+        if (!chargeWorkingBytes(group_reservation)) {
+          finishWorkingCapacity(flow);
+          return;
+        }
+      }
+
       std::vector<AsyncConversionResourceRequest> requests;
       ConversionDependencyResolution planning;
       planning.requests = &requests;
@@ -896,6 +920,16 @@ private:
           return;
         }
       }
+      // Retain one immutable plan for this selected configuration. Rebuilds
+      // reset mutable resources but must not parse or charge the groups again.
+      const uint64_t group_bytes = policy_->groups->retainedBytes();
+      if (group_bytes > group_reservation &&
+          !chargeWorkingBytes(group_bytes - group_reservation)) {
+        finishWorkingCapacity(flow);
+        return;
+      }
+      external_config_charge_bytes_ += std::max(group_bytes, group_reservation);
+      selected_config_->groups = policy_->groups;
       if (!planRequestImports(flow, requests))
         return;
       if (!flow.setPhase(ConversionFlowPhase::FetchingRulesets))

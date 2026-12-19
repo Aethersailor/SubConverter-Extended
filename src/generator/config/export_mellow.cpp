@@ -2,7 +2,7 @@
 
 #include <algorithm>
 
-#include "policy/group_projection.h"
+#include "generator/config/planned_export.h"
 #include "utils/bitwise.h"
 #include "utils/bounded_output.h"
 #include "utils/logger.h"
@@ -38,6 +38,23 @@ std::string proxyToMellow(std::vector<Proxy> &nodes,
                           std::vector<RulesetContent> &ruleset_content_array,
                           const ProxyGroupConfigs &extra_proxy_group,
                           extra_settings &ext, size_t max_output_bytes) {
+  const subscription::GroupPlan group_plan(extra_proxy_group,
+                                           subscription::TargetKind::Mellow);
+  return generateMellowConfig(nodes, base_conf, ruleset_content_array,
+                              group_plan, ext, max_output_bytes);
+}
+
+static void populateMellowConfig(
+    std::vector<Proxy> &nodes, INIReader &ini,
+    std::vector<RulesetContent> &ruleset_content_array,
+    const subscription::GroupPlan &group_plan, extra_settings &ext,
+    size_t max_output_bytes);
+
+std::string generateMellowConfig(
+    std::vector<Proxy> &nodes, const std::string &base_conf,
+    std::vector<RulesetContent> &ruleset_content_array,
+    const subscription::GroupPlan &group_plan, extra_settings &ext,
+    size_t max_output_bytes) {
   ext.target_generation_stats = TargetGenerationStats{};
   ext.target_generation_stats.input_nodes = nodes.size();
   INIReader ini;
@@ -48,8 +65,8 @@ std::string proxyToMellow(std::vector<Proxy> &nodes,
     return "";
   }
 
-  proxyToMellow(nodes, ini, ruleset_content_array, extra_proxy_group, ext,
-                max_output_bytes);
+  populateMellowConfig(nodes, ini, ruleset_content_array, group_plan, ext,
+                       max_output_bytes);
 
   return ini.to_string(max_output_bytes);
 }
@@ -58,6 +75,17 @@ void proxyToMellow(std::vector<Proxy> &nodes, INIReader &ini,
                    std::vector<RulesetContent> &ruleset_content_array,
                    const ProxyGroupConfigs &extra_proxy_group,
                    extra_settings &ext, size_t max_output_bytes) {
+  const subscription::GroupPlan group_plan(extra_proxy_group,
+                                           subscription::TargetKind::Mellow);
+  populateMellowConfig(nodes, ini, ruleset_content_array, group_plan, ext,
+                       max_output_bytes);
+}
+
+static void populateMellowConfig(
+    std::vector<Proxy> &nodes, INIReader &ini,
+    std::vector<RulesetContent> &ruleset_content_array,
+    const subscription::GroupPlan &group_plan, extra_settings &ext,
+    size_t max_output_bytes) {
   TargetGenerationStats &generation_stats = ext.target_generation_stats;
   generation_stats = TargetGenerationStats{};
   generation_stats.input_nodes = nodes.size();
@@ -134,25 +162,25 @@ void proxyToMellow(std::vector<Proxy> &nodes, INIReader &ini,
     ini.set("{NONAME}", proxy);
     remarks_list.emplace_back(x.Remark);
     used_remarks.emplace(x.Remark);
-    if (!extra_proxy_group.empty())
+    if (!group_plan.entries().empty())
       nodelist.emplace_back(x);
     generation_tracker.markEmitted();
   }
 
   ini.set_current_section("EndpointGroup");
 
-  for (const ProxyGroupConfig &x : extra_proxy_group) {
+  for (const auto &entry : group_plan.entries()) {
+    const auto &x = entry.config;
     string_array filtered_nodelist;
     url.clear();
     proxy.clear();
 
-    const auto projection =
-        subscription::projectGroup(subscription::TargetKind::Mellow, x.Type);
+    const auto &projection = entry.projection;
     if (projection.action == subscription::GroupAction::Skip)
       continue;
 
-    for (const auto &y : x.Proxies)
-      groupGenerate(ParsedSelector(y), nodelist, filtered_nodelist, false, ext);
+    for (const auto &selector : entry.selectors)
+      groupGenerate(selector, nodelist, filtered_nodelist, false, ext);
 
     // An unmatched group falls back to all endpoints before trying DIRECT.
     if (filtered_nodelist.empty()) {

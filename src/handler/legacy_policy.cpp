@@ -91,7 +91,6 @@ bool hasEffectiveExternalConfig(const ExternalConfig &extconf,
 }
 
 void LegacyPolicyAdapter::initialize() const {
-  policy.custom_proxy_groups = settings.customProxyGroups;
   policy.custom_rulesets = settings.customRulesets;
   policy.include_remarks = settings.includeRemarks;
   policy.exclude_remarks = settings.excludeRemarks;
@@ -181,6 +180,14 @@ void LegacyPolicyAdapter::initialize() const {
       !policy.generator.managed_config_prefix.empty();
 }
 
+const ProxyGroupConfigs &LegacyPolicyAdapter::selectedGroups(
+    const ExternalConfig &config) const {
+  if (!policy.generator.nodelist && !parsed.target_descriptor->simpleSubscription() &&
+      !config.custom_proxy_group.empty())
+    return config.custom_proxy_group;
+  return settings.customProxyGroups;
+}
+
 PolicyResources LegacyPolicyAdapter::apply(const ExternalConfig &extconf,
                                            FetchContext context) const {
   PolicyResources resources;
@@ -207,14 +214,20 @@ PolicyResources LegacyPolicyAdapter::apply(const ExternalConfig &extconf,
         policy.custom_rulesets = extconf.surge_ruleset;
         resources.ruleset_context = context;
       }
-      if (!extconf.custom_proxy_group.empty())
-        policy.custom_proxy_groups = extconf.custom_proxy_group;
       policy.generator.enable_rule_generator =
           extconf.enable_rule_generator;
       policy.generator.overwrite_original_rules =
           extconf.overwrite_original_rules;
     }
   }
+  if (!policy.groups) {
+    const auto &groups = selectedGroups(extconf);
+    // The legacy Surge -3 selector shares the Surfboard renderer.
+    const auto kind = target.kind == TargetKind::Surge && parsed.surge_version == -3
+                          ? TargetKind::Surfboard : target.kind;
+    policy.groups = std::make_shared<const GroupPlan>(groups, kind, parsed.surge_version);
+  }
+
   if (!extconf.rename.empty()) {
     policy.generator.rename_array = extconf.rename;
     policy.generator.rename_for_providers = true;

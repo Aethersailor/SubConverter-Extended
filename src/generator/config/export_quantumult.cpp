@@ -3,7 +3,7 @@
 #include <algorithm>
 #include <cctype>
 
-#include "policy/group_projection.h"
+#include "generator/config/planned_export.h"
 #include "utils/bitwise.h"
 #include "utils/bounded_output.h"
 #include "utils/base64/base64.h"
@@ -128,6 +128,23 @@ std::string proxyToQuan(std::vector<Proxy> &nodes, const std::string &base_conf,
                         std::vector<RulesetContent> &ruleset_content_array,
                         const ProxyGroupConfigs &extra_proxy_group,
                         extra_settings &ext, size_t max_output_bytes) {
+  const subscription::GroupPlan group_plan(extra_proxy_group,
+                                           subscription::TargetKind::Quan);
+  return generateQuanConfig(nodes, base_conf, ruleset_content_array, group_plan,
+                            ext, max_output_bytes);
+}
+
+static void populateQuanConfig(
+    std::vector<Proxy> &nodes, INIReader &ini,
+    std::vector<RulesetContent> &ruleset_content_array,
+    const subscription::GroupPlan &group_plan, extra_settings &ext,
+    size_t max_output_bytes);
+
+std::string generateQuanConfig(
+    std::vector<Proxy> &nodes, const std::string &base_conf,
+    std::vector<RulesetContent> &ruleset_content_array,
+    const subscription::GroupPlan &group_plan, extra_settings &ext,
+    size_t max_output_bytes) {
   ext.target_generation_stats = TargetGenerationStats{};
   ext.target_generation_stats.input_nodes = nodes.size();
   INIReader ini;
@@ -138,8 +155,8 @@ std::string proxyToQuan(std::vector<Proxy> &nodes, const std::string &base_conf,
     return "";
   }
 
-  proxyToQuan(nodes, ini, ruleset_content_array, extra_proxy_group, ext,
-              max_output_bytes);
+  populateQuanConfig(nodes, ini, ruleset_content_array, group_plan, ext,
+                     max_output_bytes);
 
   if (ext.nodelist) {
     string_array allnodes;
@@ -159,6 +176,17 @@ void proxyToQuan(std::vector<Proxy> &nodes, INIReader &ini,
                  std::vector<RulesetContent> &ruleset_content_array,
                  const ProxyGroupConfigs &extra_proxy_group,
                  extra_settings &ext, size_t max_output_bytes) {
+  const subscription::GroupPlan group_plan(extra_proxy_group,
+                                           subscription::TargetKind::Quan);
+  populateQuanConfig(nodes, ini, ruleset_content_array, group_plan, ext,
+                     max_output_bytes);
+}
+
+static void populateQuanConfig(
+    std::vector<Proxy> &nodes, INIReader &ini,
+    std::vector<RulesetContent> &ruleset_content_array,
+    const subscription::GroupPlan &group_plan, extra_settings &ext,
+    size_t max_output_bytes) {
   TargetGenerationStats &generation_stats = ext.target_generation_stats;
   generation_stats = TargetGenerationStats{};
   generation_stats.input_nodes = nodes.size();
@@ -282,7 +310,7 @@ void proxyToQuan(std::vector<Proxy> &nodes, INIReader &ini,
 
     ini.set("{NONAME}", proxyStr);
     used_remarks.emplace(x.Remark);
-    if (!ext.nodelist && !extra_proxy_group.empty())
+    if (!ext.nodelist && !group_plan.entries().empty())
       nodelist.emplace_back(x);
     generation_tracker.markEmitted();
   }
@@ -293,9 +321,9 @@ void proxyToQuan(std::vector<Proxy> &nodes, INIReader &ini,
   ini.set_current_section("POLICY");
   ini.erase_section();
 
-  for (const ProxyGroupConfig &x : extra_proxy_group) {
-    const auto projection =
-        subscription::projectGroup(subscription::TargetKind::Quan, x.Type);
+  for (const auto &entry : group_plan.entries()) {
+    const auto &x = entry.config;
+    const auto &projection = entry.projection;
     if (projection.action == subscription::GroupAction::Skip)
       continue;
     string_array filtered_nodelist;
@@ -326,8 +354,8 @@ void proxyToQuan(std::vector<Proxy> &nodes, INIReader &ini,
       continue;
     }
 
-    for (const auto &y : x.Proxies)
-      groupGenerate(ParsedSelector(y), nodelist, filtered_nodelist, true, ext);
+    for (const auto &selector : entry.selectors)
+      groupGenerate(selector, nodelist, filtered_nodelist, true, ext);
 
     if (filtered_nodelist.empty())
       filtered_nodelist.emplace_back("direct");
@@ -507,6 +535,23 @@ std::string proxyToQuanX(std::vector<Proxy> &nodes,
                          std::vector<RulesetContent> &ruleset_content_array,
                          const ProxyGroupConfigs &extra_proxy_group,
                          extra_settings &ext, size_t max_output_bytes) {
+  const subscription::GroupPlan group_plan(extra_proxy_group,
+                                           subscription::TargetKind::QuanX);
+  return generateQuanXConfig(nodes, base_conf, ruleset_content_array,
+                             group_plan, ext, max_output_bytes);
+}
+
+static void populateQuanXConfig(
+    std::vector<Proxy> &nodes, INIReader &ini,
+    std::vector<RulesetContent> &ruleset_content_array,
+    const subscription::GroupPlan &group_plan, extra_settings &ext,
+    size_t max_output_bytes);
+
+std::string generateQuanXConfig(
+    std::vector<Proxy> &nodes, const std::string &base_conf,
+    std::vector<RulesetContent> &ruleset_content_array,
+    const subscription::GroupPlan &group_plan, extra_settings &ext,
+    size_t max_output_bytes) {
   ext.target_generation_stats = TargetGenerationStats{};
   ext.target_generation_stats.input_nodes = nodes.size();
   INIReader ini;
@@ -526,8 +571,8 @@ std::string proxyToQuanX(std::vector<Proxy> &nodes,
 
   if (!ext.nodelist)
     appendQuanXServerRemotes(ini, ext);
-  proxyToQuanX(nodes, ini, ruleset_content_array, extra_proxy_group, ext,
-               max_output_bytes);
+  populateQuanXConfig(nodes, ini, ruleset_content_array, group_plan, ext,
+                      max_output_bytes);
   if (!ext.nodelist)
     ext.target_generation_stats.remote_references_emitted =
         ext.quanx_server_remotes.size();
@@ -615,6 +660,17 @@ void proxyToQuanX(std::vector<Proxy> &nodes, INIReader &ini,
                   std::vector<RulesetContent> &ruleset_content_array,
                   const ProxyGroupConfigs &extra_proxy_group,
                   extra_settings &ext, size_t max_output_bytes) {
+  const subscription::GroupPlan group_plan(extra_proxy_group,
+                                           subscription::TargetKind::QuanX);
+  populateQuanXConfig(nodes, ini, ruleset_content_array, group_plan, ext,
+                      max_output_bytes);
+}
+
+static void populateQuanXConfig(
+    std::vector<Proxy> &nodes, INIReader &ini,
+    std::vector<RulesetContent> &ruleset_content_array,
+    const subscription::GroupPlan &group_plan, extra_settings &ext,
+    size_t max_output_bytes) {
   TargetGenerationStats &generation_stats = ext.target_generation_stats;
   generation_stats = TargetGenerationStats{};
   generation_stats.input_nodes = nodes.size();
@@ -833,7 +889,7 @@ void proxyToQuanX(std::vector<Proxy> &nodes, INIReader &ini,
 
     ini.set("{NONAME}", proxyStr);
     used_remarks.emplace(x.Remark);
-    if (!ext.nodelist && !extra_proxy_group.empty())
+    if (!ext.nodelist && !group_plan.entries().empty())
       nodelist.emplace_back(x);
     generation_tracker.markEmitted();
   }
@@ -846,9 +902,9 @@ void proxyToQuanX(std::vector<Proxy> &nodes, INIReader &ini,
   ini.get_items(original_groups);
   ini.erase_section();
 
-  for (const ProxyGroupConfig &x : extra_proxy_group) {
-    const auto projection =
-        subscription::projectGroup(subscription::TargetKind::QuanX, x.Type);
+  for (const auto &entry : group_plan.entries()) {
+    const auto &x = entry.config;
+    const auto &projection = entry.projection;
     if (projection.action == subscription::GroupAction::Skip)
       continue;
     std::string type = projection.type;
@@ -858,7 +914,7 @@ void proxyToQuanX(std::vector<Proxy> &nodes, INIReader &ini,
         filtered_nodelist.emplace_back(replaceAllDistinct(proxy, "=", ":"));
     } else {
       bool has_remote_selector = false;
-      const auto selectors = parseGroupSelectors(x.Proxies);
+      const auto &selectors = entry.selectors;
       for (const auto &selector : selectors)
         groupGenerate(selector, nodelist, filtered_nodelist, true, ext);
 

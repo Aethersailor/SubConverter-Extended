@@ -1,0 +1,56 @@
+#ifndef SUBCONVERTER_POLICY_GROUP_PLAN_H
+#define SUBCONVERTER_POLICY_GROUP_PLAN_H
+
+#include <cstdint>
+#include <memory>
+
+#include "policy/group_projection.h"
+#include "policy/selector.h"
+
+namespace subscription {
+
+struct PolicyDocument;
+
+// One entry per selected group, in input order, including duplicates.
+struct PlannedGroup {
+  const ProxyGroupConfig &config;
+  GroupProjection projection;
+  const GroupSelectors &selectors;
+};
+
+struct GroupAdjustments {
+  size_t mapped = 0;
+  size_t skipped = 0;
+  size_t adjusted_probes = 0;
+};
+
+// A conversion can suspend and rebuild its mutable state. Keep the metadata
+// and selector storage alive with the plan, independent of any one pass.
+class GroupPlan {
+public:
+  GroupPlan(const ProxyGroupConfigs &groups, TargetKind kind, int version = 3);
+  GroupPlan(std::shared_ptr<const PolicyDocument> document,
+            std::vector<PlannedGroup> selected, GroupAdjustments changes);
+  GroupPlan(const GroupPlan &) = delete;
+  GroupPlan &operator=(const GroupPlan &) = delete;
+
+  static uint64_t minimumLegacyBytes(const ProxyGroupConfigs &groups,
+                                     TargetKind kind) noexcept;
+  uint64_t retainedBytes() const noexcept;
+  bool structured() const { return document_ != nullptr; }
+
+  const ProxyGroupConfigs &configs() const { return configs_; }
+  const std::vector<PlannedGroup> &entries() const { return entries_; }
+  const GroupAdjustments &adjustments() const { return changes_; }
+
+private:
+  std::shared_ptr<const PolicyDocument> document_;
+  ProxyGroupConfigs configs_;
+  std::vector<GroupSelectors> legacy_selectors_;
+  std::vector<PlannedGroup> entries_;
+  GroupAdjustments changes_;
+};
+
+} // namespace subscription
+
+#endif

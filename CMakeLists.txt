@@ -65,6 +65,7 @@ SET_PROPERTY(SOURCE src/generator/config/clash_proxy.cpp APPEND PROPERTY
     INCLUDE_DIRECTORIES "${SCE_YAML_CPP_SOURCE_DIR}/src")
 
 SET(SUBCONVERTER_EXPORT_SOURCES
+    src/policy/group_plan.cpp
     src/policy/selector.cpp
     src/generator/config/node_matcher.cpp
     src/generator/config/subexport.cpp

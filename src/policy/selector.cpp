@@ -68,6 +68,14 @@ const std::string &ParsedSelector::remarkPattern() const {
   }
 }
 
+uint64_t selectorStorageBytes(const GroupSelectors &selectors) noexcept {
+  uint64_t bytes = selectors.capacity() * sizeof(ParsedSelector);
+  for (const auto &selector : selectors)
+    bytes += selector.original.capacity() + selector.target.capacity() +
+             selector.pattern.capacity();
+  return bytes;
+}
+
 GroupSelectors parseGroupSelectors(const std::vector<std::string> &rules) {
   GroupSelectors selectors;
   selectors.reserve(rules.size());

@@ -3,7 +3,7 @@
 #include <algorithm>
 #include <optional>
 
-#include "policy/group_projection.h"
+#include "generator/config/planned_export.h"
 #include "utils/bitwise.h"
 #include "utils/bounded_output.h"
 #include "utils/logger.h"
@@ -223,6 +223,17 @@ std::string proxyToLoon(std::vector<Proxy> &nodes, const std::string &base_conf,
                         std::vector<RulesetContent> &ruleset_content_array,
                         const ProxyGroupConfigs &extra_proxy_group,
                         extra_settings &ext, size_t max_output_bytes) {
+  const subscription::GroupPlan group_plan(extra_proxy_group,
+                                           subscription::TargetKind::Loon);
+  return generateLoonConfig(nodes, base_conf, ruleset_content_array, group_plan,
+                            ext, max_output_bytes);
+}
+
+std::string generateLoonConfig(
+    std::vector<Proxy> &nodes, const std::string &base_conf,
+    std::vector<RulesetContent> &ruleset_content_array,
+    const subscription::GroupPlan &group_plan, extra_settings &ext,
+    size_t max_output_bytes) {
   INIReader ini;
   std::optional<BoundedOutputSink> output_nodelist;
   if (ext.nodelist)
@@ -249,7 +260,7 @@ std::string proxyToLoon(std::vector<Proxy> &nodes, const std::string &base_conf,
   // groups. Reserve their aliases before replacing the template sections.
   std::unordered_set<std::string> used_remote_aliases;
   if (!ext.nodelist)
-    appendLoonRemoteProxies(ini, nodes, extra_proxy_group, ext,
+    appendLoonRemoteProxies(ini, nodes, group_plan.configs(), ext,
                             used_remote_aliases);
 
   ini.set_current_section("Proxy");
@@ -480,7 +491,7 @@ std::string proxyToLoon(std::vector<Proxy> &nodes, const std::string &base_conf,
       output_nodelist->append("\n");
     } else {
       ini.set("{NONAME}", x.Remark + " = " + proxy);
-      if (!extra_proxy_group.empty())
+      if (!group_plan.entries().empty())
         nodelist.emplace_back(x);
       used_remarks.emplace(x.Remark);
     }
@@ -497,10 +508,10 @@ std::string proxyToLoon(std::vector<Proxy> &nodes, const std::string &base_conf,
 
   size_t loon_group_index = 0;
   size_t generated_remote_filters = 0;
-  for (const ProxyGroupConfig &x : extra_proxy_group) {
+  for (const auto &entry : group_plan.entries()) {
     const size_t current_group_index = ++loon_group_index;
-    const auto projection =
-        subscription::projectGroup(subscription::TargetKind::Loon, x.Type);
+    const auto &x = entry.config;
+    const auto &projection = entry.projection;
     if (projection.action == subscription::GroupAction::Skip)
       continue;
     string_array filtered_nodelist;
@@ -514,7 +525,7 @@ std::string proxyToLoon(std::vector<Proxy> &nodes, const std::string &base_conf,
       continue;
     }
 
-    const auto selectors = parseGroupSelectors(x.Proxies);
+    const auto &selectors = entry.selectors;
     for (const auto &selector : selectors)
       groupGenerate(selector, nodelist, filtered_nodelist, true, ext);
 

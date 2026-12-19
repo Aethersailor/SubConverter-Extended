@@ -1,7 +1,10 @@
 #ifndef SUBCONVERTER_POLICY_SELECTOR_H
 #define SUBCONVERTER_POLICY_SELECTOR_H
 
+#include <cstdint>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 enum class SelectorKind {
@@ -21,9 +24,15 @@ enum class SelectorKind {
 // Local matching, native subscriptions and Clash handle malformed rules differently.
 struct ParsedSelector {
   explicit ParsedSelector(const std::string &rule);
-  ParsedSelector(std::string &&) = delete;
+  // Structured input has already separated the predicate from its subject.
+  // Keep it typed instead of round-tripping it through legacy delimiters.
+  ParsedSelector(SelectorKind type, std::string value, std::string subject = {})
+      : original(std::move(value)), kind(type), target(std::move(subject)) {
+    if (isSource())
+      pattern = original;
+  }
 
-  const std::string &original;
+  std::string original;
   SelectorKind kind = SelectorKind::Remark;
   std::string target;
   std::string pattern;
@@ -38,14 +47,19 @@ struct ParsedSelector {
            original == "REJECT";
   }
 
+  std::string_view literalValue() const {
+    const std::string_view text = original;
+    return text.starts_with("[]") ? text.substr(2) : text;
+  }
+
   const std::string &remarkPattern() const;
   std::string localRange(std::string &remark) const;
 };
 
-// Borrow the group's strings only for the current pass. SSID mappings keep
-// their raw spelling, and duplicate selectors retain their original positions.
+// The plan owns its expressions, so reordering the source storage cannot
+// invalidate them. A group retains every occurrence in document order.
 using GroupSelectors = std::vector<ParsedSelector>;
 GroupSelectors parseGroupSelectors(const std::vector<std::string> &rules);
-GroupSelectors parseGroupSelectors(std::vector<std::string> &&) = delete;
+uint64_t selectorStorageBytes(const GroupSelectors &selectors) noexcept;
 
 #endif

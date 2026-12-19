@@ -40,6 +40,7 @@ std::string resolveExternalRules(
 
 struct ResolvedExternalConfigSelection {
   ExternalConfig config;
+  std::shared_ptr<const GroupPlan> groups;
   template_args template_arguments;
   FetchContext context = FetchContext::TrustedConfig;
   bool fallback = false;
@@ -109,7 +110,7 @@ SubStageResponse processSubscriptionNodes(
 
 uint64_t forceMaxGenerationWorkingEstimate(
     const std::vector<Proxy> &nodes,
-    const ProxyGroupConfigs &groups,
+    const GroupPlan &group_plan,
     const std::vector<RulesetContent> &rulesets,
     const std::string *base_content, bool nodelist) noexcept;
 

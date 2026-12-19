@@ -4,9 +4,9 @@
 #include <cctype>
 #include <optional>
 
+#include "generator/config/planned_export.h"
 #include "handler/settings.h"
 #include "handler/settings_view.h"
-#include "policy/group_projection.h"
 #include "policy/surge.h"
 #include "utils/bitwise.h"
 #include "utils/bounded_output.h"
@@ -389,6 +389,18 @@ std::string proxyToSurge(std::vector<Proxy> &nodes,
                          const ProxyGroupConfigs &extra_proxy_group,
                          int surge_ver, extra_settings &ext,
                          size_t max_output_bytes) {
+  const auto target = surge_ver == -3 ? subscription::TargetKind::Surfboard
+                                      : subscription::TargetKind::Surge;
+  const subscription::GroupPlan group_plan(extra_proxy_group, target, surge_ver);
+  return generateSurgeConfig(nodes, base_conf, ruleset_content_array,
+                             group_plan, surge_ver, ext, max_output_bytes);
+}
+
+std::string generateSurgeConfig(
+    std::vector<Proxy> &nodes, const std::string &base_conf,
+    std::vector<RulesetContent> &ruleset_content_array,
+    const subscription::GroupPlan &group_plan, int surge_ver,
+    extra_settings &ext, size_t max_output_bytes) {
   const bool resolve_hostname = effectiveSettings().surgeResolveHostname;
   INIReader ini;
   std::optional<BoundedOutputSink> output_nodelist;
@@ -656,7 +668,7 @@ std::string proxyToSurge(std::vector<Proxy> &nodes,
       output_nodelist->append("\n");
     } else {
       ini.set("{NONAME}", x.Remark + " = " + proxy);
-      if (!extra_proxy_group.empty())
+      if (!group_plan.entries().empty())
         nodelist.emplace_back(x);
     }
     used_remarks.emplace(x.Remark);
@@ -669,10 +681,9 @@ std::string proxyToSurge(std::vector<Proxy> &nodes,
   ini.set_current_section("Proxy Group");
   ini.erase_section();
   size_t surfboard_test_url_fallbacks = 0;
-  const auto target = surfboard ? subscription::TargetKind::Surfboard
-                                : subscription::TargetKind::Surge;
-  for (const ProxyGroupConfig &x : extra_proxy_group) {
-    const auto projection = subscription::projectGroup(target, x.Type, surge_ver);
+  for (const auto &entry : group_plan.entries()) {
+    const auto &x = entry.config;
+    const auto &projection = entry.projection;
     if (projection.action == subscription::GroupAction::Skip)
       continue;
     string_array filtered_nodelist;
@@ -687,7 +698,7 @@ std::string proxyToSurge(std::vector<Proxy> &nodes,
       continue;
     }
 
-    const auto selectors = parseGroupSelectors(x.Proxies);
+    const auto &selectors = entry.selectors;
     const auto surge_remote_selector =
         policyPathSelectorForGroup(x, selectors, ext.surge_policy_paths);
     const auto surfboard_remote_selector =

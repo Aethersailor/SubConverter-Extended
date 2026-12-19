@@ -10,6 +10,7 @@
 #include "generator/config/subexport.h"
 #include "generator/template/templates.h"
 #include "handler/subscription_route.h"
+#include "policy/group_plan.h"
 #include "policy/policy.h"
 #include "policy/source.h"
 #include "policy/target.h"

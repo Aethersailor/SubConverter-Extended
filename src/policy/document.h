@@ -7,7 +7,8 @@
 #include <string>
 
 #include "config/proxygroup.h"
-#include "config/ruleset.h"
+#include "policy/rule_spec.h"
+#include "policy/selector.h"
 #include "policy/target_kind.h"
 
 namespace subscription {
@@ -30,11 +31,18 @@ struct PolicyTarget {
   int health_interval = 300;
 };
 
+struct PolicyGroup {
+  ProxyGroupConfig config;
+  GroupSelectors members;
+};
+
 struct PolicyDocument {
-  ProxyGroupConfigs groups;
-  RulesetConfigs rules;
+  std::vector<PolicyGroup> groups;
+  PolicyRules rules;
   std::map<TargetKind, PolicyTarget> targets;
   PolicyRequirements requirements;
+
+  uint64_t retainedBytes() const noexcept;
 };
 
 // Parse the explicit sce/v1 dialect without issuing requests or invoking

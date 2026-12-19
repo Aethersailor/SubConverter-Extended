@@ -12,7 +12,6 @@
 #include "generator/template/templates.h"
 #include "handler/settings.h"
 #include "handler/settings_view.h"
-#include "policy/group_projection.h"
 #include "utils/bitwise.h"
 #include "utils/bounded_output.h"
 #include "utils/logger.h"
@@ -1042,12 +1041,12 @@ static bool addPolicyProviders(YAML::Node &group, const GroupSelectors &selector
     // Provider names do not appear in the node/group working estimate.
     // Charge just the actual references before allocating their YAML nodes.
     reserveBoundedOutputBytes(512 + 4 * provider.name.size());
-    group["use"].push_back(provider.name);
+    group["use"].push_back(buildYamlString(provider.name));
   }
   if (filters.empty())
     return has_local_members;
   if (filters.size() == 1) {
-    group["filter"] = std::string(filters.front());
+    group["filter"] = buildYamlString(std::string(filters.front()));
     return true;
   }
   std::string combined;
@@ -1068,9 +1067,10 @@ static bool addPolicyProviders(YAML::Node &group, const GroupSelectors &selector
 }
 
 void populateClashConfig(std::vector<Proxy> &nodes, YAML::Node &yamlnode,
-                         const ProxyGroupConfigs &extra_proxy_group, bool clashR,
+                         const subscription::GroupPlan &group_plan, bool clashR,
                          extra_settings &ext, std::string_view base_source,
                          ClashExport &output) {
+  const auto &extra_proxy_group = group_plan.configs();
   const char *groups_field = ext.clash_new_field_name
       ? "proxy-groups" : "Proxy Group";
   const auto health_defaults = collectClashHealthDefaults(
@@ -1141,7 +1141,13 @@ void populateClashConfig(std::vector<Proxy> &nodes, YAML::Node &yamlnode,
             : ext.provider_health_check_url;
 
     for (const ProxyProvider &p : ext.providers) {
-      YAML::Node single_provider = provider_node[p.name];
+      YAML::Node single_provider;
+      if (group_plan.structured()) {
+        single_provider = YAML::Node(YAML::NodeType::Map);
+        provider_node.force_insert(buildYamlString(p.name), single_provider);
+      } else {
+        single_provider = provider_node[p.name];
+      }
       single_provider["type"] = std::string("http");
       single_provider["url"] = p.url;
       setClashInteger(single_provider["interval"], p.interval);
@@ -1220,10 +1226,9 @@ void populateClashConfig(std::vector<Proxy> &nodes, YAML::Node &yamlnode,
     reserveBoundedOutputBytes(extra_proxy_group.size() * name_bytes);
     emitted_group_names.reserve(extra_proxy_group.size());
   }
-  const auto target = clashR ? subscription::TargetKind::ClashR
-                             : subscription::TargetKind::Clash;
-  for (const ProxyGroupConfig &x : extra_proxy_group) {
-    const auto projection = subscription::projectGroup(target, x.Type);
+  for (const auto &entry : group_plan.entries()) {
+    const auto &x = entry.config;
+    const auto &projection = entry.projection;
     if (projection.action == subscription::GroupAction::Skip)
       continue;
     const bool first = extra_proxy_group.size() == 1 ||
@@ -1234,7 +1239,8 @@ void populateClashConfig(std::vector<Proxy> &nodes, YAML::Node &yamlnode,
         ? original_groups[original_groups.size()] : YAML::Node();
     string_array filtered_nodelist;
 
-    singlegroup["name"] = x.Name;
+    singlegroup["name"] = group_plan.structured() ? buildYamlString(x.Name)
+                                                  : YAML::Node(x.Name);
     singlegroup["type"] = projection.type;
     if (projection.probe) {
       if (x.Type == ProxyGroupType::LoadBalance)
@@ -1246,19 +1252,19 @@ void populateClashConfig(std::vector<Proxy> &nodes, YAML::Node &yamlnode,
         setClashInteger(singlegroup["interval"], x.Interval);
       if (x.Tolerance > 0)
         setClashInteger(singlegroup["tolerance"], x.Tolerance);
-      if (output.structured_matches && x.Timeout > 0)
+      if (group_plan.structured() && x.Timeout > 0)
         setClashInteger(singlegroup["timeout"], x.Timeout);
     } else if (x.Type == ProxyGroupType::Select && !x.Url.empty())
       singlegroup["url"] = x.Url;
     if (!x.DisableUdp.is_undef())
       setClashBoolean(singlegroup["disable-udp"], x.DisableUdp.get());
 
-    const auto selectors = parseGroupSelectors(x.Proxies);
+    const auto &selectors = entry.selectors;
     for (const auto &selector : selectors)
       groupGenerate(selector, nodelist, filtered_nodelist, true, ext);
 
     const bool use_providers = ext.use_proxy_provider && !ext.providers.empty();
-    if (use_providers && output.structured_matches) {
+    if (use_providers && group_plan.structured()) {
       if (!addPolicyProviders(singlegroup, selectors, ext.providers,
                               !filtered_nodelist.empty())) {
         ext.external_rule_error =
@@ -1344,8 +1350,14 @@ void populateClashConfig(std::vector<Proxy> &nodes, YAML::Node &yamlnode,
       if (filtered_nodelist.empty() && !ext.use_proxy_provider)
         filtered_nodelist.emplace_back("DIRECT");
     }
-    if (!filtered_nodelist.empty())
-      fillClashStringSequence(singlegroup["proxies"], filtered_nodelist);
+    if (!filtered_nodelist.empty()) {
+      if (group_plan.structured()) {
+        for (const auto &member : filtered_nodelist)
+          singlegroup["proxies"].push_back(buildYamlString(member));
+      } else {
+        fillClashStringSequence(singlegroup["proxies"], filtered_nodelist);
+      }
+    }
     if (first && !health_defaults.empty())
       applyClashHealthDefaults(singlegroup, health_defaults, x.Name,
                                projection.type);
@@ -1373,15 +1385,17 @@ std::string proxyToClash(std::vector<Proxy> &nodes,
                          bool clashR, extra_settings &ext,
                          size_t max_output_bytes) {
   ClashExport output;
+  const auto target = clashR ? subscription::TargetKind::ClashR
+                             : subscription::TargetKind::Clash;
+  const subscription::GroupPlan group_plan(extra_proxy_group, target);
   return generateClashConfig(nodes, base_conf, ruleset_content_array,
-                             extra_proxy_group, clashR, ext, max_output_bytes,
-                             output);
+                             group_plan, clashR, ext, max_output_bytes, output);
 }
 
 std::string generateClashConfig(std::vector<Proxy> &nodes,
                                 const std::string &base_conf,
                                 std::vector<RulesetContent> &ruleset_content_array,
-                                const ProxyGroupConfigs &extra_proxy_group,
+                                const subscription::GroupPlan &group_plan,
                                 bool clashR, extra_settings &ext,
                                 size_t max_output_bytes, ClashExport &output) {
   output.emitted_nodes = 0;
@@ -1399,11 +1413,11 @@ std::string generateClashConfig(std::vector<Proxy> &nodes,
     return "";
   }
 
-  if (output.structured_matches && !yamlnode.IsMap())
+  if (group_plan.structured() && !yamlnode.IsMap())
     return "";
-  populateClashConfig(nodes, yamlnode, extra_proxy_group, clashR, ext, base_conf,
+  populateClashConfig(nodes, yamlnode, group_plan, clashR, ext, base_conf,
                       output);
-  if (output.structured_matches && !ext.external_rule_error.empty())
+  if (group_plan.structured() && !ext.external_rule_error.empty())
     return "";
 
   const auto dump_document = [&] {
@@ -1530,7 +1544,7 @@ std::string generateClashConfig(std::vector<Proxy> &nodes,
 
   // Keep policy names containing YAML punctuation inside the emitter.
   // The legacy unbounded path retains its separate rule string.
-  if (output.structured_matches ||
+  if (group_plan.structured() ||
       max_output_bytes != std::numeric_limits<size_t>::max()) {
     rulesetToClash(yamlnode, ruleset_content_array,
                    ext.overwrite_original_rules, ext.clash_new_field_name,

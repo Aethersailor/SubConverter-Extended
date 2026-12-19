@@ -286,7 +286,8 @@ static const char *remoteSelectorError(const ParsedSelector &selector,
 }
 
 static std::string quanxRemoteCapabilityReason(
-    const TargetPlan &target, const Settings &settings, const SourceCatalog &sources) {
+    const TargetPlan &target, const GroupPlan &groups,
+    const Settings &settings, const SourceCatalog &sources) {
   const auto &policy = target.policy.spec;
   const auto &ext = target.policy.target;
   for (const auto &source : sources) {
@@ -306,14 +307,12 @@ static std::string quanxRemoteCapabilityReason(
       !ext.skip_cert_verify.is_undef() || !ext.tls13.is_undef())
     return "node-option-override";
 
-  for (const ProxyGroupConfig &group : policy.custom_proxy_groups) {
-    if (projectGroup(target.client.kind, group.Type).remote ==
-        RemoteGroupPolicy::Skip)
+  for (const auto &[group, projection, selectors] : groups.entries()) {
+    if (projection.remote == RemoteGroupPolicy::Skip)
       continue;
 
     size_t dynamic_rule_count = 0;
-    for (const std::string &rule : group.Proxies) {
-      const ParsedSelector selector(rule);
+    for (const auto &selector : selectors) {
       if (selector.isRemoteLiteral())
         continue;
       if (const char *reason =
@@ -344,8 +343,8 @@ static const char *remoteNodeFallbackReason(const TargetPlan &target) {
 }
 
 static std::string policyPathCapabilityReason(
-    const TargetPlan &target, const Settings &settings, const SourceCatalog &sources) {
-  const auto &policy = target.policy.spec;
+    const TargetPlan &target, const GroupPlan &groups,
+    const Settings &settings, const SourceCatalog &sources) {
   const auto mode = target.client.remote_subscription_mode;
   const bool surfboard = mode == RemoteSubscriptionMode::SurfboardPolicyPath;
   if ((surfboard && !settings.surfboardPolicyPath) ||
@@ -378,10 +377,9 @@ static std::string policyPathCapabilityReason(
 
   const auto &subscription = sources[remote_group_id].options();
   bool selects_remote_subscription = false;
-  for (const ProxyGroupConfig &group : policy.custom_proxy_groups) {
+  for (const auto &[group, projection, selectors] : groups.entries()) {
     size_t dynamic_rule_count = 0;
-    for (const std::string &rule : group.Proxies) {
-      const ParsedSelector selector(rule);
+    for (const auto &selector : selectors) {
       if (selector.isRemoteLiteral())
         continue;
       if (const char *reason =
@@ -402,7 +400,6 @@ static std::string policyPathCapabilityReason(
                     subscription.provider) != group.UsingProvider.end())
         selects_remote_subscription = true;
     }
-    const auto projection = projectGroup(target.client.kind, group.Type, target.version);
     if (projection.remote == RemoteGroupPolicy::RejectDynamic &&
         (dynamic_rule_count || !group.UsingProvider.empty()))
       return "unsupported-group-type";
@@ -413,8 +410,8 @@ static std::string policyPathCapabilityReason(
 }
 
 static std::string namedRemoteCapabilityReason(
-    const TargetPlan &target, const Settings &settings, SourceDeliveryPlan &plan) {
-  const auto &policy = target.policy.spec;
+    const TargetPlan &target, const GroupPlan &groups,
+    const Settings &settings, SourceDeliveryPlan &plan) {
   const bool stash = plan.mode == RemoteSubscriptionMode::StashProxyProvider;
   if (!stash && !settings.loonRemoteProxy)
     return "disabled-by-config";
@@ -445,18 +442,16 @@ static std::string namedRemoteCapabilityReason(
     return reason;
 
   // The built-in Stash base attaches all providers to its Proxy selector.
-  if (stash && policy.custom_proxy_groups.empty())
+  if (stash && groups.entries().empty())
     return "native-capable";
 
   bool selects_remote = false;
-  for (const ProxyGroupConfig &group : policy.custom_proxy_groups) {
-    const auto projection = projectGroup(target.client.kind, group.Type);
+  for (const auto &[group, projection, selectors] : groups.entries()) {
     if (projection.remote == RemoteGroupPolicy::Reject)
       return "unsupported-group-type";
     size_t dynamic_selector_count = 0;
-    for (const std::string &rule : group.Proxies) {
-      const ParsedSelector selector(rule);
-      if (selector.isRemoteLiteral() || mihomo::isHttpSchemeLink(rule))
+    for (const auto &selector : selectors) {
+      if (selector.isRemoteLiteral() || mihomo::isHttpSchemeLink(selector.original))
         continue;
       const auto safe = stash ? remotePolicyRegexIsSafe : policyPathRegexIsSafe;
       if (const char *reason = remoteSelectorError(selector, safe))
@@ -497,6 +492,7 @@ static std::string namedRemoteCapabilityReason(
 // original spellings for imports and the legacy provider-prefix rules.
 static SourceDeliveryPlan planSources(SourceCatalog sources,
                                       const TargetPlan &target,
+                                      const GroupPlan &groups,
                                       const Settings &settings) {
   const auto mode = target.client.remote_subscription_mode;
   SourceDeliveryPlan plan;
@@ -517,12 +513,12 @@ static SourceDeliveryPlan planSources(SourceCatalog sources,
 
   if (plan.native_target) {
     if (mode == RemoteSubscriptionMode::QuanXServerRemote)
-      plan.reason = quanxRemoteCapabilityReason(target, settings, plan.sources);
+      plan.reason = quanxRemoteCapabilityReason(target, groups, settings, plan.sources);
     else if (mode == RemoteSubscriptionMode::SurgePolicyPath ||
              mode == RemoteSubscriptionMode::SurfboardPolicyPath)
-      plan.reason = policyPathCapabilityReason(target, settings, plan.sources);
+      plan.reason = policyPathCapabilityReason(target, groups, settings, plan.sources);
     else
-      plan.reason = namedRemoteCapabilityReason(target, settings, plan);
+      plan.reason = namedRemoteCapabilityReason(target, groups, settings, plan);
     if (plan.reason != "native-capable") {
       plan.mode = RemoteSubscriptionMode::ServerSideParse;
       plan.remotes.clear();
@@ -841,7 +837,7 @@ SubStageResponse processSubscriptionNodes(
 
   auto plan = planSources(
       classifySources(target.sources, target.client.remote_subscription_mode),
-      target, settings);
+      target, *policy.groups, settings);
   const bool native_remote_target = plan.native_target;
   auto remote_mode = plan.mode;
   std::string remote_reason = plan.reason;

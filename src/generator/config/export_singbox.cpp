@@ -3,9 +3,9 @@
 #include <algorithm>
 #include <limits>
 
+#include "generator/config/planned_export.h"
 #include "handler/settings.h"
 #include "handler/settings_view.h"
-#include "policy/group_projection.h"
 #include "utils/bitwise.h"
 #include "utils/bounded_output.h"
 #include "utils/logger.h"
@@ -535,12 +535,12 @@ static bool addSingBoxSnell(rapidjson::Value &proxy, const Proxy &x,
 
 static void buildSingBoxOutbounds(std::vector<Proxy> &nodes,
                                   rapidjson::Document &json,
-                                  const ProxyGroupConfigs &extra_proxy_group,
+                                  const subscription::GroupPlan &group_plan,
                                   extra_settings &ext) {
   TargetGenerationStats &generation_stats = ext.target_generation_stats;
   generation_stats = TargetGenerationStats{};
   generation_stats.input_nodes = nodes.size();
-  const bool collect_group_nodes = !ext.nodelist && !extra_proxy_group.empty();
+  const bool collect_group_nodes = !ext.nodelist && !group_plan.entries().empty();
   const bool add_clash_modes =
       !ext.nodelist && effectiveSettings().singBoxAddClashModes;
   const bool wireguard_endpoint = effectiveSettings().singBoxWireGuardEndpoint;
@@ -846,14 +846,14 @@ static void buildSingBoxOutbounds(std::vector<Proxy> &nodes,
     return;
   }
 
-  for (const ProxyGroupConfig &x : extra_proxy_group) {
-    const auto projection =
-        subscription::projectGroup(subscription::TargetKind::SingBox, x.Type);
+  for (const auto &entry : group_plan.entries()) {
+    const auto &x = entry.config;
+    const auto &projection = entry.projection;
     if (projection.action == subscription::GroupAction::Skip)
       continue;
     string_array filtered_nodelist;
-    for (const auto &y : x.Proxies)
-      groupGenerate(ParsedSelector(y), nodelist, filtered_nodelist, true, ext);
+    for (const auto &selector : entry.selectors)
+      groupGenerate(selector, nodelist, filtered_nodelist, true, ext);
 
     if (filtered_nodelist.empty())
       filtered_nodelist.emplace_back("DIRECT");
@@ -903,6 +903,17 @@ std::string proxyToSingBox(std::vector<Proxy> &nodes,
                            std::vector<RulesetContent> &ruleset_content_array,
                            const ProxyGroupConfigs &extra_proxy_group,
                            extra_settings &ext, size_t max_output_bytes) {
+  const subscription::GroupPlan group_plan(extra_proxy_group,
+                                           subscription::TargetKind::SingBox);
+  return generateSingBoxConfig(nodes, base_conf, ruleset_content_array,
+                               group_plan, ext, max_output_bytes);
+}
+
+std::string generateSingBoxConfig(
+    std::vector<Proxy> &nodes, const std::string &base_conf,
+    std::vector<RulesetContent> &ruleset_content_array,
+    const subscription::GroupPlan &group_plan, extra_settings &ext,
+    size_t max_output_bytes) {
   ext.target_generation_stats = TargetGenerationStats{};
   ext.target_generation_stats.input_nodes = nodes.size();
   using namespace rapidjson_ext;
@@ -920,7 +931,7 @@ std::string proxyToSingBox(std::vector<Proxy> &nodes,
     json.SetObject();
   }
 
-  buildSingBoxOutbounds(nodes, json, extra_proxy_group, ext);
+  buildSingBoxOutbounds(nodes, json, group_plan, ext);
 
   if (ext.nodelist || !ext.enable_rule_generator)
     return json | SerializeObject(max_output_bytes);

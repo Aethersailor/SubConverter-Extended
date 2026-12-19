@@ -10,7 +10,6 @@
 #include <yaml-cpp/yaml.h>
 
 #include "handler/fetch_route.h"
-#include "policy/rule_plan.h"
 #include "utils/regexp.h"
 
 namespace subscription {
@@ -140,27 +139,17 @@ std::string expression(const Node &node) {
   return pattern;
 }
 
-std::string selector(const Node &member) {
+ParsedSelector selector(const Node &member) {
   fields(member, {"match", "source-id", "source-tag"});
   auto pattern = expression(member["match"]);
   require(!builtin(pattern));
-  // The legacy ID range can consume digits and '!' from a following pattern.
-  // Normalize the same spelling for tag and ID filters so their union is stable.
-  const auto head = pattern.find_first_not_of("0123456789-+!,");
-  if (pattern.starts_with('!') || head == std::string::npos ||
-      pattern.find("!!") < head)
-    pattern = "(?:" + pattern + ")";
   if (const auto id = member["source-id"]) {
     require(!member["source-tag"]);
-    return "!!GROUPID=" + std::to_string(number(id, 0)) + "!!" + pattern;
+    return {SelectorKind::GroupId, std::move(pattern), std::to_string(number(id, 0))};
   }
-  if (const auto tag = member["source-tag"]) {
-    const auto source = expression(tag);
-    // Keep the delimiter unambiguous for the shared !!GROUP=tag!!match parser.
-    require(source.find("!!") == std::string::npos && !source.ends_with('!'));
-    return "!!GROUP=" + source + "!!" + pattern;
-  }
-  return pattern;
+  if (const auto tag = member["source-tag"])
+    return {SelectorKind::Group, std::move(pattern), expression(tag)};
+  return {SelectorKind::Remark, std::move(pattern)};
 }
 
 void groupOptions(const Node &node, ProxyGroupConfig &group) {
@@ -213,7 +202,7 @@ void checkAcyclic(const Edges &edges) {
 }
 
 class GroupIndex {
-  ProxyGroupConfigs &groups;
+  std::vector<PolicyGroup> &groups;
   std::map<std::string, size_t> ids;
   // Repeated short IDs must not expand to an unbounded volume of long names.
   size_t name_budget = kMaxPolicyBytes;
@@ -223,14 +212,14 @@ class GroupIndex {
     require(it != ids.end());
     if (edges)
       edges->push_back(it->second);
-    const auto &name = groups[it->second].Name;
+    const auto &name = groups[it->second].config.Name;
     require(name.size() <= name_budget);
     name_budget -= name.size();
     return name;
   }
 
 public:
-  explicit GroupIndex(ProxyGroupConfigs &output) : groups(output) {}
+  explicit GroupIndex(std::vector<PolicyGroup> &output) : groups(output) {}
 
   void read(const Node &nodes) {
     require(nodes && nodes.IsSequence() && nodes.size());
@@ -245,7 +234,7 @@ public:
       require(!builtin(name) && name.find_first_of(",=\";#[]\\|`{}") == std::string::npos &&
               !name.starts_with("!!") && !name.starts_with("script:") &&
               names.insert(name).second);
-      auto &group = groups.emplace_back();
+      auto &group = groups.emplace_back().config;
       group.Name = name;
       groupOptions(node, group);
     }
@@ -254,47 +243,49 @@ public:
     for (size_t i = 0; i < groups.size(); ++i) {
       const auto members = nodes[i]["members"];
       require(members && members.IsSequence() && members.size());
-      auto &proxies = groups[i].Proxies;
+      auto &selectors = groups[i].members;
+      selectors.reserve(members.size());
       for (const auto &member : members) {
         require(member.IsMap());
         if (const auto ref = member["group"]) {
           require(member.size() == 1);
-          proxies.push_back("[]" + resolve(scalar(ref), &edges[i]));
+          selectors.emplace_back(SelectorKind::Literal,
+                                 resolve(scalar(ref), &edges[i]));
         } else if (const auto literal = member["builtin"]) {
           require(member.size() == 1 && builtin(scalar(literal)));
-          proxies.push_back("[]" + scalar(literal));
+          selectors.emplace_back(SelectorKind::Literal, scalar(literal));
         } else {
-          proxies.push_back(selector(member));
+          selectors.emplace_back(selector(member));
         }
       }
     }
     checkAcyclic(edges);
   }
 
-  void readRules(const Node &rules, size_t max_rulesets, RulesetConfigs &output) {
+  void readRules(const Node &rules, size_t max_rulesets, PolicyRules &output) {
     require(rules.IsSequence() && (!max_rulesets || rules.size() <= max_rulesets));
+    output.reserve(rules.size());
     for (const auto &node : rules) {
       require(node.IsMap());
       auto &rule = output.emplace_back();
       const bool final = node["final"].IsDefined();
       const auto policy = scalar(node[final ? "final" : "policy"]);
-      rule.Group = builtin(policy) ? policy : resolve(policy, nullptr);
+      rule.group = builtin(policy) ? policy : resolve(policy, nullptr);
       if (final) {
         require(node.size() == 1 && output.size() == rules.size());
-        rule.Url = "[]FINAL";
+        rule.kind = RuleSourceKind::Final;
         continue;
       }
       fields(node, {"policy", "source", "format", "interval", "no-resolve"});
-      rule.Url = location(node["source"], true);
+      rule.source = location(node["source"], true);
       if (const auto format = node["format"]) {
-        const auto prefix = scalar(format) + ":";
-        require(RulesetTypes.contains(prefix));
-        rule.Url.insert(0, prefix);
+        rule.format = ruleFormat(scalar(format));
+        require(rule.format.has_value());
       }
       if (const auto interval = node["interval"])
-        rule.Interval = number(interval);
+        rule.interval = number(interval);
       if (const auto no_resolve = node["no-resolve"])
-        rule.Options.no_resolve = boolean(no_resolve);
+        rule.options.no_resolve = boolean(no_resolve);
     }
   }
 };
@@ -352,6 +343,23 @@ void readCompatibility(const Node &node, PolicyRequirements &options) {
 }
 
 } // namespace
+
+uint64_t PolicyDocument::retainedBytes() const noexcept {
+  // Account for all declared members, including groups omitted by a specific
+  // target or list request. They remain alive in the selected document.
+  uint64_t bytes = sizeof(PolicyDocument) + groups.capacity() * sizeof(PolicyGroup) +
+                   rules.capacity() * sizeof(PolicyRule);
+  for (const auto &[config, selectors] : groups)
+    bytes += config.Name.capacity() + config.Url.capacity() +
+             selectorStorageBytes(selectors);
+  for (const auto &rule : rules)
+    bytes += rule.group.capacity() + rule.source.capacity() +
+             rule.options.stash_format.capacity();
+  for (const auto &entry : targets)
+    bytes += sizeof(entry) + entry.second.base.capacity() +
+             entry.second.health_url.capacity();
+  return bytes;
+}
 
 std::optional<PolicyDocument> parsePolicyDocument(const std::string &content,
                                                   size_t max_rulesets) {

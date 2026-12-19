@@ -22,6 +22,7 @@ struct LegacyPolicyAdapter {
   EffectiveSubPolicy &policy;
 
   void initialize() const;
+  const ProxyGroupConfigs &selectedGroups(const ExternalConfig &config) const;
   PolicyResources apply(const ExternalConfig &config, FetchContext context) const;
   void finish() const;
 };
