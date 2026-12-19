@@ -70,7 +70,6 @@ struct SourceSpec {
 
   const TaggedLink &options() const;
   const std::string &link() const;
-  TaggedLink takeLink();
 };
 
 // Position in the catalog is the unexpanded request group ID. Never sort or

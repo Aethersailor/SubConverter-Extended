@@ -28,6 +28,7 @@ struct GroupAdjustments {
 // and selector storage alive with the plan, independent of any one pass.
 class GroupPlan {
 public:
+  GroupPlan() = default;
   GroupPlan(const ProxyGroupConfigs &groups, TargetKind kind, int version = 3);
   GroupPlan(std::shared_ptr<const PolicyDocument> document,
             std::vector<PlannedGroup> selected, GroupAdjustments changes);

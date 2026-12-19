@@ -4,6 +4,7 @@
 #include <limits>
 #include "conversion_pipeline.h"
 #include "conversion_request.h"
+#include "policy/source_plan.h"
 
 namespace subscription {
 
@@ -50,6 +51,7 @@ struct ResolvedExternalConfigSelection {
 struct SubscriptionNodeState {
   std::vector<Proxy> nodes;
   std::string subscription_info;
+  std::unique_ptr<const SourceDeliveryPlan> pending_sources;
 };
 
 struct SubscriptionResolutionView {

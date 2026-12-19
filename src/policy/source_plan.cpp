@@ -453,6 +453,26 @@ SourceDeliveryPlan planSources(const TargetPlan &target, const GroupPlan &groups
   return plan;
 }
 
+uint64_t SourceDeliveryPlan::retainedBytes() const noexcept {
+  const auto storage = [](const std::string &s) -> uint64_t {
+    return s.capacity() > std::string().capacity() ? s.capacity() + 1 : 0;
+  };
+  uint64_t bytes = sizeof(SourceDeliveryPlan) + storage(reason) +
+                   sources.capacity() * sizeof(SourceSpec) +
+                   remotes.capacity() * sizeof(PlannedRemote);
+  for (const auto &source : sources) {
+    bytes += storage(source.original);
+    if (source.prefixed) {
+      const auto &link = *source.prefixed;
+      bytes += sizeof(TaggedLink) + storage(link.tag) + storage(link.provider) +
+               storage(link.link) + storage(link.user_agent) + storage(link.dialer_proxy);
+    }
+  }
+  for (const auto &remote : remotes)
+    bytes += storage(remote.selection.value);
+  return bytes;
+}
+
 SourceError validateSource(const SourceSpec &source, RemoteSubscriptionMode mode) {
   const auto &tagged = source.options();
   if (tagged.error != TaggedLink::Error::None)

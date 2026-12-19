@@ -348,7 +348,7 @@ static std::string parseSubRequestArguments(Request &request,
       parsed.url.find("ua%3a") != std::string::npos ||
       parsed.url.find("dialer-proxy") != std::string::npos) {
     // Fail fast on these prefixes before resolving external configuration.
-    // The full catalog is scoped to subscription processing, never an I/O wait.
+    // Build the full catalog only after selecting the delivery policy.
     const string_array request_sources = split(parsed.url, "|");
     for (size_t index = 0; index < request_sources.size(); ++index) {
       const TaggedLink tagged = parseTaggedLink(regTrim(request_sources[index]));

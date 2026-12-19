@@ -138,6 +138,7 @@ private:
     (void)working_admission_.resize(working_source_charge_bytes_);
     working_reservation_bytes_ = working_source_charge_bytes_;
     generation_structure_charge_bytes_ = 0;
+    pending_source_bytes_ = 0;
     external_config_charge_bytes_ = 0;
     pending_uploads_.clear();
     upload_index_ = 0;
@@ -595,6 +596,27 @@ private:
     return true;
   }
 
+  SubStageResponse processSources(const Settings &settings,
+                                  const SubscriptionResolutionView &resolution) {
+    auto result = processSubscriptionNodes(request_, response_, settings, *parsed_,
+                                           *policy_, *subscription_, &resolution);
+    // A plan is retained only across a real wait. Return its reservation
+    // before measuring the space available to the generator.
+    if (subscription_->pending_sources) {
+      if (!pending_source_bytes_) {
+        pending_source_bytes_ = subscription_->pending_sources->retainedBytes();
+        if (!chargeWorkingBytes(pending_source_bytes_))
+          throw BoundedOutputExceeded();
+      }
+    } else if (pending_source_bytes_) {
+      working_source_charge_bytes_ -= pending_source_bytes_;
+      pending_source_bytes_ = 0;
+      (void)working_admission_.resize(working_source_charge_bytes_);
+      working_reservation_bytes_ = working_source_charge_bytes_;
+    }
+    return result;
+  }
+
   bool requiresQuickJsLane() const {
 #ifdef NO_JS_RUNTIME
     return false;
@@ -662,9 +684,7 @@ private:
       resolution.missing = nullptr;
       resolution.resolved_imports = &resolved_imports_;
       resolution.missing_imports = &missing_imports_;
-      quickjs_stage_ = processSubscriptionNodes(
-          request_, response_, *lane_snapshot, *parsed_, *policy_,
-          *subscription_, &resolution);
+      quickjs_stage_ = processSources(*lane_snapshot, resolution);
       quickjs_generated_ = false;
       if (!missing_imports_.empty() || quickjs_stage_.complete)
         return;
@@ -1056,9 +1076,7 @@ private:
         return;
       }
 #endif
-      const SubStageResponse planned = processSubscriptionNodes(
-          request_, response_, *settings_, *parsed_, *policy_,
-          *subscription_, &planning);
+      const SubStageResponse planned = processSources(*settings_, planning);
       if (!missing_imports_.empty()) {
         resolveMissingImports(flow);
         return;
@@ -1131,7 +1149,9 @@ private:
     parsed_ = std::make_unique<ParsedSubRequest>();
     policy_ = std::make_unique<EffectiveSubPolicy>();
     fetch_plan_ = std::make_unique<ExternalConfigFetchPlan>();
+    auto pending = std::move(subscription_->pending_sources);
     subscription_ = std::make_unique<SubscriptionNodeState>();
+    subscription_->pending_sources = std::move(pending);
     generation_ = std::make_unique<TargetGenerationState>();
     std::string error = prepareConversionRequest(
         request_, response_, *settings_,
@@ -1205,9 +1225,7 @@ private:
               const string_icase_map &headers, SharedOwnedWebGetAsyncPayload &payload) {
             return self->lookupSubscription(url, context, headers, payload);
           };
-      const SubStageResponse parsed = processSubscriptionNodes(
-          request_, response_, *settings_, *parsed_, *policy_,
-          *subscription_, &resolved);
+      const SubStageResponse parsed = processSources(*settings_, resolved);
       if (!missing_imports_.empty()) {
         resolveMissingImports(flow);
         return;
@@ -1552,6 +1570,7 @@ private:
   uint64_t working_reservation_bytes_ = 0;
   uint64_t working_limit_bytes_ = 0;
   uint64_t working_source_charge_bytes_ = 0;
+  uint64_t pending_source_bytes_ = 0;
   uint64_t generation_structure_charge_bytes_ = 0;
   uint64_t first_failure_charge_bytes_ = 0;
   uint64_t external_config_charge_bytes_ = 0;

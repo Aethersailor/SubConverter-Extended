@@ -548,8 +548,7 @@ SubStageResponse dispatchTargetGenerator(
   std::string base_content;
   std::string &output = generation.output;
   const auto &groups = *policy.groups;
-  const ProxyGroupConfigs empty_groups;
-  const GroupPlan list_groups(empty_groups, TargetKind::Surge);
+  static const GroupPlan list_groups;
   std::vector<RulesetContent> dummy_ruleset;
   // The async flow supplies an already rendered base. Rendering it twice
   // could reinterpret template syntax introduced by a substitution.

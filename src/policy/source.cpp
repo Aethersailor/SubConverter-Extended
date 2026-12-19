@@ -244,17 +244,6 @@ const std::string &SourceSpec::link() const {
   return prefixed ? prefixed->link : original;
 }
 
-TaggedLink SourceSpec::takeLink() {
-  if (prefixed) {
-    if (prefixed->link.empty())
-      prefixed->link = regTrim(original);
-    return std::move(*prefixed);
-  }
-  TaggedLink item;
-  item.link = std::move(original);
-  return item;
-}
-
 // Classify for the requested backend before deciding whether it can be used.
 // A fallback to server parsing must not reinterpret native-only prefixes.
 static SourceKind classifyLink(const TaggedLink &tagged,

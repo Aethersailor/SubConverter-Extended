@@ -2,6 +2,7 @@
 #define SUBCONVERTER_POLICY_SOURCE_PLAN_H
 
 #include <cstddef>
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -38,6 +39,8 @@ struct SourceDeliveryPlan {
   RemoteSubscriptionMode mode = RemoteSubscriptionMode::ServerSideParse;
   std::string reason = "target-default";
   bool native_target = false;
+
+  uint64_t retainedBytes() const noexcept;
 };
 
 SourceDeliveryPlan planSources(const TargetPlan &target, const GroupPlan &groups,
