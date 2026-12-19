@@ -1,5 +1,7 @@
 #include "handler/external_config_async.h"
 
+#include "handler/policy_input.h"
+
 #include <atomic>
 #include <limits>
 #include <mutex>
@@ -101,8 +103,8 @@ public:
       std::shared_ptr<RequestContext> request_context,
       template_args template_arguments,
       AsyncExternalConfigCompletion completion,
-      uint64_t max_output_bytes)
-      : path_(std::move(path)), context_(context),
+      uint64_t max_output_bytes, subscription::ConfigDialect dialect)
+      : path_(std::move(path)), context_(context), dialect_(dialect),
         settings_(std::move(settings)),
         request_context_(std::move(request_context)),
         template_arguments_(std::move(template_arguments)),
@@ -119,6 +121,12 @@ public:
                       self->finish(status, "base_fetch");
                       return;
                     }
+                    if (self->dialect_ == subscription::ConfigDialect::Policy &&
+                        self->max_output_bytes_ && content.size() > self->max_output_bytes_) {
+                      self->finish(ExternalConfigLoadStatus::ResourceLimitExceeded,
+                                   "policy_retention");
+                      return;
+                    }
                     if (!self->retain(content.size())) {
                       self->finish(
                           ExternalConfigLoadStatus::ResourceLimitExceeded,
@@ -127,7 +135,10 @@ public:
                     }
                     self->working_source_bytes_ += content.size();
                     self->base_content_ = std::move(content);
-                    self->renderBase();
+                    if (self->dialect_ == subscription::ConfigDialect::Policy)
+                      self->scheduleParse();
+                    else
+                      self->renderBase();
                   } catch (...) {
                     self->finish(
                         ExternalConfigLoadStatus::ResourceLimitExceeded,
@@ -243,8 +254,10 @@ private:
           const bool trusted = isTrustedLocalResourcePath(source);
           const bool scope_limit = !trusted;
           std::string content;
-          if (fileExist(source, scope_limit) &&
-              (!isPublicFetchRestricted(context) || trusted))
+          if (self->dialect_ == subscription::ConfigDialect::Policy)
+            content = subscription::readLocalPolicy(source, context);
+          else if (fileExist(source, scope_limit) &&
+                   (!isPublicFetchRestricted(context) || trusted))
             content = fileGet(source, scope_limit);
           const ExternalConfigLoadStatus status =
               content.empty() ? ExternalConfigLoadStatus::FetchFailed
@@ -312,6 +325,18 @@ private:
       return;
     ScopedSettingsView settings_view(settings_);
     ScopedRequestContext request_scope(request_context_);
+    if (dialect_ == subscription::ConfigDialect::Policy) {
+      ExternalConfig policy;
+      const auto loaded = subscription::parseExternalPolicy(
+          base_content_, *settings_, policy);
+      if (!loaded.ok()) {
+        finish(loaded.status, "policy_parse");
+        return;
+      }
+      finishSuccess(std::move(policy), std::move(template_arguments_));
+      return;
+    }
+
     template_args attempt_arguments = template_arguments_;
     ExternalConfig attempt;
     attempt.tpl_args = &attempt_arguments;
@@ -443,6 +468,7 @@ private:
 
   const std::string path_;
   const FetchContext context_;
+  const subscription::ConfigDialect dialect_;
   const SettingsSnapshot settings_;
   const std::shared_ptr<RequestContext> request_context_;
   template_args template_arguments_;
@@ -466,7 +492,7 @@ void loadExternalConfigAsync(
     std::shared_ptr<RequestContext> request_context,
     template_args template_arguments,
     AsyncExternalConfigCompletion completion,
-    uint64_t max_output_bytes) {
+    uint64_t max_output_bytes, subscription::ConfigDialect dialect) {
   if (!settings || !request_context || !completion) {
     if (completion)
       completion({ExternalConfigLoadStatus::FetchFailed, {}, {},
@@ -477,7 +503,7 @@ void loadExternalConfigAsync(
     auto state = std::make_shared<AsyncExternalConfigState>(
         std::move(path), context, settings,
         request_context, template_arguments, completion,
-        max_output_bytes);
+        max_output_bytes, dialect);
     state->start();
   } catch (...) {
     completion({ExternalConfigLoadStatus::ResourceLimitExceeded,

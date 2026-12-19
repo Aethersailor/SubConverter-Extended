@@ -275,6 +275,7 @@ static std::string parseSubRequestArguments(Request &request,
                                             const Settings &settings,
                                             ParsedSubRequest &parsed) {
   auto &argument = request.argument;
+  parsed.dialect = configDialect(request.url);
   parsed.target = getUrlArg(argument, "target");
   parsed.surge_version_text = getUrlArg(argument, "ver");
   parsed.explain_mode = isTruthyRequestValue(getUrlArg(argument, "explain"));
@@ -397,6 +398,13 @@ static std::string parseSubRequestArguments(Request &request,
   parsed.include_remark = getUrlArg(argument, "include");
   parsed.exclude_remark = getUrlArg(argument, "exclude");
   parsed.external_config = getUrlArg(argument, "config");
+  if (parsed.dialect == ConfigDialect::Policy &&
+      (parsed.external_config.empty() || parsed.url.empty())) {
+    response.status_code = 400;
+    response.headers["Cache-Control"] = "private, no-store";
+    return "A policy request requires both config and url.\n"
+           "新版策略请求必须同时指定 config 和 url。";
+  }
   parsed.device_id = getUrlArg(argument, "dev_id");
   parsed.filename = getUrlArg(argument, "filename");
   parsed.update_interval = getUrlArg(argument, "interval");

@@ -10,6 +10,7 @@
 #include "handler/settings_view.h"
 #include "handler/webget.h"
 #include "policy/rule_plan.h"
+#include "policy/rule_projection.h"
 #include "utils/file.h"
 #include "utils/logger.h"
 #include "utils/network.h"
@@ -128,6 +129,13 @@ std::string resolveRuleResources(
     const auto &path = rule.path;
     if (rule.isInline() || isLink(path) || startsWith(path, "data:"))
       continue;
+    if (plan.structured && isClashRuleset(rule.type) &&
+        (mode == RulesetRefreshMode::PreferClashProviders ||
+         mode == RulesetRefreshMode::PreferClashClassicalProviders)) {
+      response.status_code = 400;
+      return "Local Clash rule sources require inline expansion (expand=true).\n"
+             "本地 Clash 格式的规则集需要使用 expand=true 内联展开。";
+    }
     const bool trusted = isTrustedLocalResourcePath(path);
     const bool allowed =
         (trusted || isInScope(path)) &&
@@ -153,7 +161,9 @@ std::string resolveRuleResources(
   }
 
   // A cached slot is meaningful only for an identical ordered source list.
-  const bool reuse = !settings.updateRulesetOnRequest &&
+  // Global preload uses TrustedConfig. Explicit policy sources are public
+  // inputs even when the same URLs occur in the operator's configuration.
+  const bool reuse = !plan.structured && !settings.updateRulesetOnRequest &&
                      configs == settings.customRulesets &&
                      settings.rulesetsContent.size() == configs.size();
   const auto *cached = reuse ? &settings.rulesetsContent : nullptr;

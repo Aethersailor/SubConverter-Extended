@@ -81,10 +81,11 @@ ConversionResult deliver(ConversionOutput output, const Context &client) {
 }
 
 SharedConversion lookupResponse(const PreparedSubRequest &prepared,
-                                const Context &client) {
+                                const Request &request) {
+  const auto &client = request.context;
   auto result = findCachedResponse(prepared);
   if (result) {
-    writeLog(LOG_LEVEL_DEBUG, "/sub 响应微缓存命中。");
+    writeLog(LOG_LEVEL_DEBUG, request.url + " 响应微缓存命中。");
     if (client) {
       client->setCostClass(RequestCostClass::Low);
       client->markWorkAdmitted();
@@ -166,7 +167,7 @@ SharedConversion runSyncOwner(const std::shared_ptr<SyncCall> &call,
   SharedConversion result;
   std::exception_ptr error;
   try {
-    writeLog(LOG_LEVEL_DEBUG, "/sub 请求成为同 key 转换 owner。");
+    writeLog(LOG_LEVEL_DEBUG, request.url + " 请求成为同 key 转换 owner。");
     Request work = request;
     work.context = call->work;
     ScopedRequestContext scope(call->work);
@@ -207,7 +208,7 @@ SharedConversion waitForOwner(SyncConsumer &consumer, const Context &client) {
 ConversionResult convertCoalesced(Request &request,
                                   const PreparedSubRequest &prepared, bool track) {
   const Context &client = request.context;
-  auto result = lookupResponse(prepared, client);
+  auto result = lookupResponse(prepared, request);
   if (!result) {
     auto [call, owner] = joinSync(prepared, client);
     auto consumer = std::make_shared<SyncConsumer>(call);
@@ -455,7 +456,7 @@ void convertCoalescedAsync(Request request, PreparedSubRequest prepared,
     ScopedSettingsView scope(prepared.settings);
     metadata = statistics::prepareSubscriptionConversionMetadata(request);
   }
-  if (auto cached = lookupResponse(prepared, request.context)) {
+  if (auto cached = lookupResponse(prepared, request)) {
     completion(deliverShared(cached, request.context, metadata));
     return;
   }

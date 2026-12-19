@@ -814,7 +814,7 @@ private:
                           AsyncExternalConfigResult result) mutable {
           self->externalConfigReady(resumed, candidate,
                                     std::move(result));
-        }, std::max<uint64_t>(1, remainingWorkingBytes() / 4));
+        }, std::max<uint64_t>(1, remainingWorkingBytes() / 4), parsed_->dialect);
     if (!started)
       throw std::runtime_error("failed to start external config fetch");
   }
@@ -966,6 +966,15 @@ private:
     try {
       if (handleTemplateTerminal(flow, rendered.status))
         return;
+      if (fetch_plan_->structured &&
+          (rendered.status == AsyncTemplateStatus::RenderFailed ||
+           rendered.status == AsyncTemplateStatus::FetchFailed ||
+           (fetch_plan_->base_fetch_context == FetchContext::PublicRequest &&
+            rendered.output.empty()))) {
+        response_.status_code = 400;
+        finishRawBody(flow, "Invalid policy base template.\n策略基础模板无效。");
+        return;
+      }
       if (rendered.status == AsyncTemplateStatus::RenderFailed ||
           rendered.status == AsyncTemplateStatus::FetchFailed) {
         response_.status_code = 400;
@@ -1244,7 +1253,7 @@ private:
     retry_attempted_ = true;
     retry_requested_ = true;
     writeLog(LOG_LEVEL_WARNING,
-             "/sub force_max flow 首次转换返回 5xx，正在沿用绝对截止"
+             request_.url + " force_max flow 首次转换返回 5xx，正在沿用绝对截止"
              "时间进行一次内部 flow 重试。");
     (void)flow.complete();
   }

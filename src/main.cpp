@@ -16,6 +16,7 @@
 #include "config/preference_file.h"
 #include "config/ruleset.h"
 #include "handler/curl_handle_pool.h"
+#include "handler/subscription_route.h"
 #include "handler/dashboard_auth.h"
 #include "handler/conversion_service.h"
 #include "handler/dashboard_page.h"
@@ -386,9 +387,13 @@ int main(int argc, char *argv[]) {
   if (global.resourceControlEffective != "compat")
     convert_async = global.statisticsEnabled ? subconverterTrackedAsync
                                              : subconverterAsync;
-  webServer.append_response("GET", "/sub", "text/plain;charset=utf-8",
-                            convert, convert_async);
-  webServer.append_response("HEAD", "/sub", "text/plain", convert, convert_async);
+  auto addSubscriptionRoute = [&](const char *path) {
+    webServer.append_response("GET", path, "text/plain;charset=utf-8",
+                              convert, convert_async);
+    webServer.append_response("HEAD", path, "text/plain", convert, convert_async);
+  };
+  addSubscriptionRoute(subscription::kLegacyRoute);
+  addSubscriptionRoute(subscription::kPolicyRoute);
 
   webServer.append_response("GET", "/getruleset", "text/plain;charset=utf-8",
                             getRuleset);

@@ -9,6 +9,7 @@ namespace subscription {
 
 struct ExternalConfigFetchPlan {
   bool user_provided_external_config = false;
+  bool structured = false;
   FetchContext base_fetch_context = FetchContext::TrustedConfig;
   std::vector<RulesetContent> ruleset_content;
   std::string base_path;

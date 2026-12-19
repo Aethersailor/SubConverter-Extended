@@ -142,18 +142,17 @@ std::string expression(const Node &node) {
 
 std::string selector(const Node &member) {
   fields(member, {"match", "source-id", "source-tag"});
-  const auto pattern = expression(member["match"]);
+  auto pattern = expression(member["match"]);
   require(!builtin(pattern));
+  // The legacy ID range can consume digits and '!' from a following pattern.
+  // Normalize the same spelling for tag and ID filters so their union is stable.
+  const auto head = pattern.find_first_not_of("0123456789-+!,");
+  if (pattern.starts_with('!') || head == std::string::npos ||
+      pattern.find("!!") < head)
+    pattern = "(?:" + pattern + ")";
   if (const auto id = member["source-id"]) {
     require(!member["source-tag"]);
-    // The legacy range grammar includes '!' and digits. Keep a numeric
-    // pattern separate from the range without changing legacy selectors.
-    const bool ambiguous = pattern.starts_with('!') ||
-                           pattern.find("!!") != std::string::npos ||
-                           pattern.find_first_not_of("0123456789-+!,") ==
-                               std::string::npos;
-    return "!!GROUPID=" + std::to_string(number(id, 0)) + "!!" +
-           (ambiguous ? "(?:" + pattern + ")" : pattern);
+    return "!!GROUPID=" + std::to_string(number(id, 0)) + "!!" + pattern;
   }
   if (const auto tag = member["source-tag"]) {
     const auto source = expression(tag);

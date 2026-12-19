@@ -509,6 +509,12 @@ static SourceDeliveryPlan planSources(SourceCatalog sources,
     return plan;
   }
 
+  if (!target.policy.spec.prefer_native) {
+    plan.mode = RemoteSubscriptionMode::ServerSideParse;
+    plan.reason = "disabled-by-policy";
+    return plan;
+  }
+
   if (plan.native_target) {
     if (mode == RemoteSubscriptionMode::QuanXServerRemote)
       plan.reason = quanxRemoteCapabilityReason(target, settings, plan.sources);
@@ -915,6 +921,17 @@ SubStageResponse processSubscriptionNodes(
         resolution->require_resolved;
   }
 
+  const auto access = policy.deny_subscription_fetch
+                          ? SubscriptionFetch::InlineOnly : SubscriptionFetch::Allow;
+  bool denied_fetch = false;
+  auto loadSource = [&](const std::string &url, std::vector<Proxy> &destination,
+                        int id, parse_settings &options) {
+    const int status = addPolicyNodes(url, destination, id, options, access);
+    if (status == kAddNodesFetchDenied)
+      denied_fetch = true;
+    return status;
+  };
+
   auto logSourceFetch = [](const std::string &url) {
     if (shouldLog(LOG_LEVEL_INFO))
       writeLog(LOG_LEVEL_INFO, "正在从 URL 获取节点数据：" + summarizeUrlForLog(url) + "。");
@@ -958,6 +975,9 @@ SubStageResponse processSubscriptionNodes(
   };
   auto failedSourceResponse = [&]() -> SubStageResponse {
     *status_code = 400;
+    if (denied_fetch)
+      return {true, "This policy disallows server-side subscription downloads.\n"
+                    "此策略禁止由后端下载订阅。"};
     return {true, "Invalid request: a source does not contain supported proxy nodes.\n"
                   "无效请求：某个来源未能提供受支持的节点。请检查订阅链接、节点格式和过滤条件。"};
   };
@@ -973,7 +993,7 @@ SubStageResponse processSubscriptionNodes(
       x = regTrim(x);
       logSourceFetch(x);
       source_calls++;
-      if (addNodes(x, insert_nodes, groupID, parse_set) == -1) {
+      if (loadSource(x, insert_nodes, groupID, parse_set) == -1) {
         source_failures++;
         if (settings.skipFailedLinks)
           writeLog(LOG_LEVEL_WARNING,
@@ -991,7 +1011,23 @@ SubStageResponse processSubscriptionNodes(
   parse_set.fetch_context = FetchContext::PublicRequest;
   groupID = 0;
   for (size_t index = 0; index < plan.sources.size(); ++index) {
-    std::string error = validateSource(plan.sources[index], index, remote_mode);
+    const auto &source = plan.sources[index];
+    // Decoding a tagged prefix can reveal an import marker that was not
+    // present in the raw request during asynchronous import discovery.
+    if (policy.deny_subscription_fetch &&
+        (import_lines::hasMarker(source.link()) ||
+         import_lines::hasMarker(source.options().tag))) {
+      denied_fetch = true;
+      return failedSourceResponse();
+    }
+    if (!policy.prefer_native &&
+        (source.options().has_user_agent || !source.options().dialer_proxy.empty() ||
+         !argProviderHeaders.empty())) {
+      *status_code = 400;
+      return {true, "Provider options require native subscription delivery.\n"
+                    "指定的 Provider 选项需要启用客户端原生订阅。"};
+    }
+    std::string error = validateSource(source, index, remote_mode);
     if (!error.empty()) {
       *status_code = 400;
       return {true, std::move(error)};
@@ -1009,7 +1045,7 @@ SubStageResponse processSubscriptionNodes(
           logSourceFetch(url);
         source_calls++;
         parse_set.force_direct_link = item.force_direct_link;
-        if (addNodes(url, nodes, item.group_id, parse_set) == -1) {
+        if (loadSource(url, nodes, item.group_id, parse_set) == -1) {
           source_failures++;
           writeLog(LOG_LEVEL_WARNING,
                    "已跳过无效节点链接：" + summarizeUrlForLog(url) +
@@ -1033,12 +1069,14 @@ SubStageResponse processSubscriptionNodes(
   };
 
   if (remote_mode == RemoteSubscriptionMode::ServerSideParse) {
+    if (!policy.prefer_native)
+      ext.use_proxy_provider = false;
     urls.clear();
     urls.reserve(plan.sources.size());
     bool has_imports = false;
     for (auto &source : plan.sources) {
       const auto &tagged = source.options();
-      if (native_remote_target && tagged.has_provider) {
+      if ((native_remote_target || !policy.prefer_native) && tagged.has_provider) {
         std::string normalized = tagged.link;
         if (tagged.has_tag)
           normalized = "tag:" + tagged.tag + "," + normalized;
@@ -1068,7 +1106,7 @@ SubStageResponse processSubscriptionNodes(
               plan.sources[groupID].kind == SourceKind::LegacyHttpNode;
         }
       }
-      if (addNodes(x, nodes, groupID, item_parse_set) == -1) {
+      if (loadSource(x, nodes, groupID, item_parse_set) == -1) {
         source_failures++;
         writeLog(LOG_LEVEL_WARNING,
                  "已跳过无效节点链接：" + summarizeUrlForLog(x) +
@@ -1132,6 +1170,9 @@ SubStageResponse processSubscriptionNodes(
     }
   }
 
+  if (denied_fetch)
+    return failedSourceResponse();
+
   // A suspended planning pass is discarded and rebuilt after its fetches.
   if (resolution && resolution->require_resolved &&
       ((resolution->missing && !resolution->missing->empty()) ||
@@ -1147,7 +1188,8 @@ SubStageResponse processSubscriptionNodes(
   explain.insert_node_count = insert_nodes.size();
   explain.direct_node_count = nodes.size();
   logRouteSelection();
-  if (!settings.skipFailedLinks && source_failures != 0)
+  if ((!settings.skipFailedLinks || policy.reject_unsupported_nodes) &&
+      source_failures != 0)
     return failedSourceResponse();
   if (!argProviderHeaders.empty() && !view.target.nodelist && ext.providers.empty() &&
       ext.stash_proxy_providers.empty()) {

@@ -114,6 +114,34 @@ constexpr GroupProjection projectGroup(TargetKind target, ProxyGroupType type,
   return {};
 }
 
+// The structured schema requires a URL and interval for every probe. Some
+// native group types use the client's global probe instead. Keep this loss
+// distinct from a type mapping and from runtime membership decisions.
+inline bool losesProbeOptions(TargetKind target, const ProxyGroupConfig &group) {
+  if (group.Url.empty())
+    return false;
+  using Type = ProxyGroupType;
+  switch (target) {
+  case TargetKind::Stash:
+  case TargetKind::Quan:
+  case TargetKind::QuanX:
+  case TargetKind::Mellow:
+    return true;
+  case TargetKind::SingBox:
+    return group.Type != Type::URLTest || group.Timeout > 0;
+  case TargetKind::Surfboard:
+    return group.Type == Type::Smart || group.Type == Type::LoadBalance ||
+           !group.Url.starts_with("http://") ||
+           (group.Type != Type::URLTest && group.Tolerance > 0);
+  case TargetKind::Surge:
+    return group.Type == Type::Smart || group.Type == Type::LoadBalance;
+  case TargetKind::Loon:
+    return group.Type == Type::URLTest ? group.Timeout > 0 : group.Tolerance > 0;
+  default:
+    return false;
+  }
+}
+
 } // namespace subscription
 
 #endif

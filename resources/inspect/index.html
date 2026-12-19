@@ -834,8 +834,8 @@
                 <span data-lang="zh">请求</span>
             </div>
             <label for="request-input">
-                <span data-lang="en">/sub URL or query string</span>
-                <span data-lang="zh">/sub 链接或查询参数</span>
+                <span data-lang="en">/sub or /v2/sub URL, or a query string for /sub</span>
+                <span data-lang="zh">/sub 或 /v2/sub 链接，也可直接输入 /sub 的查询参数</span>
             </label>
             <textarea id="request-input" spellcheck="false" placeholder="target=clash&url=https%3A%2F%2Fexample.com%2Fsub"></textarea>
             <div class="request-preview" aria-live="polite">
@@ -1128,7 +1128,9 @@
                     .replace(/\bmore source\(s\)/g, "个其他来源");
             }
 
-            function localizeEffectiveValue(value) {
+            var v2CompatibilityNote = "This compatibility parameter is not consumed by /v2/sub.";
+
+            function localizeEffectiveValue(value, note) {
                 if (!isZh() || value === undefined || value === null || value === "") {
                     return value;
                 }
@@ -1140,7 +1142,7 @@
                      "not used": "未使用",
                      "not provided": "未提供",
                      "not configured": "未配置",
-                     "not consumed": "未被 /sub 使用",
+                     "not consumed": note === v2CompatibilityNote ? "未被 /v2/sub 使用" : "未被 /sub 使用",
                      configured: "已配置",
                      generated: "已生成",
                      enabled: "已启用",
@@ -1193,6 +1195,7 @@
                     "Used as node/provider include filter when valid.": "有效时作为节点和 Provider 的包含过滤器。",
                     "Used as node/provider exclude filter when valid.": "有效时作为节点和 Provider 的排除过滤器。",
                     "This compatibility parameter is not consumed by /sub.": "该兼容参数不会被 /sub 使用。",
+                    [v2CompatibilityNote]: "该兼容参数不会被 /v2/sub 使用。",
                     "User config failed and a fallback config was loaded.": "用户配置加载失败，已加载回退配置。",
                     "External config URL or data source.": "外部配置 URL 或数据源。",
                     "Quantumult X device ID.": "Quantumult X 设备 ID。",
@@ -1216,6 +1219,7 @@
                     "This target did not emit a managed configuration URL.": "该目标输出未使用托管配置 URL。",
                     "Token authentication is disabled.": "Token 认证已禁用。",
                     "This parameter is not recognized by /sub; its value was redacted.": "该参数不被 /sub 识别，其值已隐藏。",
+                    "This parameter is not recognized by /v2/sub; its value was redacted.": "该参数不被 /v2/sub 识别，其值已隐藏。",
                     "The parameter name and value were redacted.": "参数名和参数值均已隐藏。",
                     "Fallback config was used.": "已使用回退配置。",
                     "User-provided config was evaluated.": "已评估用户提供的配置。",
@@ -1288,7 +1292,7 @@
                     url = new URL("/sub?" + value, window.location.origin);
                 }
 
-                if (url.pathname !== "/sub") {
+                if (url.pathname !== "/sub" && url.pathname !== "/v2/sub") {
                     url.pathname = "/sub";
                 }
                 url.searchParams.set("explain", "true");
@@ -1365,7 +1369,7 @@
                     appendCell(row, localizeStatus(item.status), "status-text");
                     appendCell(row, localizeSource(item.source));
                     appendCell(row, valueSummary(item), "value-cell");
-                    appendCell(row, localizeEffectiveValue(item.effective_value), "value-cell");
+                    appendCell(row, localizeEffectiveValue(item.effective_value, item.note), "value-cell");
                     appendCell(row, localizeNote(item.note), "value-cell");
                     parametersBody.appendChild(row);
                 });

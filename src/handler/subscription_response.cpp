@@ -1,4 +1,5 @@
 #include "subscription_flow.h"
+#include "subscription_route.h"
 
 #include "conversion_request.h"
 #include "interfaces.h"
@@ -113,7 +114,8 @@ static bool shouldCoalesceSubRequest(const Request &request,
                                      const Settings &settings) {
   if (!settings.enableRequestCoalescing)
     return false;
-  if (request.method != "GET" || request.url != "/sub")
+  if (request.method != "GET" ||
+      (request.url != kLegacyRoute && request.url != kPolicyRoute))
     return false;
   if (isTruthyRequestValue(getUrlArg(request.argument, "upload")))
     return false;

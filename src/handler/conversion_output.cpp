@@ -8,6 +8,7 @@
 #include <rapidjson/stringbuffer.h>
 #include "parser/config/canonical_proxy.h"
 #include "generator/config/ruleconvert.h"
+#include "generator/config/clash_export.h"
 #include "handler/multithread.h"
 #include "handler/upload.h"
 #include "handler/webget.h"
@@ -523,15 +524,36 @@ SubStageResponse dispatchTargetGenerator(
   std::vector<RulesetContent> dummy_ruleset;
   // The async flow supplies an already rendered base. Rendering it twice
   // could reinterpret template syntax introduced by a substitution.
+  const bool structured = parsed.dialect == ConfigDialect::Policy;
   auto renderBase = [&]() {
+    if (structured && ext.nodelist && !parsed.target_descriptor->ssSub())
+      return 0;
+    const bool explicit_base = structured && base_context == FetchContext::PublicRequest;
+    bool failed = false;
+    int status = 0;
     if (resolved_base_content) {
       base_content = *resolved_base_content;
-      return 0;
+    } else {
+      auto source = fetchFile(policy.base_template, proxy, settings.cacheConfig,
+                              true, base_context);
+      if (explicit_base && source.empty())
+        failed = true;
+      else
+        status = render_template(source, template_arguments, base_content,
+                                 settings.templatePath, base_context,
+                                 structured ? &failed : nullptr);
     }
-    return render_template(
-        fetchFile(policy.base_template, proxy, settings.cacheConfig, true, base_context),
-        template_arguments, base_content, settings.templatePath,
-        base_context);
+    if (structured && parsed.target_descriptor->kind == TargetKind::SingBox &&
+        !ext.nodelist) {
+      const auto first = base_content.find_first_not_of(" \t\r\n");
+      if (first == std::string::npos || base_content[first] != '{')
+        failed = true;
+    }
+    if (structured && (failed || status || (explicit_base && base_content.empty()))) {
+      base_content = "Invalid policy base template.\n策略基础模板无效。";
+      return 1;
+    }
+    return status;
   };
 
   std::string &managed_url = generation.managed_url;
@@ -540,8 +562,8 @@ SubStageResponse dispatchTargetGenerator(
   managed_url = base64Decode(getUrlArg(argument, "profile_data"));
   generation.managed_url_from_profile_data = !managed_url.empty();
   if (managed_url.empty())
-    managed_url =
-        settings.managedConfigPrefix + "/sub?" + joinArguments(argument);
+    managed_url = settings.managedConfigPrefix +
+                  subscriptionRoute(parsed.dialect) + "?" + joinArguments(argument);
 
   std::vector<PendingUpload> pending_uploads;
   bool upload_failed = false;
@@ -556,7 +578,7 @@ SubStageResponse dispatchTargetGenerator(
       return;
     if (settings.writeManagedConfig && !settings.managedConfigPrefix.empty())
       generation.managed_url_used = true;
-    if (!generation.managed_url_used)
+    if (!generation.managed_url_used || (structured && output.empty()))
       return;
     // The prefix and the joined string coexist with the retained body.
     // Reserve headroom for both allocations before building the header.
@@ -578,6 +600,8 @@ SubStageResponse dispatchTargetGenerator(
 
   proxy = parseProxy(settings.proxyConfig, settings.proxyBypass);
   prepareTargetTemplateArguments(parsed, policy);
+  ClashExport clash_output{policy.provider_health_interval,
+                           parsed.dialect == ConfigDialect::Policy};
   switch (hash_(target)) {
   case "clash"_hash:
   case "clashr"_hash:
@@ -588,9 +612,13 @@ SubStageResponse dispatchTargetGenerator(
       *status_code = 400;
       return {true, base_content};
     }
-    output = proxyToClash(nodes, base_content, ruleset_content,
-                          policy.custom_proxy_groups, target == "clashr",
-                          ext, max_output_bytes);
+    output = generateClashConfig(nodes, base_content, ruleset_content,
+                                 policy.custom_proxy_groups, target == "clashr",
+                                 ext, max_output_bytes, clash_output);
+    if (structured) {
+      parsed.explain.generated_node_count = clash_output.emitted_nodes;
+      parsed.explain.unsupported_node_count = nodes.size() - clash_output.emitted_nodes;
+    }
     if (!ext.nodelist) {
       if (parsed.explain_mode) {
         for (size_t i = 0; i < ext.providers.size(); ++i)
@@ -887,6 +915,19 @@ SubStageResponse dispatchTargetGenerator(
     }
   }
 
+  if (structured && output.empty()) {
+    response.status_code = 400;
+    return {true, "Policy generation produced no configuration.\n策略生成结果为空。"};
+  }
+  if (policy.reject_unsupported_nodes &&
+      (parsed.target_descriptor->mihomo()
+           ? clash_output.emitted_nodes != nodes.size()
+           : ext.target_generation_stats.unsupported_nodes() != 0)) {
+    response.status_code = 400;
+    return {true, "This policy disallows dropping unsupported nodes.\n"
+                  "此策略不允许跳过目标客户端不支持的节点。"};
+  }
+
   // The asynchronous caller owns upload scheduling. Defer only the
   // destination metadata and keep a single copy of the generated output.
   if (deferred_uploads) {
@@ -920,6 +961,13 @@ std::string assembleSubResponse(
   std::string &argTarget = parsed.target;
   bool explainMode = parsed.explain_mode;
   SubExplainReport &explain = parsed.explain;
+  if (explain.mapped_groups || explain.skipped_groups ||
+      explain.adjusted_probes)
+    writeLog(LOG_LEVEL_WARNING,
+             "POLICY_GROUP_PROJECTION mapped=" +
+                 std::to_string(explain.mapped_groups) +
+                 " skipped=" + std::to_string(explain.skipped_groups) +
+                 " adjusted_probes=" + std::to_string(explain.adjusted_probes));
   tribool &argClashNewField = parsed.clash_new_field;
   int intSurgeVer = parsed.surge_version;
   std::string &argGroupName = parsed.group_name;
@@ -1057,12 +1105,10 @@ std::string assembleSubResponse(
                      ? "applied"
                      : "ignored",
                  "Used as node/provider exclude filter when valid.");
-    addParameter("groups", "not consumed", "ignored",
-                 "This compatibility parameter is not consumed by /sub.",
-                 true);
-    addParameter("ruleset", "not consumed", "ignored",
-                 "This compatibility parameter is not consumed by /sub.",
-                 true);
+    const std::string route = subscriptionRoute(parsed.dialect);
+    const auto ignored = "This compatibility parameter is not consumed by " + route + ".";
+    addParameter("groups", "not consumed", "ignored", ignored, true);
+    addParameter("ruleset", "not consumed", "ignored", ignored, true);
     const bool request_config_provided = !parsed.external_config.empty();
     std::string config_effective = explain.external_config_loaded
                                        ? "loaded"
@@ -1248,8 +1294,8 @@ std::string assembleSubResponse(
       parameter.effective_value = "";
       parameter.note = parameter.name == "[redacted-name]"
                            ? "The parameter name and value were redacted."
-                           : "This parameter is not recognized by /sub; its "
-                             "value was redacted.";
+                           : "This parameter is not recognized by " + route +
+                                 "; its value was redacted.";
       parameter.sensitive = true;
       explain.unrecognized_parameters.push_back(std::move(parameter));
     }
@@ -1325,9 +1371,15 @@ std::string assembleSubResponse(
       addConfigSection("managed_config", "global", "enabled",
                        "Managed config prefix is available.");
 
+    if (parsed.dialect == ConfigDialect::Policy) {
+      addConfigSection("policy", "sce/v1", "applied",
+                       "mapped_groups=" + std::to_string(explain.mapped_groups) +
+                       " skipped_groups=" + std::to_string(explain.skipped_groups) +
+                       " adjusted_probes=" + std::to_string(explain.adjusted_probes));
+    }
     explain.output_bytes = output_content.size();
     writeLog(LOG_LEVEL_INFO,
-             "已生成 /sub explain JSON 诊断结果：target=" + argTarget +
+             "已生成 " + route + " explain JSON 诊断结果：target=" + argTarget +
                  ", status=" + std::to_string(response.status_code) +
                  ", providers=" + std::to_string(explain.provider_count) +
                  ", remote_resources=" +

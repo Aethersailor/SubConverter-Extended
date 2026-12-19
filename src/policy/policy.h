@@ -79,6 +79,13 @@ struct PolicySpec {
   bool update_strict = false;
 
   std::string base_template;
+
+  // Optional structured policy constraints. Legacy requests keep the existing
+  // delivery choice, filtering behavior and provider probe interval.
+  bool prefer_native = true;
+  bool deny_subscription_fetch = false;
+  bool reject_unsupported_nodes = false;
+  int provider_health_interval = 300;
   std::map<std::string, std::string> provider_headers;
 
   // Client-managed remote resources cannot consume server-side node

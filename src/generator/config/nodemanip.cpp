@@ -65,7 +65,7 @@ static void filterNodes(std::vector<Proxy> &nodes, const string_array &excluded,
 static int addSubscriptionNodes(std::string &link, std::vector<Proxy> &allNodes,
                                 int groupID, parse_settings &parse_set,
                                 const std::string &custom_group,
-                                bool local_source) {
+                                bool local_source, SubscriptionFetch access) {
   ProxyPolicy &proxy = *parse_set.proxy;
   std::string &subInfo = *parse_set.sub_info;
   string_array &exclude_remarks = *parse_set.exclude_remarks;
@@ -86,9 +86,12 @@ static int addSubscriptionNodes(std::string &link, std::vector<Proxy> &allNodes,
   } else if (startsWith(link, "data:") ||
              startsWith(link, "surge:///install-config") ||
              (mihomo::isHttpSchemeLink(link) && mihomo::httpHasSubscriptionPath(link))) {
-    writeLog(LOG_LEVEL_VERBOSE, "正在下载订阅数据...");
     if (startsWith(link, "surge:///install-config"))
       link = urlDecode(getUrlArg(link, "url"));
+    // Check the final URL before cache lookup or asynchronous fan-out.
+    if (access == SubscriptionFetch::InlineOnly && !startsWith(link, "data:"))
+      return kAddNodesFetchDenied;
+    writeLog(LOG_LEVEL_VERBOSE, "正在下载订阅数据...");
 
     // Replace browser UA with clash.meta to avoid subscription-side blocks.
     if (request_headers) {
@@ -196,6 +199,12 @@ static int addSubscriptionNodes(std::string &link, std::vector<Proxy> &allNodes,
 
 int addNodes(std::string link, std::vector<Proxy> &allNodes, int groupID,
              parse_settings &parse_set) {
+  return addPolicyNodes(std::move(link), allNodes, groupID, parse_set,
+                        SubscriptionFetch::Allow);
+}
+
+int addPolicyNodes(std::string link, std::vector<Proxy> &allNodes, int groupID,
+                   parse_settings &parse_set, SubscriptionFetch access) {
   const bool authorized = parse_set.authorized;
   std::string custom_group;
 
@@ -264,14 +273,18 @@ int addNodes(std::string link, std::vector<Proxy> &allNodes, int groupID,
   if (link.find('|') != std::string::npos &&
       (subscription || (!direct && install) || local)) {
     for (const auto &item : split(link, "|")) {
-      if (!item.empty() && addNodes(item, allNodes, groupID, parse_set) == -1 &&
-          !effectiveSettings().skipFailedLinks)
-        return -1;
+      if (item.empty())
+        continue;
+      const int result = addPolicyNodes(item, allNodes, groupID, parse_set, access);
+      if (result == kAddNodesFetchDenied ||
+          (result == -1 && !effectiveSettings().skipFailedLinks))
+        return result;
     }
     return 0;
   }
   if (!direct && (subscription || install || local))
-    return addSubscriptionNodes(link, allNodes, groupID, parse_set, custom_group, local);
+    return addSubscriptionNodes(link, allNodes, groupID, parse_set,
+                                custom_group, local, access);
 
   if (use_mihomo_parser) {
     recordParserInvocation(parse_set);

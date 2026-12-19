@@ -2,6 +2,7 @@
 
 #include "config/binding.h"
 #include "handler/conversion_stages.h"
+#include "handler/policy_input.h"
 #include "handler/webget.h"
 #include "utils/file.h"
 #include "utils/network.h"
@@ -52,6 +53,11 @@ bool allowedBase(const std::string &path, FetchContext context) {
 bool validateSelectedExternalBase(const ExternalConfig &config,
                                   const TargetDescriptor &target,
                                   bool nodelist, FetchContext context) {
+  if (config.document) {
+    const auto *options = policyTarget(*config.document, target.kind);
+    return nodelist || !options || options->base.empty() ||
+           allowedBase(options->base, context);
+  }
   if (!nodelist) {
     for (const auto &base : bases) {
       if (!base.selected(target))
@@ -67,7 +73,7 @@ bool hasEffectiveExternalConfig(const ExternalConfig &extconf,
                                 const template_args &tpl_args,
                                 const string_map &tpl_args_base,
                                 const TargetDescriptor &target) {
-  if (tpl_args.local_vars != tpl_args_base)
+  if (extconf.document || tpl_args.local_vars != tpl_args_base)
     return true;
   if (!extconf.custom_proxy_group.empty() || !extconf.surge_ruleset.empty() ||
       !extconf.rule_prepend_sources.empty() || !extconf.rule_append_sources.empty())

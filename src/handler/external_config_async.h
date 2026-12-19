@@ -7,6 +7,7 @@
 #include <string>
 
 #include "handler/settings.h"
+#include "handler/subscription_route.h"
 #include "handler/settings_view.h"
 #include "server/request_context.h"
 
@@ -26,6 +27,7 @@ void loadExternalConfigAsync(
     std::shared_ptr<RequestContext> request_context,
     template_args template_arguments,
     AsyncExternalConfigCompletion completion,
-    uint64_t max_output_bytes = 0);
+    uint64_t max_output_bytes = 0,
+    subscription::ConfigDialect dialect = subscription::ConfigDialect::Legacy);
 
 #endif // EXTERNAL_CONFIG_ASYNC_H_INCLUDED

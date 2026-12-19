@@ -157,7 +157,12 @@ struct Settings {
   std::shared_ptr<CronSchedule> cronSchedule;
 };
 
+namespace subscription {
+struct PolicyDocument;
+}
+
 struct ExternalConfig {
+  std::shared_ptr<const subscription::PolicyDocument> document;
   ProxyGroupConfigs custom_proxy_group;
   RulesetConfigs surge_ruleset;
   string_array rule_prepend_sources;

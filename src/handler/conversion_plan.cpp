@@ -5,8 +5,11 @@
 #include <utility>
 
 #include "handler/legacy_policy.h"
+#include "handler/multithread.h"
+#include "handler/policy_input.h"
 #include "utils/logger.h"
 #include "utils/redact.h"
+#include "utils/network.h"
 
 namespace subscription {
 
@@ -61,6 +64,10 @@ std::vector<ExternalConfigCandidate> externalConfigCandidates(
   const bool requested = !parsed.external_config.empty();
   if (requested)
     candidates.push_back({parsed.external_config, FetchContext::PublicRequest, false});
+  // A structured policy is always explicit. A failed document must not
+  // silently select a legacy default template.
+  if (parsed.dialect == ConfigDialect::Policy)
+    return candidates;
   if (!settings.defaultExtConfig.empty() &&
       (!requested || (settings.fallbackToDefaultExternalConfig &&
                       settings.defaultExtConfig != parsed.external_config)))
@@ -75,8 +82,23 @@ std::string buildExternalConfigFetchPlan(
     const ResolvedExternalConfigSelection *resolved_config,
     ConversionDependencyResolution *dependency_resolution) {
   plan.user_provided_external_config = !parsed.external_config.empty();
+  plan.structured = parsed.dialect == ConfigDialect::Policy;
   const LegacyPolicyAdapter adapter{settings, parsed, policy};
   std::optional<PolicyResources> selected;
+  auto apply = [&](const ExternalConfig &config, FetchContext context) -> std::string {
+    if (config.document) {
+      selected.emplace();
+      auto error = applyPolicyDocument(*config.document, settings, parsed,
+                                       policy, *selected);
+      if (!error.empty()) {
+        response.status_code = 400;
+        response.headers["Cache-Control"] = "private, no-store";
+      }
+      return error;
+    }
+    selected = adapter.apply(config, context);
+    return {};
+  };
   string_map tpl_args_base = policy.template_arguments.local_vars;
   parsed.explain.external_config_provided =
       plan.user_provided_external_config;
@@ -109,7 +131,9 @@ std::string buildExternalConfigFetchPlan(
   // fallback. Reuse its template variables along with the parsed rules.
   if (resolved_config) {
     policy.template_arguments = resolved_config->template_arguments;
-    selected = adapter.apply(resolved_config->config, resolved_config->context);
+    auto error = apply(resolved_config->config, resolved_config->context);
+    if (!error.empty())
+      return error;
     parsed.explain.fallback_config_used = resolved_config->fallback;
   } else {
     for (const auto &candidate : externalConfigCandidates(parsed, settings)) {
@@ -123,8 +147,17 @@ std::string buildExternalConfigFetchPlan(
 
       ExternalConfig extconf;
       extconf.tpl_args = &policy.template_arguments;
-      ExternalConfigLoadResult loaded =
-          loadExternalConfig(candidate.path, extconf, candidate.context);
+      ExternalConfigLoadResult loaded;
+      if (parsed.dialect == ConfigDialect::Policy) {
+        const auto proxy = parseProxy(settings.proxyConfig, settings.proxyBypass);
+        const auto content = isLink(candidate.path)
+            ? fetchFile(candidate.path, proxy, settings.cacheConfig, false,
+                        candidate.context)
+            : readLocalPolicy(candidate.path, candidate.context);
+        loaded = parseExternalPolicy(content, settings, extconf);
+      } else {
+        loaded = loadExternalConfig(candidate.path, extconf, candidate.context);
+      }
       bool effective =
           loaded.ok() && hasEffectiveExternalConfig(
                              extconf, policy.template_arguments,
@@ -135,7 +168,9 @@ std::string buildExternalConfigFetchPlan(
                            policy.generator.nodelist,
                            candidate.context);
       if (loaded.ok() && effective && selected_base_valid) {
-        selected = adapter.apply(extconf, candidate.context);
+        auto error = apply(extconf, candidate.context);
+        if (!error.empty())
+          return error;
         parsed.explain.fallback_config_used = candidate.fallback;
         break;
       }
@@ -246,6 +281,13 @@ std::string buildExternalConfigFetchPlan(
       if (resource && resource->payload &&
           resource->failure == AsyncFetchFailure::None)
         plan.resolved_base_content = resource->payload->content;
+      if (plan.structured && plan.base_fetch_context == FetchContext::PublicRequest &&
+          dependency_resolution->resolved &&
+          (!resource || !resource->payload || resource->payload->status_code != 200 ||
+           plan.resolved_base_content.empty())) {
+        response.status_code = 400;
+        return "Cannot load the policy base template.\n无法读取指定的策略基础模板。";
+      }
     }
   }
   parsed.explain.rule_generator_enabled =

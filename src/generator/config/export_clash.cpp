@@ -8,6 +8,7 @@
 #include "external_rules.h"
 #include "generator/config/clash_proxy.h"
 #include "generator/config/clash_group_defaults.h"
+#include "generator/config/clash_export.h"
 #include "generator/template/templates.h"
 #include "handler/settings.h"
 #include "handler/settings_view.h"
@@ -988,13 +989,15 @@ void forEachClashProxy(
 }
 
 std::string dumpClashList(std::vector<Proxy> &nodes, bool clashR,
-                          const extra_settings &ext, size_t limit) {
+                          const extra_settings &ext, size_t limit,
+                          ClashExport &output) {
   // List entries are built independently, so aliases never cross entries.
   // A full template still needs a single traversal for its shared anchors.
   return writeClashYaml(limit, [&](YAML::Emitter &out) {
     out << YAML::BeginMap << YAML::Key << "proxies" << YAML::Value;
     bool started = false;
     forEachClashProxy(nodes, clashR, ext, [&](const Proxy &, const YAML::Node &item) {
+      ++output.emitted_nodes;
       if (!started) {
         if (ext.clash_proxies_style == "compact")
           out << YAML::Flow;
@@ -1011,9 +1014,63 @@ std::string dumpClashList(std::vector<Proxy> &nodes, bool clashR,
   });
 }
 
+// A Mihomo group has one filter for every provider in its use list. Preserve
+// the union of compatible selectors, and reject a lossy cross-provider merge.
+static bool addPolicyProviders(YAML::Node &group, const GroupSelectors &selectors,
+                               const std::vector<ProxyProvider> &providers,
+                               bool has_local_members) {
+  std::vector<std::string_view> filters;
+  std::vector<std::string_view> selected;
+  std::unordered_set<std::string_view> seen;
+  for (const auto &provider : providers) {
+    selected.clear();
+    seen.clear();
+    for (const auto &selector : selectors) {
+      if (matchesRemoteSource(selector, provider.groupId, provider.tag) &&
+          seen.insert(selector.remarkPattern()).second)
+        selected.emplace_back(selector.remarkPattern());
+    }
+    if (selected.empty())
+      continue;
+    if (filters.empty()) {
+      filters = selected;
+    } else if (filters.size() != seen.size() ||
+               !std::all_of(filters.begin(), filters.end(),
+                            [&](auto pattern) { return seen.contains(pattern); })) {
+      return false;
+    }
+    // Provider names do not appear in the node/group working estimate.
+    // Charge just the actual references before allocating their YAML nodes.
+    reserveBoundedOutputBytes(512 + 4 * provider.name.size());
+    group["use"].push_back(provider.name);
+  }
+  if (filters.empty())
+    return has_local_members;
+  if (filters.size() == 1) {
+    group["filter"] = std::string(filters.front());
+    return true;
+  }
+  std::string combined;
+  for (const auto &filter : filters) {
+    // Combining captures can change the numbering of a backreference.
+    if (regFind(std::string(filter), R"((?:^|[^\\])(?:\\\\)*\\(?:[1-9]|g|k))"))
+      return false;
+    if (!combined.empty())
+      combined += '|';
+    combined += "(?:";
+    combined += filter;
+    combined += ')';
+  }
+  if (!regValid(combined))
+    return false;
+  group["filter"] = combined;
+  return true;
+}
+
 void populateClashConfig(std::vector<Proxy> &nodes, YAML::Node &yamlnode,
                          const ProxyGroupConfigs &extra_proxy_group, bool clashR,
-                         extra_settings &ext, std::string_view base_source) {
+                         extra_settings &ext, std::string_view base_source,
+                         ClashExport &output) {
   const char *groups_field = ext.clash_new_field_name
       ? "proxy-groups" : "Proxy Group";
   const auto health_defaults = collectClashHealthDefaults(
@@ -1023,6 +1080,7 @@ void populateClashConfig(std::vector<Proxy> &nodes, YAML::Node &yamlnode,
   YAML::Node proxies, original_groups;
   GroupNodes nodelist;
   forEachClashProxy(nodes, clashR, ext, [&](const Proxy &proxy, const YAML::Node &item) {
+    ++output.emitted_nodes;
     proxies.push_back(item);
     if (!extra_proxy_group.empty())
       nodelist.emplace_back(proxy);
@@ -1114,7 +1172,7 @@ void populateClashConfig(std::vector<Proxy> &nodes, YAML::Node &yamlnode,
       YAML::Node health_check = single_provider["health-check"];
       setClashBoolean(health_check["enable"], true);
       health_check["url"] = health_check_url;
-      setClashInteger(health_check["interval"], 300);
+      setClashInteger(health_check["interval"], output.health_interval);
 
       bool has_override = false;
       YAML::Node override_node;
@@ -1188,6 +1246,8 @@ void populateClashConfig(std::vector<Proxy> &nodes, YAML::Node &yamlnode,
         setClashInteger(singlegroup["interval"], x.Interval);
       if (x.Tolerance > 0)
         setClashInteger(singlegroup["tolerance"], x.Tolerance);
+      if (output.structured_matches && x.Timeout > 0)
+        setClashInteger(singlegroup["timeout"], x.Timeout);
     } else if (x.Type == ProxyGroupType::Select && !x.Url.empty())
       singlegroup["url"] = x.Url;
     if (!x.DisableUdp.is_undef())
@@ -1197,8 +1257,16 @@ void populateClashConfig(std::vector<Proxy> &nodes, YAML::Node &yamlnode,
     for (const auto &selector : selectors)
       groupGenerate(selector, nodelist, filtered_nodelist, true, ext);
 
-    // 对于 proxy-provider 模式的处理
-    if (ext.use_proxy_provider && !ext.providers.empty()) {
+    const bool use_providers = ext.use_proxy_provider && !ext.providers.empty();
+    if (use_providers && output.structured_matches) {
+      if (!addPolicyProviders(singlegroup, selectors, ext.providers,
+                              !filtered_nodelist.empty())) {
+        ext.external_rule_error =
+            "The policy group is empty or needs distinct provider filters.\n"
+            "策略组为空或不同来源需要不同过滤器，请拆分策略组。";
+        return;
+      }
+    } else if (use_providers) {
       // 检查策略组是否包含正则表达式（用于匹配节点）
       bool has_regex = false;
       std::string regex_pattern;
@@ -1304,8 +1372,21 @@ std::string proxyToClash(std::vector<Proxy> &nodes,
                          const ProxyGroupConfigs &extra_proxy_group,
                          bool clashR, extra_settings &ext,
                          size_t max_output_bytes) {
+  ClashExport output;
+  return generateClashConfig(nodes, base_conf, ruleset_content_array,
+                             extra_proxy_group, clashR, ext, max_output_bytes,
+                             output);
+}
+
+std::string generateClashConfig(std::vector<Proxy> &nodes,
+                                const std::string &base_conf,
+                                std::vector<RulesetContent> &ruleset_content_array,
+                                const ProxyGroupConfigs &extra_proxy_group,
+                                bool clashR, extra_settings &ext,
+                                size_t max_output_bytes, ClashExport &output) {
+  output.emitted_nodes = 0;
   if (ext.nodelist)
-    return dumpClashList(nodes, clashR, ext, max_output_bytes);
+    return dumpClashList(nodes, clashR, ext, max_output_bytes, output);
 
   const size_t max_allowed_rules = effectiveSettings().maxAllowedRules;
   YAML::Node yamlnode;
@@ -1318,7 +1399,12 @@ std::string proxyToClash(std::vector<Proxy> &nodes,
     return "";
   }
 
-  populateClashConfig(nodes, yamlnode, extra_proxy_group, clashR, ext, base_conf);
+  if (output.structured_matches && !yamlnode.IsMap())
+    return "";
+  populateClashConfig(nodes, yamlnode, extra_proxy_group, clashR, ext, base_conf,
+                      output);
+  if (output.structured_matches && !ext.external_rule_error.empty())
+    return "";
 
   const auto dump_document = [&] {
     // Reorder whole nodes. Textual insertion can match a nested key or a
@@ -1442,9 +1528,10 @@ std::string proxyToClash(std::vector<Proxy> &nodes,
     return dump_document();
   }
 
-  // A bounded response must account for the rules and the rest of the YAML
-  // in one emission. Only unlimited output can append a separate rule string.
-  if (max_output_bytes != std::numeric_limits<size_t>::max()) {
+  // Keep policy names containing YAML punctuation inside the emitter.
+  // The legacy unbounded path retains its separate rule string.
+  if (output.structured_matches ||
+      max_output_bytes != std::numeric_limits<size_t>::max()) {
     rulesetToClash(yamlnode, ruleset_content_array,
                    ext.overwrite_original_rules, ext.clash_new_field_name,
                    ext.rule_stats, max_output_bytes);

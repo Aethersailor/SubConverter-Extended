@@ -9,6 +9,7 @@
 #include "generator/config/nodemanip.h"
 #include "generator/config/subexport.h"
 #include "generator/template/templates.h"
+#include "handler/subscription_route.h"
 #include "policy/policy.h"
 #include "policy/source.h"
 #include "policy/target.h"
@@ -93,6 +94,9 @@ struct SubExplainReport {
   size_t total_node_count = 0;
   size_t generated_node_count = 0;
   size_t unsupported_node_count = 0;
+  size_t mapped_groups = 0;
+  size_t skipped_groups = 0;
+  size_t adjusted_probes = 0;
   string_array unsupported_protocols;
   size_t ruleset_count = 0;
   size_t rule_provider_count = 0;
@@ -109,6 +113,7 @@ struct SubExplainReport {
 };
 
 struct ParsedSubRequest {
+  ConfigDialect dialect = ConfigDialect::Legacy;
   std::string target;
   std::string surge_version_text;
   bool target_was_auto = false;

@@ -358,7 +358,7 @@ ConversionOutput convert(Request &request, const PreparedSubRequest &prepared,
     return output;
 
   writeLog(LOG_LEVEL_WARNING,
-           "/sub 请求首次转换返回 5xx，正在进行一次服务端内部重试。");
+           request.url + " 请求首次转换返回 5xx，正在进行一次服务端内部重试。");
   Request retry = request;
   auto second = run(retry, {});
   if (second.response.status_code < 500)
