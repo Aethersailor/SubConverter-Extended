@@ -11,6 +11,7 @@
 #include "generator/config/clash_export.h"
 #include "generator/config/planned_export.h"
 #include "handler/multithread.h"
+#include "handler/policy_explain.h"
 #include "handler/upload.h"
 #include "handler/webget.h"
 #include "utils/base64/base64.h"
@@ -113,8 +114,8 @@ static void writeExplainConfigSection(
 
 static std::string serializeSubExplainReport(const SubExplainReport &report,
                                              const Response &response,
-                                             size_t max_output_bytes =
-                                                 std::numeric_limits<size_t>::max()) {
+                                             const TargetPlan &target,
+                                             size_t max_output_bytes) {
   // Stream into the bounded sink so the diagnostic response obeys the
   // same output limit as a generated subscription.
   BoundedOutputSink buffer(max_output_bytes);
@@ -284,6 +285,11 @@ static std::string serializeSubExplainReport(const SubExplainReport &report,
     writer.EndObject();
   }
   writer.EndArray();
+
+  if (report.policy_outcomes) {
+    writer.Key("policy_plan");
+    writePolicyPlan(writer, target, *report.policy_outcomes);
+  }
 
   writer.Key("output");
   writer.StartObject();
@@ -547,7 +553,15 @@ SubStageResponse dispatchTargetGenerator(
   const FetchContext base_context = fetch_plan.base_fetch_context;
   std::string base_content;
   std::string &output = generation.output;
-  const auto &groups = *policy.groups;
+  auto &outcomes = parsed.explain.policy_outcomes;
+  if (outcomes) {
+    const size_t groups = policy.groups->entries().size();
+    reserveBoundedOutputBytes(groups * sizeof(GroupOutcome) +
+                              ruleset_content.size() * sizeof(RuleOutcome));
+    outcomes->groups.resize(groups);
+    outcomes->rules.resize(ruleset_content.size());
+  }
+  const ExportPlan groups(*policy.groups, outcomes ? &*outcomes : nullptr);
   static const GroupPlan list_groups;
   std::vector<RulesetContent> dummy_ruleset;
   // The async flow supplies an already rendered base. Rendering it twice
@@ -661,7 +675,7 @@ SubStageResponse dispatchTargetGenerator(
     }
     output = generateSurgeConfig(nodes, base_content,
                           ext.nodelist ? dummy_ruleset : ruleset_content,
-                          ext.nodelist ? list_groups : groups,
+                          ext.nodelist ? ExportPlan(list_groups) : groups,
                           parsed.surge_version, ext, max_output_bytes);
     recordGenerationStats(parsed.explain, ext.surge_generation_stats,
                           "SURGE_NODE_GENERATION");
@@ -1323,7 +1337,8 @@ std::string assembleSubResponse(
     // staging/result pair so the force_max owner envelope is not triple-held.
     std::string().swap(output_content);
     response.content_type = "application/json; charset=utf-8";
-    return serializeSubExplainReport(explain, response, max_output_bytes);
+    return serializeSubExplainReport(explain, response, policy.planFor(parsed),
+                                     max_output_bytes);
   }
   if (!argFilename.empty())
     response.headers.emplace("Content-Disposition",

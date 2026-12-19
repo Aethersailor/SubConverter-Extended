@@ -530,6 +530,8 @@ private:
     };
     if (!retain(first_failure_charge_bytes_) ||
         !retain(external_config_charge_bytes_) ||
+        (parsed_->explain.policy_outcomes &&
+         !retain(parsed_->explain.policy_outcomes->sources.capacity() * sizeof(SourceOutcome))) ||
         !retain(fetch_plan_->resolved_base_content.capacity()) ||
         !retain(total_estimate)) return false;
     for (const auto &[key, content] : resolved_imports_) {
@@ -1146,7 +1148,11 @@ private:
 
   bool rebuildPolicy(ConversionFlow &flow) {
     response_ = {};
+    // Reuse the admitted inspector array across source waits. Only the
+    // final pass will serialize it.
+    auto outcomes = std::move(parsed_->explain.policy_outcomes);
     parsed_ = std::make_unique<ParsedSubRequest>();
+    parsed_->explain.policy_outcomes = std::move(outcomes);
     policy_ = std::make_unique<EffectiveSubPolicy>();
     fetch_plan_ = std::make_unique<ExternalConfigFetchPlan>();
     auto pending = std::move(subscription_->pending_sources);

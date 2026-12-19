@@ -13,6 +13,7 @@
 #include <utility>
 
 #include "config/ruleset_comment.h"
+#include "generator/config/planned_rules.h"
 #include "handler/settings.h"
 #include "handler/settings_view.h"
 #include "parser/mihomo_bridge.h"
@@ -718,12 +719,36 @@ bool normalizeStashRule(const std::string &rule, const std::string &group,
 
 } // namespace
 
+static void recordMaterializedRule(subscription::RuleOutcomes *outcomes, size_t index,
+                                   const RulesetContent &source)
+{
+    if(!outcomes)
+        return;
+    // A downloaded payload can also start with "[]". Only an input literal
+    // has no path, regardless of how the renderer interprets the payload.
+    auto &outcome = outcomes->at(index);
+    if(source.rule_path.empty())
+        outcome.inline_rule = true;
+    else
+        outcome.expanded = true;
+}
+
 bool rulesetToStash(YAML::Node &base_rule,
                     const std::vector<RulesetContent> &ruleset_content_array,
                     bool overwrite_original_rules,
                     StashRuleConversionStats &stash_stats,
                     RuleConversionStats *stats,
                     std::string &error, size_t max_output_bytes)
+{
+    return rulesetToStashPlanned(base_rule, ruleset_content_array, overwrite_original_rules,
+                                 stash_stats, stats, error, max_output_bytes, nullptr);
+}
+
+bool rulesetToStashPlanned(
+    YAML::Node &base_rule, const std::vector<RulesetContent> &ruleset_content_array,
+    bool overwrite_original_rules, StashRuleConversionStats &stash_stats,
+    RuleConversionStats *stats, std::string &error, size_t max_output_bytes,
+    subscription::RuleOutcomes *outcomes)
 {
     stash_stats = StashRuleConversionStats{};
     stash_stats.input_sources = ruleset_content_array.size();
@@ -799,8 +824,9 @@ bool rulesetToStash(YAML::Node &base_rule,
     }
 
     RuleConversionStats local_stats;
-    for(const RulesetContent &source : ruleset_content_array)
+    for(size_t index = 0; index < ruleset_content_array.size(); ++index)
     {
+        const auto &source = ruleset_content_array[index];
         checkpoint.complete();
         if(max_allowed_rules &&
            rules.size() + terminal_rules.size() >= max_allowed_rules)
@@ -842,6 +868,8 @@ bool rulesetToStash(YAML::Node &base_rule,
             stash_stats.provider_references++;
             stash_stats.emitted_rules++;
             local_stats.add();
+            if(outcomes)
+                outcomes->at(index).direct = true;
             continue;
         }
 
@@ -887,6 +915,7 @@ bool rulesetToStash(YAML::Node &base_rule,
         if(!emitted_source_rule)
             return fail("a Stash ruleset did not contain any supported rules",
                         "Stash 规则集不包含任何受支持的规则");
+        recordMaterializedRule(outcomes, index, source);
     }
 
     for(const YAML::Node &entry : terminal_rules) {
@@ -904,12 +933,14 @@ bool rulesetToStash(YAML::Node &base_rule,
 template <typename Emit>
 static RuleConversionStats forEachClashRule(const std::vector<RulesetContent> &sources,
                                             size_t max_output_bytes,
-                                            ForceMaxCooperativeBatch &checkpoint, Emit emit)
+                                            ForceMaxCooperativeBatch &checkpoint,
+                                            subscription::RuleOutcomes *outcomes, Emit emit)
 {
     RuleConversionStats stats;
     const size_t max_allowed_rules = effectiveSettings().maxAllowedRules;
-    for(const RulesetContent &source : sources)
+    for(size_t index = 0; index < sources.size(); ++index)
     {
+        const auto &source = sources[index];
         checkpoint.complete();
         if(max_allowed_rules && stats.rules >= max_allowed_rules)
             break;
@@ -923,9 +954,11 @@ static RuleConversionStats forEachClashRule(const std::vector<RulesetContent> &s
         {
             emit(appendClashRuleTarget(content.substr(2), source.rule_group));
             stats.add();
+            recordMaterializedRule(outcomes, index, source);
             continue;
         }
 
+        const auto before = stats.rules;
         const char delimiter = getLineBreak(content);
         std::istringstream stream(std::move(content));
         std::string line;
@@ -944,6 +977,8 @@ static RuleConversionStats forEachClashRule(const std::vector<RulesetContent> &s
             emit(std::move(rule));
             stats.add();
         }
+        if(stats.rules != before)
+            recordMaterializedRule(outcomes, index, source);
     }
     return stats;
 }
@@ -951,6 +986,15 @@ static RuleConversionStats forEachClashRule(const std::vector<RulesetContent> &s
 void rulesetToClash(YAML::Node &base_rule, std::vector<RulesetContent> &ruleset_content_array,
                     bool overwrite_original_rules, bool new_field_name, RuleConversionStats *stats,
                     size_t max_output_bytes)
+{
+    rulesetToClashPlanned(base_rule, ruleset_content_array, overwrite_original_rules,
+                          new_field_name, stats, max_output_bytes, nullptr);
+}
+
+void rulesetToClashPlanned(
+    YAML::Node &base_rule, std::vector<RulesetContent> &ruleset_content_array,
+    bool overwrite_original_rules, bool new_field_name, RuleConversionStats *stats,
+    size_t max_output_bytes, subscription::RuleOutcomes *outcomes)
 {
     ForceMaxCooperativeBatch checkpoint(
         effectiveSettings().resourceControlEffective == "force_max", 128);
@@ -960,7 +1004,7 @@ void rulesetToClash(YAML::Node &base_rule, std::vector<RulesetContent> &ruleset_
         rules = base_rule[field_name];
 
     string_array allRules;
-    const auto local_stats = forEachClashRule(ruleset_content_array, max_output_bytes, checkpoint,
+    const auto local_stats = forEachClashRule(ruleset_content_array, max_output_bytes, checkpoint, outcomes,
         [&](std::string rule) { allRules.emplace_back(std::move(rule)); });
     for(const std::string &rule : allRules)
     {
@@ -996,7 +1040,7 @@ std::string rulesetToClashStr(YAML::Node &base_rule, std::vector<RulesetContent>
     }
     base_rule.remove(field_name);
 
-    const auto local_stats = forEachClashRule(ruleset_content_array, max_output_bytes, checkpoint, append);
+    const auto local_stats = forEachClashRule(ruleset_content_array, max_output_bytes, checkpoint, nullptr, append);
     if(stats)
         stats->add(local_stats.rules);
     return output_content;
@@ -1017,6 +1061,15 @@ static subscription::IniRulePath resolveIniRulePath(const subscription::IniRuleT
 void rulesetToSurge(INIReader &base_rule, std::vector<RulesetContent> &ruleset_content_array,
                     int surge_ver, bool overwrite_original_rules, const std::string &remote_path_prefix,
                     RuleConversionStats *stats, size_t max_output_bytes)
+{
+    rulesetToSurgePlanned(base_rule, ruleset_content_array, surge_ver, overwrite_original_rules,
+                          remote_path_prefix, stats, max_output_bytes, nullptr);
+}
+
+void rulesetToSurgePlanned(
+    INIReader &base_rule, std::vector<RulesetContent> &ruleset_content_array, int surge_ver,
+    bool overwrite_original_rules, const std::string &remote_path_prefix,
+    RuleConversionStats *stats, size_t max_output_bytes, subscription::RuleOutcomes *outcomes)
 {
     ForceMaxCooperativeBatch checkpoint(
         effectiveSettings().resourceControlEffective == "force_max", 128);
@@ -1040,8 +1093,9 @@ void rulesetToSurge(INIReader &base_rule, std::vector<RulesetContent> &ruleset_c
                              target.kind == subscription::TargetKind::Surfboard ? SurfRuleTypes :
                              target.surge_rule_sets ? SurgeRuleTypes : Surge2RuleTypes;
     string_view_array temp;
-    for(const RulesetContent &x : ruleset_content_array)
+    for(size_t index = 0; index < ruleset_content_array.size(); ++index)
     {
+        const auto &x = ruleset_content_array[index];
         checkpoint.complete();
         if(max_allowed_rules && local_stats.rules >= max_allowed_rules)
             break;
@@ -1057,6 +1111,7 @@ void rulesetToSurge(INIReader &base_rule, std::vector<RulesetContent> &ruleset_c
             strLine = transformRuleToCommon(temp, strLine, rule_group, quantumult);
             allRules.emplace_back(replaceAllDistinct(std::move(strLine), ",,", ","));
             local_stats.add();
+            recordMaterializedRule(outcomes, index, x);
             continue;
         }
 
@@ -1091,6 +1146,12 @@ void rulesetToSurge(INIReader &base_rule, std::vector<RulesetContent> &ruleset_c
             else
                 allRules.emplace_back(std::move(strLine));
             local_stats.add();
+            if(outcomes)
+            {
+                auto &outcome = outcomes->at(index);
+                outcome.direct = action == Action::Direct;
+                outcome.managed = action == Action::Managed;
+            }
             continue;
         }
 
@@ -1102,6 +1163,7 @@ void rulesetToSurge(INIReader &base_rule, std::vector<RulesetContent> &ruleset_c
             continue;
         }
 
+        const auto before = local_stats.rules;
         const char delimiter = getLineBreak(content);
         std::istringstream stream(std::move(content));
         while((!max_allowed_rules || local_stats.rules < max_allowed_rules) && getline(stream, strLine, delimiter))
@@ -1135,6 +1197,8 @@ void rulesetToSurge(INIReader &base_rule, std::vector<RulesetContent> &ruleset_c
             allRules.emplace_back(transformRuleToCommon(temp, strLine, rule_group, quantumult));
             local_stats.add();
         }
+        if(local_stats.rules != before)
+            recordMaterializedRule(outcomes, index, x);
     }
 
     for(std::string &x : allRules)
@@ -1185,7 +1249,8 @@ bool appendSingBoxRule(std::vector<std::string_view> &args,
                        std::set<std::string> &geosite_codes,
                        std::set<std::string> &geoip_codes,
                        const std::string &rule, std::string &final,
-                       const std::string &rule_group, size_t &generated) {
+                       const std::string &rule_group, size_t &generated,
+                       size_t index, std::optional<size_t> &final_source) {
     args.clear();
     split(args, rule, ',');
     if (args.empty())
@@ -1196,6 +1261,7 @@ bool appendSingBoxRule(std::vector<std::string_view> &args,
         if (final.empty())
             ++generated;
         final = rule_group;
+        final_source = index;
         return true;
     }
 
@@ -1405,12 +1471,22 @@ void rulesetToSingBox(rapidjson::Document &base_rule, std::vector<RulesetContent
                       bool overwrite_original_rules, RuleConversionStats *stats,
                       size_t max_output_bytes)
 {
+    rulesetToSingBoxPlanned(base_rule, ruleset_content_array, overwrite_original_rules,
+                            stats, max_output_bytes, nullptr);
+}
+
+void rulesetToSingBoxPlanned(
+    rapidjson::Document &base_rule, std::vector<RulesetContent> &ruleset_content_array,
+    bool overwrite_original_rules, RuleConversionStats *stats, size_t max_output_bytes,
+    subscription::RuleOutcomes *outcomes)
+{
     ForceMaxCooperativeBatch checkpoint(
         effectiveSettings().resourceControlEffective == "force_max", 128);
     RuleConversionStats local_stats;
     warnNoResolveIgnoredForTarget(ruleset_content_array, "sing-box");
     using namespace rapidjson_ext;
     std::string final;
+    std::optional<size_t> final_source;
     const Settings &settings = effectiveSettings();
     auto &allocator = base_rule.GetAllocator();
     const std::string rule_set_http_client =
@@ -1454,8 +1530,9 @@ void rulesetToSingBox(rapidjson::Document &base_rule, std::vector<RulesetContent
     // Statistics count accepted input. Only distinct emitted values use the quota.
     size_t generated = 0;
     std::set<std::string> geosite_codes, geoip_codes;
-    for(const RulesetContent &source : ruleset_content_array)
+    for(size_t index = 0; index < ruleset_content_array.size(); ++index)
     {
+        const auto &source = ruleset_content_array[index];
         checkpoint.complete();
         if(settings.maxAllowedRules && generated >= settings.maxAllowedRules)
             break;
@@ -1469,7 +1546,7 @@ void rulesetToSingBox(rapidjson::Document &base_rule, std::vector<RulesetContent
         std::map<std::string, SingBoxRuleBucket> buckets;
         auto append = [&](const std::string &rule) {
             if(appendSingBoxRule(temp, buckets, geosite_codes, geoip_codes,
-                                 rule, final, source.rule_group, generated))
+                                 rule, final, source.rule_group, generated, index, final_source))
                 local_stats.add();
         };
         if(content.starts_with("[]"))
@@ -1490,6 +1567,8 @@ void rulesetToSingBox(rapidjson::Document &base_rule, std::vector<RulesetContent
             }
         }
         emitSingBoxRuleBuckets(buckets, source.rule_group, rules, allocator, checkpoint);
+        if(!buckets.empty())
+            recordMaterializedRule(outcomes, index, source);
     }
 
     rapidjson::Value rule_sets(rapidjson::kArrayType);
@@ -1532,6 +1611,9 @@ void rulesetToSingBox(rapidjson::Document &base_rule, std::vector<RulesetContent
         route.AddMember("final", rapidjson::Value(final.c_str(), allocator), allocator);
     else if(overwrite_original_rules || !final.empty() || !base_final->value.IsString())
         base_final->value.SetString(final.c_str(), allocator);
+    // Multiple inputs may set route.final. Only the last one survives.
+    if(final_source)
+        recordMaterializedRule(outcomes, *final_source, ruleset_content_array[*final_source]);
     if(stats)
         stats->add(local_stats.rules);
 }

@@ -9,6 +9,7 @@
 #include <inja.hpp>
 #include <nlohmann/json.hpp>
 
+#include "generator/config/planned_rules.h"
 #include "handler/interfaces.h"
 #include "handler/settings.h"
 #include "handler/settings_view.h"
@@ -644,6 +645,16 @@ std::string findFileName(const std::string &path)
 
 std::string renderClashScript(YAML::Node &base_rule, std::vector<RulesetContent> &ruleset_content_array, const std::string &remote_path_prefix, bool script, bool overwrite_original_rules, bool clash_classical_ruleset, RuleConversionStats *stats)
 {
+    return renderClashScriptPlanned(base_rule, ruleset_content_array, remote_path_prefix, script,
+                                    overwrite_original_rules, clash_classical_ruleset, stats, nullptr);
+}
+
+std::string renderClashScriptPlanned(
+    YAML::Node &base_rule, std::vector<RulesetContent> &ruleset_content_array,
+    const std::string &remote_path_prefix, bool script, bool overwrite_original_rules,
+    bool clash_classical_ruleset, RuleConversionStats *stats,
+    subscription::RuleOutcomes *outcomes)
+{
     RequestStageTimer rules_timer(RequestStage::Rules);
     const auto &settings = effectiveSettings();
     ForceMaxCooperativeBatch checkpoint(settings.resourceControlEffective == "force_max", 128);
@@ -664,8 +675,9 @@ std::string renderClashScript(YAML::Node &base_rule, std::vector<RulesetContent>
     if(!script && !overwrite_original_rules && base_rule["rules"].IsDefined())
         rules = safe_as<string_array>(base_rule["rules"]);
 
-    for(const RulesetContent &x : ruleset_content_array)
+    for(size_t index = 0; index < ruleset_content_array.size(); ++index)
     {
+        const auto &x = ruleset_content_array[index];
         checkpoint.complete();
         if(!script && limitReached())
             break;
@@ -687,12 +699,18 @@ std::string renderClashScript(YAML::Node &base_rule, std::vector<RulesetContent>
                     geoips += python_string_literal(vArray[1]) + ": " +
                               python_string_literal(rule_group) + ",";
                 }
+                else
+                    continue;
+                if(outcomes)
+                    outcomes->at(index).inline_rule = true;
                 continue;
             }
             if(startsWith(strLine, "FINAL"))
                 strLine = "MATCH";
             rules.emplace_back(appendClashRuleTarget(strLine, rule_group));
             local_stats.add();
+            if(outcomes)
+                outcomes->at(index).inline_rule = true;
             continue;
         }
 
@@ -774,6 +792,8 @@ std::string renderClashScript(YAML::Node &base_rule, std::vector<RulesetContent>
                         }
                         rules.emplace_back(std::move(strLine));
                         local_stats.add();
+                        if(outcomes)
+                            outcomes->at(index).expanded = true;
                     }
                 }
                 else if(!domain && (strLine.starts_with("DOMAIN,") || strLine.starts_with("DOMAIN-SUFFIX,")))
@@ -851,6 +871,12 @@ std::string renderClashScript(YAML::Node &base_rule, std::vector<RulesetContent>
                 provider["interval"] = x.update_interval;
             if(script)
                 script_rule[yaml_key == rule_name ? "name" : behavior] = python_string_escape(yaml_key);
+            if(outcomes)
+            {
+                auto &outcome = outcomes->at(index);
+                outcome.direct = native;
+                outcome.managed = !native;
+            }
         };
 
         if(domain)
@@ -873,6 +899,9 @@ std::string renderClashScript(YAML::Node &base_rule, std::vector<RulesetContent>
         }
         if(script)
         {
+            // The named provider branch of group_template omits keyword tests.
+            if(outcomes && !keyword.empty() && !script_rule.contains("name"))
+                outcomes->at(index).expanded = true;
             script_rule["group"] = python_string_escape(rule_group);
             script_rule["keyword"] = std::move(keyword);
             data["rules"].push_back(std::move(script_rule));

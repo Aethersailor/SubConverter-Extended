@@ -153,6 +153,7 @@ SET(SUBCONVERTER_RUNTIME_SOURCES
     src/handler/conversion_plan.cpp
     src/handler/legacy_policy.cpp
     src/handler/policy_input.cpp
+    src/handler/policy_explain.cpp
     src/handler/rule_resources.cpp
     src/handler/conversion_request.cpp
     src/handler/conversion_dispatch.cpp

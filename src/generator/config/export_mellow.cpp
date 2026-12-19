@@ -3,6 +3,7 @@
 #include <algorithm>
 
 #include "generator/config/planned_export.h"
+#include "generator/config/planned_rules.h"
 #include "utils/bitwise.h"
 #include "utils/bounded_output.h"
 #include "utils/logger.h"
@@ -47,13 +48,13 @@ std::string proxyToMellow(std::vector<Proxy> &nodes,
 static void populateMellowConfig(
     std::vector<Proxy> &nodes, INIReader &ini,
     std::vector<RulesetContent> &ruleset_content_array,
-    const subscription::GroupPlan &group_plan, extra_settings &ext,
+    const subscription::ExportPlan &group_plan, extra_settings &ext,
     size_t max_output_bytes);
 
 std::string generateMellowConfig(
     std::vector<Proxy> &nodes, const std::string &base_conf,
     std::vector<RulesetContent> &ruleset_content_array,
-    const subscription::GroupPlan &group_plan, extra_settings &ext,
+    const subscription::ExportPlan &group_plan, extra_settings &ext,
     size_t max_output_bytes) {
   ext.target_generation_stats = TargetGenerationStats{};
   ext.target_generation_stats.input_nodes = nodes.size();
@@ -84,7 +85,7 @@ void proxyToMellow(std::vector<Proxy> &nodes, INIReader &ini,
 static void populateMellowConfig(
     std::vector<Proxy> &nodes, INIReader &ini,
     std::vector<RulesetContent> &ruleset_content_array,
-    const subscription::GroupPlan &group_plan, extra_settings &ext,
+    const subscription::ExportPlan &group_plan, extra_settings &ext,
     size_t max_output_bytes) {
   TargetGenerationStats &generation_stats = ext.target_generation_stats;
   generation_stats = TargetGenerationStats{};
@@ -183,7 +184,8 @@ static void populateMellowConfig(
       groupGenerate(selector, nodelist, filtered_nodelist, false, ext);
 
     // An unmatched group falls back to all endpoints before trying DIRECT.
-    if (filtered_nodelist.empty()) {
+    const size_t local_count = filtered_nodelist.size();
+    if (local_count == 0) {
       if (remarks_list.empty())
         filtered_nodelist.emplace_back("DIRECT");
       else
@@ -198,9 +200,16 @@ static void populateMellowConfig(
     proxy += ", interval=300, timeout=6";
 
     ini.set("{NONAME}", proxy); // insert order
+    if (group_plan.tracing()) {
+      auto fallback = subscription::GroupFallback::None;
+      if (local_count == 0)
+        fallback = remarks_list.empty() ? subscription::GroupFallback::Direct
+                                        : subscription::GroupFallback::AllNodes;
+      group_plan.recordGroup(entry, local_count, 0, fallback);
+    }
   }
 
   if (ext.enable_rule_generator)
-    rulesetToSurge(ini, ruleset_content_array, 0, ext.overwrite_original_rules,
-                   "", ext.rule_stats, max_output_bytes);
+    rulesetToSurgePlanned(ini, ruleset_content_array, 0, ext.overwrite_original_rules, "",
+                          ext.rule_stats, max_output_bytes, group_plan.ruleOutcomes());
 }

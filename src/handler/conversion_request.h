@@ -3,6 +3,7 @@
 
 #include <cstddef>
 #include <map>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -12,6 +13,7 @@
 #include "handler/generator_bindings.h"
 #include "handler/subscription_route.h"
 #include "policy/group_plan.h"
+#include "policy/outcome.h"
 #include "policy/policy.h"
 #include "policy/source.h"
 #include "policy/target.h"
@@ -99,6 +101,7 @@ struct SubExplainReport {
   size_t mapped_groups = 0;
   size_t skipped_groups = 0;
   size_t adjusted_probes = 0;
+  std::optional<PolicyOutcomes> policy_outcomes;
   string_array unsupported_protocols;
   size_t ruleset_count = 0;
   size_t rule_provider_count = 0;

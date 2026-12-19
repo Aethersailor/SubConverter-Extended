@@ -9,6 +9,7 @@
 #include "external_rules.h"
 #include "generator/config/clash_proxy.h"
 #include "generator/config/planned_export.h"
+#include "generator/config/planned_rules.h"
 #include "handler/settings.h"
 #include "handler/settings_view.h"
 #include "utils/bounded_output.h"
@@ -860,7 +861,7 @@ StashGroupProviderSelection stashProvidersForGroup(
 static std::string proxyToStashImpl(
     std::vector<Proxy> &nodes, const std::string &base_conf,
     std::vector<RulesetContent> &ruleset_content_array,
-    const subscription::GroupPlan &group_plan, extra_settings &ext,
+    const subscription::ExportPlan &group_plan, extra_settings &ext,
     size_t max_output_bytes) {
   YAML::Node root;
   try {
@@ -1245,7 +1246,9 @@ static std::string proxyToStashImpl(
       groupGenerate(rule, group_nodes, local_members, true, ext);
     // A provider-only group can resolve its members at runtime. Adding
     // DIRECT here would introduce an unintended bypass option.
-    if (local_members.empty() && remote.providers.empty())
+    const size_t local_count = local_members.size();
+    const bool direct = local_count == 0 && remote.providers.empty();
+    if (direct)
       local_members.emplace_back("DIRECT");
     if (!local_members.empty()) {
       if (group_plan.structured()) {
@@ -1277,6 +1280,10 @@ static std::string proxyToStashImpl(
       preferred_entry_has_provider = !remote.providers.empty();
     }
     groups.push_back(item);
+    if (group_plan.tracing())
+      group_plan.recordGroup(entry, local_count, remote.providers.size(),
+                             direct ? subscription::GroupFallback::Direct
+                                    : subscription::GroupFallback::None);
   }
   if (groups.size() > 0 &&
       generated_group_names.find("Proxy") == generated_group_names.end()) {
@@ -1325,9 +1332,9 @@ static std::string proxyToStashImpl(
 
   if (ext.enable_rule_generator) {
     std::string stash_rule_error;
-    if (!rulesetToStash(root, ruleset_content_array,
-                        ext.overwrite_original_rules, ext.stash_rule_stats,
-                        ext.rule_stats, stash_rule_error, max_output_bytes)) {
+    if (!rulesetToStashPlanned(root, ruleset_content_array, ext.overwrite_original_rules,
+                               ext.stash_rule_stats, ext.rule_stats, stash_rule_error,
+                               max_output_bytes, group_plan.ruleOutcomes())) {
       ext.external_rule_error = std::move(stash_rule_error);
       writeLog(LOG_LEVEL_WARNING,
                "STASH_RULE_GENERATION input=" +
@@ -1609,7 +1616,7 @@ std::string proxyToStash(std::vector<Proxy> &nodes,
 std::string generateStashConfig(
     std::vector<Proxy> &nodes, const std::string &base_conf,
     std::vector<RulesetContent> &ruleset_content_array,
-    const subscription::GroupPlan &group_plan, extra_settings &ext,
+    const subscription::ExportPlan &group_plan, extra_settings &ext,
     size_t max_output_bytes) {
   try {
     return proxyToStashImpl(nodes, base_conf, ruleset_content_array,

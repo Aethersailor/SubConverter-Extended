@@ -4,6 +4,7 @@
 #include <optional>
 
 #include "generator/config/planned_export.h"
+#include "generator/config/planned_rules.h"
 #include "utils/bitwise.h"
 #include "utils/bounded_output.h"
 #include "utils/logger.h"
@@ -232,7 +233,7 @@ std::string proxyToLoon(std::vector<Proxy> &nodes, const std::string &base_conf,
 std::string generateLoonConfig(
     std::vector<Proxy> &nodes, const std::string &base_conf,
     std::vector<RulesetContent> &ruleset_content_array,
-    const subscription::GroupPlan &group_plan, extra_settings &ext,
+    const subscription::ExportPlan &group_plan, extra_settings &ext,
     size_t max_output_bytes) {
   INIReader ini;
   std::optional<BoundedOutputSink> output_nodelist;
@@ -598,7 +599,8 @@ std::string generateLoonConfig(
     }
 
     generation_stats.remote_references_emitted += selected_remotes.size();
-    if (filtered_nodelist.empty())
+    const bool direct = filtered_nodelist.empty();
+    if (direct)
       filtered_nodelist.emplace_back("DIRECT");
 
     // Reuse the template's trailing icon after rebuilding the member list.
@@ -636,6 +638,10 @@ std::string generateLoonConfig(
     }
 
     ini.set("{NONAME}", x.Name + " = " + group); // insert order
+    if (group_plan.tracing())
+      group_plan.recordGroup(entry, local_count, selected_remotes.size(),
+                             direct ? subscription::GroupFallback::Direct
+                                    : subscription::GroupFallback::None);
   }
 
   if (!ext.loon_remote_proxies.empty()) {
@@ -648,8 +654,9 @@ std::string generateLoonConfig(
   }
 
   if (ext.enable_rule_generator)
-    rulesetToSurge(ini, ruleset_content_array, -4, ext.overwrite_original_rules,
-                   ext.managed_config_prefix, ext.rule_stats, max_output_bytes);
+    rulesetToSurgePlanned(ini, ruleset_content_array, -4, ext.overwrite_original_rules,
+                          ext.managed_config_prefix, ext.rule_stats, max_output_bytes,
+                          group_plan.ruleOutcomes());
 
   return ini.to_string(max_output_bytes);
 }

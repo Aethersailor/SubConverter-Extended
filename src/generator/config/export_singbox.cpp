@@ -4,6 +4,7 @@
 #include <limits>
 
 #include "generator/config/planned_export.h"
+#include "generator/config/planned_rules.h"
 #include "handler/settings.h"
 #include "handler/settings_view.h"
 #include "utils/bitwise.h"
@@ -535,7 +536,7 @@ static bool addSingBoxSnell(rapidjson::Value &proxy, const Proxy &x,
 
 static void buildSingBoxOutbounds(std::vector<Proxy> &nodes,
                                   rapidjson::Document &json,
-                                  const subscription::GroupPlan &group_plan,
+                                  const subscription::ExportPlan &group_plan,
                                   extra_settings &ext) {
   TargetGenerationStats &generation_stats = ext.target_generation_stats;
   generation_stats = TargetGenerationStats{};
@@ -855,7 +856,8 @@ static void buildSingBoxOutbounds(std::vector<Proxy> &nodes,
     for (const auto &selector : entry.selectors)
       groupGenerate(selector, nodelist, filtered_nodelist, true, ext);
 
-    if (filtered_nodelist.empty())
+    const size_t local_count = filtered_nodelist.size();
+    if (local_count == 0)
       filtered_nodelist.emplace_back("DIRECT");
 
     rapidjson::Value group(rapidjson::kObjectType);
@@ -883,6 +885,10 @@ static void buildSingBoxOutbounds(std::vector<Proxy> &nodes,
         group.AddMember("tolerance", x.Tolerance, allocator);
     }
     outbounds.PushBack(group, allocator);
+    if (group_plan.tracing())
+      group_plan.recordGroup(entry, local_count, 0,
+                             local_count == 0 ? subscription::GroupFallback::Direct
+                                              : subscription::GroupFallback::None);
   }
 
   if (add_clash_modes) {
@@ -912,7 +918,7 @@ std::string proxyToSingBox(std::vector<Proxy> &nodes,
 std::string generateSingBoxConfig(
     std::vector<Proxy> &nodes, const std::string &base_conf,
     std::vector<RulesetContent> &ruleset_content_array,
-    const subscription::GroupPlan &group_plan, extra_settings &ext,
+    const subscription::ExportPlan &group_plan, extra_settings &ext,
     size_t max_output_bytes) {
   ext.target_generation_stats = TargetGenerationStats{};
   ext.target_generation_stats.input_nodes = nodes.size();
@@ -936,8 +942,8 @@ std::string generateSingBoxConfig(
   if (ext.nodelist || !ext.enable_rule_generator)
     return json | SerializeObject(max_output_bytes);
 
-  rulesetToSingBox(json, ruleset_content_array, ext.overwrite_original_rules,
-                   ext.rule_stats, max_output_bytes);
+  rulesetToSingBoxPlanned(json, ruleset_content_array, ext.overwrite_original_rules,
+                          ext.rule_stats, max_output_bytes, group_plan.ruleOutcomes());
 
   return json | SerializeObject(max_output_bytes);
 }

@@ -5,6 +5,7 @@
 #include <optional>
 
 #include "generator/config/planned_export.h"
+#include "generator/config/planned_rules.h"
 #include "handler/settings.h"
 #include "handler/settings_view.h"
 #include "policy/surge.h"
@@ -399,7 +400,7 @@ std::string proxyToSurge(std::vector<Proxy> &nodes,
 std::string generateSurgeConfig(
     std::vector<Proxy> &nodes, const std::string &base_conf,
     std::vector<RulesetContent> &ruleset_content_array,
-    const subscription::GroupPlan &group_plan, int surge_ver,
+    const subscription::ExportPlan &group_plan, int surge_ver,
     extra_settings &ext, size_t max_output_bytes) {
   const bool resolve_hostname = effectiveSettings().surgeResolveHostname;
   INIReader ini;
@@ -711,7 +712,8 @@ std::string generateSurgeConfig(
 
     // A policy-path supplies members at load time. Preserve the group when
     // local matching yields no nodes or only a built-in policy.
-    if (filtered_nodelist.empty() && !has_remote_selector)
+    const size_t local_count = filtered_nodelist.size();
+    if (local_count == 0 && !has_remote_selector)
       filtered_nodelist.emplace_back("DIRECT");
 
     if (filtered_nodelist.size() == 1 && !has_remote_selector) {
@@ -721,6 +723,12 @@ std::string generateSurgeConfig(
       case "reject"_hash:
       case "reject-tinygif"_hash:
         ini.set("Proxy", "{NONAME}", x.Name + " = " + group);
+        if (group_plan.tracing())
+          group_plan.recordGroup(
+              entry, local_count, 0,
+              local_count == 0 ? subscription::GroupFallback::Direct
+                               : subscription::GroupFallback::None,
+              subscription::GroupForm::Builtin);
         continue;
       }
     }
@@ -775,6 +783,8 @@ std::string generateSurgeConfig(
     }
 
     ini.set("{NONAME}", x.Name + " = " + group); // insert order
+    if (group_plan.tracing())
+      group_plan.recordGroup(entry, local_count, has_remote_selector ? 1 : 0);
   }
 
   if (surfboard_test_url_fallbacks) {
@@ -785,9 +795,9 @@ std::string generateSurgeConfig(
   }
 
   if (ext.enable_rule_generator)
-    rulesetToSurge(ini, ruleset_content_array, surge_ver,
-                   ext.overwrite_original_rules, ext.managed_config_prefix,
-                   ext.rule_stats, max_output_bytes);
+    rulesetToSurgePlanned(ini, ruleset_content_array, surge_ver,
+                          ext.overwrite_original_rules, ext.managed_config_prefix,
+                          ext.rule_stats, max_output_bytes, group_plan.ruleOutcomes());
 
   return ini.to_string(max_output_bytes);
 }

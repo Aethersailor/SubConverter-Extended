@@ -2,7 +2,7 @@
 #define SUBCONVERTER_CLASH_EXPORT_H
 
 #include "generator/config/subexport.h"
-#include "policy/group_plan.h"
+#include "generator/config/export_plan.h"
 
 // Per-call settings and output count for structured policy requests. Keep
 // the historical proxyToClash entry point and extra_settings layout intact.
@@ -14,7 +14,7 @@ struct ClashExport {
 std::string generateClashConfig(std::vector<Proxy> &nodes,
                                 const std::string &base_conf,
                                 std::vector<RulesetContent> &rulesets,
-                                const subscription::GroupPlan &groups, bool clashR,
+                                const subscription::ExportPlan &groups, bool clashR,
                                 extra_settings &ext, size_t max_output_bytes,
                                 ClashExport &output);
 

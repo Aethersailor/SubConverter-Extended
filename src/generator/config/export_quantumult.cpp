@@ -4,6 +4,7 @@
 #include <cctype>
 
 #include "generator/config/planned_export.h"
+#include "generator/config/planned_rules.h"
 #include "utils/bitwise.h"
 #include "utils/bounded_output.h"
 #include "utils/base64/base64.h"
@@ -124,6 +125,21 @@ static bool appendQuanXXrayTransport(const Proxy &proxy, bool reality,
   return true;
 }
 
+static void recordQuanGroup(const subscription::ExportPlan &group_plan,
+                            const subscription::PlannedGroup &entry,
+                            size_t local_count, size_t remote_count,
+                            const std::string &type) {
+  if (!group_plan.tracing())
+    return;
+  const bool direct = local_count == 0 && remote_count == 0;
+  group_plan.recordGroup(entry, local_count, remote_count,
+                         direct ? subscription::GroupFallback::Direct
+                                : subscription::GroupFallback::None,
+                         type == entry.projection.type
+                             ? subscription::GroupForm::Planned
+                             : subscription::GroupForm::Static);
+}
+
 std::string proxyToQuan(std::vector<Proxy> &nodes, const std::string &base_conf,
                         std::vector<RulesetContent> &ruleset_content_array,
                         const ProxyGroupConfigs &extra_proxy_group,
@@ -137,13 +153,13 @@ std::string proxyToQuan(std::vector<Proxy> &nodes, const std::string &base_conf,
 static void populateQuanConfig(
     std::vector<Proxy> &nodes, INIReader &ini,
     std::vector<RulesetContent> &ruleset_content_array,
-    const subscription::GroupPlan &group_plan, extra_settings &ext,
+    const subscription::ExportPlan &group_plan, extra_settings &ext,
     size_t max_output_bytes);
 
 std::string generateQuanConfig(
     std::vector<Proxy> &nodes, const std::string &base_conf,
     std::vector<RulesetContent> &ruleset_content_array,
-    const subscription::GroupPlan &group_plan, extra_settings &ext,
+    const subscription::ExportPlan &group_plan, extra_settings &ext,
     size_t max_output_bytes) {
   ext.target_generation_stats = TargetGenerationStats{};
   ext.target_generation_stats.input_nodes = nodes.size();
@@ -185,7 +201,7 @@ void proxyToQuan(std::vector<Proxy> &nodes, INIReader &ini,
 static void populateQuanConfig(
     std::vector<Proxy> &nodes, INIReader &ini,
     std::vector<RulesetContent> &ruleset_content_array,
-    const subscription::GroupPlan &group_plan, extra_settings &ext,
+    const subscription::ExportPlan &group_plan, extra_settings &ext,
     size_t max_output_bytes) {
   TargetGenerationStats &generation_stats = ext.target_generation_stats;
   generation_stats = TargetGenerationStats{};
@@ -357,7 +373,8 @@ static void populateQuanConfig(
     for (const auto &selector : entry.selectors)
       groupGenerate(selector, nodelist, filtered_nodelist, true, ext);
 
-    if (filtered_nodelist.empty())
+    const size_t local_count = filtered_nodelist.size();
+    if (local_count == 0)
       filtered_nodelist.emplace_back("direct");
 
     if (filtered_nodelist.size() < 2) // force groups with 1 node to be static
@@ -371,11 +388,12 @@ static void populateQuanConfig(
       singlegroup += ", " + filtered_nodelist[0];
     singlegroup += "\n" + proxies + "\n";
     ini.set("{NONAME}", base64Encode(singlegroup));
+    recordQuanGroup(group_plan, entry, local_count, 0, type);
   }
 
   if (ext.enable_rule_generator)
-    rulesetToSurge(ini, ruleset_content_array, -2, ext.overwrite_original_rules,
-                   "", ext.rule_stats, max_output_bytes);
+    rulesetToSurgePlanned(ini, ruleset_content_array, -2, ext.overwrite_original_rules, "",
+                          ext.rule_stats, max_output_bytes, group_plan.ruleOutcomes());
 }
 
 static std::string escapeQuanXRegexLiteral(const std::string &value) {
@@ -544,13 +562,13 @@ std::string proxyToQuanX(std::vector<Proxy> &nodes,
 static void populateQuanXConfig(
     std::vector<Proxy> &nodes, INIReader &ini,
     std::vector<RulesetContent> &ruleset_content_array,
-    const subscription::GroupPlan &group_plan, extra_settings &ext,
+    const subscription::ExportPlan &group_plan, extra_settings &ext,
     size_t max_output_bytes);
 
 std::string generateQuanXConfig(
     std::vector<Proxy> &nodes, const std::string &base_conf,
     std::vector<RulesetContent> &ruleset_content_array,
-    const subscription::GroupPlan &group_plan, extra_settings &ext,
+    const subscription::ExportPlan &group_plan, extra_settings &ext,
     size_t max_output_bytes) {
   ext.target_generation_stats = TargetGenerationStats{};
   ext.target_generation_stats.input_nodes = nodes.size();
@@ -669,7 +687,7 @@ void proxyToQuanX(std::vector<Proxy> &nodes, INIReader &ini,
 static void populateQuanXConfig(
     std::vector<Proxy> &nodes, INIReader &ini,
     std::vector<RulesetContent> &ruleset_content_array,
-    const subscription::GroupPlan &group_plan, extra_settings &ext,
+    const subscription::ExportPlan &group_plan, extra_settings &ext,
     size_t max_output_bytes) {
   TargetGenerationStats &generation_stats = ext.target_generation_stats;
   generation_stats = TargetGenerationStats{};
@@ -913,30 +931,30 @@ static void populateQuanXConfig(
       for (const auto &proxy : x.Proxies)
         filtered_nodelist.emplace_back(replaceAllDistinct(proxy, "=", ":"));
     } else {
-      bool has_remote_selector = false;
       const auto &selectors = entry.selectors;
       for (const auto &selector : selectors)
         groupGenerate(selector, nodelist, filtered_nodelist, true, ext);
 
+      const size_t local_count = filtered_nodelist.size();
       QuanXRemoteSelector remote_selector =
           quanxRemoteSelectorForGroup(x, selectors, ext.quanx_server_remotes);
-      if (!remote_selector.resources.empty()) {
+      const size_t remote_count = remote_selector.resources.size();
+      if (remote_count != 0) {
         filtered_nodelist.emplace_back(
             "resource-tag-regex=" +
             quanxResourceTagRegex(remote_selector.resources));
         filtered_nodelist.emplace_back("server-tag-regex=" +
                                        remote_selector.server_pattern);
-        has_remote_selector = true;
       }
 
       // Remote members are resolved by the client. A selector alone keeps
       // the requested policy type even when no local nodes matched.
-      if (filtered_nodelist.empty() && !has_remote_selector)
+      if (local_count == 0 && remote_count == 0)
         filtered_nodelist.emplace_back("direct");
 
-      if (filtered_nodelist.size() < 2 &&
-          !has_remote_selector) // force groups with 1 node to be static
+      if (filtered_nodelist.size() < 2 && remote_count == 0)
         type = "static";
+      recordQuanGroup(group_plan, entry, local_count, remote_count, type);
     }
 
     // Match the group name in the value because the INI key is the policy type.
@@ -971,6 +989,7 @@ static void populateQuanXConfig(
   }
 
   if (ext.enable_rule_generator)
-    rulesetToSurge(ini, ruleset_content_array, -1, ext.overwrite_original_rules,
-                   ext.managed_config_prefix, ext.rule_stats, max_output_bytes);
+    rulesetToSurgePlanned(ini, ruleset_content_array, -1, ext.overwrite_original_rules,
+                          ext.managed_config_prefix, ext.rule_stats, max_output_bytes,
+                          group_plan.ruleOutcomes());
 }

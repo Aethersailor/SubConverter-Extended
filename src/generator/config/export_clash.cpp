@@ -9,6 +9,7 @@
 #include "generator/config/clash_proxy.h"
 #include "generator/config/clash_group_defaults.h"
 #include "generator/config/clash_export.h"
+#include "generator/config/planned_rules.h"
 #include "generator/template/templates.h"
 #include "handler/settings.h"
 #include "handler/settings_view.h"
@@ -1067,9 +1068,9 @@ static bool addPolicyProviders(YAML::Node &group, const GroupSelectors &selector
 }
 
 void populateClashConfig(std::vector<Proxy> &nodes, YAML::Node &yamlnode,
-                         const subscription::GroupPlan &group_plan, bool clashR,
-                         extra_settings &ext, std::string_view base_source,
-                         ClashExport &output) {
+                         const subscription::ExportPlan &group_plan,
+                         bool clashR, extra_settings &ext,
+                         std::string_view base_source, ClashExport &output) {
   const auto &extra_proxy_group = group_plan.configs();
   const char *groups_field = ext.clash_new_field_name
       ? "proxy-groups" : "Proxy Group";
@@ -1339,6 +1340,7 @@ void populateClashConfig(std::vector<Proxy> &nodes, YAML::Node &yamlnode,
       }
     }
 
+    const size_t local_count = filtered_nodelist.size();
     if (!x.UsingProvider.empty()) {
       YAML::Node use = singlegroup["use"];
       if (use.IsDefined())
@@ -1347,7 +1349,7 @@ void populateClashConfig(std::vector<Proxy> &nodes, YAML::Node &yamlnode,
     } else {
       // 在 proxy-provider 模式下，不自动添加 DIRECT
       // 策略组应该只引用 provider 或其他策略组
-      if (filtered_nodelist.empty() && !ext.use_proxy_provider)
+      if (local_count == 0 && !ext.use_proxy_provider)
         filtered_nodelist.emplace_back("DIRECT");
     }
     if (!filtered_nodelist.empty()) {
@@ -1365,6 +1367,14 @@ void populateClashConfig(std::vector<Proxy> &nodes, YAML::Node &yamlnode,
       singlegroup.SetStyle(YAML::EmitterStyle::Block);
     else
       singlegroup.SetStyle(YAML::EmitterStyle::Flow);
+    if (first && group_plan.tracing()) {
+      const YAML::Node &emitted = singlegroup;
+      const YAML::Node use = emitted["use"];
+      const bool direct = local_count == 0 && !filtered_nodelist.empty();
+      group_plan.recordGroup(entry, local_count, use.IsDefined() ? use.size() : 0,
+                             direct ? subscription::GroupFallback::Direct
+                                    : subscription::GroupFallback::None);
+    }
   }
   if (group_compact)
     original_groups.SetStyle(YAML::EmitterStyle::Flow);
@@ -1395,7 +1405,7 @@ std::string proxyToClash(std::vector<Proxy> &nodes,
 std::string generateClashConfig(std::vector<Proxy> &nodes,
                                 const std::string &base_conf,
                                 std::vector<RulesetContent> &ruleset_content_array,
-                                const subscription::GroupPlan &group_plan,
+                                const subscription::ExportPlan &group_plan,
                                 bool clashR, extra_settings &ext,
                                 size_t max_output_bytes, ClashExport &output) {
   output.emitted_nodes = 0;
@@ -1509,11 +1519,12 @@ std::string generateClashConfig(std::vector<Proxy> &nodes,
 
     if (has_external_rules)
       yamlnode.remove(rules_field_name);
-    ext.external_rule_error = renderClashScript(
+    ext.external_rule_error = renderClashScriptPlanned(
         yamlnode, ruleset_content_array, ext.managed_config_prefix,
         ext.clash_script,
         has_external_rules ? true : ext.overwrite_original_rules,
-        ext.clash_classical_ruleset, ext.rule_stats);
+        ext.clash_classical_ruleset, ext.rule_stats,
+        group_plan.ruleOutcomes());
     if (!ext.external_rule_error.empty())
       return "";
     if (has_external_rules) {
@@ -1530,8 +1541,8 @@ std::string generateClashConfig(std::vector<Proxy> &nodes,
 
   if (has_external_rules) {
     yamlnode.remove(rules_field_name);
-    rulesetToClash(yamlnode, ruleset_content_array, true,
-                   ext.clash_new_field_name, ext.rule_stats, max_output_bytes);
+    rulesetToClashPlanned(yamlnode, ruleset_content_array, true, ext.clash_new_field_name,
+                          ext.rule_stats, max_output_bytes, group_plan.ruleOutcomes());
     string_array generated_rules;
     if (yamlnode[rules_field_name].IsDefined() &&
         yamlnode[rules_field_name].IsSequence())
@@ -1546,9 +1557,9 @@ std::string generateClashConfig(std::vector<Proxy> &nodes,
   // The legacy unbounded path retains its separate rule string.
   if (group_plan.structured() ||
       max_output_bytes != std::numeric_limits<size_t>::max()) {
-    rulesetToClash(yamlnode, ruleset_content_array,
-                   ext.overwrite_original_rules, ext.clash_new_field_name,
-                   ext.rule_stats, max_output_bytes);
+    rulesetToClashPlanned(yamlnode, ruleset_content_array, ext.overwrite_original_rules,
+                          ext.clash_new_field_name, ext.rule_stats, max_output_bytes,
+                          group_plan.ruleOutcomes());
     return dump_document();
   }
 

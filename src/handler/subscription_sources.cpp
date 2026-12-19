@@ -10,6 +10,7 @@
 #include "parser/subparser.h"
 #include "parser/subscription_userinfo.h"
 #include "script/script_quickjs.h"
+#include "utils/bounded_output.h"
 #include "utils/file.h"
 #include "utils/logger.h"
 #include "utils/md5/md5_interface.h"
@@ -574,6 +575,26 @@ SubStageResponse processSubscriptionNodes(
     return true;
   };
 
+  // Only the structured inspector needs per-input detail. Record the path
+  // actually taken, before import expansion can renumber the input list.
+  PolicyOutcomes *outcomes = nullptr;
+  if (parsed.explain_mode && policy.document) {
+    if (!explain.policy_outcomes) {
+      outcomes = &explain.policy_outcomes.emplace();
+      reserveBoundedOutputBytes(plan.sources.size() * sizeof(SourceOutcome));
+      outcomes->sources.reserve(plan.sources.size());
+    } else {
+      outcomes = &*explain.policy_outcomes;
+      outcomes->sources.clear();
+    }
+  }
+  auto recordSource = [outcomes](const SourceSpec &source, SourceAction action) {
+    if (outcomes) {
+      const auto kind = action == SourceAction::Import ? SourceKind::Import : source.kind;
+      outcomes->sources.push_back({kind, action});
+    }
+  };
+
   auto parseDirectLinks = [&](const std::vector<RemoteNodeLinkItem> &links) {
     const bool clash = remote_mode == RemoteSubscriptionMode::ClashProxyProvider;
     if (clash && !links.empty())
@@ -628,7 +649,9 @@ SubStageResponse processSubscriptionNodes(
                                         : tagged.link);
         else
           urls.push_back(source.original);
-        has_imports = has_imports || import_lines::hasMarker(urls.back());
+        const bool imported = import_lines::hasMarker(urls.back());
+        has_imports = has_imports || imported;
+        recordSource(source, imported ? SourceAction::Import : SourceAction::Parse);
       }
       if (importItems(urls, true, FetchContext::PublicRequest) != 0 &&
           !settings.skipFailedLinks) {
@@ -639,6 +662,8 @@ SubStageResponse processSubscriptionNodes(
     }
     const auto count = expand ? urls.size() : plan.sources.size();
     for (size_t i = 0; i < count; ++i) {
+      if (!expand)
+        recordSource(plan.sources[i], SourceAction::Parse);
       const auto x = regTrim(expand ? urls[i] : plan.sources[i].original);
       logSourceFetch(x);
       source_calls++;
@@ -670,6 +695,7 @@ SubStageResponse processSubscriptionNodes(
     for (size_t index = 0; index < plan.sources.size(); ++index) {
       const auto &source = plan.sources[index];
       if (source.kind == SourceKind::RemoteSubscription) {
+        recordSource(source, SourceAction::Client);
         if (clash)
           writeLog(LOG_LEVEL_INFO, "检测到订阅链接：" +
                       summarizeUrlForLog(source.link()) + "，将创建 provider。");
@@ -701,6 +727,9 @@ SubStageResponse processSubscriptionNodes(
         ++explain.node_link_count;
       if (tagged.has_tag)
         link = "tag:" + tagged.tag + "," + link;
+      if (outcomes)
+        recordSource(source, import_lines::hasMarker(link) ? SourceAction::Import
+                                                          : SourceAction::Parse);
       node_urls.push_back({std::move(link), static_cast<int>(index),
                            source.kind == SourceKind::LegacyHttpNode});
     }
