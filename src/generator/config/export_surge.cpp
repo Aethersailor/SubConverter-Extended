@@ -678,6 +678,9 @@ std::string proxyToSurge(std::vector<Proxy> &nodes,
     string_array filtered_nodelist;
     std::string group;
     if (projection.action == subscription::GroupAction::SSID) {
+      // A provider-only group has no literal default for the SSID header.
+      if (x.Proxies.empty())
+        continue;
       group = std::string(projection.type) + ",default=" + x.Proxies[0] + ",";
       group += join(x.Proxies.begin() + 1, x.Proxies.end(), ",");
       ini.set("{NONAME}", x.Name + " = " + group); // insert order
