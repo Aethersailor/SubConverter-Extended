@@ -6,7 +6,7 @@ namespace subscription {
 
 GroupPlan::GroupPlan(const ProxyGroupConfigs &groups, TargetKind kind, int version)
     : configs_(groups) {
-  if (kind == TargetKind::Simple)
+  if (isSimpleTarget(kind))
     return;
   legacy_selectors_.reserve(configs_.size());
   entries_.reserve(configs_.size());
@@ -51,7 +51,7 @@ uint64_t groupBytes(const ProxyGroupConfigs &groups) {
 uint64_t GroupPlan::minimumLegacyBytes(const ProxyGroupConfigs &groups,
                                        TargetKind kind) noexcept {
   uint64_t bytes = sizeof(GroupPlan) + groupBytes(groups);
-  if (kind != TargetKind::Simple) {
+  if (!isSimpleTarget(kind)) {
     bytes += groups.size() * (sizeof(PlannedGroup) + sizeof(GroupSelectors));
     for (const auto &group : groups)
       bytes += static_cast<uint64_t>(group.Proxies.size()) * sizeof(ParsedSelector);

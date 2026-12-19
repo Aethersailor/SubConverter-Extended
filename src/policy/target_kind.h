@@ -14,8 +14,27 @@ enum class TargetKind {
   QuanX,
   Mellow,
   SingBox,
-  Simple,
+  SingleLink,
+  SSD,
+  SSSub,
+  V2RayN,
+  V2RayNG,
+  Shadowrocket,
 };
+
+constexpr bool isSimpleTarget(TargetKind kind) {
+  switch (kind) {
+  case TargetKind::SingleLink:
+  case TargetKind::SSD:
+  case TargetKind::SSSub:
+  case TargetKind::V2RayN:
+  case TargetKind::V2RayNG:
+  case TargetKind::Shadowrocket:
+    return true;
+  default:
+    return false;
+  }
+}
 
 } // namespace subscription
 

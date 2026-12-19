@@ -2,7 +2,6 @@
 #define SUBCONVERTER_POLICY_TARGET_H
 
 #include <string>
-#include <string_view>
 
 #include "policy/node.h"
 #include "policy/source.h"
@@ -15,13 +14,14 @@ namespace subscription {
 // resource format independent of a particular request's fallback decision.
 struct TargetDescriptor {
   const char *name;
+  const char *label;
   TargetKind kind;
   RemoteSubscriptionMode remote_subscription_mode =
       RemoteSubscriptionMode::ServerSideParse;
   SingleLinkTypes single_link_types = 0;
 
-  constexpr bool simpleSubscription() const { return kind == TargetKind::Simple; }
-  constexpr bool ssSub() const { return std::string_view(name) == "sssub"; }
+  constexpr bool simpleSubscription() const { return isSimpleTarget(kind); }
+  constexpr bool ssSub() const { return kind == TargetKind::SSSub; }
 
   constexpr bool mihomo() const {
     return kind == TargetKind::Clash || kind == TargetKind::ClashR;

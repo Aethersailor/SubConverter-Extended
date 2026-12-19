@@ -17,8 +17,6 @@ struct BaseBinding {
   std::string ExternalConfig::*external;
 
   bool selected(const TargetDescriptor &target) const {
-    if (kind == TargetKind::Simple)
-      return target.ssSub();
     if (kind == TargetKind::Clash)
       return target.mihomo();
     return kind == target.kind;
@@ -28,7 +26,7 @@ struct BaseBinding {
 // Preserve the legacy traversal order. Any accepted base can set the fetch
 // context, but only the selected base is ever loaded and rendered.
 constexpr BaseBinding bases[] = {
-    {TargetKind::Simple, &Settings::SSSubBase, &ExternalConfig::sssub_rule_base},
+    {TargetKind::SSSub, &Settings::SSSubBase, &ExternalConfig::sssub_rule_base},
     {TargetKind::Clash, &Settings::clashBase, &ExternalConfig::clash_rule_base},
     {TargetKind::Surge, &Settings::surgeBase, &ExternalConfig::surge_rule_base},
     {TargetKind::Surfboard, &Settings::surfboardBase, &ExternalConfig::surfboard_rule_base},
@@ -198,7 +196,7 @@ PolicyResources LegacyPolicyAdapter::apply(const ExternalConfig &extconf,
   resources.external_rule_context = extconf.rule_sources_context;
   if (!policy.generator.nodelist) {
     for (const auto &base : bases) {
-      if (target.simpleSubscription() && base.kind != TargetKind::Simple)
+      if (target.simpleSubscription() && base.kind != TargetKind::SSSub)
         continue;
       if (base.kind == TargetKind::Stash && !base.selected(target))
         continue;

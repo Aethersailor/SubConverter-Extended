@@ -108,7 +108,12 @@ constexpr GroupProjection projectGroup(TargetKind target, ProxyGroupType type,
       return {Action::Mapped, "urltest"};
     break;
 
-  case TargetKind::Simple:
+  case TargetKind::SingleLink:
+  case TargetKind::SSD:
+  case TargetKind::SSSub:
+  case TargetKind::V2RayN:
+  case TargetKind::V2RayNG:
+  case TargetKind::Shadowrocket:
     break;
   }
   return {};
