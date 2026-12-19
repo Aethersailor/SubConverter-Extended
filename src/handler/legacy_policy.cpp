@@ -109,16 +109,16 @@ void LegacyPolicyAdapter::initialize() const {
 
   policy.subscription_proxy =
       parseProxy(settings.proxySubscription, settings.proxyBypass);
-  policy.requested_remote_node_filter =
+  policy.node_overrides.filter =
       !parsed.include_remark.empty() || !parsed.exclude_remark.empty();
-  policy.requested_remote_node_rename = !parsed.renames.empty();
-  policy.requested_remote_node_transform =
+  policy.node_overrides.rename = !parsed.renames.empty();
+  policy.node_overrides.transform =
       (settings.emojiEnabled &&
        (!parsed.emoji.is_undef() || parsed.add_emoji.get(false) ||
         parsed.remove_emoji.get(false))) ||
       parsed.append_type.get(false) || parsed.sort.get(false) ||
       parsed.filter_deprecated.get(false);
-  policy.requested_remote_node_option_override =
+  policy.node_overrides.options =
       !parsed.tfo.is_undef() || !parsed.udp.is_undef() ||
       !parsed.skip_cert_verify.is_undef() || !parsed.tls13.is_undef();
   policy.generator.append_proxy_type =
@@ -180,14 +180,14 @@ void LegacyPolicyAdapter::initialize() const {
 
 const ProxyGroupConfigs &LegacyPolicyAdapter::selectedGroups(
     const ExternalConfig &config) const {
-  if (policy.planFor(parsed).fullConfig() && !config.custom_proxy_group.empty())
+  if (policy.planFor(parsed, settings).fullConfig() && !config.custom_proxy_group.empty())
     return config.custom_proxy_group;
   return settings.customProxyGroups;
 }
 
 const RulesetConfigs &LegacyPolicyAdapter::selectedRules(
     const ExternalConfig &config) const {
-  if (policy.planFor(parsed).fullConfig() && !config.surge_ruleset.empty())
+  if (policy.planFor(parsed, settings).fullConfig() && !config.surge_ruleset.empty())
     return config.surge_ruleset;
   return settings.customRulesets;
 }
@@ -225,7 +225,7 @@ PolicyResources LegacyPolicyAdapter::apply(const ExternalConfig &extconf,
   }
   // The cost classifier also counts configured rules for list-only output.
   policy.configured_rule_count = rules.size();
-  if (!policy.rules && policy.planFor(parsed).generateRules()) {
+  if (!policy.rules && policy.planFor(parsed, settings).generateRules()) {
     const auto mode = ruleRefreshMode(target.kind, policy.options);
     // Preload slots are positional. Preserve the legacy exact-list check,
     // including an explicit template identical to the user's preferences.
@@ -246,24 +246,24 @@ PolicyResources LegacyPolicyAdapter::apply(const ExternalConfig &extconf,
     policy.generator.rename_array = extconf.rename;
     policy.generator.rename_for_providers = true;
     if (requested_config)
-      policy.requested_remote_node_rename = true;
+      policy.node_overrides.rename = true;
   }
   if (settings.emojiEnabled && !extconf.emoji.empty())
     policy.generator.emoji_array = extconf.emoji;
   if (!extconf.include.empty()) {
     policy.include_remarks = extconf.include;
     if (requested_config)
-      policy.requested_remote_node_filter = true;
+      policy.node_overrides.filter = true;
   }
   if (!extconf.exclude.empty()) {
     policy.exclude_remarks = extconf.exclude;
     if (requested_config)
-      policy.requested_remote_node_filter = true;
+      policy.node_overrides.filter = true;
   }
   if (requested_config && settings.emojiEnabled &&
       (extconf.add_emoji.get(false) ||
        extconf.remove_old_emoji.get(false)))
-    policy.requested_remote_node_transform = true;
+    policy.node_overrides.transform = true;
   parsed.add_emoji.define(extconf.add_emoji);
   parsed.remove_emoji.define(extconf.remove_old_emoji);
   return resources;

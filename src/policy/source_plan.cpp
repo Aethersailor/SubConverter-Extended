@@ -199,24 +199,13 @@ static const char *remoteSelectorError(const ParsedSelector &selector,
 
 static const char *quanxFallbackReason(
     const TargetPlan &target, const GroupPlan &groups,
-    SourcePlanOptions options, const SourceCatalog &sources) {
-  const auto &policy = target.policy.spec;
-  const auto &ext = target.policy.target;
+    const SourceCatalog &sources) {
   for (const auto &source : sources)
     if (source.kind == SourceKind::Import)
       return "imported-source-list";
-  if (!policy.include_remarks.empty() || !policy.exclude_remarks.empty())
-    return "node-filters";
-  if (!ext.rename_array.empty())
-    return "provider-rename";
-  if (target.group_override)
-    return "group-override";
-  if (ext.add_emoji || ext.remove_emoji || ext.append_proxy_type ||
-      ext.sort_flag || ext.filter_deprecated || options.has_filter_script)
-    return "node-transform";
-  if (!ext.udp.is_undef() || !ext.tfo.is_undef() ||
-      !ext.skip_cert_verify.is_undef() || !ext.tls13.is_undef())
-    return "node-option-override";
+  // QuanX must also account for operators' configured defaults.
+  if (const char *reason = target.transforms.remoteFallbackReason(RemoteTransformScope::Effective))
+    return reason;
 
   for (const auto &[group, projection, selectors] : groups.entries()) {
     if (projection.remote == RemoteGroupPolicy::Skip)
@@ -235,21 +224,6 @@ static const char *quanxFallbackReason(
     if (!group.UsingProvider.empty() && dynamic_rule_count)
       return "provider-and-rule-selectors";
   }
-  return nullptr;
-}
-
-static const char *remoteNodeFallbackReason(const TargetPlan &target) {
-  const auto &policy = target.policy.spec;
-  if (policy.requested_remote_node_filter)
-    return "node-filters";
-  if (policy.requested_remote_node_rename)
-    return "provider-rename";
-  if (target.group_override)
-    return "group-override";
-  if (policy.requested_remote_node_transform)
-    return "node-transform";
-  if (policy.requested_remote_node_option_override)
-    return "node-option-override";
   return nullptr;
 }
 
@@ -282,7 +256,7 @@ static const char *policyPathFallbackReason(
   if (remote_subscription_count > 1)
     return "multiple-remote-subscriptions";
 
-  if (const char *reason = remoteNodeFallbackReason(target))
+  if (const char *reason = target.transforms.remoteFallbackReason(RemoteTransformScope::Explicit))
     return reason;
 
   const auto &subscription = sources[remote_index].options();
@@ -352,7 +326,7 @@ static const char *namedRemoteFallbackReason(
   if (remotes.empty())
     return "no-remote-subscription";
 
-  if (const char *reason = remoteNodeFallbackReason(target))
+  if (const char *reason = target.transforms.remoteFallbackReason(RemoteTransformScope::Explicit))
     return reason;
 
   // The built-in Stash base attaches all providers to its Proxy selector.
@@ -428,7 +402,7 @@ SourceDeliveryPlan planSources(const TargetPlan &target, const GroupPlan &groups
   case RemoteSubscriptionMode::ClashProxyProvider:
     break;
   case RemoteSubscriptionMode::QuanXServerRemote:
-    fallback = quanxFallbackReason(target, groups, options, plan.sources);
+    fallback = quanxFallbackReason(target, groups, plan.sources);
     break;
   case RemoteSubscriptionMode::SurgePolicyPath:
   case RemoteSubscriptionMode::SurfboardPolicyPath:

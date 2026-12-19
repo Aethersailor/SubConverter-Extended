@@ -13,7 +13,7 @@ struct TargetPlan {
   const TargetDescriptor &client;
   int version;
   const std::string &sources;
-  bool group_override;
+  NodeTransformPlan transforms;
   bool explicit_provider_direct;
 
   bool fullConfig() const {

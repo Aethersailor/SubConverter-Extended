@@ -497,7 +497,7 @@ private:
     const uint64_t structural_partition = remainingWorkingBytes() / 2;
     uint64_t script_native_limit = 0;
     bool group_script = false;
-    if (policy_->view().target.authorized) {
+    if (policy_->view().target.nodes.authorized) {
       for (const ProxyGroupConfig &group : policy_->groups->configs()) {
         if (std::any_of(group.Proxies.begin(), group.Proxies.end(),
                         [](const std::string &rule) {
@@ -625,23 +625,10 @@ private:
 #else
     if (!parsed_ || !policy_)
       return false;
-    const TargetOptions &generator = policy_->view().target;
-    if (!settings_->filterScript.empty())
+    const auto target = policy_->planFor(*parsed_, *settings_);
+    if (target.transforms.requiresScriptLane())
       return true;
-    if (generator.authorized && generator.sort_flag &&
-        !generator.sort_script.empty())
-      return true;
-    if (generator.authorized && policy_->groups) {
-      const auto scripted_match = [](const RegexMatchConfigs &entries) {
-        return std::any_of(
-            entries.begin(), entries.end(),
-            [](const RegexMatchConfig &entry) {
-              return !entry.Script.empty();
-            });
-      };
-      if (scripted_match(generator.rename_array) ||
-          scripted_match(generator.emoji_array))
-        return true;
+    if (target.transforms.nodes.authorized && policy_->groups) {
       for (const ProxyGroupConfig &group : policy_->groups->configs())
         if (std::any_of(group.Proxies.begin(), group.Proxies.end(),
                         [](const std::string &rule) {
@@ -924,7 +911,7 @@ private:
         const LegacyPolicyAdapter adapter{*settings_, *parsed_, *policy_};
         reservation = GroupPlan::minimumLegacyBytes(
             adapter.selectedGroups(config), parsed_->target_descriptor->kind);
-        if (config.enable_rule_generator && policy_->planFor(*parsed_).fullConfig())
+        if (config.enable_rule_generator && policy_->planFor(*parsed_, *settings_).fullConfig())
           reservation += RulePlan::minimumLegacyBytes(adapter.selectedRules(config));
         if (!chargeWorkingBytes(reservation)) {
           finishWorkingCapacity(flow);

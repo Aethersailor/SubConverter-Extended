@@ -121,7 +121,7 @@ std::string applyPolicyDocument(const PolicyDocument &document,
                                 const Settings &settings, ParsedSubRequest &request,
                                 EffectiveSubPolicy &policy, PolicyResources &resources) {
   const auto &limits = document.requirements;
-  const auto target = policy.planFor(request);
+  const auto target = policy.planFor(request, settings);
   const auto *options = policyTarget(document, target.client.kind);
   if (options) {
     if (options->minimum_version && target.version < options->minimum_version)

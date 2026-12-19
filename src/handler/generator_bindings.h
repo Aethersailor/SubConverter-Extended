@@ -1,7 +1,7 @@
 #ifndef SUBCONVERTER_GENERATOR_BINDINGS_H
 #define SUBCONVERTER_GENERATOR_BINDINGS_H
 
-#include "generator/config/subexport.h"
+#include "generator/config/node_transform.h"
 #include "policy/policy.h"
 
 namespace subscription {
@@ -9,29 +9,17 @@ namespace subscription {
 // Keep legacy storage and the public exporter ABI at the execution boundary.
 inline TargetOptions bindTargetOptions(const extra_settings &settings) {
   return {
+      .nodes = bindNodeOptions(settings),
       .enable_rule_generator = settings.enable_rule_generator,
       .overwrite_original_rules = settings.overwrite_original_rules,
-      .rename_array = settings.rename_array,
-      .emoji_array = settings.emoji_array,
-      .add_emoji = settings.add_emoji,
-      .remove_emoji = settings.remove_emoji,
       .provider_emoji_enabled = settings.provider_emoji_enabled,
-      .append_proxy_type = settings.append_proxy_type,
       .nodelist = settings.nodelist,
-      .sort_flag = settings.sort_flag,
-      .filter_deprecated = settings.filter_deprecated,
       .clash_new_field_name = settings.clash_new_field_name,
       .clash_script = settings.clash_script,
       .managed_config_prefix = settings.managed_config_prefix,
       .quanx_dev_id = settings.quanx_dev_id,
-      .udp = settings.udp,
-      .tfo = settings.tfo,
-      .skip_cert_verify = settings.skip_cert_verify,
-      .tls13 = settings.tls13,
       .clash_classical_ruleset = settings.clash_classical_ruleset,
-      .sort_script = settings.sort_script,
       .provider_proxy_direct = settings.provider_proxy_direct,
-      .authorized = settings.authorized,
   };
 }
 TargetOptions bindTargetOptions(extra_settings &&) = delete;

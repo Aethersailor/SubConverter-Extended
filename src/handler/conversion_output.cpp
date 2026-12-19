@@ -1102,7 +1102,7 @@ std::string assembleSubResponse(
                  "Effective update interval in seconds.");
     addParameter("strict", boolString(strict), "applied",
                  "Managed config strict flag.");
-    addParameter("rename", std::to_string(ext.rename_array.size()) +
+    addParameter("rename", std::to_string(ext.nodes.rename_array.size()) +
                                " rename rule(s)",
                   argRenames.empty() ? "ignored" : "applied",
                   "Request rename rules override configured rename rules.",
@@ -1134,7 +1134,7 @@ std::string assembleSubResponse(
     } else {
       addParameter(
           "emoji", boolString(only_clash_providers ? ext.provider_emoji_enabled
-                                                  : ext.add_emoji),
+                                                  : ext.nodes.add_emoji),
           "applied",
           execution.providers.empty()
               ? "Sets add_emoji and remove_emoji together."
@@ -1146,13 +1146,13 @@ std::string assembleSubResponse(
                        "Clash provider emoji processing is controlled by emoji, "
                        "not the independent switches.");
       } else {
-        addSwitchParameter("add_emoji", ext.add_emoji, argAddEmoji);
-        addSwitchParameter("remove_emoji", ext.remove_emoji, argRemoveEmoji);
+        addSwitchParameter("add_emoji", ext.nodes.add_emoji, argAddEmoji);
+        addSwitchParameter("remove_emoji", ext.nodes.remove_emoji, argRemoveEmoji);
       }
     }
-    addSwitchParameter("append_type", ext.append_proxy_type, argAppendType);
-    addSwitchParameter("tfo", ext.tfo.get(false), ext.tfo);
-    addSwitchParameter("udp", ext.udp.get(false), ext.udp);
+    addSwitchParameter("append_type", ext.nodes.append_proxy_type, argAppendType);
+    addSwitchParameter("tfo", ext.nodes.tfo.get(false), ext.nodes.tfo);
+    addSwitchParameter("udp", ext.nodes.udp.get(false), ext.nodes.udp);
     addParameter("list", boolString(ext.nodelist), "applied",
                   ext.nodelist
                       ? "Explicit node-list mode expands subscription sources."
@@ -1165,7 +1165,7 @@ std::string assembleSubResponse(
                                       "proxy-providers when the request can be represented "
                                       "without losing advanced semantics."
                                     : "Clash-compatible output defaults to provider mode.")));
-    addSwitchParameter("sort", ext.sort_flag, argSort);
+    addSwitchParameter("sort", ext.nodes.sort_flag, argSort);
     addParameter("sort_script",
                  argUseSortScript ? "enabled" : "disabled",
                  argUseSortScript ? "applied" : "ignored",
@@ -1173,9 +1173,9 @@ std::string assembleSubResponse(
     addSwitchParameter("script", ext.clash_script, argGenClashScript);
     addSwitchParameter("insert", argEnableInsert.get(settings.enableInsert),
                        argEnableInsert);
-    addSwitchParameter("scv", ext.skip_cert_verify.get(false),
-                       ext.skip_cert_verify);
-    addSwitchParameter("fdn", ext.filter_deprecated, argFilterDeprecated);
+    addSwitchParameter("scv", ext.nodes.skip_cert_verify.get(false),
+                       ext.nodes.skip_cert_verify);
+    addSwitchParameter("fdn", ext.nodes.filter_deprecated, argFilterDeprecated);
     addSwitchParameter("expand", explain.expand_rulesets, argExpandRulesets);
     addSwitchParameter("append_info",
                        argAppendUserinfo.get(settings.appendUserinfo),
@@ -1184,7 +1184,7 @@ std::string assembleSubResponse(
                        argPrependInsert);
     addSwitchParameter("classic", ext.clash_classical_ruleset,
                        argGenClassicalRuleProvider);
-    addSwitchParameter("tls13", ext.tls13.get(false), ext.tls13);
+    addSwitchParameter("tls13", ext.nodes.tls13.get(false), ext.nodes.tls13);
     addSwitchParameter("provider_proxy_direct", ext.provider_proxy_direct,
                        argProviderProxyDirect);
     std::string profile_effective = "not used";
@@ -1274,14 +1274,14 @@ std::string assembleSubResponse(
       addConfigSection("custom_groups", "effective", "loaded",
                        std::to_string(explain.custom_group_count) +
                            " custom group(s).");
-    if (!ext.rename_array.empty())
+    if (!ext.nodes.rename_array.empty())
       addConfigSection("rename", argRenames.empty() ? "configured" : "request",
                        "loaded",
-                       std::to_string(ext.rename_array.size()) +
+                       std::to_string(ext.nodes.rename_array.size()) +
                            " rename rule(s).");
-    if (!ext.emoji_array.empty())
+    if (!ext.nodes.emoji_array.empty())
       addConfigSection("emoji", "configured", "loaded",
-                       std::to_string(ext.emoji_array.size()) +
+                       std::to_string(ext.nodes.emoji_array.size()) +
                            " emoji rule(s).");
     if (!lIncludeRemarks.empty() || !lExcludeRemarks.empty())
       addConfigSection("filters", "effective", "loaded",
@@ -1337,7 +1337,7 @@ std::string assembleSubResponse(
     // staging/result pair so the force_max owner envelope is not triple-held.
     std::string().swap(output_content);
     response.content_type = "application/json; charset=utf-8";
-    return serializeSubExplainReport(explain, response, policy.planFor(parsed),
+    return serializeSubExplainReport(explain, response, policy.planFor(parsed, settings),
                                      max_output_bytes);
   }
   if (!argFilename.empty())

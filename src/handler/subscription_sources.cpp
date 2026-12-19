@@ -4,14 +4,13 @@
 #include <iterator>
 #include <utility>
 
+#include "generator/config/node_transform.h"
 #include "handler/import_lines.h"
 #include "handler/settings_view.h"
 #include "handler/webget.h"
 #include "parser/subparser.h"
 #include "parser/subscription_userinfo.h"
-#include "script/script_quickjs.h"
 #include "utils/bounded_output.h"
-#include "utils/file.h"
 #include "utils/logger.h"
 #include "utils/md5/md5_interface.h"
 #include "utils/network.h"
@@ -333,7 +332,6 @@ SubStageResponse processSubscriptionNodes(
     import_resolution.emplace(resolution->resolved_imports,
                               resolution->missing_imports);
   int *status_code = &response.status_code;
-  std::string &argGroupName = parsed.group_name;
   std::string &argProviderHeaders = parsed.provider_headers;
   tribool &argUpload = parsed.upload;
   tribool &argEnableInsert = parsed.enable_insert;
@@ -345,7 +343,7 @@ SubStageResponse processSubscriptionNodes(
   std::map<std::string, std::string> &provider_headers =
       policy.provider_headers;
   ProxyPolicy &proxy = policy.subscription_proxy;
-  const TargetPlan target = policy.planFor(parsed);
+  const TargetPlan target = policy.planFor(parsed, settings);
   const auto &view = target.policy;
   ExecutionState &ext = policy.execution();
 
@@ -366,8 +364,7 @@ SubStageResponse processSubscriptionNodes(
     fresh = planSources(target, *policy.groups,
                         {.surge_policy_path = settings.surgePolicyPath,
                          .surfboard_policy_path = settings.surfboardPolicyPath,
-                         .loon_remote_proxy = settings.loonRemoteProxy,
-                         .has_filter_script = !settings.filterScript.empty()});
+                         .loon_remote_proxy = settings.loonRemoteProxy});
   const auto &plan = resumed ? *resumed : fresh;
   const bool native_remote_target = plan.native_target;
   auto remote_mode = plan.mode;
@@ -379,22 +376,11 @@ SubStageResponse processSubscriptionNodes(
       remote_mode == RemoteSubscriptionMode::SurfboardPolicyPath ||
       remote_mode == RemoteSubscriptionMode::LoonRemoteProxy ||
       remote_mode == RemoteSubscriptionMode::StashProxyProvider) {
-    const size_t configured_filter_count =
-        policy.include_remarks.size() + policy.exclude_remarks.size();
-    const size_t configured_node_transform_count =
-        static_cast<size_t>(view.target.add_emoji) +
-        static_cast<size_t>(view.target.remove_emoji) +
-        static_cast<size_t>(view.target.append_proxy_type) +
-        static_cast<size_t>(view.target.sort_flag) +
-        static_cast<size_t>(view.target.filter_deprecated) +
-        static_cast<size_t>(!settings.filterScript.empty());
-    const size_t configured_node_option_count =
-        static_cast<size_t>(!view.target.udp.is_undef()) +
-        static_cast<size_t>(!view.target.tfo.is_undef()) +
-        static_cast<size_t>(
-            !view.target.skip_cert_verify.is_undef()) +
-        static_cast<size_t>(!view.target.tls13.is_undef());
-    if (configured_filter_count || !view.target.rename_array.empty() ||
+    const auto &transforms = target.transforms;
+    const auto configured_filter_count = transforms.filterCount();
+    const auto configured_node_transform_count = transforms.transformCount();
+    const auto configured_node_option_count = transforms.optionCount();
+    if (configured_filter_count || !transforms.nodes.rename_array.empty() ||
         configured_node_transform_count || configured_node_option_count) {
       writeLog(
           LOG_LEVEL_INFO,
@@ -411,7 +397,7 @@ SubStageResponse processSubscriptionNodes(
           "direct_nodes=server configured_filters=" +
               std::to_string(configured_filter_count) +
               " configured_rename_rules=" +
-              std::to_string(view.target.rename_array.size()) +
+              std::to_string(transforms.nodes.rename_array.size()) +
               " configured_node_transforms=" +
               std::to_string(configured_node_transform_count) +
               " configured_node_option_overrides=" +
@@ -429,7 +415,7 @@ SubStageResponse processSubscriptionNodes(
   parse_set.parser_mode = target.client.parserMode();
   parse_set.surge_vless = target.client.parseSurgeVless(target.version);
   parse_set.explicit_http_skip_cert_verify =
-      view.target.skip_cert_verify.get(false);
+      target.transforms.nodes.skip_cert_verify.get(false);
   parse_set.parser_stats = &parser_stats;
   string_icase_map subscription_headers = buildSubscriptionRequestHeaders();
   const std::string selected_user_agent = providerUserAgentFromRequest(request);
@@ -813,31 +799,9 @@ SubStageResponse processSubscriptionNodes(
                  std::make_move_iterator(insert_nodes.end()));
   }
 
-  std::string filterScript = settings.filterScript;
-  if (!filterScript.empty()) {
-    if (startsWith(filterScript, "path:"))
-      filterScript = fileGet(filterScript.substr(5), false);
-    script_safe_runner(
-        ext.js_runtime, ext.js_context,
-        [&](qjs::Context &ctx) {
-          try {
-            ctx.eval(filterScript);
-            auto filter =
-                (std::function<bool(const Proxy &)>)ctx.eval("filter");
-            nodes.erase(std::remove_if(nodes.begin(), nodes.end(), filter),
-                        nodes.end());
-          } catch (const qjs::exception &) {
-            script_print_stack(ctx);
-          }
-        },
-        settings.scriptCleanContext);
-  }
-
-  if (!argGroupName.empty())
-    for (Proxy &node : nodes)
-      node.Group = argGroupName;
-
-  preprocessNodes(nodes, policy.generator);
+  applyNodeTransforms(nodes, target.transforms,
+                      {ext.js_runtime, ext.js_context, settings.scriptCleanContext,
+                       settings.resourceControlEffective == "force_max"});
   explain.total_node_count = nodes.size();
   return {};
 }

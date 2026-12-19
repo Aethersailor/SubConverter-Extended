@@ -255,7 +255,7 @@ std::string buildExternalConfigFetchPlan(
     }
   }
 
-  const auto target = policy.planFor(parsed);
+  const auto target = policy.planFor(parsed, settings);
   if (target.generateRules()) {
     std::string error = resolveRuleResources(
         settings, *policy.rules, resources.ruleset_context,

@@ -139,6 +139,7 @@ SET(SUBCONVERTER_RUNTIME_SOURCES
     src/generator/config/clash_proxy.cpp
     src/generator/config/external_rules.cpp
     src/generator/config/nodemanip.cpp
+    src/generator/config/node_transform.cpp
     src/generator/config/ruleconvert.cpp
     ${SUBCONVERTER_EXPORT_SOURCES}
     src/generator/template/templates.cpp
@@ -166,6 +167,7 @@ SET(SUBCONVERTER_RUNTIME_SOURCES
     src/policy/source.cpp
     src/policy/source_plan.cpp
     src/policy/target.cpp
+    src/policy/transform.cpp
     src/handler/subscription_sources.cpp
     src/handler/conversion_resource_async.cpp
     src/handler/curl_handle_pool.cpp

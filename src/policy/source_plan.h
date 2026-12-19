@@ -17,7 +17,6 @@ struct SourcePlanOptions {
   bool surge_policy_path;
   bool surfboard_policy_path;
   bool loon_remote_proxy;
-  bool has_filter_script;
 };
 
 struct RemoteResourceName {

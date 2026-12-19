@@ -176,13 +176,15 @@ struct EffectiveSubPolicy : PolicySpec {
   PolicyView view() const && = delete;
   ExecutionState &execution() { return execution_state; }
 
-  TargetPlan planFor(const ParsedSubRequest &request) const & {
-    return {view(), *request.target_descriptor, request.surge_version,
-            request.url, !request.group_name.empty(),
+  TargetPlan planFor(const ParsedSubRequest &request, const Settings &settings) const & {
+    return {view(), *request.target_descriptor, request.surge_version, request.url,
+            {options.nodes, node_overrides, include_remarks, exclude_remarks,
+             request.group_name, settings.filterScript},
             request.provider_proxy_direct.get(false)};
   }
-  TargetPlan planFor(const ParsedSubRequest &&) const & = delete;
-  TargetPlan planFor(const ParsedSubRequest &) const && = delete;
+  TargetPlan planFor(const ParsedSubRequest &&, const Settings &) const & = delete;
+  TargetPlan planFor(const ParsedSubRequest &, const Settings &&) const & = delete;
+  TargetPlan planFor(const ParsedSubRequest &, const Settings &) const && = delete;
 };
 
 inline std::string boolString(bool value) { return value ? "true" : "false"; }
