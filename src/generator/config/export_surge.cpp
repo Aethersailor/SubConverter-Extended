@@ -27,7 +27,7 @@ template <typename Resource> struct PolicyPathSelector {
 
 template <typename Resource>
 PolicyPathSelector<Resource> policyPathSelectorForGroup(
-    const ProxyGroupConfig &group,
+    const ProxyGroupConfig &group, const GroupSelectors &selectors,
     const std::vector<Resource> &resources) {
   PolicyPathSelector<Resource> selector;
   if (resources.size() != 1)
@@ -45,26 +45,21 @@ PolicyPathSelector<Resource> policyPathSelectorForGroup(
     return selector;
   }
 
-  for (const std::string &rule : group.Proxies) {
-    if (startsWith(rule, "[]") || rule == "DIRECT" || rule == "REJECT")
+  for (const auto &rule : selectors) {
+    if (rule.isRemoteLiteral())
       continue;
 
-    std::string target, policy_pattern;
-    if (parseProviderGroupIdMatcher(rule, target, policy_pattern)) {
-      if (matchRange(target, resource.group_id)) {
-        selector.resource = &resource;
-        selector.policy_pattern =
-            policy_pattern.empty() ? ".*" : policy_pattern;
-      }
-    } else if (splitRenameGroupRule(rule, target, policy_pattern)) {
-      if (!resource.source_tag.empty() && regFind(resource.source_tag, target)) {
-        selector.resource = &resource;
-        selector.policy_pattern =
-            policy_pattern.empty() ? ".*" : policy_pattern;
-      }
-    } else if (!startsWith(rule, "!!") && !startsWith(rule, "script:")) {
+    // Direct generator callers can pass a malformed GROUP selector. The
+    // legacy policy-path matcher used its empty capture as a tag pattern.
+    const bool empty_group = rule.kind == SelectorKind::Group &&
+                             rule.target.empty() && !resource.source_tag.empty() &&
+                             regFind(resource.source_tag, rule.target);
+    if (empty_group ||
+        matchesRemoteSource(rule, resource.group_id, resource.source_tag)) {
       selector.resource = &resource;
-      selector.policy_pattern = rule;
+      selector.policy_pattern = rule.remarkPattern();
+      if (rule.kind != SelectorKind::Remark && selector.policy_pattern.empty())
+        selector.policy_pattern = ".*";
     }
     break;
   }
@@ -683,14 +678,6 @@ std::string proxyToSurge(std::vector<Proxy> &nodes,
   for (const ProxyGroupConfig &x : extra_proxy_group) {
     string_array filtered_nodelist;
     std::string group;
-    const auto surge_remote_selector =
-        policyPathSelectorForGroup(x, ext.surge_policy_paths);
-    const auto surfboard_remote_selector =
-        policyPathSelectorForGroup(x, ext.surfboard_policy_paths);
-    const bool has_remote_selector =
-        surfboard ? surfboard_remote_selector.resource != nullptr
-                  : surge_remote_selector.resource != nullptr;
-
     switch (x.Type) {
     case ProxyGroupType::Select:
     case ProxyGroupType::Smart:
@@ -710,8 +697,16 @@ std::string proxyToSurge(std::vector<Proxy> &nodes,
       continue;
     }
 
-    for (const auto &y : x.Proxies)
-      groupGenerate(y, nodelist, filtered_nodelist, true, ext);
+    const auto selectors = parseGroupSelectors(x.Proxies);
+    const auto surge_remote_selector =
+        policyPathSelectorForGroup(x, selectors, ext.surge_policy_paths);
+    const auto surfboard_remote_selector =
+        policyPathSelectorForGroup(x, selectors, ext.surfboard_policy_paths);
+    const bool has_remote_selector =
+        surfboard ? surfboard_remote_selector.resource != nullptr
+                  : surge_remote_selector.resource != nullptr;
+    for (const auto &selector : selectors)
+      groupGenerate(selector, nodelist, filtered_nodelist, true, ext);
 
     // A policy-path supplies members at load time. Preserve the group when
     // local matching yields no nodes or only a built-in policy.

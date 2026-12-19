@@ -334,7 +334,7 @@ void proxyToQuan(std::vector<Proxy> &nodes, INIReader &ini,
     }
 
     for (const auto &y : x.Proxies)
-      groupGenerate(y, nodelist, filtered_nodelist, true, ext);
+      groupGenerate(ParsedSelector(y), nodelist, filtered_nodelist, true, ext);
 
     if (filtered_nodelist.empty())
       filtered_nodelist.emplace_back("direct");
@@ -403,7 +403,7 @@ struct QuanXRemoteSelector {
 };
 
 static QuanXRemoteSelector quanxRemoteSelectorForGroup(
-    const ProxyGroupConfig &group,
+    const ProxyGroupConfig &group, const GroupSelectors &selectors,
     const std::vector<QuanXServerRemote> &resources) {
   QuanXRemoteSelector selector;
   if (resources.empty() || group.Type == ProxyGroupType::SSID)
@@ -433,32 +433,17 @@ static QuanXRemoteSelector quanxRemoteSelectorForGroup(
     selector.server_pattern = ".*";
   }
 
-  for (const std::string &rule : group.Proxies) {
-    if (startsWith(rule, "[]") || rule == "DIRECT" || rule == "REJECT")
+  for (const auto &rule : selectors) {
+    if (rule.isRemoteLiteral())
       continue;
 
-    std::string target, server_pattern;
-    if (parseProviderGroupIdMatcher(rule, target, server_pattern)) {
-      selector.resources.erase(
-          std::remove_if(selector.resources.begin(), selector.resources.end(),
-                         [&](const QuanXServerRemote *resource) {
-                           return !matchRange(target, resource->group_id);
-                         }),
-          selector.resources.end());
-      selector.server_pattern =
-          server_pattern.empty() ? ".*" : server_pattern;
-    } else if (parseSourceGroupRule(rule, target, server_pattern)) {
-      selector.resources.erase(
-          std::remove_if(selector.resources.begin(), selector.resources.end(),
-                         [&](const QuanXServerRemote *resource) {
-                           return resource->source_tag.empty() ||
-                                  !regFind(resource->source_tag, target);
-                         }),
-          selector.resources.end());
-      selector.server_pattern =
-          server_pattern.empty() ? ".*" : server_pattern;
-    } else if (!startsWith(rule, "!!") && !startsWith(rule, "script:")) {
-      selector.server_pattern = rule;
+    if (rule.isSource()) {
+      std::erase_if(selector.resources, [&](const QuanXServerRemote *resource) {
+        return !matchesRemoteSource(rule, resource->group_id, resource->source_tag);
+      });
+      selector.server_pattern = rule.pattern.empty() ? ".*" : rule.pattern;
+    } else if (rule.kind == SelectorKind::Remark) {
+      selector.server_pattern = rule.original;
     }
     break;
   }
@@ -896,11 +881,12 @@ void proxyToQuanX(std::vector<Proxy> &nodes, INIReader &ini,
     }
 
     if (x.Type != ProxyGroupType::SSID) {
-      for (const auto &y : x.Proxies)
-        groupGenerate(y, nodelist, filtered_nodelist, true, ext);
+      const auto selectors = parseGroupSelectors(x.Proxies);
+      for (const auto &selector : selectors)
+        groupGenerate(selector, nodelist, filtered_nodelist, true, ext);
 
       QuanXRemoteSelector remote_selector =
-          quanxRemoteSelectorForGroup(x, ext.quanx_server_remotes);
+          quanxRemoteSelectorForGroup(x, selectors, ext.quanx_server_remotes);
       if (!remote_selector.resources.empty()) {
         filtered_nodelist.emplace_back(
             "resource-tag-regex=" +

@@ -865,7 +865,7 @@ static void buildSingBoxOutbounds(std::vector<Proxy> &nodes,
       continue;
     }
     for (const auto &y : x.Proxies)
-      groupGenerate(y, nodelist, filtered_nodelist, true, ext);
+      groupGenerate(ParsedSelector(y), nodelist, filtered_nodelist, true, ext);
 
     if (filtered_nodelist.empty())
       filtered_nodelist.emplace_back("DIRECT");

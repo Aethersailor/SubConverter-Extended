@@ -235,15 +235,18 @@ static void appendProviderEmojiOverrides(YAML::Node &overrides,
     bool unsupported = !rule.Script.empty() && ext.authorized;
     if (!unsupported && (pattern.empty() || rule.Replace.empty()))
       continue;
-    if (!unsupported && (startsWith(pattern, "!!GROUP=") ||
-                         startsWith(pattern, "!!GROUPID=") ||
-                         startsWith(pattern, "!!INSERT="))) {
-      NodeMatcher matcher(rule.Match);
-      if (!matcher.matchesSelector(source) || matcher.remarkPattern().empty())
-        continue;
-      pattern = matcher.remarkPattern();
-    } else if (!unsupported && startsWith(pattern, "!!")) {
-      unsupported = true;
+    if (!unsupported && startsWith(pattern, "!!")) {
+      const ParsedSelector selector(rule.Match);
+      if (selector.kind == SelectorKind::Group ||
+          selector.kind == SelectorKind::GroupId ||
+          selector.kind == SelectorKind::Insert) {
+        NodeMatcher matcher(selector);
+        if (!matcher.matchesSelector(source) || matcher.remarkPattern().empty())
+          continue;
+        pattern = matcher.remarkPattern();
+      } else {
+        unsupported = true;
+      }
     }
     if (!unsupported && !CompiledRegex(pattern, CompiledRegexMode::Search).valid())
       continue;
@@ -355,13 +358,13 @@ static YAML::Node buildProviderProxyNameOverride(const ProxyProvider &provider,
     if (!rule.Script.empty() || rule.Match.empty())
       continue;
 
-    std::string group_pattern, name_pattern;
-    if (splitRenameGroupRule(rule.Match, group_pattern, name_pattern)) {
-      if (group_pattern.empty() || name_pattern.empty())
+    const ParsedSelector selector(rule.Match);
+    if (selector.kind == SelectorKind::Group) {
+      if (selector.target.empty() || selector.pattern.empty())
         continue;
-      if (!provider.tag.empty() && regFind(provider.tag, group_pattern)) {
+      if (!provider.tag.empty() && regFind(provider.tag, selector.target)) {
         YAML::Node item;
-        item["pattern"] = name_pattern;
+        item["pattern"] = selector.pattern;
         item["target"] = rule.Replace;
         proxy_name_node.push_back(item);
       }
@@ -1214,8 +1217,9 @@ void populateClashConfig(std::vector<Proxy> &nodes, YAML::Node &yamlnode,
     if (!x.DisableUdp.is_undef())
       setClashBoolean(singlegroup["disable-udp"], x.DisableUdp.get());
 
-    for (const auto &y : x.Proxies)
-      groupGenerate(y, nodelist, filtered_nodelist, true, ext);
+    const auto selectors = parseGroupSelectors(x.Proxies);
+    for (const auto &selector : selectors)
+      groupGenerate(selector, nodelist, filtered_nodelist, true, ext);
 
     // 对于 proxy-provider 模式的处理
     if (ext.use_proxy_provider && !ext.providers.empty()) {
@@ -1225,50 +1229,42 @@ void populateClashConfig(std::vector<Proxy> &nodes, YAML::Node &yamlnode,
       bool has_provider_match = false;
       YAML::Node provider_use_node;
 
-      for (const auto &proxy : x.Proxies) {
+      for (const auto &selector : selectors) {
+        const auto &proxy = selector.original;
         // 如果不是以 [] 开头，则认为是正则表达式
         if (isProviderRegexRule(proxy)) {
           // Only ordinary regexes reach the next iteration. Keep later
           // selectors/scripts out of the filter and preserve regex order.
           if (has_regex) {
-            if (!startsWith(proxy, "!!") && !startsWith(proxy, "script:")) {
+            if (selector.kind == SelectorKind::Remark) {
               regex_pattern += '`';
               regex_pattern += proxy;
             }
             continue;
           }
-          std::string groupid_target, groupid_filter;
-          if (parseProviderGroupIdMatcher(proxy, groupid_target,
-                                          groupid_filter)) {
-            YAML::Node matched_providers =
-                providersMatchingGroupId(groupid_target, ext.providers);
+          // A missing ID match advances to the next selector. An unresolved
+          // GROUP (even an empty capture) keeps the original filter fallback.
+          const bool by_id = selector.kind == SelectorKind::GroupId &&
+                             selector.isSource();
+          if (by_id || selector.kind == SelectorKind::Group) {
+            YAML::Node matched_providers = by_id
+                ? providersMatchingGroupId(selector.target, ext.providers)
+                : providersMatchingGroupTag(selector.target, ext.providers);
             if (matched_providers.size() > 0) {
               has_provider_match = true;
               provider_use_node = matched_providers;
-              regex_pattern = groupid_filter;
+              regex_pattern = selector.pattern;
               has_regex = !regex_pattern.empty();
               break;
             }
-            continue;
-          }
-
-          std::string group_target, group_filter;
-          if (splitRenameGroupRule(proxy, group_target, group_filter)) {
-            YAML::Node matched_providers =
-                providersMatchingGroupTag(group_target, ext.providers);
-            if (matched_providers.size() > 0) {
-              has_provider_match = true;
-              provider_use_node = matched_providers;
-              regex_pattern = group_filter;
-              has_regex = !regex_pattern.empty();
-              break;
-            }
+            if (by_id)
+              continue;
           }
 
           has_regex = true;
           regex_pattern = proxy;
           // Preserve the first-rule behavior of special or unresolved rules.
-          if (startsWith(proxy, "!!") || startsWith(proxy, "script:"))
+          if (selector.kind != SelectorKind::Remark)
             break;
         }
       }

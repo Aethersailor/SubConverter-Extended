@@ -176,33 +176,16 @@ static std::string reserveLoonAlias(std::unordered_set<std::string> &used,
 }
 
 static std::vector<LoonRemoteProxyResource *>
-loonResourcesForRule(const std::string &rule,
+loonResourcesForRule(const ParsedSelector &rule,
                      std::vector<LoonRemoteProxyResource> &remotes,
                      std::string &server_pattern) {
   std::vector<LoonRemoteProxyResource *> selected;
   selected.reserve(remotes.size());
   for (LoonRemoteProxyResource &remote : remotes)
-    selected.emplace_back(&remote);
+    if (matchesRemoteSource(rule, remote.group_id, remote.source_tag))
+      selected.emplace_back(&remote);
 
-  std::string target;
-  if (parseProviderGroupIdMatcher(rule, target, server_pattern)) {
-    selected.erase(
-        std::remove_if(selected.begin(), selected.end(), [&](const auto *item) {
-          return !matchRange(target, item->group_id);
-        }),
-        selected.end());
-  } else if (parseSourceGroupRule(rule, target, server_pattern)) {
-    selected.erase(
-        std::remove_if(selected.begin(), selected.end(), [&](const auto *item) {
-          return item->source_tag.empty() ||
-                 !regFind(item->source_tag, target);
-        }),
-        selected.end());
-  } else if (!startsWith(rule, "!!") && !startsWith(rule, "script:")) {
-    server_pattern = rule;
-  } else {
-    selected.clear();
-  }
+  server_pattern = rule.remarkPattern();
   if (server_pattern.empty())
     server_pattern = ".*";
   return selected;
@@ -535,8 +518,9 @@ std::string proxyToLoon(std::vector<Proxy> &nodes, const std::string &base_conf,
       continue;
     }
 
-    for (const auto &y : x.Proxies)
-      groupGenerate(y, nodelist, filtered_nodelist, true, ext);
+    const auto selectors = parseGroupSelectors(x.Proxies);
+    for (const auto &selector : selectors)
+      groupGenerate(selector, nodelist, filtered_nodelist, true, ext);
 
     // A literal [] member can already refer to a remote. Count the selected
     // resource once even when its name need not be appended to the group.
@@ -568,11 +552,11 @@ std::string proxyToLoon(std::vector<Proxy> &nodes, const std::string &base_conf,
     }
 
     size_t remote_rule_index = 0;
-    for (const std::string &rule : x.Proxies) {
-      if (startsWith(rule, "[]") || rule == "DIRECT" || rule == "REJECT")
+    for (const auto &rule : selectors) {
+      if (rule.isRemoteLiteral())
         continue;
       {
-        const std::string normalized_rule = toLower(rule);
+        const std::string normalized_rule = toLower(rule.original);
         if (startsWith(normalized_rule, "http://") ||
             startsWith(normalized_rule, "https://"))
           continue;

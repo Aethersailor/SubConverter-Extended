@@ -268,6 +268,22 @@ static bool policyPathRegexIsSafe(const std::string &pattern) {
          });
 }
 
+static const char *remoteSelectorError(const ParsedSelector &selector,
+                                       bool (*safe)(const std::string &)) {
+  if (selector.isSource()) {
+    if (selector.kind == SelectorKind::Group && !regValid(selector.target))
+      return "invalid-group-regex";
+    if (selector.pattern.empty())
+      return nullptr;
+  } else if (selector.kind != SelectorKind::Remark) {
+    return "unsupported-group-selector";
+  }
+  const auto &pattern = selector.remarkPattern();
+  if (!safe(pattern) || !regValid(pattern))
+    return "unsafe-group-regex";
+  return nullptr;
+}
+
 static std::string quanxRemoteCapabilityReason(
     const ParsedSubRequest &parsed, const EffectiveSubPolicy &policy,
     const Settings &settings) {
@@ -301,28 +317,12 @@ static std::string quanxRemoteCapabilityReason(
 
     size_t dynamic_rule_count = 0;
     for (const std::string &rule : group.Proxies) {
-      if (startsWith(rule, "[]") || rule == "DIRECT" || rule == "REJECT")
+      const ParsedSelector selector(rule);
+      if (selector.isRemoteLiteral())
         continue;
-      if (startsWith(rule, "script:") || startsWith(rule, "!!INSERT=") ||
-          startsWith(rule, "!!TYPE=") || startsWith(rule, "!!PORT=") ||
-          startsWith(rule, "!!SERVER="))
-        return "unsupported-group-selector";
-
-      std::string selector, server_pattern;
-      if (subexport::parseProviderGroupIdMatcher(rule, selector, server_pattern) ||
-          subexport::parseSourceGroupRule(rule, selector, server_pattern)) {
-        if (startsWith(rule, "!!GROUP=") && !regValid(selector))
-          return "invalid-group-regex";
-        if (!server_pattern.empty() &&
-            (!remotePolicyRegexIsSafe(server_pattern) ||
-             !regValid(server_pattern)))
-          return "unsafe-group-regex";
-      } else if (startsWith(rule, "!!")) {
-        return "unsupported-group-selector";
-      } else if (!remotePolicyRegexIsSafe(rule) || !regValid(rule)) {
-        return "unsafe-group-regex";
-      }
-
+      if (const char *reason =
+              remoteSelectorError(selector, remotePolicyRegexIsSafe))
+        return reason;
       if (++dynamic_rule_count > 1)
         return "multiple-group-selectors";
     }
@@ -396,38 +396,13 @@ static std::string policyPathCapabilityReason(
   for (const ProxyGroupConfig &group : policy.custom_proxy_groups) {
     size_t dynamic_rule_count = 0;
     for (const std::string &rule : group.Proxies) {
-      if (startsWith(rule, "[]") || rule == "DIRECT" || rule == "REJECT")
+      const ParsedSelector selector(rule);
+      if (selector.isRemoteLiteral())
         continue;
-      if (startsWith(rule, "script:") || startsWith(rule, "!!INSERT=") ||
-          startsWith(rule, "!!TYPE=") || startsWith(rule, "!!PORT=") ||
-          startsWith(rule, "!!SERVER="))
-        return "unsupported-group-selector";
-
-      std::string selector, server_pattern;
-      const bool group_id_selector =
-          subexport::parseProviderGroupIdMatcher(rule, selector, server_pattern);
-      const bool source_selector =
-          !group_id_selector &&
-          subexport::parseSourceGroupRule(rule, selector, server_pattern);
-      if (group_id_selector || source_selector) {
-        if (startsWith(rule, "!!GROUP=") && !regValid(selector))
-          return "invalid-group-regex";
-        if (!server_pattern.empty() &&
-            (!policyPathRegexIsSafe(server_pattern) ||
-             !regValid(server_pattern)))
-          return "unsafe-group-regex";
-      } else if (startsWith(rule, "!!")) {
-        return "unsupported-group-selector";
-      } else if (!policyPathRegexIsSafe(rule) || !regValid(rule)) {
-        return "unsafe-group-regex";
-      }
-
-      if (group_id_selector && matchRange(selector, remote_group_id))
-        selects_remote_subscription = true;
-      else if (source_selector && !remote_source_tag.empty() &&
-               regFind(remote_source_tag, selector))
-        selects_remote_subscription = true;
-      else if (!group_id_selector && !source_selector)
+      if (const char *reason =
+              remoteSelectorError(selector, policyPathRegexIsSafe))
+        return reason;
+      if (matchesRemoteSource(selector, remote_group_id, remote_source_tag))
         selects_remote_subscription = true;
       // A second dynamic selector cannot share the same policy-path filter.
       if (++dynamic_rule_count > 1)
@@ -510,41 +485,17 @@ static std::string namedRemoteCapabilityReason(
       return "unsupported-group-type";
     size_t dynamic_selector_count = 0;
     for (const std::string &rule : group.Proxies) {
-      if (startsWith(rule, "[]") || rule == "DIRECT" || rule == "REJECT" ||
-          mihomo::isHttpSchemeLink(rule))
+      const ParsedSelector selector(rule);
+      if (selector.isRemoteLiteral() || mihomo::isHttpSchemeLink(rule))
         continue;
-      if (startsWith(rule, "script:") || startsWith(rule, "!!INSERT=") ||
-          startsWith(rule, "!!TYPE=") || startsWith(rule, "!!PORT=") ||
-          startsWith(rule, "!!SERVER="))
-        return "unsupported-group-selector";
-
-      std::string selector, server_pattern;
-      const bool by_id =
-          subexport::parseProviderGroupIdMatcher(rule, selector, server_pattern);
-      const bool by_tag =
-          !by_id &&
-          subexport::parseSourceGroupRule(rule, selector, server_pattern);
       const auto safe = stash ? remotePolicyRegexIsSafe : policyPathRegexIsSafe;
-      if (by_id || by_tag) {
-        if (by_tag && !regValid(selector))
-          return "invalid-group-regex";
-        if (!server_pattern.empty() &&
-            (!safe(server_pattern) || !regValid(server_pattern)))
-          return "unsafe-group-regex";
-      } else if (startsWith(rule, "!!")) {
-        return "unsupported-group-selector";
-      } else if (!safe(rule) || !regValid(rule)) {
-        return "unsafe-group-regex";
-      }
+      if (const char *reason = remoteSelectorError(selector, safe))
+        return reason;
       if (++dynamic_selector_count > 1 && stash)
         return "multiple-group-selectors";
       if (std::any_of(remotes.begin(), remotes.end(), [&](const auto &remote) {
-            if (by_id)
-              return matchRange(selector, remote.group_id);
-            if (by_tag)
-              return !remote.source_tag.empty() &&
-                     regFind(remote.source_tag, selector);
-            return true;
+            return matchesRemoteSource(selector, remote.group_id,
+                                       remote.source_tag);
           }))
         selects_remote = true;
     }

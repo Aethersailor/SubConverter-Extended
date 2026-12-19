@@ -805,7 +805,7 @@ struct StashGroupProviderSelection {
 };
 
 StashGroupProviderSelection stashProvidersForGroup(
-    const ProxyGroupConfig &group,
+    const ProxyGroupConfig &group, const GroupSelectors &selectors,
     const std::vector<StashProxyProvider> &providers) {
   StashGroupProviderSelection selection;
   if (providers.empty())
@@ -831,38 +831,19 @@ StashGroupProviderSelection stashProvidersForGroup(
   }
 
   bool saw_dynamic_selector = false;
-  for (const std::string &rule : group.Proxies) {
-    if (startsWith(rule, "[]") || rule == "DIRECT" || rule == "REJECT")
+  for (const auto &rule : selectors) {
+    if (rule.isRemoteLiteral())
       continue;
-    {
-      const std::string normalized_rule = toLower(rule);
-      if (startsWith(normalized_rule, "http://") ||
-          startsWith(normalized_rule, "https://"))
-        continue;
-    }
-    std::string selector, server_pattern;
-    bool matched_dynamic_selector = false;
-    if (parseProviderGroupIdMatcher(rule, selector, server_pattern)) {
-      matched_dynamic_selector = true;
-      add_matching([&](const StashProxyProvider &provider) {
-        return matchRange(selector, provider.group_id);
-      });
-    } else if (startsWith(rule, "!!GROUP=")) {
-      static const std::string group_regex = R"(^!!GROUP=(.+?)(?:!!(.*))?$)";
-      if (regExtract(rule, group_regex, {nullptr, &selector, &server_pattern})) {
-        matched_dynamic_selector = true;
-        add_matching([&](const StashProxyProvider &provider) {
-          return !provider.source_tag.empty() &&
-                 regFind(provider.source_tag, selector);
-        });
-      }
-    } else if (!startsWith(rule, "!!") && !startsWith(rule, "script:")) {
-      matched_dynamic_selector = true;
-      add_matching([](const StashProxyProvider &) { return true; });
-      server_pattern = rule;
-    }
-    if (!matched_dynamic_selector)
+    const std::string normalized_rule = toLower(rule.original);
+    if (startsWith(normalized_rule, "http://") ||
+        startsWith(normalized_rule, "https://"))
       continue;
+    if (!rule.isSource() && rule.kind != SelectorKind::Remark)
+      continue;
+    add_matching([&](const StashProxyProvider &provider) {
+      return matchesRemoteSource(rule, provider.group_id, provider.source_tag);
+    });
+    const auto &server_pattern = rule.remarkPattern();
     if (saw_dynamic_selector && selection.filter != server_pattern) {
       selection.valid = false;
       return selection;
@@ -1219,8 +1200,9 @@ static std::string proxyToStashImpl(
           "无效请求：Stash 目标无法表示一个或多个已启用的自定义策略组选项。";
       return "";
     }
+    const auto selectors = parseGroupSelectors(group.Proxies);
     const StashGroupProviderSelection remote =
-        stashProvidersForGroup(group, ext.stash_proxy_providers);
+        stashProvidersForGroup(group, selectors, ext.stash_proxy_providers);
     if (!remote.valid) {
       ext.external_rule_error =
           "Invalid request: a Stash proxy group contains multiple remote "
@@ -1263,7 +1245,7 @@ static std::string proxyToStashImpl(
       continue;
     }
     string_array local_members;
-    for (const std::string &rule : group.Proxies)
+    for (const auto &rule : selectors)
       groupGenerate(rule, group_nodes, local_members, true, ext);
     // A provider-only group can resolve its members at runtime. Adding
     // DIRECT here would introduce an unintended bypass option.

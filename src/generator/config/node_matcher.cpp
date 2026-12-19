@@ -77,42 +77,26 @@ bool NodeRange::matches(int target) const {
   return match;
 }
 
-NodeMatcher::NodeMatcher(const std::string &rule, CompiledRegexMode mode) {
-  std::string target;
-  static const std::string groupid_regex =
-      R"(^!!(?:GROUPID|INSERT)=([\d\-+!,]+)(?:!!(.*))?$)";
-  static const std::string group_regex =
-      R"(^!!(?:GROUP)=(.+?)(?:!!(.*))?$)";
-  static const std::string type_regex =
-      R"(^!!(?:TYPE)=(.+?)(?:!!(.*))?$)";
-  static const std::string port_regex =
-      R"(^!!(?:PORT)=(.+?)(?:!!(.*))?$)";
-  static const std::string server_regex =
-      R"(^!!(?:SERVER)=(.+?)(?:!!(.*))?$)";
+NodeMatcher::NodeMatcher(const std::string &rule, CompiledRegexMode mode)
+    : NodeMatcher(ParsedSelector(rule), mode) {}
 
-  if (startsWith(rule, "!!GROUP=")) {
-    kind_ = Kind::Group;
-    regExtract(rule, group_regex, {nullptr, &target, &real_rule_});
-    selector_regex_.emplace(target, CompiledRegexMode::Search);
-  } else if (startsWith(rule, "!!GROUPID=") ||
-             startsWith(rule, "!!INSERT=")) {
-    kind_ = startsWith(rule, "!!INSERT=") ? Kind::Insert : Kind::GroupId;
-    regExtract(rule, groupid_regex, {nullptr, &target, &real_rule_});
-    range_matcher_.emplace(target);
-  } else if (startsWith(rule, "!!TYPE=")) {
-    kind_ = Kind::Type;
-    regExtract(rule, type_regex, {nullptr, &target, &real_rule_});
-    selector_regex_.emplace(target, CompiledRegexMode::FullMatch);
-  } else if (startsWith(rule, "!!PORT=")) {
-    kind_ = Kind::Port;
-    regExtract(rule, port_regex, {nullptr, &target, &real_rule_});
-    range_matcher_.emplace(target);
-  } else if (startsWith(rule, "!!SERVER=")) {
-    kind_ = Kind::Server;
-    regExtract(rule, server_regex, {nullptr, &target, &real_rule_});
-    selector_regex_.emplace(target, CompiledRegexMode::Search);
-  } else {
-    real_rule_ = rule;
+NodeMatcher::NodeMatcher(const ParsedSelector &selector, CompiledRegexMode mode)
+    : kind_(selector.kind), real_rule_(selector.remarkPattern()) {
+  switch (kind_) {
+  case SelectorKind::Group:
+  case SelectorKind::Server:
+    selector_regex_.emplace(selector.target, CompiledRegexMode::Search);
+    break;
+  case SelectorKind::Type:
+    selector_regex_.emplace(selector.target, CompiledRegexMode::FullMatch);
+    break;
+  case SelectorKind::GroupId:
+  case SelectorKind::Insert:
+  case SelectorKind::Port:
+    range_matcher_.emplace(selector.localRange(real_rule_));
+    break;
+  default:
+    break;
   }
   if (!real_rule_.empty())
     remark_regex_.emplace(real_rule_, mode);
@@ -140,20 +124,23 @@ bool NodeMatcher::matchesSelector(const Proxy &node) {
       {ProxyType::Naive, "NAIVE"},         {ProxyType::Mieru, "MIERU"}};
 
   switch (kind_) {
-  case Kind::Plain:
+  case SelectorKind::Remark:
+  case SelectorKind::Literal:
+  case SelectorKind::Script:
+  case SelectorKind::Unknown:
     return true;
-  case Kind::Group:
+  case SelectorKind::Group:
     return selector_regex_ && selector_regex_->matches(node.Group);
-  case Kind::GroupId:
+  case SelectorKind::GroupId:
     return range_matcher_ && range_matcher_->matches(node.GroupId);
-  case Kind::Insert:
+  case SelectorKind::Insert:
     return range_matcher_ && range_matcher_->matches(-node.GroupId);
-  case Kind::Type:
+  case SelectorKind::Type:
     return node.Type != ProxyType::Unknown && selector_regex_ &&
            selector_regex_->matches(types.at(node.Type));
-  case Kind::Port:
+  case SelectorKind::Port:
     return range_matcher_ && range_matcher_->matches(node.Port);
-  case Kind::Server:
+  case SelectorKind::Server:
     return selector_regex_ && selector_regex_->matches(node.Hostname);
   }
   return false;
@@ -163,32 +150,11 @@ bool matchRange(const std::string &range, int target) {
   return NodeRange(range).matches(target);
 }
 
-namespace subexport {
-
-bool parseProviderGroupIdMatcher(const std::string &rule,
-                                 std::string &target,
-                                 std::string &real_rule) {
-  static const std::string groupid_regex =
-      R"(^!!GROUPID=([\d\-+!,]+)(?:!!(.*))?$)";
-  if (!startsWith(rule, "!!GROUPID="))
-    return false;
-  target.clear();
-  real_rule.clear();
-  return regExtract(rule, groupid_regex, {nullptr, &target, &real_rule}) &&
-         !target.empty();
+bool matchesRemoteSource(const ParsedSelector &selector, int group_id,
+                         const std::string &tag) {
+  if (!selector.isSource())
+    return selector.kind == SelectorKind::Remark;
+  if (selector.kind == SelectorKind::GroupId)
+    return matchRange(selector.target, group_id);
+  return !tag.empty() && regFind(tag, selector.target);
 }
-
-bool parseSourceGroupRule(const std::string &rule,
-                          std::string &source_pattern,
-                          std::string &server_pattern) {
-  static const std::string group_regex =
-      R"(^!!GROUP=(.+?)(?:!!(.*))?$)";
-  if (!startsWith(rule, "!!GROUP="))
-    return false;
-  source_pattern.clear();
-  server_pattern.clear();
-  return regExtract(rule, group_regex, {nullptr, &source_pattern, &server_pattern}) &&
-         !source_pattern.empty();
-}
-
-} // namespace subexport

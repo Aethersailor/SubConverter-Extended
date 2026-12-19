@@ -25,16 +25,6 @@ template <> struct qjs::js_traits<std::reference_wrapper<const Proxy>> {
 
 namespace subexport {
 
-bool splitRenameGroupRule(const std::string &match,
-                          std::string &group_pattern,
-                          std::string &name_pattern) {
-  static const std::string group_regex = R"(^!!(?:GROUP)=(.+?)(?:!!(.*))?$)";
-  if (!startsWith(match, "!!GROUP="))
-    return false;
-  regExtract(match, group_regex, {nullptr, &group_pattern, &name_pattern});
-  return true;
-}
-
 bool isNumeric(const std::string &str) {
   for (char c : str) {
     if (!std::isdigit(static_cast<unsigned char>(c))) {
@@ -152,14 +142,15 @@ void prepareRemark(Proxy &node, const RemarkSet &used_remarks,
   processRemark(node.Remark, used_remarks, quote_comma);
 }
 
-void groupGenerate(const std::string &rule, const GroupNodes &nodelist,
+void groupGenerate(const ParsedSelector &selector, const GroupNodes &nodelist,
                    string_array &filtered_nodelist, bool add_direct,
                    [[maybe_unused]] extra_settings &ext) {
-  if (startsWith(rule, "[]") && add_direct) {
+  const std::string &rule = selector.original;
+  if (selector.kind == SelectorKind::Literal && add_direct) {
     filtered_nodelist.emplace_back(rule.substr(2));
   }
 #ifndef NO_JS_RUNTIME
-  else if (startsWith(rule, "script:") && ext.authorized) {
+  else if (selector.kind == SelectorKind::Script && ext.authorized) {
     script_safe_runner(
         ext.js_runtime, ext.js_context,
         [&](qjs::Context &ctx) {
@@ -255,7 +246,7 @@ void groupGenerate(const std::string &rule, const GroupNodes &nodelist,
   }
 #endif // NO_JS_RUNTIME
   else {
-    NodeMatcher prepared(rule);
+    NodeMatcher prepared(selector);
     std::unordered_set<std::string> seen(filtered_nodelist.begin(),
                                          filtered_nodelist.end());
     for (const Proxy &x : nodelist) {

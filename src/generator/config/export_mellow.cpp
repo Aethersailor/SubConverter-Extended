@@ -156,7 +156,7 @@ void proxyToMellow(std::vector<Proxy> &nodes, INIReader &ini,
     }
 
     for (const auto &y : x.Proxies)
-      groupGenerate(y, nodelist, filtered_nodelist, false, ext);
+      groupGenerate(ParsedSelector(y), nodelist, filtered_nodelist, false, ext);
 
     // An unmatched group falls back to all endpoints before trying DIRECT.
     if (filtered_nodelist.empty()) {
