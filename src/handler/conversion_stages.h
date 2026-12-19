@@ -21,6 +21,23 @@ struct ConversionDependencyResolution {
   const AsyncConversionResourceBatchResult *resolved = nullptr;
 };
 
+const ResolvedConversionResource *resolveOrPlanDependency(
+    ConversionDependencyResolution *resolution,
+    AsyncConversionResourceRequest request);
+
+std::string fetchContextName(FetchContext context);
+
+std::string resolveRuleResources(
+    const Settings &settings, TargetKind target, PolicyView policy,
+    FetchContext context,
+    ExternalConfigFetchPlan &plan, Response &response,
+    ConversionDependencyResolution *resolution);
+
+std::string resolveExternalRules(
+    const Settings &settings, FetchContext context, const string_array &sources,
+    ConversionResourceKind kind, string_array &destination,
+    ConversionDependencyResolution *resolution);
+
 struct ResolvedExternalConfigSelection {
   ExternalConfig config;
   template_args template_arguments;

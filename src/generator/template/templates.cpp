@@ -13,6 +13,7 @@
 #include "handler/settings.h"
 #include "handler/settings_view.h"
 #include "handler/webget.h"
+#include "policy/rule_projection.h"
 #include "utils/file.h"
 #include "server/request_context.h"
 #include "utils/base64/base64.h"
@@ -693,8 +694,7 @@ std::string renderClashScript(YAML::Node &base_rule, std::vector<RulesetContent>
         // Script mode counts provider groups. Keep reading inline GEOIP and MATCH entries.
         if(script && limitReached())
             continue;
-        const bool native = x.rule_type == RULESET_CLASH_IPCIDR || x.rule_type == RULESET_CLASH_DOMAIN ||
-                            x.rule_type == RULESET_CLASH_CLASSICAL;
+        const bool native = subscription::isClashRuleset(x.rule_type);
         if(!native && remote_path_prefix.empty())
             return "Clash script mode requires a managed_config_prefix for converted rulesets.\n"
                    "Clash 脚本模式需要配置 managed_config_prefix 才能引用转换后的规则集。";

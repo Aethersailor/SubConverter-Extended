@@ -8,10 +8,9 @@
 #include "config/ruleset.h"
 #include "generator/config/subexport.h"
 #include "handler/fetch_context.h"
+#include "policy/rule_plan.h"
 #include "server/webserver.h"
 
-RulesetDelivery rulesetDelivery(RulesetRefreshMode mode, ruleset_type type,
-                               const std::string &path, const RulesetOptions &options);
 void refreshRulesets(RulesetConfigs &ruleset_list,
                      std::vector<RulesetContent> &rca,
                      FetchContext context = FetchContext::TrustedConfig,

@@ -150,12 +150,14 @@ SET(SUBCONVERTER_RUNTIME_SOURCES
     src/handler/conversion_output.cpp
     src/handler/conversion_pipeline.cpp
     src/handler/conversion_plan.cpp
+    src/handler/rule_resources.cpp
     src/handler/conversion_request.cpp
     src/handler/conversion_dispatch.cpp
     src/handler/conversion_service.cpp
     src/handler/response_micro_cache.cpp
     src/handler/subscription_flow.cpp
     src/handler/subscription_response.cpp
+    src/policy/rule_plan.cpp
     src/policy/source.cpp
     src/policy/target.cpp
     src/handler/subscription_sources.cpp

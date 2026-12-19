@@ -12,6 +12,7 @@
 #include "handler/proxy_policy.h"
 #include "generator/config/ruleconvert.h"
 #include "generator/template/templates.h"
+#include "policy/rule_plan.h"
 #include "server/client_ip.h"
 #include "utils/logger.h"
 #include "utils/stl_extra.h"
@@ -202,7 +203,6 @@ struct ExternalConfigLoadResult {
 };
 
 extern Settings global;
-extern const std::map<std::string, ruleset_type> RulesetTypes;
 
 bool isPublicFetchRestricted(FetchContext context);
 bool isTrustedLocalResourcePath(const std::string &path);

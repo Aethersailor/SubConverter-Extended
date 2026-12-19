@@ -253,13 +253,6 @@ void applyConfiguredLogLevel(Settings &settings, const std::string &value,
 
 } // namespace
 
-const std::map<std::string, ruleset_type> RulesetTypes = {
-    {"clash-domain:", RULESET_CLASH_DOMAIN},
-    {"clash-ipcidr:", RULESET_CLASH_IPCIDR},
-    {"clash-classic:", RULESET_CLASH_CLASSICAL},
-    {"quanx:", RULESET_QUANX},
-    {"surge:", RULESET_SURGE}};
-
 static bool parseBoolSetting(const std::string &value) {
   std::string normalized = toLower(trimWhitespace(value, true, true));
   return normalized == "1" || normalized == "true" || normalized == "yes" ||
@@ -962,102 +955,6 @@ int readRuleset(YAML::Node node, string_array &dest, bool scope_limit = true,
     dest.emplace_back(std::move(strLine));
   }
   return importItems(dest, scope_limit, context);
-}
-
-RulesetDelivery rulesetDelivery(RulesetRefreshMode mode, ruleset_type type,
-                               const std::string &path, const RulesetOptions &options) {
-  if (mode == RulesetRefreshMode::FetchAll ||
-      !(startsWith(path, "https://") || startsWith(path, "http://")))
-    return RulesetDelivery::ServerFetched;
-  const bool clash_type = type == RULESET_CLASH_DOMAIN || type == RULESET_CLASH_IPCIDR ||
-                          type == RULESET_CLASH_CLASSICAL;
-  if (mode == RulesetRefreshMode::PreferClashClassicalProviders ||
-      (mode == RulesetRefreshMode::PreferClashProviders && clash_type))
-    return RulesetDelivery::ClashProvider;
-  if (mode == RulesetRefreshMode::PreferNativeStashProviders && clash_type) {
-    const auto name = toLower(path.substr(0, path.find_first_of("?#")));
-    if (!options.stash_format.empty() || endsWith(name, ".mrs") ||
-        endsWith(name, ".yaml") || endsWith(name, ".yml"))
-      return RulesetDelivery::NativeStashProvider;
-  }
-  return RulesetDelivery::ServerFetched;
-}
-
-void refreshRulesets(RulesetConfigs &ruleset_list,
-                     std::vector<RulesetContent> &ruleset_content_array,
-                     FetchContext context, RulesetRefreshMode mode,
-                     const std::vector<RulesetContent> *reusable_content) {
-  RequestStageTimer rules_timer(RequestStage::Rules);
-  ruleset_content_array.clear();
-  ruleset_content_array.reserve(ruleset_list.size());
-  std::string rule_group, rule_url, rule_url_typed;
-  RulesetContent rc;
-
-  const Settings &settings = effectiveSettings();
-  ProxyPolicy proxy = parseProxy(settings.proxyRuleset, settings.proxyBypass);
-
-  size_t source_index = 0;
-  for (RulesetConfig &x : ruleset_list) {
-    rule_group = x.Group;
-    rule_url = x.Url;
-    std::string::size_type pos = x.Url.find("[]");
-    if (pos != std::string::npos) {
-      writeLog(LOG_LEVEL_INFO,
-               "正在添加规则：'" + rule_url.substr(pos + 2) + "," +
-                   rule_group + "'。");
-      if (reusable_content &&
-          reusable_content->size() == ruleset_list.size())
-        rc = (*reusable_content)[source_index];
-      else
-        rc = {rule_group,
-              "",
-              "",
-              RULESET_SURGE,
-              makeReadyStringFuture(rule_url.substr(pos)),
-              0,
-              x.Options,
-              RulesetDelivery::ServerFetched,
-              {}};
-    } else {
-      ruleset_type type = RULESET_SURGE;
-      rule_url_typed = rule_url;
-      auto iter = std::find_if(
-          RulesetTypes.begin(), RulesetTypes.end(),
-          [rule_url](auto y) { return startsWith(rule_url, y.first); });
-      if (iter != RulesetTypes.end()) {
-        rule_url.erase(0, iter->first.size());
-        type = iter->second;
-      }
-      if (x.Options.no_resolve && type != RULESET_CLASH_IPCIDR)
-        writeLog(LOG_LEVEL_WARNING,
-                 "规则集选项 no-resolve 仅适用于 clash-ipcidr，已对策略组 '" +
-                     rule_group + "' 安全忽略。");
-
-      writeLog(LOG_LEVEL_INFO,
-               "正在更新规则集 URL：'" + summarizeUrlForLog(rule_url) +
-                   "'，策略组：'" +
-                   rule_group + "'。");
-      const auto delivery = rulesetDelivery(mode, type, rule_url, x.Options);
-      if (delivery == RulesetDelivery::ServerFetched && reusable_content &&
-          reusable_content->size() == ruleset_list.size())
-        rc = (*reusable_content)[source_index];
-      else
-        rc = {rule_group,
-              rule_url,
-              rule_url_typed,
-              type,
-              delivery != RulesetDelivery::ServerFetched
-                  ? std::shared_future<std::string>{}
-                  : fetchFileAsync(rule_url, proxy, settings.cacheRuleset, true,
-                                   settings.asyncFetchRuleset, context),
-              x.Interval,
-              x.Options,
-              delivery,
-              {}};
-    }
-    ruleset_content_array.emplace_back(std::move(rc));
-    ++source_index;
-  }
 }
 
 static void checkPreferenceImport(int result) {

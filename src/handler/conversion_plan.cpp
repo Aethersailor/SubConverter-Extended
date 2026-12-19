@@ -1,9 +1,7 @@
 #include "conversion_stages.h"
 
 #include <algorithm>
-#include <iterator>
 #include "config/binding.h"
-#include "generator/config/external_rules.h"
 #include "handler/interfaces.h"
 #include "handler/multithread.h"
 #include "handler/settings_view.h"
@@ -15,8 +13,6 @@
 #include "utils/regexp.h"
 #include "utils/string_hash.h"
 #include "utils/urlencode.h"
-
-extern string_array ClashRuleTypes;
 
 namespace subscription {
 
@@ -119,75 +115,7 @@ bool hasEffectiveExternalConfig(const ExternalConfig &extconf,
   return false;
 }
 
-static bool fetchExternalRuleSources(const string_array &sources,
-                                     const std::string &field_name,
-                                     FetchContext context,
-                                     string_array &destination,
-                                     std::string &error) {
-  const Settings &settings = effectiveSettings();
-  ProxyPolicy proxy = parseProxy(settings.proxyRuleset, settings.proxyBypass);
-  string_icase_map request_headers = {
-      {"Cache-Control", "no-cache, no-store, max-age=0"},
-      {"Pragma", "no-cache"}};
-
-  for (size_t i = 0; i < sources.size(); ++i) {
-    const std::string source_identifier =
-        field_name + " source #" + std::to_string(i + 1);
-    const std::string lower_source = toLower(sources[i]);
-    if (!startsWith(lower_source, "http://") &&
-        !startsWith(lower_source, "https://")) {
-      error =
-          "Invalid external rule source " + source_identifier +
-          ": only remote HTTP(S) URLs are supported; local paths and data "
-          "URLs are not allowed.\n"
-          "外部规则来源 " +
-          source_identifier +
-          " 无效：仅支持远程 HTTP(S) URL，不允许本地路径或 data URL。";
-      return false;
-    }
-
-    int fetch_status = 0;
-    std::string content;
-    FetchArgument argument{HTTP_GET,
-                           sources[i],
-                           proxy,
-                           nullptr,
-                           &request_headers,
-                           nullptr,
-                           0,
-                           false,
-                           context};
-    FetchResult result{&fetch_status, &content, nullptr, nullptr};
-    webGet(argument, result);
-    if (fetch_status < 200 || fetch_status >= 300 || content.empty()) {
-      writeLog(LOG_LEVEL_WARNING,
-               "外部规则来源 " + source_identifier +
-                   " 拉取失败、HTTP 状态异常或内容为空，已跳过。");
-      continue;
-    }
-
-    ExternalRuleParseResult parsed =
-        parseExternalClashRules(content, source_identifier, ClashRuleTypes);
-    if (!parsed.ok) {
-      error = std::move(parsed.error);
-      return false;
-    }
-    if (parsed.rules.empty()) {
-      error =
-          "Invalid external rule source " + source_identifier +
-          ": no usable rules were found.\n"
-          "外部规则来源 " +
-          source_identifier + " 无效：未找到可用规则。";
-      return false;
-    }
-    destination.insert(destination.end(),
-                       std::make_move_iterator(parsed.rules.begin()),
-                       std::make_move_iterator(parsed.rules.end()));
-  }
-  return true;
-}
-
-static std::string fetchContextName(FetchContext context) {
+std::string fetchContextName(FetchContext context) {
   switch (context) {
   case FetchContext::PublicRequest:
     return "public_request";
@@ -251,7 +179,7 @@ void prepareTargetTemplateArguments(
   }
 }
 
-static const ResolvedConversionResource *resolveOrPlanDependency(
+const ResolvedConversionResource *resolveOrPlanDependency(
     ConversionDependencyResolution *resolution,
     AsyncConversionResourceRequest request) {
   if (!resolution)
@@ -497,242 +425,29 @@ std::string buildExternalConfigFetchPlan(
              "无效请求：ruleprepend 与 ruleappend 不支持 script=true。";
     }
 
-    if (!dependency_resolution) {
-      std::string external_rule_error;
-      if (!fetchExternalRuleSources(rulePrependSources, "ruleprepend",
-                                    externalRuleFetchContext,
-                                    policy.execution().rule_prepend,
-                                    external_rule_error) ||
-          !fetchExternalRuleSources(ruleAppendSources, "ruleappend",
-                                    externalRuleFetchContext,
-                                    policy.execution().rule_append,
-                                    external_rule_error)) {
-        response.status_code = 400;
-        return external_rule_error;
-      }
-    } else {
-      const ProxyPolicy ruleset_proxy =
-          parseProxy(settings.proxyRuleset, settings.proxyBypass);
-      const string_icase_map no_cache_headers = {
-          {"Cache-Control", "no-cache, no-store, max-age=0"},
-          {"Pragma", "no-cache"}};
-      auto resolve_external_rules = [&](const string_array &sources,
-                                        ConversionResourceKind kind,
-                                        const std::string &field_name,
-                                        string_array &destination)
-          -> std::string {
-        for (size_t index = 0; index < sources.size(); ++index) {
-          const std::string source_identifier =
-              field_name + " source #" + std::to_string(index + 1);
-          const std::string lower_source = toLower(sources[index]);
-          if (!startsWith(lower_source, "http://") &&
-              !startsWith(lower_source, "https://")) {
-            return "Invalid external rule source " + source_identifier +
-                   ": only remote HTTP(S) URLs are supported; local paths "
-                   "and data URLs are not allowed.\n外部规则来源 " +
-                   source_identifier +
-                   " 无效：仅支持远程 HTTP(S) URL，不允许本地路径或 data "
-                   "URL。";
-          }
-          AsyncConversionResourceRequest request;
-          request.kind = kind;
-          request.source_index = index;
-          request.url = sources[index];
-          request.proxy = ruleset_proxy;
-          request.request_headers = no_cache_headers;
-          request.cache_ttl = 0;
-          request.context = externalRuleFetchContext;
-          const ResolvedConversionResource *resource =
-              resolveOrPlanDependency(dependency_resolution,
-                                      std::move(request));
-          if (!resource)
-            continue;
-          if (!resource->payload ||
-              resource->failure != AsyncFetchFailure::None ||
-              resource->payload->status_code < 200 ||
-              resource->payload->status_code >= 300 ||
-              resource->payload->content.empty()) {
-            writeLog(LOG_LEVEL_WARNING,
-                     "外部规则来源 " + source_identifier +
-                         " 拉取失败、HTTP 状态异常或内容为空，已跳过。");
-            continue;
-          }
-          ExternalRuleParseResult parsed_rules = parseExternalClashRules(
-              resource->payload->content, source_identifier,
-              ClashRuleTypes);
-          if (!parsed_rules.ok)
-            return std::move(parsed_rules.error);
-          if (parsed_rules.rules.empty())
-            return "Invalid external rule source " + source_identifier +
-                   ": no usable rules were found.\n外部规则来源 " +
-                   source_identifier + " 无效：未找到可用规则。";
-          destination.insert(
-              destination.end(),
-              std::make_move_iterator(parsed_rules.rules.begin()),
-              std::make_move_iterator(parsed_rules.rules.end()));
-        }
-        return {};
-      };
-      std::string external_rule_error = resolve_external_rules(
-          rulePrependSources, ConversionResourceKind::RulePrepend,
-          "ruleprepend", policy.execution().rule_prepend);
-      if (external_rule_error.empty())
-        external_rule_error = resolve_external_rules(
-            ruleAppendSources, ConversionResourceKind::RuleAppend,
-            "ruleappend", policy.execution().rule_append);
-      if (!external_rule_error.empty()) {
-        response.status_code = 400;
-        return external_rule_error;
-      }
+    std::string error = resolveExternalRules(
+        settings, externalRuleFetchContext, rulePrependSources,
+        ConversionResourceKind::RulePrepend, policy.execution().rule_prepend,
+        dependency_resolution);
+    if (error.empty())
+      error = resolveExternalRules(
+          settings, externalRuleFetchContext, ruleAppendSources,
+          ConversionResourceKind::RuleAppend, policy.execution().rule_append,
+          dependency_resolution);
+    if (!error.empty()) {
+      response.status_code = 400;
+      return error;
     }
   }
 
-  if (policy.generator.enable_rule_generator &&
-      !policy.generator.nodelist && !parsed.target_descriptor->simpleSubscription()) {
-    // Local rulesets have a deterministic operator/request-selected path.
-    // Reject unavailable files instead of returning a partial configuration;
-    // retain the historical handling of remote fetch failures and empty files.
-    for (size_t index = 0; index < policy.custom_rulesets.size(); ++index) {
-      std::string path = policy.custom_rulesets[index].Url;
-      if (path.find("[]") != std::string::npos)
-        continue;
-      for (const auto &type : RulesetTypes) {
-        if (startsWith(path, type.first)) {
-          path.erase(0, type.first.size());
-          break;
-        }
-      }
-      if (isLink(path) || startsWith(path, "data:"))
-        continue;
-      const bool trusted = isTrustedLocalResourcePath(path);
-      const bool allowed =
-          (trusted || isInScope(path)) &&
-          (!isPublicFetchRestricted(rulesetFetchContext) || trusted);
-      if (allowed && fileExist(path, !trusted) && fileReadable(path, !trusted))
-        continue;
-
-      response.status_code = plan.user_provided_external_config ? 400 : 500;
-      response.content_type = "text/plain; charset=utf-8";
-      response.headers["Cache-Control"] = "private, no-store";
-      writeLog(LOG_LEVEL_WARNING,
-               "RULESET_LOCAL_SOURCE_UNAVAILABLE source_index=" +
-                   std::to_string(index + 1) + " reason=" +
-                   (allowed ? "missing_or_unreadable" : "outside_allowed_scope") +
-                   " context=" + fetchContextName(rulesetFetchContext));
-      return "Local ruleset source #" + std::to_string(index + 1) +
-             " is missing, unreadable, or outside the allowed local "
-             "directories. Check the file path and base_path; no partial "
-             "configuration was generated.\n本地规则集来源 #" +
-             std::to_string(index + 1) +
-             " 不存在、不可读或超出允许的本地目录。请检查文件路径和 "
-             "base_path；本次未生成不完整的配置。";
-    }
-    auto refresh_mode = RulesetRefreshMode::FetchAll;
-    if (parsed.target_descriptor->kind == TargetKind::Stash)
-      refresh_mode = RulesetRefreshMode::PreferNativeStashProviders;
-    else if (parsed.target_descriptor->mihomo() &&
-             (!policy.generator.managed_config_prefix.empty() || policy.generator.clash_script))
-      refresh_mode = policy.generator.clash_classical_ruleset && !policy.generator.managed_config_prefix.empty()
-                         ? RulesetRefreshMode::PreferClashClassicalProviders
-                         : RulesetRefreshMode::PreferClashProviders;
-    // Cached rulesets below are addressed by position. Matching the count
-    // alone would pair reordered or replaced rules with the wrong content.
-    const bool reuse_cached_rulesets =
-        !settings.updateRulesetOnRequest && policy.custom_rulesets == settings.customRulesets &&
-        settings.rulesetsContent.size() == policy.custom_rulesets.size();
-    if (!dependency_resolution) {
-      if (reuse_cached_rulesets && refresh_mode != RulesetRefreshMode::PreferNativeStashProviders)
-        plan.ruleset_content = settings.rulesetsContent;
-      else
-        refreshRulesets(policy.custom_rulesets, plan.ruleset_content, rulesetFetchContext,
-                        refresh_mode, reuse_cached_rulesets ? &settings.rulesetsContent : nullptr);
-    } else {
-      plan.ruleset_content.clear();
-      plan.ruleset_content.reserve(policy.custom_rulesets.size());
-      const ProxyPolicy ruleset_proxy =
-          parseProxy(settings.proxyRuleset, settings.proxyBypass);
-      for (size_t index = 0; index < policy.custom_rulesets.size(); ++index) {
-        if (reuse_cached_rulesets) {
-          RulesetContent content = settings.rulesetsContent[index];
-          content.delivery = rulesetDelivery(refresh_mode, content.rule_type, content.rule_path, content.options);
-          if (content.delivery == RulesetDelivery::ServerFetched && !content.resolved_content) {
-            AsyncConversionResourceRequest request;
-            request.kind = ConversionResourceKind::Ruleset;
-            request.source_index = index;
-            request.url = content.rule_path;
-            request.proxy = ruleset_proxy;
-            request.cache_ttl = static_cast<unsigned int>(
-                std::max(0, settings.cacheRuleset));
-            request.context = rulesetFetchContext;
-            request.preloaded_content = content.rule_content;
-            const ResolvedConversionResource *resource =
-                resolveOrPlanDependency(dependency_resolution,
-                                        std::move(request));
-            content.resolved_content = std::make_shared<const std::string>(
-                resource && resource->payload &&
-                        resource->failure == AsyncFetchFailure::None
-                    ? resource->payload->content
-                    : std::string());
-          }
-          plan.ruleset_content.emplace_back(std::move(content));
-          continue;
-        }
-        const RulesetConfig &configured = policy.custom_rulesets[index];
-        RulesetContent content;
-        content.rule_group = configured.Group;
-        content.rule_path_typed = configured.Url;
-        content.update_interval = configured.Interval;
-        content.options = configured.Options;
-
-        const size_t inline_position = configured.Url.find("[]");
-        if (inline_position != std::string::npos) {
-          content.rule_type = RULESET_SURGE;
-          content.resolved_content = std::make_shared<const std::string>(
-              configured.Url.substr(inline_position));
-          plan.ruleset_content.emplace_back(std::move(content));
-          continue;
-        }
-
-        content.rule_path = configured.Url;
-        auto type = std::find_if(
-            RulesetTypes.begin(), RulesetTypes.end(),
-            [&](const auto &entry) {
-              return startsWith(content.rule_path, entry.first);
-            });
-        if (type != RulesetTypes.end()) {
-          content.rule_path.erase(0, type->first.size());
-          content.rule_type = type->second;
-        } else {
-          content.rule_type = RULESET_SURGE;
-        }
-        if (content.options.no_resolve &&
-            content.rule_type != RULESET_CLASH_IPCIDR) {
-          writeLog(LOG_LEVEL_WARNING,
-                   "规则集选项 no-resolve 仅适用于 clash-ipcidr，已对策略组 '" +
-                       content.rule_group + "' 安全忽略。");
-        }
-        content.delivery = rulesetDelivery(refresh_mode, content.rule_type, content.rule_path, content.options);
-        if (content.delivery == RulesetDelivery::ServerFetched) {
-          AsyncConversionResourceRequest request;
-          request.kind = ConversionResourceKind::Ruleset;
-          request.source_index = index;
-          request.url = content.rule_path;
-          request.proxy = ruleset_proxy;
-          request.cache_ttl = static_cast<unsigned int>(
-              std::max(0, settings.cacheRuleset));
-          request.context = rulesetFetchContext;
-          const ResolvedConversionResource *resource =
-              resolveOrPlanDependency(dependency_resolution,
-                                      std::move(request));
-          content.resolved_content = std::make_shared<const std::string>(
-              resource && resource->payload &&
-                      resource->failure == AsyncFetchFailure::None
-                  ? resource->payload->content
-                  : std::string());
-        }
-        plan.ruleset_content.emplace_back(std::move(content));
-      }
-    }
+  const PolicyView view = policy.view();
+  if (view.target.enable_rule_generator && !view.target.nodelist &&
+      !parsed.target_descriptor->simpleSubscription()) {
+    std::string error = resolveRuleResources(
+        settings, parsed.target_descriptor->kind, view, rulesetFetchContext,
+        plan, response, dependency_resolution);
+    if (!error.empty())
+      return error;
   }
 
   // Only the selected target needs a base. Record unresolved work here

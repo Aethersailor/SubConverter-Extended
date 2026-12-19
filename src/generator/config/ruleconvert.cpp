@@ -16,6 +16,7 @@
 #include "handler/settings.h"
 #include "handler/settings_view.h"
 #include "parser/mihomo_bridge.h"
+#include "policy/rule_projection.h"
 #include "server/socket.h"
 #include "utils/base64/base64.h"
 #include "utils/bounded_output.h"
@@ -564,20 +565,10 @@ bool inferStashNativeRulesetContract(const RulesetContent &ruleset,
         !startsWith(ruleset.rule_path, "http://")))
         return false;
 
-    switch(ruleset.rule_type)
-    {
-    case RULESET_CLASH_DOMAIN:
-        contract.behavior = "domain";
-        break;
-    case RULESET_CLASH_IPCIDR:
-        contract.behavior = "ipcidr";
-        break;
-    case RULESET_CLASH_CLASSICAL:
-        contract.behavior = "classical";
-        break;
-    default:
+    const auto behavior = subscription::clashRulesetBehavior(ruleset.rule_type);
+    if(!behavior)
         return false;
-    }
+    contract.behavior = behavior;
 
     std::string path = ruleset.rule_path;
     const size_t query = path.find_first_of("?#");
@@ -1011,6 +1002,18 @@ std::string rulesetToClashStr(YAML::Node &base_rule, std::vector<RulesetContent>
     return output_content;
 }
 
+static subscription::IniRulePath resolveIniRulePath(const subscription::IniRuleTarget &target,
+                                                    const RulesetContent &source)
+{
+    using Path = subscription::IniRulePath;
+    // Native QuanX links take precedence even when the path names a local file.
+    if(target.nativeQuanX(source.rule_type) && isLink(source.rule_path))
+        return Path::Link;
+    if(fileExist(source.rule_path))
+        return Path::Local;
+    return isLink(source.rule_path) ? Path::Link : Path::Missing;
+}
+
 void rulesetToSurge(INIReader &base_rule, std::vector<RulesetContent> &ruleset_content_array,
                     int surge_ver, bool overwrite_original_rules, const std::string &remote_path_prefix,
                     RuleConversionStats *stats, size_t max_output_bytes)
@@ -1022,41 +1025,20 @@ void rulesetToSurge(INIReader &base_rule, std::vector<RulesetContent> &ruleset_c
     string_array allRules;
     const size_t max_allowed_rules = effectiveSettings().maxAllowedRules;
 
-    switch(surge_ver) //other version: -3 for Surfboard, -4 for Loon
-    {
-    case 0:
-        base_rule.set_current_section("RoutingRule"); //Mellow
-        break;
-    case -1:
-        base_rule.set_current_section("filter_local"); //Quantumult X
-        break;
-    case -2:
-        base_rule.set_current_section("TCP"); //Quantumult
-        break;
-    default:
-        base_rule.set_current_section("Rule");
-    }
-
+    using Action = subscription::IniRuleAction;
+    const auto target = subscription::iniRuleTarget(surge_ver);
+    base_rule.set_current_section(target.section);
     if(overwrite_original_rules)
     {
         base_rule.erase_section();
-        switch(surge_ver)
-        {
-        case -1:
-            base_rule.erase_section("filter_remote");
-            break;
-        case -4:
-            base_rule.erase_section("Remote Rule");
-            break;
-        default:
-            break;
-        }
+        if(target.remote_section)
+            base_rule.erase_section(target.remote_section);
     }
 
-    const bool quantumult = surge_ver == -1 || surge_ver == -2;
+    const bool quantumult = target.quantumult();
     const auto &rule_types = quantumult ? QuanXRuleTypes :
-                             surge_ver == -3 ? SurfRuleTypes :
-                             surge_ver > 2 ? SurgeRuleTypes : Surge2RuleTypes;
+                             target.kind == subscription::TargetKind::Surfboard ? SurfRuleTypes :
+                             target.surge_rule_sets ? SurgeRuleTypes : Surge2RuleTypes;
     string_view_array temp;
     for(const RulesetContent &x : ruleset_content_array)
     {
@@ -1078,48 +1060,42 @@ void rulesetToSurge(INIReader &base_rule, std::vector<RulesetContent> &ruleset_c
             continue;
         }
 
-        if(surge_ver == -1 && x.rule_type == RULESET_QUANX && isLink(rule_path))
-        {
-            strLine = rule_path + ", tag=" + rule_group + ", force-policy=" + rule_group + ", enabled=true";
-            base_rule.set("filter_remote", "{NONAME}", strLine);
-            local_stats.add();
+        const auto action = target.project(x.rule_type, resolveIniRulePath(target, x),
+                                           !remote_path_prefix.empty());
+        if(action == Action::Skip)
             continue;
-        }
-        const bool local = fileExist(rule_path);
-        if(!local && !isLink(rule_path))
-            continue;
-        const bool native_remote = !local && x.rule_type == RULESET_SURGE;
-        if(surge_ver > 2 && (native_remote || !remote_path_prefix.empty()))
+        if(action == Action::Direct || action == Action::Managed)
         {
-            if(native_remote)
-                strLine = "RULE-SET," + rule_path + "," + rule_group;
+            if(target.kind == subscription::TargetKind::QuanX)
+            {
+                if(action == Action::Direct)
+                    strLine = rule_path + ", tag=" + rule_group + ", force-policy=" + rule_group + ", enabled=true";
+                else
+                    strLine = remote_path_prefix + "/getruleset?type=2&url=" + urlSafeBase64Encode(rule_path_typed) +
+                              "&group=" + urlSafeBase64Encode(rule_group) + ", tag=" + rule_group + ", enabled=true";
+            }
             else
-                strLine = "RULE-SET," + remote_path_prefix + "/getruleset?type=1&url=" + urlSafeBase64Encode(rule_path_typed) + "," + rule_group;
-            if(x.update_interval)
-                strLine += ",update-interval=" + std::to_string(x.update_interval);
-            allRules.emplace_back(std::move(strLine));
-            local_stats.add();
-            continue;
-        }
-        if(surge_ver == -1 && !remote_path_prefix.empty())
-        {
-            strLine = remote_path_prefix + "/getruleset?type=2&url=" + urlSafeBase64Encode(rule_path_typed) + "&group=" + urlSafeBase64Encode(rule_group);
-            strLine += ", tag=" + rule_group + ", enabled=true";
-            base_rule.set("filter_remote", "{NONAME}", strLine);
-            local_stats.add();
-            continue;
-        }
-        if(surge_ver == -4 && (!local || !remote_path_prefix.empty()))
-        {
-            strLine = local ? remote_path_prefix + "/getruleset?type=1&url=" + urlSafeBase64Encode(rule_path_typed) + "," + rule_group
-                            : rule_path + "," + rule_group;
-            base_rule.set("Remote Rule", "{NONAME}", strLine);
+            {
+                if(target.surge_rule_sets)
+                    strLine = "RULE-SET,";
+                if(action == Action::Direct)
+                    strLine += rule_path;
+                else
+                    strLine += remote_path_prefix + "/getruleset?type=1&url=" + urlSafeBase64Encode(rule_path_typed);
+                strLine += "," + rule_group;
+                if(target.surge_rule_sets && x.update_interval)
+                    strLine += ",update-interval=" + std::to_string(x.update_interval);
+            }
+            if(target.remote_section)
+                base_rule.set(target.remote_section, "{NONAME}", strLine);
+            else
+                allRules.emplace_back(std::move(strLine));
             local_stats.add();
             continue;
         }
 
         std::string content = materializeInlineRuleset(x, max_output_bytes,
-            {.domain_regex = false, .ipv6 = surge_ver != -2});
+            {.domain_regex = false, .ipv6 = target.ipv6()});
         if(content.empty())
         {
             writeLog(LOG_LEVEL_WARNING, "获取规则集失败或规则集为空：'" + x.rule_path + "'。");
@@ -1133,10 +1109,10 @@ void rulesetToSurge(INIReader &base_rule, std::vector<RulesetContent> &ruleset_c
             checkpoint.complete();
             if(!prepareRuleLine(strLine))
                 continue;
-            if(surge_ver == -2 && strLine.starts_with("IP-CIDR6"))
+            if(!target.ipv6() && strLine.starts_with("IP-CIDR6"))
                 continue;
             stripRulesetComment(strLine);
-            if(surge_ver > 2 && x.rule_type == RULESET_CLASH_CLASSICAL)
+            if(target.surge_rule_sets && x.rule_type == RULESET_CLASH_CLASSICAL)
             {
                 // Classical payloads carry no policy. Match exact types so that
                 // DOMAIN-REGEX cannot pass as DOMAIN and lose embedded commas.
