@@ -88,6 +88,18 @@ curl --get 'http://127.0.0.1:25500/v2/sub' \
 
 用 `explain=true` 查看生效策略、组类型映射数、跳过的组数和调整的探测配置数。`/inspect` 接受带路径的新版请求。仅粘贴查询字符串时，诊断台继续使用 `/sub`。托管配置默认回到原请求入口更新，明确传入的 `profile_data` 仍有优先权。请求参数会出现在托管地址中，分享配置和日志前应移除私人订阅和访问凭据。
 
+### 查看实际转换结果
+
+在上面的请求中增加 `--data-urlencode 'explain=true'`，或者在 `/inspect` 粘贴完整的新版请求。诊断会执行生成器并抑制上传。只有新版入口的成功诊断包含 `policy_plan`。三个数组的 `index` 均从 0 开始，按输入顺序排列。这里不返回原始订阅地址、标签、组名或筛选表达式。
+
+| 数组 | 如何解读 |
+|---|---|
+| `sources` | 每项对应 `url` 中的一个来源，序号取导入展开前的位置。`delivery` 为 `client` 时由客户端更新，`parse` 交给节点解析器，`import` 展开来源列表。`parser-input` 也可能包含随后识别出的订阅。整体回退原因见 `mode.remote_subscription_reason`。 |
+| `groups` | `action` 说明类型是否原生支持、映射、跳过或未启用。`planned_type` 和 `emitted_type` 分别为计划类型和实际生成形式。组只有一项时可能降为 `static` 或折叠为 `builtin`。`probe_adjusted` 包含这类运行期变化带来的探测选项损失。原有 `adjusted_probes` 汇总仍只统计规划时已知的调整。 |
+| `rules` | `acquisition` 说明输入由服务端读取（含本地文件）、交给客户端、使用内联值或未启用。`emitted` 列出实际写出的内联规则 `inline`、展开规则 `expanded`、原生引用 `direct` 和托管引用 `managed`。一个来源可同时产生多种形式。空数组表示该输入未写出规则，例如被过滤或已达到规则数量上限。 |
+
+`local_members` 包含组引用和内置动作，按自动兜底前的结果统计。`remote_references` 是客户端引用的资源数。若组有远程引用，`membership` 为 `dynamic` 或 `mixed`，实际节点数要等客户端更新后才能确定。选择结果为空时可用 `fallback` 查看生成器是否填入了 `DIRECT` 或全部节点。
+
 ### 文档结构
 
 策略为单份 YAML，根字段为 `apiVersion: sce/v1`、`kind: Policy`、必填的 `groups` 及可选的 `rules`、`targets`、`compatibility`。策略本身不执行 Inja、脚本或导入。客户端基础模板仍按原流程渲染。文档及组名引用累计展开量分别限 1 MiB，YAML 最多 65,536 个节点、五层集合。未知或重复字段、空值、自定义标签、锚点、别名、循环或缺失的组引用都会被拒绝。整数和布尔值使用未加引号的十进制数和 `true` / `false`。

@@ -652,6 +652,40 @@
             min-width: 760px;
         }
 
+        #policy-section summary {
+            padding: 10px 0;
+            font-size: 0.92rem;
+            font-weight: 600;
+            cursor: pointer;
+        }
+
+        #policy-section p {
+            color: var(--text-secondary);
+            font-size: 0.86rem;
+            line-height: 1.5;
+            margin-bottom: 6px;
+        }
+
+        #policy-section .table-wrap {
+            max-height: 320px;
+            margin-bottom: 8px;
+        }
+
+        #policy-section table {
+            min-width: 0;
+        }
+
+        #policy-section th {
+            position: sticky;
+            top: 0;
+            background: var(--container-bg);
+            backdrop-filter: blur(12px);
+        }
+
+        #policy-section td {
+            white-space: pre-line;
+        }
+
         .status-text {
             color: var(--text-primary);
             font-weight: 700;
@@ -737,6 +771,33 @@
 
             .summary-grid {
                 grid-template-columns: repeat(2, minmax(0, 1fr));
+            }
+
+            #policy-section thead {
+                display: none;
+            }
+
+            #policy-section tr {
+                display: block;
+                padding: 8px 12px;
+            }
+
+            #policy-section tr + tr {
+                border-top: 1px solid var(--info-block-border);
+            }
+
+            #policy-section td {
+                display: grid;
+                grid-template-columns: 38% 1fr;
+                gap: 8px;
+                padding: 3px 0;
+                border: 0;
+            }
+
+            #policy-section td::before {
+                content: attr(data-label);
+                color: var(--text-muted);
+                font-size: 0.82rem;
             }
 
             .toolbar {
@@ -903,6 +964,33 @@
             <div class="state-line" id="state-line"></div>
         </section>
 
+        <section class="section" id="policy-section" hidden>
+            <div class="section-title">
+                <span data-lang="en">Policy plan</span>
+                <span data-lang="zh">策略计划</span>
+            </div>
+            <p>
+                <span data-lang="en">Each list follows input order, starting at 0.</span>
+                <span data-lang="zh">各列表按输入顺序排列，序号从 0 开始。</span>
+            </p>
+            <details id="policy-sources">
+                <summary></summary>
+                <div class="table-wrap"><table></table></div>
+            </details>
+            <details id="policy-groups">
+                <summary></summary>
+                <p>
+                    <span data-lang="en">Local members are counted before fallback and include group references and built-in policies. Remote references point to resources the client loads dynamically.</span>
+                    <span data-lang="zh">本地成员按兜底前统计，含组引用和内置策略。远程引用指向客户端动态加载的资源。</span>
+                </p>
+                <div class="table-wrap"><table></table></div>
+            </details>
+            <details id="policy-rules">
+                <summary></summary>
+                <div class="table-wrap"><table></table></div>
+            </details>
+        </section>
+
         <section class="section" id="parameter-section" hidden>
             <div class="section-title">
                 <span data-lang="en">Parameters</span>
@@ -1002,6 +1090,7 @@
             var sampleButton = document.getElementById("sample-button");
             var clearButton = document.getElementById("clear-button");
             var summarySection = document.getElementById("summary-section");
+            var policySection = document.getElementById("policy-section");
             var parameterSection = document.getElementById("parameter-section");
             var configSection = document.getElementById("config-section");
             var providerSection = document.getElementById("provider-section");
@@ -1321,6 +1410,7 @@
                 lastReport = null;
                 lastRequestId = requestId || "";
                 summarySection.hidden = true;
+                policySection.hidden = true;
                 parameterSection.hidden = true;
                 configSection.hidden = true;
                 providerSection.hidden = true;
@@ -1352,6 +1442,105 @@
                 }
                 cell.textContent = value === undefined || value === null || value === "" ? "-" : String(value);
                 row.appendChild(cell);
+            }
+
+            function renderPlanTable(id, title, entries, columns, cells) {
+                var section = document.getElementById(id);
+                var table = section.querySelector("table");
+                table.textContent = "";
+                section.hidden = !Array.isArray(entries) || !entries.length;
+                if (section.hidden) {
+                    return;
+                }
+                section.querySelector("summary").textContent = title + " (" + entries.length + ")";
+                table.setAttribute("aria-label", title);
+                var header = table.createTHead().insertRow();
+                var titles = ["#"].concat(columns);
+                titles.forEach(function (column) {
+                    var th = document.createElement("th");
+                    th.textContent = column;
+                    header.appendChild(th);
+                });
+                var body = table.createTBody();
+                entries.forEach(function (entry) {
+                    var item = entry || {};
+                    var row = body.insertRow();
+                    [planCount(item.index)].concat(cells(item)).forEach(function (value, index) {
+                        appendCell(row, value, index === 0 ? "status-text" : "");
+                        row.lastChild.dataset.label = titles[index];
+                    });
+                });
+            }
+
+            function planCount(value) {
+                return Number.isSafeInteger(value) && value >= 0 ? String(value) : "-";
+            }
+
+            function renderPolicyPlan(plan) {
+                policySection.hidden = true;
+                if (!plan || plan.schema !== "sce/v1") {
+                    return;
+                }
+                var labels = {
+                    "parser-input": text("Parser input", "解析器输入"),
+                    "http-proxy": text("HTTP proxy", "HTTP 代理"),
+                    subscription: text("Remote subscription", "远程订阅"),
+                    "inline-subscription": text("Inline subscription", "内联订阅"),
+                    unknown: text("Unknown", "未知"),
+                    import: text("Import", "导入"),
+                    client: text("Client fetch", "客户端获取"),
+                    parse: text("Server parsing", "服务端解析"),
+                    native: text("Native", "原生支持"),
+                    mapped: text("Mapped", "类型映射"),
+                    skipped: text("Skipped", "已跳过"),
+                    inactive: text("Inactive", "未启用"),
+                    mixed: text("Mixed", "混合"),
+                    local: text("Local only", "仅本地"),
+                    dynamic: text("Dynamic", "动态"),
+                    empty: text("Empty", "空组"),
+                    "all-nodes": text("All nodes", "全部节点"),
+                    none: text("None", "无"),
+                    ruleset: text("Ruleset", "规则集"),
+                    final: text("Final rule", "兜底规则"),
+                    server: text("Server fetch", "服务端获取"),
+                    inline: text("Inline", "内联"),
+                    direct: text("Original link", "原始链接"),
+                    managed: text("Managed link", "托管链接"),
+                    expanded: text("Expanded rules", "展开规则")
+                };
+                function label(value) {
+                    return typeof value === "string" && Object.prototype.hasOwnProperty.call(labels, value) ? labels[value] : "-";
+                }
+                var groupTypes = ["select", "url-test", "fallback", "load-balance", "relay", "ssid", "smart",
+                    "static", "builtin", "wifi", "auto", "balance, round-robin", "url-latency-benchmark",
+                    "available", "round-robin", "latency", "selector", "urltest"];
+                function groupType(value) {
+                    return groupTypes.includes(value) ? value : "-";
+                }
+
+                renderPlanTable("policy-sources", text("Sources", "输入源"), plan.sources,
+                    [text("Type", "类型"), text("Delivery", "处理方式")], function (item) {
+                        return [label(item.kind), label(item.delivery)];
+                    });
+                renderPlanTable("policy-groups", text("Policy groups", "策略组"), plan.groups,
+                    [text("Input → plan → output", "输入 → 计划 → 输出"), text("Action", "处理方式"),
+                        text("Selectors", "选择器数"), text("Members", "成员构成"), text("Fallback", "兜底")], function (item) {
+                        var types = [item.input_type, item.planned_type, item.emitted_type].map(groupType);
+                        var action = label(item.action);
+                        if (item.probe_adjusted === true) {
+                            action += text("\nProbe adjusted", "\n探测参数已调整");
+                        }
+                        var members = label(item.membership) + "\n" + text("Local ", "本地 ") + planCount(item.local_members)
+                            + text(" · Remote refs ", " · 远程引用 ") + planCount(item.remote_references);
+                        return [types.join(" → "), action, planCount(item.selectors), members,
+                            item.fallback === "direct" ? "DIRECT" : label(item.fallback)];
+                    });
+                renderPlanTable("policy-rules", text("Rules", "规则"), plan.rules,
+                    [text("Type", "类型"), text("Acquisition", "获取方式"), text("Output", "输出")], function (item) {
+                        var emitted = Array.isArray(item.emitted) ? item.emitted.map(label) : [];
+                        return [label(item.kind), label(item.acquisition), emitted.join(" · ") || text("No output", "未输出")];
+                    });
+                policySection.hidden = !policySection.querySelector("details:not([hidden])");
             }
 
             function renderParameters(parameters) {
@@ -1490,6 +1679,7 @@
                     stateLine.appendChild(tag(text("upload suppressed", "上传已抑制"), "warn"));
                 }
 
+                renderPolicyPlan(report.policy_plan);
                 renderParameters(parameters);
                 renderEffectiveConfig(effectiveConfig);
                 renderProviders(providers);
@@ -1550,6 +1740,7 @@
                 input.value = "";
                 updateResolvedUrl();
                 summarySection.hidden = true;
+                policySection.hidden = true;
                 parameterSection.hidden = true;
                 configSection.hidden = true;
                 providerSection.hidden = true;
