@@ -45,6 +45,7 @@ if [ -n "${BUILD_DATE}" ]; then
   sed -i "s/#define BUILD_DATE \"\"/#define BUILD_DATE \"${BUILD_DATE}\"/" src/version.h || true
 fi
 
+# The bridge and native dependencies only meet at the application configure step.
 (
   cd bridge
   go mod download
@@ -53,7 +54,9 @@ fi
     go build -trimpath -ldflags="-s -w" -o "${WORK_DIR}/subconverter-update.exe" ./cmd/portable-updater
   CGO_ENABLED=1 GOOS=windows GOARCH=amd64 CC=gcc \
     go build -trimpath -buildmode=c-archive -ldflags="-s -w" -o libmihomo.a .
-)
+) &
+bridge_pid=$!
+trap 'wait "$bridge_pid" || true' EXIT
 
 checkout_dependency \
   https://github.com/ftk/quickjspp.git "${QUICKJSPP_REF}" "${WORK_DIR}/quickjspp" true
@@ -81,6 +84,8 @@ checkout_dependency \
   https://github.com/ToruNiina/toml11.git "${TOML11_REF}" "${WORK_DIR}/toml11"
 cp -a "${WORK_DIR}/toml11/include/." "${DEPS_DIR}/include/"
 
+trap - EXIT
+wait "$bridge_pid"
 cmake -S "${ROOT}" -B "${BUILD_DIR}" -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_PREFIX_PATH="${DEPS_DIR};/ucrt64" \

@@ -97,9 +97,6 @@ ARG ARM_TRIPLET
 ARG ARM_CPU_FLAGS
 
 ARG THREADS="4"
-ARG SHA=""
-ARG VERSION="dev"
-ARG BUILD_DATE=""
 ARG REFRESH_HEADERS=false
 ARG SOURCE_DEPS_CACHE_BUST=stable
 ARG QUICKJSPP_REF
@@ -207,6 +204,9 @@ RUN set -xe && \
       echo "Using committed header libraries"; \
     fi
 
+ARG SHA=""
+ARG VERSION="dev"
+ARG BUILD_DATE=""
 RUN set -xe && \
     BUILD_ID="$(printf '%.7s' "${SHA}")" && \
     [ -n "${BUILD_ID}" ] && sed -i "s/#define BUILD_ID \"\"/#define BUILD_ID \"${BUILD_ID}\"/ " src/version.h || true && \

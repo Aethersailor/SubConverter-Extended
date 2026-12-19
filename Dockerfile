@@ -89,13 +89,13 @@ RUN set -xe && \
 
 RUN ls -lh libmihomo.so libmihomo.h subconverter-update
 
+# Dev CI overrides this empty stage with a local Buildx context.
+FROM scratch AS ccache-seed
+
 # ========== C++ BUILD STAGE ==========
 # 使用 Debian (glibc) 编译，运行时再搬运依赖到 Alpine
 FROM ${DEBIAN_IMAGE} AS builder
 ARG THREADS="4"
-ARG SHA=""
-ARG VERSION="dev"
-ARG BUILD_DATE=""
 ARG REFRESH_HEADERS=false
 ARG SOURCE_DEPS_CACHE_BUST=stable
 ARG QUICKJSPP_REF
@@ -196,6 +196,9 @@ RUN set -xe && \
 
 RUN python3 scripts/ci/patch_quickjspp_allocator.py include/quickjspp.hpp
 
+ARG SHA=""
+ARG VERSION="dev"
+ARG BUILD_DATE=""
 RUN set -xe && \
     BUILD_ID="$(printf '%.7s' "${SHA}")" && \
     [ -n "${BUILD_ID}" ] && sed -i "s/#define BUILD_ID \"\"/#define BUILD_ID \"${BUILD_ID}\"/ " src/version.h || true && \
@@ -215,10 +218,14 @@ RUN set -xe && \
     -DCMAKE_POSITION_INDEPENDENT_CODE=OFF \
     .
 
+COPY --from=ccache-seed / /tmp/ccache/
+# Hash preprocessed inputs, including generated headers and system headers.
 RUN export PATH="/usr/lib/ccache:$PATH" && \
     export CCACHE_DIR=/tmp/ccache && \
     export CCACHE_COMPILERCHECK=content && \
-    ninja -j ${THREADS}
+    export CCACHE_EXTRAFILES="$(g++ -print-prog-name=cc1plus):/usr/bin/as" && \
+    export CCACHE_NODIRECT=1 CCACHE_MAXSIZE=64M && \
+    ccache --zero-stats && ninja -j ${THREADS} && ccache --show-stats
 
 # 收集 glibc 运行时依赖（动态探测，避免固定版本）
 RUN set -xe && \
@@ -271,6 +278,9 @@ COPY --from=builder /src/src/parser/mihomo_schemes.h /src/src/parser/mihomo_sche
 COPY --from=builder /src/src/parser/param_compat.h /src/src/parser/param_compat.h
 COPY --from=builder /src/include /src/include
 CMD ["/src/subconverter"]
+
+FROM ci-export AS ci-export-with-cache
+COPY --from=builder /tmp/ccache/ /ccache/
 
 # ========== FINAL STAGE ==========
 # Alpine 运行时 + 搬运 glibc 依赖（不固定版本）

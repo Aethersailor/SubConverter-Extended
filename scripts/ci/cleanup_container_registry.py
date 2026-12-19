@@ -17,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode, urlparse
@@ -245,30 +246,35 @@ class GhcrManifestClient:
             raise CleanupError(f"GHCR returned invalid manifest metadata for {reference}")
         return digest, data
 
+    def manifests(self, references: list[str]) -> list[tuple[str, dict[str, Any]]]:
+        # Parallelize GETs only. Each verification pass must read the registry
+        # again, and a failed lookup must abort the pass before any deletion.
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            return list(pool.map(self.manifest, references))
+
     def reachable(self, allowed_tags: list[str]) -> set[str]:
         reachable: set[str] = set()
-        queue = list(allowed_tags)
-        while queue:
-            reference = queue.pop()
-            if DIGEST_RE.fullmatch(reference) and reference in reachable:
-                continue
-            digest, manifest = self.manifest(reference)
-            if digest in reachable:
-                continue
-            reachable.add(digest)
-            children = manifest.get("manifests", [])
-            if children is None:
-                children = []
-            if not isinstance(children, list):
-                raise CleanupError("GHCR returned an invalid manifest index")
-            for child in children:
-                child_digest = child.get("digest", "") if isinstance(child, dict) else ""
-                if not isinstance(child_digest, str) or not DIGEST_RE.fullmatch(
-                    child_digest
-                ):
-                    raise CleanupError("GHCR returned an invalid child digest")
-                if child_digest not in reachable:
-                    queue.append(child_digest)
+        pending = set(allowed_tags)
+        while pending:
+            batch = self.manifests(sorted(pending))
+            pending.clear()
+            for digest, manifest in batch:
+                if digest in reachable:
+                    continue
+                reachable.add(digest)
+                children = manifest.get("manifests")
+                if children is None:
+                    continue
+                if not isinstance(children, list):
+                    raise CleanupError("GHCR returned an invalid manifest index")
+                for child in children:
+                    child_digest = child.get("digest", "") if isinstance(child, dict) else ""
+                    if not isinstance(child_digest, str) or not DIGEST_RE.fullmatch(
+                        child_digest
+                    ):
+                        raise CleanupError("GHCR returned an invalid child digest")
+                    pending.add(child_digest)
+            pending.difference_update(reachable)
         return reachable
 
 
@@ -277,7 +283,8 @@ def all_package_tags(versions: list[dict[str, Any]]) -> set[str]:
 
 
 def allowed_snapshot(client: GhcrManifestClient, tags: set[str]) -> dict[str, str]:
-    return {tag: client.manifest(tag)[0] for tag in sorted(tags) if ALLOWED_TAG_RE.fullmatch(tag)}
+    allowed = sorted(tag for tag in tags if ALLOWED_TAG_RE.fullmatch(tag))
+    return {tag: digest for tag, (digest, _) in zip(allowed, client.manifests(allowed), strict=True)}
 
 
 def ensure_known_tags(tags: set[str]) -> None:

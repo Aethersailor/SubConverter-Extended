@@ -49,6 +49,22 @@ configure() {
     -DCMAKE_BUILD_TYPE=MinSizeRel -DCMAKE_POSITION_INDEPENDENT_CODE=ON "$@"
 }
 
+# Build the Go archive while the native libraries are being configured and built.
+(
+  cd /src
+  cp bridge/mihomo_schemes.h bridge/param_compat.h src/parser/
+  python3 scripts/ci/patch_quickjspp_allocator.py include/quickjspp.hpp
+  sed -i "s/#define BUILD_ID \"\"/#define BUILD_ID \"${SHA:0:7}\"/; \
+    s/#define VERSION \"dev\"/#define VERSION \"$VERSION\"/; \
+    s/#define BUILD_DATE \"\"/#define BUILD_DATE \"$BUILD_DATE\"/" src/version.h
+  cd bridge
+  rm -f libmihomo.so
+  CGO_ENABLED=1 GOOS=linux go build -mod=readonly -trimpath -ldflags='-s -w' -buildmode=c-archive -o libmihomo.a .
+  # Hand the Go initializer to openwrt/go_start.cpp instead of the musl loader.
+  "$host-objcopy" --rename-section .init_array=sce_go_init libmihomo.a
+) &
+bridge_pid=$!
+
 # Link against the same PCRE2 SONAME supplied by OpenWrt's libpcre2 package.
 configure pcre "$src"/pcre2-* -DBUILD_SHARED_LIBS=ON -DPCRE2_BUILD_PCRE2GREP=OFF -DPCRE2_BUILD_TESTS=OFF
 ninja -C pcre -j "$threads" pcre2-8-shared
@@ -102,19 +118,7 @@ ninja -C quick -j "$threads" quickjs
 configure cron "$src/libcron/libcron"
 ninja -C cron -j "$threads" libcron
 ln -s /usr/include/boost /usr/include/rapidjson "$prefix/include/"
-(
-  cd /src
-  cp bridge/mihomo_schemes.h bridge/param_compat.h src/parser/
-  python3 scripts/ci/patch_quickjspp_allocator.py include/quickjspp.hpp
-  sed -i "s/#define BUILD_ID \"\"/#define BUILD_ID \"${SHA:0:7}\"/; \
-    s/#define VERSION \"dev\"/#define VERSION \"$VERSION\"/; \
-    s/#define BUILD_DATE \"\"/#define BUILD_DATE \"$BUILD_DATE\"/" src/version.h
-  cd bridge
-  rm -f libmihomo.so
-  CGO_ENABLED=1 GOOS=linux go build -mod=readonly -trimpath -ldflags='-s -w' -buildmode=c-archive -o libmihomo.a .
-  # Hand the Go initializer to openwrt/go_start.cpp instead of the musl loader.
-  "$host-objcopy" --rename-section .init_array=sce_go_init libmihomo.a
-)
+wait "$bridge_pid"
 # The ARMv5 SDK's static atomic locks require text relocations that musl
 # cannot apply when launching a PIE through its ELF interpreter.
 atomic_flags="-Wl,-Bstatic -latomic -Wl,-Bdynamic"
