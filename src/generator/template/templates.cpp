@@ -499,13 +499,18 @@ int render_template(const std::string &content, const template_args &vars,
         {
             throw inja::FileError(e.what());
         }
-        const bool allowed = absolute_scope.empty()
+#ifdef NO_WEBGET
+        // The standalone library has no server policy or file provider.
+        // Keep include rejection at parse time without linking those services.
+        constexpr bool allowed = false;
+#else
+        const bool in_scope = absolute_scope.empty()
             ? isInScope(absolute_path)
             : isPathInScope(absolute_path, absolute_scope);
-        if(!allowed ||
-           (isPublicFetchRestricted(context) &&
-            !isTrustedLocalResourcePath(absolute_path)) ||
-           !fileExist(absolute_path, false))
+        const bool allowed = in_scope &&
+            (!isPublicFetchRestricted(context) || isTrustedLocalResourcePath(absolute_path));
+#endif
+        if(!allowed || !fileExist(absolute_path, false))
             throw inja::FileError("access denied when trying to include '" + template_name + "': out of scope");
         return env.parse(fileGet(absolute_path, absolute_scope.empty()));
     });
