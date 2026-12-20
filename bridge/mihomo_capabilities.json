@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "module": "github.com/metacubex/mihomo",
-  "module_version": "v1.19.35",
+  "module_version": "v1.19.36-0.20261216132737-148bb6b3c8cc",
   "schemes": [
     "hysteria",
     "hysteria2",
@@ -1642,6 +1642,10 @@
         "kind": "string",
         "required": false
       },
+      "conns": {
+        "kind": "int",
+        "required": false
+      },
       "custom-table": {
         "kind": "string",
         "required": false
@@ -1706,11 +1710,7 @@
         "kind": "string",
         "required": false
       },
-      "padding-max": {
-        "kind": "int",
-        "required": false
-      },
-      "padding-min": {
+      "padding-rate": {
         "kind": "int",
         "required": false
       },
@@ -1730,6 +1730,10 @@
         "kind": "string",
         "required": true
       },
+      "server-key": {
+        "kind": "string",
+        "required": false
+      },
       "table-type": {
         "kind": "string",
         "required": false
@@ -1737,11 +1741,19 @@
       "tfo": {
         "kind": "bool",
         "required": false
+      },
+      "udp-mode": {
+        "kind": "string",
+        "required": false
       }
     },
     "tailscale": {
       "accept-routes": {
         "kind": "bool",
+        "required": false
+      },
+      "advertise-tags": {
+        "kind": "array",
         "required": false
       },
       "auth-key": {
