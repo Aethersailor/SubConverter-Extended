@@ -44,7 +44,7 @@ std::optional<ruleset_type> ruleFormat(std::string_view name) {
 PlannedRule::PlannedRule(const PolicyRule &rule, const PolicyDocument &document)
     : PolicyRule(rule) {
   if (group_index)
-    group = document.groups[*group_index].config.Name;
+    group = document.destination(rule);
 }
 
 PlannedRule::PlannedRule(const RulesetConfig &config) {
@@ -71,12 +71,26 @@ PlannedRule::PlannedRule(const RulesetConfig &config) {
   source = path;
 }
 
+static uint64_t copiedBytes(const std::string &text) noexcept {
+  return text.size() > std::string().capacity() ? text.size() + 1 : 0;
+}
+
 uint64_t RulePlan::minimumLegacyBytes(const RulesetConfigs &rules) noexcept {
   uint64_t bytes = sizeof(RulePlan) + rules.size() * sizeof(PlannedRule);
   for (const auto &rule : rules)
-    for (const auto *text : {&rule.Group, &rule.Url, &rule.Options.stash_format})
-      if (text->size() > std::string().capacity())
-        bytes += text->size() + 1;
+    bytes += copiedBytes(rule.Group) + copiedBytes(rule.Url) +
+             copiedBytes(rule.Options.stash_format);
+  return bytes;
+}
+
+uint64_t RulePlan::minimumDocumentBytes(const PolicyDocument &document) noexcept {
+  const auto &rules = document.rules;
+  if (rules.empty())
+    return 0;
+  uint64_t bytes = sizeof(RulePlan) + rules.size() * sizeof(PlannedRule);
+  for (const auto &rule : rules)
+    bytes += copiedBytes(document.destination(rule)) + copiedBytes(rule.source) +
+             copiedBytes(rule.options.stash_format);
   return bytes;
 }
 

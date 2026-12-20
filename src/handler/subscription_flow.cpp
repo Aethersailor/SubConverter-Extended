@@ -903,21 +903,29 @@ private:
 
   void preparePlan(ConversionFlow &flow) {
     try {
-      // The public document has already been admitted, including its typed
-      // arrays. Legacy preferences can select large arrays even for a tiny URL.
+      // The document holds group IDs, but binding many short references can
+      // expand one long display name into a much larger rule plan. Admit
+      // those copies and the entry arrays before building either plan.
       const auto &config = selected_config_->config;
-      uint64_t reservation = 0;
-      if (!config.document) {
-        const LegacyPolicyAdapter adapter{*settings_, *parsed_, *policy_};
-        reservation = GroupPlan::minimumLegacyBytes(
-            adapter.selectedGroups(config), parsed_->target_descriptor->kind);
-        if (config.enable_rule_generator && policy_->planFor(*parsed_, *settings_).fullConfig())
-          reservation += RulePlan::minimumLegacyBytes(adapter.selectedRules(config));
-        if (!chargeWorkingBytes(reservation)) {
-          finishWorkingCapacity(flow);
-          return;
+      const auto target = policy_->planFor(*parsed_, *settings_);
+      uint64_t reservation = sizeof(GroupPlan);
+      if (config.document) {
+        if (target.fullConfig()) {
+          reservation += config.document->groups.size() * sizeof(PlannedGroup);
+          reservation += RulePlan::minimumDocumentBytes(*config.document);
         }
+      } else {
+        const LegacyPolicyAdapter adapter{*settings_, *parsed_, *policy_};
+        reservation = GroupPlan::minimumLegacyBytes(adapter.selectedGroups(config),
+                                                      target.client.kind);
+        if (config.enable_rule_generator && target.fullConfig())
+          reservation += RulePlan::minimumLegacyBytes(adapter.selectedRules(config));
       }
+      if (!chargeWorkingBytes(reservation)) {
+        finishWorkingCapacity(flow);
+        return;
+      }
+
       std::vector<AsyncConversionResourceRequest> requests;
       ConversionDependencyResolution planning;
       planning.requests = &requests;

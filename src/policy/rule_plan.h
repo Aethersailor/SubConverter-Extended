@@ -43,6 +43,7 @@ struct RulePlan {
   std::vector<PlannedRule> entries;
 
   static uint64_t minimumLegacyBytes(const RulesetConfigs &rules) noexcept;
+  static uint64_t minimumDocumentBytes(const PolicyDocument &document) noexcept;
   uint64_t retainedBytes() const noexcept;
 };
 

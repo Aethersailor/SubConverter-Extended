@@ -46,6 +46,9 @@ struct PolicyDocument {
   PolicyRequirements requirements;
 
   const PolicyTarget *targetFor(TargetKind kind) const;
+  const std::string &destination(const PolicyRule &rule) const noexcept {
+    return rule.group_index ? groups[*rule.group_index].config.Name : rule.group;
+  }
   uint64_t retainedBytes() const noexcept;
 };
 
