@@ -7,6 +7,11 @@ import argparse
 import json
 from pathlib import Path
 
+if __package__:
+    from .build_metadata import DEVELOPMENT_CHANNELS, RELEASE_RE
+else:
+    from build_metadata import DEVELOPMENT_CHANNELS, RELEASE_RE
+
 
 AMD64 = {
     "arch": "amd64",
@@ -51,9 +56,13 @@ def image_tags(mode: str, version: str) -> list[str]:
     if mode not in MODES:
         raise ValueError(f"unsupported build mode: {mode}")
     if mode == "release":
+        if not RELEASE_RE.fullmatch(version):
+            raise ValueError(f"invalid release version: {version}")
         tag = version
     elif mode == "dev":
-        tag = "dev"
+        if version not in DEVELOPMENT_CHANNELS:
+            raise ValueError(f"invalid development channel: {version}")
+        tag = version
     else:
         return []
     return [
