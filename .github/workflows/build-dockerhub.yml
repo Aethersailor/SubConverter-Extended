@@ -582,6 +582,7 @@ jobs:
             const generatedCommitTitle =
               'chore: update generated development inputs after build [skip ci]';
             const isExpectedGeneratedChild =
+              branch === 'dev' &&
               currentCommit.parents.length === 1 &&
               currentCommit.parents[0].sha === sourceSha &&
               currentCommit.commit.message.split('\n', 1)[0] === generatedCommitTitle &&
