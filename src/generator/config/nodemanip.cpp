@@ -65,7 +65,7 @@ static void filterNodes(std::vector<Proxy> &nodes, const string_array &excluded,
 static int addSubscriptionNodes(std::string &link, std::vector<Proxy> &allNodes,
                                 int groupID, parse_settings &parse_set,
                                 const std::string &custom_group,
-                                bool local_source, SubscriptionFetch access) {
+                                bool local_source) {
   ProxyPolicy &proxy = *parse_set.proxy;
   std::string &subInfo = *parse_set.sub_info;
   string_array &exclude_remarks = *parse_set.exclude_remarks;
@@ -86,12 +86,9 @@ static int addSubscriptionNodes(std::string &link, std::vector<Proxy> &allNodes,
   } else if (startsWith(link, "data:") ||
              startsWith(link, "surge:///install-config") ||
              (mihomo::isHttpSchemeLink(link) && mihomo::httpHasSubscriptionPath(link))) {
+    writeLog(LOG_LEVEL_VERBOSE, "正在下载订阅数据...");
     if (startsWith(link, "surge:///install-config"))
       link = urlDecode(getUrlArg(link, "url"));
-    // Check the final URL before cache lookup or asynchronous fan-out.
-    if (access == SubscriptionFetch::InlineOnly && !startsWith(link, "data:"))
-      return kAddNodesFetchDenied;
-    writeLog(LOG_LEVEL_VERBOSE, "正在下载订阅数据...");
 
     // Replace browser UA with clash.meta to avoid subscription-side blocks.
     if (request_headers) {
@@ -199,12 +196,6 @@ static int addSubscriptionNodes(std::string &link, std::vector<Proxy> &allNodes,
 
 int addNodes(std::string link, std::vector<Proxy> &allNodes, int groupID,
              parse_settings &parse_set) {
-  return addPolicyNodes(std::move(link), allNodes, groupID, parse_set,
-                        SubscriptionFetch::Allow);
-}
-
-int addPolicyNodes(std::string link, std::vector<Proxy> &allNodes, int groupID,
-                   parse_settings &parse_set, SubscriptionFetch access) {
   const bool authorized = parse_set.authorized;
   std::string custom_group;
 
@@ -273,18 +264,14 @@ int addPolicyNodes(std::string link, std::vector<Proxy> &allNodes, int groupID,
   if (link.find('|') != std::string::npos &&
       (subscription || (!direct && install) || local)) {
     for (const auto &item : split(link, "|")) {
-      if (item.empty())
-        continue;
-      const int result = addPolicyNodes(item, allNodes, groupID, parse_set, access);
-      if (result == kAddNodesFetchDenied ||
-          (result == -1 && !effectiveSettings().skipFailedLinks))
-        return result;
+      if (!item.empty() && addNodes(item, allNodes, groupID, parse_set) == -1 &&
+          !effectiveSettings().skipFailedLinks)
+        return -1;
     }
     return 0;
   }
   if (!direct && (subscription || install || local))
-    return addSubscriptionNodes(link, allNodes, groupID, parse_set,
-                                custom_group, local, access);
+    return addSubscriptionNodes(link, allNodes, groupID, parse_set, custom_group, local);
 
   if (use_mihomo_parser) {
     recordParserInvocation(parse_set);
@@ -373,6 +360,128 @@ bool matchesAny(NodeMatchers &matchers, const Proxy &node) {
                      [&node](NodeMatcher &matcher) { return matcher.matches(node); });
 }
 
+NodeMatchers prepareTransforms(const RegexMatchConfigs &rules,
+                               const extra_settings &ext,
+                               CompiledRegexMode mode) {
+  NodeMatchers matchers;
+  matchers.reserve(rules.size());
+  for (const auto &rule : rules) {
+    if (ext.authorized && !rule.Script.empty())
+      matchers.emplace_back("");
+    else
+      matchers.emplace_back(rule.Match, mode);
+  }
+  return matchers;
+}
+
+void nodeRenamePrepared(Proxy &node, const RegexMatchConfigs &rename_array,
+                        NodeMatchers &prepared,
+                        extra_settings &ext) {
+  std::string &remark = node.Remark;
+  if (rename_array.empty())
+    return;
+  const std::string original_remark = remark;
+  std::string returned_remark;
+
+  for (std::size_t index = 0; index < rename_array.size(); ++index) {
+    const RegexMatchConfig &rule = rename_array[index];
+    if (!rule.Script.empty() && ext.authorized) {
+      script_safe_runner(
+          ext.js_runtime, ext.js_context,
+          [&](qjs::Context &ctx) {
+            std::string script = rule.Script;
+            if (startsWith(script, "path:"))
+              script = fileGet(script.substr(5), true);
+            try {
+              ctx.eval(script);
+              auto rename =
+                  (std::function<std::string(const Proxy &)>)ctx.eval("rename");
+              returned_remark = rename(node);
+              if (!returned_remark.empty())
+                remark = returned_remark;
+            } catch (qjs::exception) {
+              script_print_stack(ctx);
+            }
+          },
+          effectiveSettings().scriptCleanContext);
+      continue;
+    }
+    prepared[index].rename(node, rule.Replace);
+  }
+  if (remark.empty())
+    remark = original_remark;
+}
+
+std::string addEmojiPrepared(const Proxy &node,
+                             const RegexMatchConfigs &emoji_array,
+                             NodeMatchers &prepared,
+                             extra_settings &ext) {
+  std::string ret;
+  for (std::size_t index = 0; index < emoji_array.size(); ++index) {
+    const RegexMatchConfig &rule = emoji_array[index];
+    if (!rule.Script.empty() && ext.authorized) {
+      std::string result;
+      script_safe_runner(
+          ext.js_runtime, ext.js_context,
+          [&](qjs::Context &ctx) {
+            std::string script = rule.Script;
+            if (startsWith(script, "path:"))
+              script = fileGet(script.substr(5), true);
+            try {
+              ctx.eval(script);
+              auto getEmoji =
+                  (std::function<std::string(const Proxy &)>)ctx.eval(
+                      "getEmoji");
+              ret = getEmoji(node);
+              if (!ret.empty())
+                result = ret + " " + node.Remark;
+            } catch (qjs::exception) {
+              script_print_stack(ctx);
+            }
+          },
+          effectiveSettings().scriptCleanContext);
+      if (!result.empty())
+        return result;
+      continue;
+    }
+    if (rule.Replace.empty())
+      continue;
+    if (!prepared[index].remarkPattern().empty() && prepared[index].matches(node))
+      return rule.Replace + " " + node.Remark;
+  }
+  return node.Remark;
+}
+
+template <class Compare>
+void stableSortCooperatively(std::vector<Proxy> &nodes, Compare compare,
+                             ForceMaxCooperativeBatch &checkpoint) {
+  constexpr std::size_t kSortChunk = 256;
+  for (std::size_t begin = 0; begin < nodes.size(); begin += kSortChunk) {
+    const std::size_t end = std::min(nodes.size(), begin + kSortChunk);
+    std::stable_sort(nodes.begin() + static_cast<std::ptrdiff_t>(begin),
+                     nodes.begin() + static_cast<std::ptrdiff_t>(end), compare);
+    checkpoint.complete(end - begin);
+  }
+  for (std::size_t width = kSortChunk; width < nodes.size();) {
+    const std::size_t step =
+        width > nodes.size() - width ? nodes.size() : width * 2;
+    for (std::size_t begin = 0; begin < nodes.size(); begin += step) {
+      const std::size_t middle = std::min(nodes.size(), begin + width);
+      const std::size_t end = std::min(nodes.size(), begin + step);
+      if (middle != end) {
+        std::inplace_merge(
+            nodes.begin() + static_cast<std::ptrdiff_t>(begin),
+            nodes.begin() + static_cast<std::ptrdiff_t>(middle),
+            nodes.begin() + static_cast<std::ptrdiff_t>(end), compare);
+      }
+      checkpoint.complete(end - begin);
+    }
+    if (width > nodes.size() / 2)
+      break;
+    width *= 2;
+  }
+}
+
 } // namespace
 
 static void filterNodes(std::vector<Proxy> &nodes, const string_array &exclude_remarks,
@@ -410,4 +519,72 @@ static void filterNodes(std::vector<Proxy> &nodes, const string_array &exclude_r
                " kept_count=" + std::to_string(nodes.size()) +
                " ignored_count=" + std::to_string(ignored_count));
   writeLog(LOG_LEVEL_VERBOSE, "过滤完成。");
+}
+
+static std::string removeEmoji(const std::string &remark) {
+  size_t pos = 0;
+  while (pos + 4 <= remark.size() && remark[pos] == static_cast<char>(0xf0) &&
+         remark[pos + 1] == static_cast<char>(0x9f))
+    pos += 4;
+  return pos == remark.size() ? remark : remark.substr(pos);
+}
+
+void preprocessNodes(std::vector<Proxy> &nodes, extra_settings &ext) {
+  if (nodes.empty() && !ext.sort_flag)
+    return;
+  auto prepared_renames = prepareTransforms(
+      ext.rename_array, ext, CompiledRegexMode::Replace);
+  auto prepared_emojis =
+      ext.add_emoji
+          ? prepareTransforms(ext.emoji_array, ext,
+                                 CompiledRegexMode::Search)
+          : NodeMatchers{};
+  ForceMaxCooperativeBatch checkpoint(
+      effectiveSettings().resourceControlEffective == "force_max");
+  for (Proxy &x : nodes) {
+    if (ext.remove_emoji)
+      x.Remark = trim(removeEmoji(x.Remark));
+
+    nodeRenamePrepared(x, ext.rename_array, prepared_renames, ext);
+
+    if (ext.add_emoji)
+      x.Remark = addEmojiPrepared(x, ext.emoji_array, prepared_emojis, ext);
+    checkpoint.complete();
+  }
+
+  if (ext.sort_flag) {
+    bool failed = true;
+    if (ext.sort_script.size() && ext.authorized) {
+      std::string script = ext.sort_script;
+      if (startsWith(script, "path:"))
+        script = fileGet(script.substr(5), false);
+      script_safe_runner(
+          ext.js_runtime, ext.js_context,
+          [&](qjs::Context &ctx) {
+            try {
+              ctx.eval(script);
+              auto compare =
+                  (std::function<int(const Proxy &, const Proxy &)>)ctx.eval(
+                      "compare");
+              auto comparer = [&](const Proxy &a, const Proxy &b) {
+                if (a.Type == ProxyType::Unknown)
+                  return 1;
+                if (b.Type == ProxyType::Unknown)
+                  return 0;
+                return compare(a, b);
+              };
+              std::stable_sort(nodes.begin(), nodes.end(), comparer);
+              failed = false;
+            } catch (qjs::exception) {
+              script_print_stack(ctx);
+            }
+          },
+          effectiveSettings().scriptCleanContext);
+    }
+    if (failed)
+      stableSortCooperatively(
+          nodes,
+          [](const Proxy &a, const Proxy &b) { return a.Remark < b.Remark; },
+          checkpoint);
+  }
 }

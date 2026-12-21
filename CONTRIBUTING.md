@@ -73,62 +73,6 @@ Surge iOS 6.0.0 和 Surge Mac 6.12.0 起可使用原生 VLESS 策略。将 Clash
 
 使用保留地址和测试凭据构造样例，将生成的策略放入完整测试配置，再用 [Surge 官方配置校验服务](https://manual.nssurge.com/tools/profile-validation.html) 检查语法。传输与安全组合见 [Surge VLESS 手册](https://manual.nssurge.com/policies/vless.html)。
 
-## SCE Policy 开发版验证
-
-开发分支提供可选的 `GET /v2/sub` 和 `HEAD /v2/sub`。原有 `/sub`、CLI 和 INI、YAML、TOML 外部配置继续按原语义处理。使用新格式时，显式指定 `target`、`url` 和 `config`。旧配置加载失败与新策略加载失败相互独立，新入口不会尝试默认外部配置。已有的同名路径别名保留优先权。
-
-[完整示例](base/config/example_policy.yml) 可供本地实例验证。在运行目录内放置示例，确保 `config` 指向的文件位于允许的本地资源目录中。以下命令假定该文件位于默认信任根 `base/` 下，使用保留地址和示例凭据。
-
-```sh
-curl --get 'http://127.0.0.1:25500/v2/sub' \
-  --data-urlencode 'target=clash' \
-  --data-urlencode 'config=base/example_policy.yml' \
-  --data-urlencode 'url=trojan://sample@192.0.2.1:443#Example'
-```
-
-用 `explain=true` 查看生效策略、组类型映射数、跳过的组数和调整的探测配置数。`/inspect` 接受带路径的新版请求。仅粘贴查询字符串时，诊断台继续使用 `/sub`。托管配置默认回到原请求入口更新，明确传入的 `profile_data` 仍有优先权。请求参数会出现在托管地址中，分享配置和日志前应移除私人订阅和访问凭据。
-
-### 查看实际转换结果
-
-在上面的请求中增加 `--data-urlencode 'explain=true'`，或者在 `/inspect` 粘贴完整的新版请求。诊断会执行生成器并抑制上传。只有新版入口的成功诊断包含 `policy_plan`。来源、组和规则的 `index` 均从 0 开始，按输入顺序排列。这里不返回原始订阅地址、标签、组名或筛选表达式。
-
-| 数组 | 如何解读 |
-|---|---|
-| `sources` | 每项对应 `url` 中的一个来源，序号取导入展开前的位置。`delivery` 为 `client` 时由客户端更新，`parse` 交给节点解析器，`import` 展开来源列表。`parser-input` 也可能包含随后识别出的订阅。整体回退原因见 `mode.remote_subscription_reason`。 |
-| `groups` | `action` 说明类型是否原生支持、映射、跳过或未启用。`planned_type` 和 `emitted_type` 分别为计划类型和实际生成形式。组只有一项时可能降为 `static` 或折叠为 `builtin`。`probe_adjusted` 包含这类运行期变化带来的探测选项损失。原有 `adjusted_probes` 汇总仍只统计规划时已知的调整。 |
-| `rules` | `acquisition` 说明输入由服务端读取（含本地文件）、交给客户端、使用内联值或未启用。`emitted` 列出实际写出的内联规则 `inline`、展开规则 `expanded`、原生引用 `direct` 和托管引用 `managed`。一个来源可同时产生多种形式。空数组表示该输入未写出规则，例如被过滤或已达到规则数量上限。 |
-
-`local_members` 包含组引用和内置动作，按自动兜底前的结果统计。`remote_references` 是客户端引用的资源数。若组有远程引用，`membership` 为 `dynamic` 或 `mixed`，实际节点数要等客户端更新后才能确定。选择结果为空时可用 `fallback` 查看生成器是否填入了 `DIRECT` 或全部节点。
-
-当 `clash` 或 `clashr` 为 `udp`、`scv`（`skip-cert-verify`）、`tfo` 设置了覆盖值时，`node_options` 列出各项的配置值及实际写出情况。只统计 Mihomo 解析器生成的本地节点映射。
-
-- `applied`、`fixed`、`unsupported`、`http_specific` 分别统计采用覆盖值、保留协议固定值、协议不支持覆盖和使用 HTTP 专用处理的节点数。
-- `true_count`、`false_count` 和 `no_boolean` 统计写入的布尔值及未提供布尔值的情况。例如 SS 的 UDP 在项目的 Mihomo 能力表中标记为固定值，`udp=false` 时仍可能保留原节点的 `udp: true`。
-- `provider_overrides` 只统计生成的 Provider 覆盖字段。客户端加载远程订阅后才知道各节点的实际值。
-
-### 文档结构
-
-策略为单份 YAML，根字段为 `apiVersion: sce/v1`、`kind: Policy`、必填的 `groups` 及可选的 `rules`、`targets`、`compatibility`。策略本身不执行 Inja、脚本或导入。客户端基础模板仍按原流程渲染。文档及组名引用累计展开量分别限 1 MiB，YAML 最多 65,536 个节点、五层集合。未知或重复字段、空值、自定义标签、锚点、别名、循环或缺失的组引用都会被拒绝。整数和布尔值使用未加引号的十进制数和 `true` / `false`。
-
-- **策略组**　每组使用唯一的 `id` 和显示名称 `name`。ID 由英文字母、数字、点、下划线和连字符组成。允许前向引用。更改显示名称时，成员与规则继续引用 ID。
-- **成员**　`members` 按书写顺序处理。每项可写成 `{group: auto}`、`{builtin: DIRECT}`、`{builtin: REJECT}` 或 `{match: '^HK'}`。正则可附带 `source-id: 0` 或 `source-tag: '^East$'`，二选一。混合输入中的直链也占据来源位置。Mihomo 的一个组只支持一套 Provider 过滤条件，来源之间无法共用时请拆组。
-- **类型**　支持 `select`、`relay`、`url-test`、`fallback`、`load-balance` 和 `smart`。后四种需指定 `health-check.url` 与正整数 `interval`，可选非负 `timeout`、`tolerance`。`load-balance` 另支持 `strategy: consistent-hashing` 或 `round-robin`。
-- **分流规则**　按顺序填写 `source` 和 `policy`，后者引用组 ID 或内置动作。可指定 `format`（`surge`、`quanx`、`clash-domain`、`clash-ipcidr`、`clash-classic`）、`interval` 和 `no-resolve`。`no-resolve` 沿用 Clash IP-CIDR 的目标限制。终结项 `{final: main}` 只能出现在最后，也计入规则集上限。缺省或空的规则列表不会导入服务端默认规则集。使用本地 Clash 格式规则集时可用 `expand=true` 避免生成不可下载的客户端地址。
-- **客户端选项**　`targets` 下的 `mihomo` 对应 `clash` 和 `clashr`，其余键为 `surge`、`surfboard`、`loon`、`stash`、`quan`、`quanx`、`mellow`、`singbox`。各目标可用 `base` 指定基础模板。Mihomo 还支持 `prefer-providers`、`provider-health-check`（含 `url` 和 `interval`），Surge 支持 `prefer-policy-path` 和 `minimum-version`。显式关闭原生订阅会要求后端解析。
-
-### 兼容策略
-
-| 字段 | 默认值 | 其他选择 |
-|---|---|---|
-| `unsupported-group` | `error` | `skip` 可跳过无法导出的组。若产生悬空引用或没有剩余组，仍返回错误。 |
-| `unsupported-node` | `skip` | `error` 在后端检测到来源解析失败或生成器过滤节点时拒绝生成。客户端自行下载的节点无法由后端逐个验证。 |
-| `approximate-mapping` | `warn` | `error` 拒绝已知的组类型替换和探测选项损失。实际成员数量及运行时策略仍取决于目标客户端。 |
-| `server-side-subscription` | `allow` | `deny` 禁止后端下载节点订阅及导入来源列表。直链和内联数据可在本地解析，客户端仍可更新原生资源。此项不限制正常的策略文档、基础模板和规则下载。 |
-
-示例选择了 `deny`。切换到需要后端下载订阅的目标时，使用直链或明确调整该选项。即使启用 `deny`，转换服务依然能看到请求中的订阅地址，请仅使用可信实例。
-
-新版策略拒绝 sing-box 无法引用的 `REJECT` 出站、与自动生成的 `GLOBAL` 同名的组、Mellow 无法表达的内置成员和组引用，以及 Stash、Mellow 的 `list=true`。这不改变传统入口的历史处理方式。
-
 ## 敏感信息和安全问题
 
 不要在 Issue、PR、日志、截图、样例或复现数据中提交真实订阅 URL、节点凭据、Token、Cookie、私有主机名或其他秘密。使用 `example.com`、保留的测试网段和明确的占位符构造最小复现。

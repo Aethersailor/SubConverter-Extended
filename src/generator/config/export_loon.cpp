@@ -3,8 +3,6 @@
 #include <algorithm>
 #include <optional>
 
-#include "generator/config/planned_export.h"
-#include "generator/config/planned_rules.h"
 #include "utils/bitwise.h"
 #include "utils/bounded_output.h"
 #include "utils/logger.h"
@@ -178,16 +176,33 @@ static std::string reserveLoonAlias(std::unordered_set<std::string> &used,
 }
 
 static std::vector<LoonRemoteProxyResource *>
-loonResourcesForRule(const ParsedSelector &rule,
+loonResourcesForRule(const std::string &rule,
                      std::vector<LoonRemoteProxyResource> &remotes,
                      std::string &server_pattern) {
   std::vector<LoonRemoteProxyResource *> selected;
   selected.reserve(remotes.size());
   for (LoonRemoteProxyResource &remote : remotes)
-    if (matchesRemoteSource(rule, remote.group_id, remote.source_tag))
-      selected.emplace_back(&remote);
+    selected.emplace_back(&remote);
 
-  server_pattern = rule.remarkPattern();
+  std::string target;
+  if (parseProviderGroupIdMatcher(rule, target, server_pattern)) {
+    selected.erase(
+        std::remove_if(selected.begin(), selected.end(), [&](const auto *item) {
+          return !matchRange(target, item->group_id);
+        }),
+        selected.end());
+  } else if (parseSourceGroupRule(rule, target, server_pattern)) {
+    selected.erase(
+        std::remove_if(selected.begin(), selected.end(), [&](const auto *item) {
+          return item->source_tag.empty() ||
+                 !regFind(item->source_tag, target);
+        }),
+        selected.end());
+  } else if (!startsWith(rule, "!!") && !startsWith(rule, "script:")) {
+    server_pattern = rule;
+  } else {
+    selected.clear();
+  }
   if (server_pattern.empty())
     server_pattern = ".*";
   return selected;
@@ -224,17 +239,6 @@ std::string proxyToLoon(std::vector<Proxy> &nodes, const std::string &base_conf,
                         std::vector<RulesetContent> &ruleset_content_array,
                         const ProxyGroupConfigs &extra_proxy_group,
                         extra_settings &ext, size_t max_output_bytes) {
-  const subscription::GroupPlan group_plan(extra_proxy_group,
-                                           subscription::TargetKind::Loon);
-  return generateLoonConfig(nodes, base_conf, ruleset_content_array, group_plan,
-                            ext, max_output_bytes);
-}
-
-std::string generateLoonConfig(
-    std::vector<Proxy> &nodes, const std::string &base_conf,
-    std::vector<RulesetContent> &ruleset_content_array,
-    const subscription::ExportPlan &group_plan, extra_settings &ext,
-    size_t max_output_bytes) {
   INIReader ini;
   std::optional<BoundedOutputSink> output_nodelist;
   if (ext.nodelist)
@@ -261,7 +265,7 @@ std::string generateLoonConfig(
   // groups. Reserve their aliases before replacing the template sections.
   std::unordered_set<std::string> used_remote_aliases;
   if (!ext.nodelist)
-    appendLoonRemoteProxies(ini, nodes, group_plan.configs(), ext,
+    appendLoonRemoteProxies(ini, nodes, extra_proxy_group, ext,
                             used_remote_aliases);
 
   ini.set_current_section("Proxy");
@@ -492,7 +496,7 @@ std::string generateLoonConfig(
       output_nodelist->append("\n");
     } else {
       ini.set("{NONAME}", x.Remark + " = " + proxy);
-      if (!group_plan.entries().empty())
+      if (!extra_proxy_group.empty())
         nodelist.emplace_back(x);
       used_remarks.emplace(x.Remark);
     }
@@ -509,26 +513,30 @@ std::string generateLoonConfig(
 
   size_t loon_group_index = 0;
   size_t generated_remote_filters = 0;
-  for (const auto &entry : group_plan.entries()) {
+  for (const ProxyGroupConfig &x : extra_proxy_group) {
     const size_t current_group_index = ++loon_group_index;
-    const auto &x = entry.config;
-    const auto &projection = entry.projection;
-    if (projection.action == subscription::GroupAction::Skip)
-      continue;
     string_array filtered_nodelist;
-    std::string group = projection.type;
-    if (projection.action == subscription::GroupAction::SSID) {
+    std::string group;
+
+    switch (x.Type) {
+    case ProxyGroupType::Select:
+    case ProxyGroupType::LoadBalance:
+    case ProxyGroupType::URLTest:
+    case ProxyGroupType::Fallback:
+      break;
+    case ProxyGroupType::SSID:
       if (x.Proxies.size() < 2)
         continue;
-      group += ",default=" + x.Proxies[0] + ",";
+      group = x.TypeStr() + ",default=" + x.Proxies[0] + ",";
       group += join(x.Proxies.begin() + 1, x.Proxies.end(), ",");
       ini.set("{NONAME}", x.Name + " = " + group); // insert order
       continue;
+    default:
+      continue;
     }
 
-    const auto &selectors = entry.selectors;
-    for (const auto &selector : selectors)
-      groupGenerate(selector, nodelist, filtered_nodelist, true, ext);
+    for (const auto &y : x.Proxies)
+      groupGenerate(y, nodelist, filtered_nodelist, true, ext);
 
     // A literal [] member can already refer to a remote. Count the selected
     // resource once even when its name need not be appended to the group.
@@ -560,11 +568,11 @@ std::string generateLoonConfig(
     }
 
     size_t remote_rule_index = 0;
-    for (const auto &rule : selectors) {
-      if (rule.isRemoteLiteral())
+    for (const std::string &rule : x.Proxies) {
+      if (startsWith(rule, "[]") || rule == "DIRECT" || rule == "REJECT")
         continue;
       {
-        const std::string normalized_rule = toLower(rule.original);
+        const std::string normalized_rule = toLower(rule);
         if (startsWith(normalized_rule, "http://") ||
             startsWith(normalized_rule, "https://"))
           continue;
@@ -599,8 +607,7 @@ std::string generateLoonConfig(
     }
 
     generation_stats.remote_references_emitted += selected_remotes.size();
-    const bool direct = filtered_nodelist.empty();
-    if (direct)
+    if (filtered_nodelist.empty())
       filtered_nodelist.emplace_back("DIRECT");
 
     // Reuse the template's trailing icon after rebuilding the member list.
@@ -617,9 +624,9 @@ std::string generateLoonConfig(
       }
     }
 
-    group += ",";
+    group = x.TypeStr() + ",";
     group += join(filtered_nodelist, ",");
-    if (projection.probe) {
+    if (x.Type != ProxyGroupType::Select) {
       group += ",url=" + x.Url + ",interval=" + std::to_string(x.Interval);
       if (x.Type == ProxyGroupType::LoadBalance) {
         group += ",algorithm=" +
@@ -638,10 +645,6 @@ std::string generateLoonConfig(
     }
 
     ini.set("{NONAME}", x.Name + " = " + group); // insert order
-    if (group_plan.tracing())
-      group_plan.recordGroup(entry, local_count, selected_remotes.size(),
-                             direct ? subscription::GroupFallback::Direct
-                                    : subscription::GroupFallback::None);
   }
 
   if (!ext.loon_remote_proxies.empty()) {
@@ -654,9 +657,8 @@ std::string generateLoonConfig(
   }
 
   if (ext.enable_rule_generator)
-    rulesetToSurgePlanned(ini, ruleset_content_array, -4, ext.overwrite_original_rules,
-                          ext.managed_config_prefix, ext.rule_stats, max_output_bytes,
-                          group_plan.ruleOutcomes());
+    rulesetToSurge(ini, ruleset_content_array, -4, ext.overwrite_original_rules,
+                   ext.managed_config_prefix, ext.rule_stats, max_output_bytes);
 
   return ini.to_string(max_output_bytes);
 }

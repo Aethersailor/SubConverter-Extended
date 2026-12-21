@@ -652,40 +652,6 @@
             min-width: 760px;
         }
 
-        #policy-section summary {
-            padding: 10px 0;
-            font-size: 0.92rem;
-            font-weight: 600;
-            cursor: pointer;
-        }
-
-        #policy-section p {
-            color: var(--text-secondary);
-            font-size: 0.86rem;
-            line-height: 1.5;
-            margin-bottom: 6px;
-        }
-
-        #policy-section .table-wrap {
-            max-height: 320px;
-            margin-bottom: 8px;
-        }
-
-        #policy-section table {
-            min-width: 0;
-        }
-
-        #policy-section th {
-            position: sticky;
-            top: 0;
-            background: var(--container-bg);
-            backdrop-filter: blur(12px);
-        }
-
-        #policy-section td {
-            white-space: pre-line;
-        }
-
         .status-text {
             color: var(--text-primary);
             font-weight: 700;
@@ -771,33 +737,6 @@
 
             .summary-grid {
                 grid-template-columns: repeat(2, minmax(0, 1fr));
-            }
-
-            #policy-section thead {
-                display: none;
-            }
-
-            #policy-section tr {
-                display: block;
-                padding: 8px 12px;
-            }
-
-            #policy-section tr + tr {
-                border-top: 1px solid var(--info-block-border);
-            }
-
-            #policy-section td {
-                display: grid;
-                grid-template-columns: 38% 1fr;
-                gap: 8px;
-                padding: 3px 0;
-                border: 0;
-            }
-
-            #policy-section td::before {
-                content: attr(data-label);
-                color: var(--text-muted);
-                font-size: 0.82rem;
             }
 
             .toolbar {
@@ -895,8 +834,8 @@
                 <span data-lang="zh">请求</span>
             </div>
             <label for="request-input">
-                <span data-lang="en">/sub or /v2/sub URL, or a query string for /sub</span>
-                <span data-lang="zh">/sub 或 /v2/sub 链接，也可直接输入 /sub 的查询参数</span>
+                <span data-lang="en">/sub URL or query string</span>
+                <span data-lang="zh">/sub 链接或查询参数</span>
             </label>
             <textarea id="request-input" spellcheck="false" placeholder="target=clash&url=https%3A%2F%2Fexample.com%2Fsub"></textarea>
             <div class="request-preview" aria-live="polite">
@@ -962,38 +901,6 @@
                 </div>
             </div>
             <div class="state-line" id="state-line"></div>
-        </section>
-
-        <section class="section" id="policy-section" hidden>
-            <div class="section-title">
-                <span data-lang="en">Policy plan</span>
-                <span data-lang="zh">策略计划</span>
-            </div>
-            <p id="policy-order"></p>
-            <details id="policy-sources">
-                <summary></summary>
-                <div class="table-wrap"><table></table></div>
-            </details>
-            <details id="policy-node-options">
-                <summary></summary>
-                <p>
-                    <span data-lang="en">Settings reflect request overrides and server defaults. Local counts cover standard Mihomo nodes in the output. Provider totals count configured overrides only. Remote node values are unknown.</span>
-                    <span data-lang="zh">开关值取自请求或服务端默认值。本地只计已输出的 Mihomo 标准节点。Provider 仅统计覆盖配置，远程节点实际值未知。</span>
-                </p>
-                <div class="table-wrap"><table></table></div>
-            </details>
-            <details id="policy-groups">
-                <summary></summary>
-                <p>
-                    <span data-lang="en">Local members are counted before fallback and include group references and built-in policies. Remote references point to resources the client loads dynamically.</span>
-                    <span data-lang="zh">本地成员按兜底前统计，含组引用和内置策略。远程引用指向客户端动态加载的资源。</span>
-                </p>
-                <div class="table-wrap"><table></table></div>
-            </details>
-            <details id="policy-rules">
-                <summary></summary>
-                <div class="table-wrap"><table></table></div>
-            </details>
         </section>
 
         <section class="section" id="parameter-section" hidden>
@@ -1095,7 +1002,6 @@
             var sampleButton = document.getElementById("sample-button");
             var clearButton = document.getElementById("clear-button");
             var summarySection = document.getElementById("summary-section");
-            var policySection = document.getElementById("policy-section");
             var parameterSection = document.getElementById("parameter-section");
             var configSection = document.getElementById("config-section");
             var providerSection = document.getElementById("provider-section");
@@ -1222,9 +1128,7 @@
                     .replace(/\bmore source\(s\)/g, "个其他来源");
             }
 
-            var v2CompatibilityNote = "This compatibility parameter is not consumed by /v2/sub.";
-
-            function localizeEffectiveValue(value, note) {
+            function localizeEffectiveValue(value) {
                 if (!isZh() || value === undefined || value === null || value === "") {
                     return value;
                 }
@@ -1236,7 +1140,7 @@
                      "not used": "未使用",
                      "not provided": "未提供",
                      "not configured": "未配置",
-                     "not consumed": note === v2CompatibilityNote ? "未被 /v2/sub 使用" : "未被 /sub 使用",
+                     "not consumed": "未被 /sub 使用",
                      configured: "已配置",
                      generated: "已生成",
                      enabled: "已启用",
@@ -1289,7 +1193,6 @@
                     "Used as node/provider include filter when valid.": "有效时作为节点和 Provider 的包含过滤器。",
                     "Used as node/provider exclude filter when valid.": "有效时作为节点和 Provider 的排除过滤器。",
                     "This compatibility parameter is not consumed by /sub.": "该兼容参数不会被 /sub 使用。",
-                    [v2CompatibilityNote]: "该兼容参数不会被 /v2/sub 使用。",
                     "User config failed and a fallback config was loaded.": "用户配置加载失败，已加载回退配置。",
                     "External config URL or data source.": "外部配置 URL 或数据源。",
                     "Quantumult X device ID.": "Quantumult X 设备 ID。",
@@ -1313,7 +1216,6 @@
                     "This target did not emit a managed configuration URL.": "该目标输出未使用托管配置 URL。",
                     "Token authentication is disabled.": "Token 认证已禁用。",
                     "This parameter is not recognized by /sub; its value was redacted.": "该参数不被 /sub 识别，其值已隐藏。",
-                    "This parameter is not recognized by /v2/sub; its value was redacted.": "该参数不被 /v2/sub 识别，其值已隐藏。",
                     "The parameter name and value were redacted.": "参数名和参数值均已隐藏。",
                     "Fallback config was used.": "已使用回退配置。",
                     "User-provided config was evaluated.": "已评估用户提供的配置。",
@@ -1386,7 +1288,7 @@
                     url = new URL("/sub?" + value, window.location.origin);
                 }
 
-                if (url.pathname !== "/sub" && url.pathname !== "/v2/sub") {
+                if (url.pathname !== "/sub") {
                     url.pathname = "/sub";
                 }
                 url.searchParams.set("explain", "true");
@@ -1415,7 +1317,6 @@
                 lastReport = null;
                 lastRequestId = requestId || "";
                 summarySection.hidden = true;
-                policySection.hidden = true;
                 parameterSection.hidden = true;
                 configSection.hidden = true;
                 providerSection.hidden = true;
@@ -1449,120 +1350,6 @@
                 row.appendChild(cell);
             }
 
-            function renderPlanTable(id, title, entries, columns, cells) {
-                var section = document.getElementById(id);
-                var table = section.querySelector("table");
-                table.textContent = "";
-                section.hidden = !Array.isArray(entries) || !entries.length;
-                if (section.hidden) {
-                    return;
-                }
-                section.querySelector("summary").textContent = title + " (" + entries.length + ")";
-                table.setAttribute("aria-label", title);
-                var header = table.createTHead().insertRow();
-                columns.forEach(function (column) {
-                    var th = document.createElement("th");
-                    th.textContent = column;
-                    header.appendChild(th);
-                });
-                var body = table.createTBody();
-                entries.forEach(function (entry) {
-                    var row = body.insertRow();
-                    cells(entry || {}).forEach(function (value, index) {
-                        appendCell(row, value, index === 0 ? "status-text" : "");
-                        row.lastChild.dataset.label = columns[index];
-                    });
-                });
-            }
-
-            function planCount(value) {
-                return Number.isSafeInteger(value) && value >= 0 ? String(value) : "-";
-            }
-
-            function renderPolicyPlan(plan) {
-                policySection.hidden = true;
-                if (!plan || plan.schema !== "sce/v1") {
-                    return;
-                }
-                var labels = {
-                    "parser-input": text("Parser input", "解析器输入"),
-                    "http-proxy": text("HTTP proxy", "HTTP 代理"),
-                    subscription: text("Remote subscription", "远程订阅"),
-                    "inline-subscription": text("Inline subscription", "内联订阅"),
-                    unknown: text("Unknown", "未知"),
-                    import: text("Import", "导入"),
-                    client: text("Client fetch", "客户端获取"),
-                    parse: text("Server parsing", "服务端解析"),
-                    native: text("Native", "原生支持"),
-                    mapped: text("Mapped", "类型映射"),
-                    skipped: text("Skipped", "已跳过"),
-                    inactive: text("Inactive", "未启用"),
-                    mixed: text("Mixed", "混合"),
-                    local: text("Local only", "仅本地"),
-                    dynamic: text("Dynamic", "动态"),
-                    empty: text("Empty", "空组"),
-                    "all-nodes": text("All nodes", "全部节点"),
-                    none: text("None", "无"),
-                    ruleset: text("Ruleset", "规则集"),
-                    final: text("Final rule", "兜底规则"),
-                    server: text("Server fetch", "服务端获取"),
-                    inline: text("Inline", "内联"),
-                    direct: text("Original link", "原始链接"),
-                    managed: text("Managed link", "托管链接"),
-                    expanded: text("Expanded rules", "展开规则")
-                };
-                function label(value) {
-                    return typeof value === "string" && Object.prototype.hasOwnProperty.call(labels, value) ? labels[value] : "-";
-                }
-                var groupTypes = ["select", "url-test", "fallback", "load-balance", "relay", "ssid", "smart",
-                    "static", "builtin", "wifi", "auto", "balance, round-robin", "url-latency-benchmark",
-                    "available", "round-robin", "latency", "selector", "urltest"];
-                function groupType(value) {
-                    return groupTypes.includes(value) ? value : "-";
-                }
-
-                var options = Array.isArray(plan.node_options) ? plan.node_options.filter(function (item) {
-                    return item && ["udp", "scv", "tfo"].includes(item.name) && typeof item.value === "boolean";
-                }) : [];
-                setText("policy-order", options.length
-                    ? text("Sources, groups and rules follow input order, starting at 0.", "输入源、策略组和规则按输入顺序排列，序号从 0 开始。")
-                    : text("Each list follows input order, starting at 0.", "各列表按输入顺序排列，序号从 0 开始。"));
-                renderPlanTable("policy-sources", text("Sources", "输入源"), plan.sources,
-                    ["#", text("Type", "类型"), text("Delivery", "处理方式")], function (item) {
-                        return [planCount(item.index), label(item.kind), label(item.delivery)];
-                    });
-                renderPlanTable("policy-node-options", text("Node options", "节点参数"), options,
-                    [text("Option", "参数"), text("Setting", "开关值"), text("Local handling", "本地处理"),
-                        text("Local output", "本地输出"), text("Provider overrides", "Provider 覆盖数")], function (item) {
-                        var handling = text("Applied ", "已应用 ") + planCount(item.applied)
-                            + text(" · Fixed by protocol ", " · 协议固定 ") + planCount(item.fixed)
-                            + text("\nUnsupported ", "\n不支持 ") + planCount(item.unsupported)
-                            + text(" · HTTP-specific ", " · HTTP 专用写入 ") + planCount(item.http_specific);
-                        var output = "true " + planCount(item.true_count) + " · false " + planCount(item.false_count)
-                            + text("\nNo boolean ", "\n无布尔值 ") + planCount(item.no_boolean);
-                        return [item.name, item.value, handling, output, planCount(item.provider_overrides)];
-                    });
-                renderPlanTable("policy-groups", text("Policy groups", "策略组"), plan.groups,
-                    ["#", text("Input → plan → output", "输入 → 计划 → 输出"), text("Action", "处理方式"),
-                        text("Selectors", "选择器数"), text("Members", "成员构成"), text("Fallback", "兜底")], function (item) {
-                        var types = [item.input_type, item.planned_type, item.emitted_type].map(groupType);
-                        var action = label(item.action);
-                        if (item.probe_adjusted === true) {
-                            action += text("\nProbe adjusted", "\n探测参数已调整");
-                        }
-                        var members = label(item.membership) + "\n" + text("Local ", "本地 ") + planCount(item.local_members)
-                            + text(" · Remote refs ", " · 远程引用 ") + planCount(item.remote_references);
-                        return [planCount(item.index), types.join(" → "), action, planCount(item.selectors), members,
-                            item.fallback === "direct" ? "DIRECT" : label(item.fallback)];
-                    });
-                renderPlanTable("policy-rules", text("Rules", "规则"), plan.rules,
-                    ["#", text("Type", "类型"), text("Acquisition", "获取方式"), text("Output", "输出")], function (item) {
-                        var emitted = Array.isArray(item.emitted) ? item.emitted.map(label) : [];
-                        return [planCount(item.index), label(item.kind), label(item.acquisition), emitted.join(" · ") || text("No output", "未输出")];
-                    });
-                policySection.hidden = !policySection.querySelector("details:not([hidden])");
-            }
-
             function renderParameters(parameters) {
                 var recognized = Array.isArray(parameters.recognized) ? parameters.recognized : [];
                 var unrecognized = Array.isArray(parameters.unrecognized) ? parameters.unrecognized : [];
@@ -1578,7 +1365,7 @@
                     appendCell(row, localizeStatus(item.status), "status-text");
                     appendCell(row, localizeSource(item.source));
                     appendCell(row, valueSummary(item), "value-cell");
-                    appendCell(row, localizeEffectiveValue(item.effective_value, item.note), "value-cell");
+                    appendCell(row, localizeEffectiveValue(item.effective_value), "value-cell");
                     appendCell(row, localizeNote(item.note), "value-cell");
                     parametersBody.appendChild(row);
                 });
@@ -1699,7 +1486,6 @@
                     stateLine.appendChild(tag(text("upload suppressed", "上传已抑制"), "warn"));
                 }
 
-                renderPolicyPlan(report.policy_plan);
                 renderParameters(parameters);
                 renderEffectiveConfig(effectiveConfig);
                 renderProviders(providers);
@@ -1760,7 +1546,6 @@
                 input.value = "";
                 updateResolvedUrl();
                 summarySection.hidden = true;
-                policySection.hidden = true;
                 parameterSection.hidden = true;
                 configSection.hidden = true;
                 providerSection.hidden = true;

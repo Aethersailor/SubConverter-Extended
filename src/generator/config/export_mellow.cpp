@@ -2,8 +2,6 @@
 
 #include <algorithm>
 
-#include "generator/config/planned_export.h"
-#include "generator/config/planned_rules.h"
 #include "utils/bitwise.h"
 #include "utils/bounded_output.h"
 #include "utils/logger.h"
@@ -39,23 +37,6 @@ std::string proxyToMellow(std::vector<Proxy> &nodes,
                           std::vector<RulesetContent> &ruleset_content_array,
                           const ProxyGroupConfigs &extra_proxy_group,
                           extra_settings &ext, size_t max_output_bytes) {
-  const subscription::GroupPlan group_plan(extra_proxy_group,
-                                           subscription::TargetKind::Mellow);
-  return generateMellowConfig(nodes, base_conf, ruleset_content_array,
-                              group_plan, ext, max_output_bytes);
-}
-
-static void populateMellowConfig(
-    std::vector<Proxy> &nodes, INIReader &ini,
-    std::vector<RulesetContent> &ruleset_content_array,
-    const subscription::ExportPlan &group_plan, extra_settings &ext,
-    size_t max_output_bytes);
-
-std::string generateMellowConfig(
-    std::vector<Proxy> &nodes, const std::string &base_conf,
-    std::vector<RulesetContent> &ruleset_content_array,
-    const subscription::ExportPlan &group_plan, extra_settings &ext,
-    size_t max_output_bytes) {
   ext.target_generation_stats = TargetGenerationStats{};
   ext.target_generation_stats.input_nodes = nodes.size();
   INIReader ini;
@@ -66,8 +47,8 @@ std::string generateMellowConfig(
     return "";
   }
 
-  populateMellowConfig(nodes, ini, ruleset_content_array, group_plan, ext,
-                       max_output_bytes);
+  proxyToMellow(nodes, ini, ruleset_content_array, extra_proxy_group, ext,
+                max_output_bytes);
 
   return ini.to_string(max_output_bytes);
 }
@@ -76,17 +57,6 @@ void proxyToMellow(std::vector<Proxy> &nodes, INIReader &ini,
                    std::vector<RulesetContent> &ruleset_content_array,
                    const ProxyGroupConfigs &extra_proxy_group,
                    extra_settings &ext, size_t max_output_bytes) {
-  const subscription::GroupPlan group_plan(extra_proxy_group,
-                                           subscription::TargetKind::Mellow);
-  populateMellowConfig(nodes, ini, ruleset_content_array, group_plan, ext,
-                       max_output_bytes);
-}
-
-static void populateMellowConfig(
-    std::vector<Proxy> &nodes, INIReader &ini,
-    std::vector<RulesetContent> &ruleset_content_array,
-    const subscription::ExportPlan &group_plan, extra_settings &ext,
-    size_t max_output_bytes) {
   TargetGenerationStats &generation_stats = ext.target_generation_stats;
   generation_stats = TargetGenerationStats{};
   generation_stats.input_nodes = nodes.size();
@@ -163,29 +133,33 @@ static void populateMellowConfig(
     ini.set("{NONAME}", proxy);
     remarks_list.emplace_back(x.Remark);
     used_remarks.emplace(x.Remark);
-    if (!group_plan.entries().empty())
+    if (!extra_proxy_group.empty())
       nodelist.emplace_back(x);
     generation_tracker.markEmitted();
   }
 
   ini.set_current_section("EndpointGroup");
 
-  for (const auto &entry : group_plan.entries()) {
-    const auto &x = entry.config;
+  for (const ProxyGroupConfig &x : extra_proxy_group) {
     string_array filtered_nodelist;
     url.clear();
     proxy.clear();
 
-    const auto &projection = entry.projection;
-    if (projection.action == subscription::GroupAction::Skip)
+    switch (x.Type) {
+    case ProxyGroupType::Select:
+    case ProxyGroupType::URLTest:
+    case ProxyGroupType::Fallback:
+    case ProxyGroupType::LoadBalance:
+      break;
+    default:
       continue;
+    }
 
-    for (const auto &selector : entry.selectors)
-      groupGenerate(selector, nodelist, filtered_nodelist, false, ext);
+    for (const auto &y : x.Proxies)
+      groupGenerate(y, nodelist, filtered_nodelist, false, ext);
 
     // An unmatched group falls back to all endpoints before trying DIRECT.
-    const size_t local_count = filtered_nodelist.size();
-    if (local_count == 0) {
+    if (filtered_nodelist.empty()) {
       if (remarks_list.empty())
         filtered_nodelist.emplace_back("DIRECT");
       else
@@ -195,21 +169,13 @@ static void populateMellowConfig(
 
     proxy = x.Name + ", ";
     proxy += join(filtered_nodelist, ":");
-    proxy += ", ";
-    proxy += projection.type;
-    proxy += ", interval=300, timeout=6";
+    proxy +=
+        ", latency, interval=300, timeout=6"; // use hard-coded values for now
 
     ini.set("{NONAME}", proxy); // insert order
-    if (group_plan.tracing()) {
-      auto fallback = subscription::GroupFallback::None;
-      if (local_count == 0)
-        fallback = remarks_list.empty() ? subscription::GroupFallback::Direct
-                                        : subscription::GroupFallback::AllNodes;
-      group_plan.recordGroup(entry, local_count, 0, fallback);
-    }
   }
 
   if (ext.enable_rule_generator)
-    rulesetToSurgePlanned(ini, ruleset_content_array, 0, ext.overwrite_original_rules, "",
-                          ext.rule_stats, max_output_bytes, group_plan.ruleOutcomes());
+    rulesetToSurge(ini, ruleset_content_array, 0, ext.overwrite_original_rules,
+                   "", ext.rule_stats, max_output_bytes);
 }

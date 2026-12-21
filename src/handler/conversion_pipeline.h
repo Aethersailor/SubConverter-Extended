@@ -38,8 +38,7 @@ bool resolveExternalConfigOnFlow(
     std::shared_ptr<RequestContext> request_context,
     template_args template_arguments,
     ConversionFlowExternalConfigCompletion completion,
-    uint64_t max_output_bytes = 0,
-    subscription::ConfigDialect dialect = subscription::ConfigDialect::Legacy);
+    uint64_t max_output_bytes = 0);
 
 using ConversionFlowSubscriptionCompletion =
     std::function<void(ConversionFlow &, AsyncSubscriptionBatchResult)>;

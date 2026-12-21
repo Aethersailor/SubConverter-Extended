@@ -16,11 +16,15 @@
 #include "handler/fetch_context.h"
 #include "handler/proxy_policy.h"
 #include "parser/config/proxy.h"
-#include "policy/node.h"
 #include "utils/map_extra.h"
 #include "utils/string.h"
 
 struct extra_settings;
+
+enum class NodeParserMode {
+    LegacyOnly,
+    MihomoOnly,
+};
 
 struct NodeParserStats {
     std::size_t invocations = 0;
@@ -42,8 +46,6 @@ using ResolvedSubscriptionLookup = std::function<bool(
     std::shared_ptr<const OwnedWebGetAsyncPayload> &)>;
 
 inline constexpr int kAddNodesNeedsFetch = -2;
-inline constexpr int kAddNodesFetchDenied = -3;
-enum class SubscriptionFetch { Allow, InlineOnly };
 
 struct parse_settings
 {
@@ -72,8 +74,6 @@ struct parse_settings
 };
 
 int addNodes(std::string link, std::vector<Proxy> &allNodes, int groupID, parse_settings &parse_set);
-int addPolicyNodes(std::string link, std::vector<Proxy> &allNodes, int groupID,
-                   parse_settings &parse_set, SubscriptionFetch access);
 void preprocessNodes(std::vector<Proxy> &nodes, extra_settings &ext);
 
 #endif // NODEMANIP_H_INCLUDED

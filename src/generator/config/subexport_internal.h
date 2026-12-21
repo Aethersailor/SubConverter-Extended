@@ -65,6 +65,8 @@ using RemarkSet = std::unordered_set<std::string_view>;
 // Exporters keep their source nodes alive and in place until groups are complete.
 using GroupNodes = std::vector<std::reference_wrapper<const Proxy>>;
 
+bool splitRenameGroupRule(const std::string &match, std::string &group_pattern,
+                          std::string &name_pattern);
 bool isNumeric(const std::string &str);
 bool parseMbpsValue(std::string value, int &result);
 bool surgeProxyScalarIsSafe(const std::string &value);
@@ -79,7 +81,7 @@ void processRemark(std::string &remark, const RemarkSet &used_remarks,
                    bool proc_comma = true);
 void prepareRemark(Proxy &node, const RemarkSet &used_remarks,
                    bool append_type, bool quote_comma = true);
-void groupGenerate(const ParsedSelector &selector, const GroupNodes &nodelist,
+void groupGenerate(const std::string &rule, const GroupNodes &nodelist,
                    string_array &filtered_nodelist, bool add_direct,
                    extra_settings &ext);
 std::string shadowsocksShareLink(const Proxy &proxy, bool include_group,

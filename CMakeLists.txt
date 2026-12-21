@@ -65,8 +65,6 @@ SET_PROPERTY(SOURCE src/generator/config/clash_proxy.cpp APPEND PROPERTY
     INCLUDE_DIRECTORIES "${SCE_YAML_CPP_SOURCE_DIR}/src")
 
 SET(SUBCONVERTER_EXPORT_SOURCES
-    src/policy/group_plan.cpp
-    src/policy/selector.cpp
     src/generator/config/node_matcher.cpp
     src/generator/config/subexport.cpp
     src/generator/config/export_clash.cpp
@@ -139,7 +137,6 @@ SET(SUBCONVERTER_RUNTIME_SOURCES
     src/generator/config/clash_proxy.cpp
     src/generator/config/external_rules.cpp
     src/generator/config/nodemanip.cpp
-    src/generator/config/node_transform.cpp
     src/generator/config/ruleconvert.cpp
     ${SUBCONVERTER_EXPORT_SOURCES}
     src/generator/template/templates.cpp
@@ -152,22 +149,12 @@ SET(SUBCONVERTER_RUNTIME_SOURCES
     src/handler/conversion_output.cpp
     src/handler/conversion_pipeline.cpp
     src/handler/conversion_plan.cpp
-    src/handler/legacy_policy.cpp
-    src/handler/policy_input.cpp
-    src/handler/policy_explain.cpp
-    src/handler/rule_resources.cpp
     src/handler/conversion_request.cpp
     src/handler/conversion_dispatch.cpp
     src/handler/conversion_service.cpp
     src/handler/response_micro_cache.cpp
     src/handler/subscription_flow.cpp
     src/handler/subscription_response.cpp
-    src/policy/document.cpp
-    src/policy/rule_plan.cpp
-    src/policy/source.cpp
-    src/policy/source_plan.cpp
-    src/policy/target.cpp
-    src/policy/transform.cpp
     src/handler/subscription_sources.cpp
     src/handler/conversion_resource_async.cpp
     src/handler/curl_handle_pool.cpp
@@ -208,7 +195,6 @@ SET(SUBCONVERTER_RUNTIME_SOURCES
     src/utils/base64/base64.cpp
     src/utils/codepage.cpp
     src/utils/file.cpp
-    src/utils/http_url.cpp
     src/utils/logger.cpp
     src/utils/md5/md5.cpp
     src/utils/network.cpp

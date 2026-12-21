@@ -41,7 +41,7 @@ bool resolveExternalConfigOnFlow(
     std::shared_ptr<RequestContext> request_context,
     template_args template_arguments,
     ConversionFlowExternalConfigCompletion completion,
-    uint64_t max_output_bytes, subscription::ConfigDialect dialect) {
+    uint64_t max_output_bytes) {
   const ConversionFlowOperation operation = flow.beginOperation();
   if (!operation.valid() || !completion)
     return false;
@@ -55,7 +55,7 @@ bool resolveExternalConfigOnFlow(
              result = std::move(result)](ConversionFlow &resumed) mutable {
               completion(resumed, std::move(result));
             });
-      }, max_output_bytes, dialect);
+      }, max_output_bytes);
   return true;
 }
 

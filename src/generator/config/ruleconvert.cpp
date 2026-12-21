@@ -13,11 +13,9 @@
 #include <utility>
 
 #include "config/ruleset_comment.h"
-#include "generator/config/planned_rules.h"
 #include "handler/settings.h"
 #include "handler/settings_view.h"
 #include "parser/mihomo_bridge.h"
-#include "policy/rule_projection.h"
 #include "server/socket.h"
 #include "utils/base64/base64.h"
 #include "utils/bounded_output.h"
@@ -566,10 +564,20 @@ bool inferStashNativeRulesetContract(const RulesetContent &ruleset,
         !startsWith(ruleset.rule_path, "http://")))
         return false;
 
-    const auto behavior = subscription::clashRulesetBehavior(ruleset.rule_type);
-    if(!behavior)
+    switch(ruleset.rule_type)
+    {
+    case RULESET_CLASH_DOMAIN:
+        contract.behavior = "domain";
+        break;
+    case RULESET_CLASH_IPCIDR:
+        contract.behavior = "ipcidr";
+        break;
+    case RULESET_CLASH_CLASSICAL:
+        contract.behavior = "classical";
+        break;
+    default:
         return false;
-    contract.behavior = behavior;
+    }
 
     std::string path = ruleset.rule_path;
     const size_t query = path.find_first_of("?#");
@@ -719,36 +727,12 @@ bool normalizeStashRule(const std::string &rule, const std::string &group,
 
 } // namespace
 
-static void recordMaterializedRule(subscription::RuleOutcomes *outcomes, size_t index,
-                                   const RulesetContent &source)
-{
-    if(!outcomes)
-        return;
-    // A downloaded payload can also start with "[]". Only an input literal
-    // has no path, regardless of how the renderer interprets the payload.
-    auto &outcome = outcomes->at(index);
-    if(source.rule_path.empty())
-        outcome.inline_rule = true;
-    else
-        outcome.expanded = true;
-}
-
 bool rulesetToStash(YAML::Node &base_rule,
                     const std::vector<RulesetContent> &ruleset_content_array,
                     bool overwrite_original_rules,
                     StashRuleConversionStats &stash_stats,
                     RuleConversionStats *stats,
                     std::string &error, size_t max_output_bytes)
-{
-    return rulesetToStashPlanned(base_rule, ruleset_content_array, overwrite_original_rules,
-                                 stash_stats, stats, error, max_output_bytes, nullptr);
-}
-
-bool rulesetToStashPlanned(
-    YAML::Node &base_rule, const std::vector<RulesetContent> &ruleset_content_array,
-    bool overwrite_original_rules, StashRuleConversionStats &stash_stats,
-    RuleConversionStats *stats, std::string &error, size_t max_output_bytes,
-    subscription::RuleOutcomes *outcomes)
 {
     stash_stats = StashRuleConversionStats{};
     stash_stats.input_sources = ruleset_content_array.size();
@@ -824,9 +808,8 @@ bool rulesetToStashPlanned(
     }
 
     RuleConversionStats local_stats;
-    for(size_t index = 0; index < ruleset_content_array.size(); ++index)
+    for(const RulesetContent &source : ruleset_content_array)
     {
-        const auto &source = ruleset_content_array[index];
         checkpoint.complete();
         if(max_allowed_rules &&
            rules.size() + terminal_rules.size() >= max_allowed_rules)
@@ -868,8 +851,6 @@ bool rulesetToStashPlanned(
             stash_stats.provider_references++;
             stash_stats.emitted_rules++;
             local_stats.add();
-            if(outcomes)
-                outcomes->at(index).direct = true;
             continue;
         }
 
@@ -915,7 +896,6 @@ bool rulesetToStashPlanned(
         if(!emitted_source_rule)
             return fail("a Stash ruleset did not contain any supported rules",
                         "Stash 规则集不包含任何受支持的规则");
-        recordMaterializedRule(outcomes, index, source);
     }
 
     for(const YAML::Node &entry : terminal_rules) {
@@ -933,14 +913,12 @@ bool rulesetToStashPlanned(
 template <typename Emit>
 static RuleConversionStats forEachClashRule(const std::vector<RulesetContent> &sources,
                                             size_t max_output_bytes,
-                                            ForceMaxCooperativeBatch &checkpoint,
-                                            subscription::RuleOutcomes *outcomes, Emit emit)
+                                            ForceMaxCooperativeBatch &checkpoint, Emit emit)
 {
     RuleConversionStats stats;
     const size_t max_allowed_rules = effectiveSettings().maxAllowedRules;
-    for(size_t index = 0; index < sources.size(); ++index)
+    for(const RulesetContent &source : sources)
     {
-        const auto &source = sources[index];
         checkpoint.complete();
         if(max_allowed_rules && stats.rules >= max_allowed_rules)
             break;
@@ -954,11 +932,9 @@ static RuleConversionStats forEachClashRule(const std::vector<RulesetContent> &s
         {
             emit(appendClashRuleTarget(content.substr(2), source.rule_group));
             stats.add();
-            recordMaterializedRule(outcomes, index, source);
             continue;
         }
 
-        const auto before = stats.rules;
         const char delimiter = getLineBreak(content);
         std::istringstream stream(std::move(content));
         std::string line;
@@ -977,8 +953,6 @@ static RuleConversionStats forEachClashRule(const std::vector<RulesetContent> &s
             emit(std::move(rule));
             stats.add();
         }
-        if(stats.rules != before)
-            recordMaterializedRule(outcomes, index, source);
     }
     return stats;
 }
@@ -986,15 +960,6 @@ static RuleConversionStats forEachClashRule(const std::vector<RulesetContent> &s
 void rulesetToClash(YAML::Node &base_rule, std::vector<RulesetContent> &ruleset_content_array,
                     bool overwrite_original_rules, bool new_field_name, RuleConversionStats *stats,
                     size_t max_output_bytes)
-{
-    rulesetToClashPlanned(base_rule, ruleset_content_array, overwrite_original_rules,
-                          new_field_name, stats, max_output_bytes, nullptr);
-}
-
-void rulesetToClashPlanned(
-    YAML::Node &base_rule, std::vector<RulesetContent> &ruleset_content_array,
-    bool overwrite_original_rules, bool new_field_name, RuleConversionStats *stats,
-    size_t max_output_bytes, subscription::RuleOutcomes *outcomes)
 {
     ForceMaxCooperativeBatch checkpoint(
         effectiveSettings().resourceControlEffective == "force_max", 128);
@@ -1004,7 +969,7 @@ void rulesetToClashPlanned(
         rules = base_rule[field_name];
 
     string_array allRules;
-    const auto local_stats = forEachClashRule(ruleset_content_array, max_output_bytes, checkpoint, outcomes,
+    const auto local_stats = forEachClashRule(ruleset_content_array, max_output_bytes, checkpoint,
         [&](std::string rule) { allRules.emplace_back(std::move(rule)); });
     for(const std::string &rule : allRules)
     {
@@ -1040,36 +1005,15 @@ std::string rulesetToClashStr(YAML::Node &base_rule, std::vector<RulesetContent>
     }
     base_rule.remove(field_name);
 
-    const auto local_stats = forEachClashRule(ruleset_content_array, max_output_bytes, checkpoint, nullptr, append);
+    const auto local_stats = forEachClashRule(ruleset_content_array, max_output_bytes, checkpoint, append);
     if(stats)
         stats->add(local_stats.rules);
     return output_content;
 }
 
-static subscription::IniRulePath resolveIniRulePath(const subscription::IniRuleTarget &target,
-                                                    const RulesetContent &source)
-{
-    using Path = subscription::IniRulePath;
-    // Native QuanX links take precedence even when the path names a local file.
-    if(target.nativeQuanX(source.rule_type) && isLink(source.rule_path))
-        return Path::Link;
-    if(fileExist(source.rule_path))
-        return Path::Local;
-    return isLink(source.rule_path) ? Path::Link : Path::Missing;
-}
-
 void rulesetToSurge(INIReader &base_rule, std::vector<RulesetContent> &ruleset_content_array,
                     int surge_ver, bool overwrite_original_rules, const std::string &remote_path_prefix,
                     RuleConversionStats *stats, size_t max_output_bytes)
-{
-    rulesetToSurgePlanned(base_rule, ruleset_content_array, surge_ver, overwrite_original_rules,
-                          remote_path_prefix, stats, max_output_bytes, nullptr);
-}
-
-void rulesetToSurgePlanned(
-    INIReader &base_rule, std::vector<RulesetContent> &ruleset_content_array, int surge_ver,
-    bool overwrite_original_rules, const std::string &remote_path_prefix,
-    RuleConversionStats *stats, size_t max_output_bytes, subscription::RuleOutcomes *outcomes)
 {
     ForceMaxCooperativeBatch checkpoint(
         effectiveSettings().resourceControlEffective == "force_max", 128);
@@ -1078,24 +1022,44 @@ void rulesetToSurgePlanned(
     string_array allRules;
     const size_t max_allowed_rules = effectiveSettings().maxAllowedRules;
 
-    using Action = subscription::IniRuleAction;
-    const auto target = subscription::iniRuleTarget(surge_ver);
-    base_rule.set_current_section(target.section);
+    switch(surge_ver) //other version: -3 for Surfboard, -4 for Loon
+    {
+    case 0:
+        base_rule.set_current_section("RoutingRule"); //Mellow
+        break;
+    case -1:
+        base_rule.set_current_section("filter_local"); //Quantumult X
+        break;
+    case -2:
+        base_rule.set_current_section("TCP"); //Quantumult
+        break;
+    default:
+        base_rule.set_current_section("Rule");
+    }
+
     if(overwrite_original_rules)
     {
         base_rule.erase_section();
-        if(target.remote_section)
-            base_rule.erase_section(target.remote_section);
+        switch(surge_ver)
+        {
+        case -1:
+            base_rule.erase_section("filter_remote");
+            break;
+        case -4:
+            base_rule.erase_section("Remote Rule");
+            break;
+        default:
+            break;
+        }
     }
 
-    const bool quantumult = target.quantumult();
+    const bool quantumult = surge_ver == -1 || surge_ver == -2;
     const auto &rule_types = quantumult ? QuanXRuleTypes :
-                             target.kind == subscription::TargetKind::Surfboard ? SurfRuleTypes :
-                             target.surge_rule_sets ? SurgeRuleTypes : Surge2RuleTypes;
+                             surge_ver == -3 ? SurfRuleTypes :
+                             surge_ver > 2 ? SurgeRuleTypes : Surge2RuleTypes;
     string_view_array temp;
-    for(size_t index = 0; index < ruleset_content_array.size(); ++index)
+    for(const RulesetContent &x : ruleset_content_array)
     {
-        const auto &x = ruleset_content_array[index];
         checkpoint.complete();
         if(max_allowed_rules && local_stats.rules >= max_allowed_rules)
             break;
@@ -1111,59 +1075,57 @@ void rulesetToSurgePlanned(
             strLine = transformRuleToCommon(temp, strLine, rule_group, quantumult);
             allRules.emplace_back(replaceAllDistinct(std::move(strLine), ",,", ","));
             local_stats.add();
-            recordMaterializedRule(outcomes, index, x);
             continue;
         }
 
-        const auto action = target.project(x.rule_type, resolveIniRulePath(target, x),
-                                           !remote_path_prefix.empty());
-        if(action == Action::Skip)
-            continue;
-        if(action == Action::Direct || action == Action::Managed)
+        if(surge_ver == -1 && x.rule_type == RULESET_QUANX && isLink(rule_path))
         {
-            if(target.kind == subscription::TargetKind::QuanX)
-            {
-                if(action == Action::Direct)
-                    strLine = rule_path + ", tag=" + rule_group + ", force-policy=" + rule_group + ", enabled=true";
-                else
-                    strLine = remote_path_prefix + "/getruleset?type=2&url=" + urlSafeBase64Encode(rule_path_typed) +
-                              "&group=" + urlSafeBase64Encode(rule_group) + ", tag=" + rule_group + ", enabled=true";
-            }
-            else
-            {
-                if(target.surge_rule_sets)
-                    strLine = "RULE-SET,";
-                if(action == Action::Direct)
-                    strLine += rule_path;
-                else
-                    strLine += remote_path_prefix + "/getruleset?type=1&url=" + urlSafeBase64Encode(rule_path_typed);
-                strLine += "," + rule_group;
-                if(target.surge_rule_sets && x.update_interval)
-                    strLine += ",update-interval=" + std::to_string(x.update_interval);
-            }
-            if(target.remote_section)
-                base_rule.set(target.remote_section, "{NONAME}", strLine);
-            else
-                allRules.emplace_back(std::move(strLine));
+            strLine = rule_path + ", tag=" + rule_group + ", force-policy=" + rule_group + ", enabled=true";
+            base_rule.set("filter_remote", "{NONAME}", strLine);
             local_stats.add();
-            if(outcomes)
-            {
-                auto &outcome = outcomes->at(index);
-                outcome.direct = action == Action::Direct;
-                outcome.managed = action == Action::Managed;
-            }
+            continue;
+        }
+        const bool local = fileExist(rule_path);
+        if(!local && !isLink(rule_path))
+            continue;
+        const bool native_remote = !local && x.rule_type == RULESET_SURGE;
+        if(surge_ver > 2 && (native_remote || !remote_path_prefix.empty()))
+        {
+            if(native_remote)
+                strLine = "RULE-SET," + rule_path + "," + rule_group;
+            else
+                strLine = "RULE-SET," + remote_path_prefix + "/getruleset?type=1&url=" + urlSafeBase64Encode(rule_path_typed) + "," + rule_group;
+            if(x.update_interval)
+                strLine += ",update-interval=" + std::to_string(x.update_interval);
+            allRules.emplace_back(std::move(strLine));
+            local_stats.add();
+            continue;
+        }
+        if(surge_ver == -1 && !remote_path_prefix.empty())
+        {
+            strLine = remote_path_prefix + "/getruleset?type=2&url=" + urlSafeBase64Encode(rule_path_typed) + "&group=" + urlSafeBase64Encode(rule_group);
+            strLine += ", tag=" + rule_group + ", enabled=true";
+            base_rule.set("filter_remote", "{NONAME}", strLine);
+            local_stats.add();
+            continue;
+        }
+        if(surge_ver == -4 && (!local || !remote_path_prefix.empty()))
+        {
+            strLine = local ? remote_path_prefix + "/getruleset?type=1&url=" + urlSafeBase64Encode(rule_path_typed) + "," + rule_group
+                            : rule_path + "," + rule_group;
+            base_rule.set("Remote Rule", "{NONAME}", strLine);
+            local_stats.add();
             continue;
         }
 
         std::string content = materializeInlineRuleset(x, max_output_bytes,
-            {.domain_regex = false, .ipv6 = target.ipv6()});
+            {.domain_regex = false, .ipv6 = surge_ver != -2});
         if(content.empty())
         {
             writeLog(LOG_LEVEL_WARNING, "获取规则集失败或规则集为空：'" + x.rule_path + "'。");
             continue;
         }
 
-        const auto before = local_stats.rules;
         const char delimiter = getLineBreak(content);
         std::istringstream stream(std::move(content));
         while((!max_allowed_rules || local_stats.rules < max_allowed_rules) && getline(stream, strLine, delimiter))
@@ -1171,10 +1133,10 @@ void rulesetToSurgePlanned(
             checkpoint.complete();
             if(!prepareRuleLine(strLine))
                 continue;
-            if(!target.ipv6() && strLine.starts_with("IP-CIDR6"))
+            if(surge_ver == -2 && strLine.starts_with("IP-CIDR6"))
                 continue;
             stripRulesetComment(strLine);
-            if(target.surge_rule_sets && x.rule_type == RULESET_CLASH_CLASSICAL)
+            if(surge_ver > 2 && x.rule_type == RULESET_CLASH_CLASSICAL)
             {
                 // Classical payloads carry no policy. Match exact types so that
                 // DOMAIN-REGEX cannot pass as DOMAIN and lose embedded commas.
@@ -1197,8 +1159,6 @@ void rulesetToSurgePlanned(
             allRules.emplace_back(transformRuleToCommon(temp, strLine, rule_group, quantumult));
             local_stats.add();
         }
-        if(local_stats.rules != before)
-            recordMaterializedRule(outcomes, index, x);
     }
 
     for(std::string &x : allRules)
@@ -1249,8 +1209,7 @@ bool appendSingBoxRule(std::vector<std::string_view> &args,
                        std::set<std::string> &geosite_codes,
                        std::set<std::string> &geoip_codes,
                        const std::string &rule, std::string &final,
-                       const std::string &rule_group, size_t &generated,
-                       size_t index, std::optional<size_t> &final_source) {
+                       const std::string &rule_group, size_t &generated) {
     args.clear();
     split(args, rule, ',');
     if (args.empty())
@@ -1261,7 +1220,6 @@ bool appendSingBoxRule(std::vector<std::string_view> &args,
         if (final.empty())
             ++generated;
         final = rule_group;
-        final_source = index;
         return true;
     }
 
@@ -1471,22 +1429,12 @@ void rulesetToSingBox(rapidjson::Document &base_rule, std::vector<RulesetContent
                       bool overwrite_original_rules, RuleConversionStats *stats,
                       size_t max_output_bytes)
 {
-    rulesetToSingBoxPlanned(base_rule, ruleset_content_array, overwrite_original_rules,
-                            stats, max_output_bytes, nullptr);
-}
-
-void rulesetToSingBoxPlanned(
-    rapidjson::Document &base_rule, std::vector<RulesetContent> &ruleset_content_array,
-    bool overwrite_original_rules, RuleConversionStats *stats, size_t max_output_bytes,
-    subscription::RuleOutcomes *outcomes)
-{
     ForceMaxCooperativeBatch checkpoint(
         effectiveSettings().resourceControlEffective == "force_max", 128);
     RuleConversionStats local_stats;
     warnNoResolveIgnoredForTarget(ruleset_content_array, "sing-box");
     using namespace rapidjson_ext;
     std::string final;
-    std::optional<size_t> final_source;
     const Settings &settings = effectiveSettings();
     auto &allocator = base_rule.GetAllocator();
     const std::string rule_set_http_client =
@@ -1530,9 +1478,8 @@ void rulesetToSingBoxPlanned(
     // Statistics count accepted input. Only distinct emitted values use the quota.
     size_t generated = 0;
     std::set<std::string> geosite_codes, geoip_codes;
-    for(size_t index = 0; index < ruleset_content_array.size(); ++index)
+    for(const RulesetContent &source : ruleset_content_array)
     {
-        const auto &source = ruleset_content_array[index];
         checkpoint.complete();
         if(settings.maxAllowedRules && generated >= settings.maxAllowedRules)
             break;
@@ -1546,7 +1493,7 @@ void rulesetToSingBoxPlanned(
         std::map<std::string, SingBoxRuleBucket> buckets;
         auto append = [&](const std::string &rule) {
             if(appendSingBoxRule(temp, buckets, geosite_codes, geoip_codes,
-                                 rule, final, source.rule_group, generated, index, final_source))
+                                 rule, final, source.rule_group, generated))
                 local_stats.add();
         };
         if(content.starts_with("[]"))
@@ -1567,8 +1514,6 @@ void rulesetToSingBoxPlanned(
             }
         }
         emitSingBoxRuleBuckets(buckets, source.rule_group, rules, allocator, checkpoint);
-        if(!buckets.empty())
-            recordMaterializedRule(outcomes, index, source);
     }
 
     rapidjson::Value rule_sets(rapidjson::kArrayType);
@@ -1611,9 +1556,6 @@ void rulesetToSingBoxPlanned(
         route.AddMember("final", rapidjson::Value(final.c_str(), allocator), allocator);
     else if(overwrite_original_rules || !final.empty() || !base_final->value.IsString())
         base_final->value.SetString(final.c_str(), allocator);
-    // Multiple inputs may set route.final. Only the last one survives.
-    if(final_source)
-        recordMaterializedRule(outcomes, *final_source, ruleset_content_array[*final_source]);
     if(stats)
         stats->add(local_stats.rules);
 }

@@ -4,11 +4,8 @@
 #include <cctype>
 #include <optional>
 
-#include "generator/config/planned_export.h"
-#include "generator/config/planned_rules.h"
 #include "handler/settings.h"
 #include "handler/settings_view.h"
-#include "policy/surge.h"
 #include "utils/bitwise.h"
 #include "utils/bounded_output.h"
 #include "utils/base64/base64.h"
@@ -30,7 +27,7 @@ template <typename Resource> struct PolicyPathSelector {
 
 template <typename Resource>
 PolicyPathSelector<Resource> policyPathSelectorForGroup(
-    const ProxyGroupConfig &group, const GroupSelectors &selectors,
+    const ProxyGroupConfig &group,
     const std::vector<Resource> &resources) {
   PolicyPathSelector<Resource> selector;
   if (resources.size() != 1)
@@ -48,21 +45,26 @@ PolicyPathSelector<Resource> policyPathSelectorForGroup(
     return selector;
   }
 
-  for (const auto &rule : selectors) {
-    if (rule.isRemoteLiteral())
+  for (const std::string &rule : group.Proxies) {
+    if (startsWith(rule, "[]") || rule == "DIRECT" || rule == "REJECT")
       continue;
 
-    // Direct generator callers can pass a malformed GROUP selector. The
-    // legacy policy-path matcher used its empty capture as a tag pattern.
-    const bool empty_group = rule.kind == SelectorKind::Group &&
-                             rule.target.empty() && !resource.source_tag.empty() &&
-                             regFind(resource.source_tag, rule.target);
-    if (empty_group ||
-        matchesRemoteSource(rule, resource.group_id, resource.source_tag)) {
+    std::string target, policy_pattern;
+    if (parseProviderGroupIdMatcher(rule, target, policy_pattern)) {
+      if (matchRange(target, resource.group_id)) {
+        selector.resource = &resource;
+        selector.policy_pattern =
+            policy_pattern.empty() ? ".*" : policy_pattern;
+      }
+    } else if (splitRenameGroupRule(rule, target, policy_pattern)) {
+      if (!resource.source_tag.empty() && regFind(resource.source_tag, target)) {
+        selector.resource = &resource;
+        selector.policy_pattern =
+            policy_pattern.empty() ? ".*" : policy_pattern;
+      }
+    } else if (!startsWith(rule, "!!") && !startsWith(rule, "script:")) {
       selector.resource = &resource;
-      selector.policy_pattern = rule.remarkPattern();
-      if (rule.kind != SelectorKind::Remark && selector.policy_pattern.empty())
-        selector.policy_pattern = ".*";
+      selector.policy_pattern = rule;
     }
     break;
   }
@@ -390,18 +392,6 @@ std::string proxyToSurge(std::vector<Proxy> &nodes,
                          const ProxyGroupConfigs &extra_proxy_group,
                          int surge_ver, extra_settings &ext,
                          size_t max_output_bytes) {
-  const auto target = surge_ver == -3 ? subscription::TargetKind::Surfboard
-                                      : subscription::TargetKind::Surge;
-  const subscription::GroupPlan group_plan(extra_proxy_group, target, surge_ver);
-  return generateSurgeConfig(nodes, base_conf, ruleset_content_array,
-                             group_plan, surge_ver, ext, max_output_bytes);
-}
-
-std::string generateSurgeConfig(
-    std::vector<Proxy> &nodes, const std::string &base_conf,
-    std::vector<RulesetContent> &ruleset_content_array,
-    const subscription::ExportPlan &group_plan, int surge_ver,
-    extra_settings &ext, size_t max_output_bytes) {
   const bool resolve_hostname = effectiveSettings().surgeResolveHostname;
   INIReader ini;
   std::optional<BoundedOutputSink> output_nodelist;
@@ -459,10 +449,6 @@ std::string generateSurgeConfig(
       continue;
     }
     processRemark(x.Remark, used_remarks);
-    if (!subscription::surgeVersionSupports(surge_ver, x.Type)) {
-      generation_stats.unsupported_by_type[x.Type]++;
-      continue;
-    }
 
     std::string &hostname = x.Hostname,
                 &username = x.Username, &password = x.Password,
@@ -490,7 +476,7 @@ std::string generateSurgeConfig(
         supported = false;
         break;
       }
-      if (surge_ver >= 3 || surfboard) {
+      if (surge_ver >= 3 || surge_ver == -3) {
         proxy = "ss, " + hostname + ", " + port + ", encrypt-method=" + method +
                 ", password=" + password;
       } else {
@@ -503,9 +489,13 @@ std::string generateSurgeConfig(
       supported = appendSurgeShadowsocksPlugin(x, proxy);
       break;
     case ProxyType::VLESS:
-      supported = surgeVlessPolicy(x, scv, proxy);
+      supported = surge_ver >= 6 && surgeVlessPolicy(x, scv, proxy);
       break;
     case ProxyType::VMess:
+      if (surge_ver < 4 && surge_ver != -3) {
+        supported = false;
+        break;
+      }
       proxy = "vmess, " + hostname + ", " + port + ", username=" + id +
               ", tls=" + (tlssecure ? "true" : "false") +
               ", vmess-aead=" + (x.AlterId == 0 ? "true" : "false");
@@ -525,7 +515,7 @@ std::string generateSurgeConfig(
         proxy += ", skip-cert-verify=" + scv.get_str();
       break;
     case ProxyType::ShadowsocksR:
-      if (ext.surge_ssr_path.empty()) {
+      if (ext.surge_ssr_path.empty() || surge_ver < 2) {
         supported = false;
         break;
       }
@@ -563,7 +553,7 @@ std::string generateSurgeConfig(
         proxy += ", skip-cert-verify=" + scv.get_str();
       break;
     case ProxyType::HTTPS:
-      if (surfboard) {
+      if (surge_ver == -3) {
         proxy = "https, " + hostname + ", " + port + ", " + username + ", " +
                 password;
         if (!scv.is_undef())
@@ -582,6 +572,10 @@ std::string generateSurgeConfig(
         proxy += ", skip-cert-verify=" + scv.get_str();
       break;
     case ProxyType::Trojan:
+      if (surge_ver < 4 && surge_ver != -3) {
+        supported = false;
+        break;
+      }
       proxy = "trojan, " + hostname + ", " + port + ", password=" + password;
       if (x.SnellVersion != 0)
         proxy += ", version=" + std::to_string(x.SnellVersion);
@@ -591,13 +585,13 @@ std::string generateSurgeConfig(
         proxy += ", skip-cert-verify=" + scv.get_str();
       break;
     case ProxyType::Snell:
-      supported = surgeSnellPolicy(x, port, proxy);
+      supported = surge_ver >= 3 && surgeSnellPolicy(x, port, proxy);
       break;
     case ProxyType::Hysteria2:
-      supported = surgeHysteria2Policy(x, port, scv, proxy);
+      supported = surge_ver >= 4 && surgeHysteria2Policy(x, port, scv, proxy);
       break;
     case ProxyType::TUIC:
-      if (x.token.empty() ||
+      if (surge_ver < 4 || x.token.empty() ||
           !surgeProxyScalarIsSafe(hostname) ||
           !surgeProxyScalarIsSafe(x.token) ||
           !surgeProxyScalarIsSafe(x.ServerName) ||
@@ -617,7 +611,7 @@ std::string generateSurgeConfig(
                  replaceAllDistinct(x.Ports, ",", ";");
       break;
     case ProxyType::AnyTLS:
-      if (!surgeProxyScalarIsSafe(hostname) ||
+      if (surge_ver < 4 || !surgeProxyScalarIsSafe(hostname) ||
           !surgeProxyScalarIsSafe(password) ||
           !surgeProxyScalarIsSafe(x.ServerName) ||
           (!x.AlpnList.empty() &&
@@ -635,6 +629,10 @@ std::string generateSurgeConfig(
         proxy += ",alpn=" + x.AlpnList.front();
       break;
     case ProxyType::WireGuard: {
+      if (surge_ver < 4 && surge_ver != -3) {
+        supported = false;
+        break;
+      }
       if (!wireGuardStructuredConfigIsSafe(x)) {
         supported = false;
         break;
@@ -669,7 +667,7 @@ std::string generateSurgeConfig(
       output_nodelist->append("\n");
     } else {
       ini.set("{NONAME}", x.Remark + " = " + proxy);
-      if (!group_plan.entries().empty())
+      if (!extra_proxy_group.empty())
         nodelist.emplace_back(x);
     }
     used_remarks.emplace(x.Remark);
@@ -682,38 +680,45 @@ std::string generateSurgeConfig(
   ini.set_current_section("Proxy Group");
   ini.erase_section();
   size_t surfboard_test_url_fallbacks = 0;
-  for (const auto &entry : group_plan.entries()) {
-    const auto &x = entry.config;
-    const auto &projection = entry.projection;
-    if (projection.action == subscription::GroupAction::Skip)
-      continue;
+  for (const ProxyGroupConfig &x : extra_proxy_group) {
     string_array filtered_nodelist;
     std::string group;
-    if (projection.action == subscription::GroupAction::SSID) {
-      // A provider-only group has no literal default for the SSID header.
-      if (x.Proxies.empty())
-        continue;
-      group = std::string(projection.type) + ",default=" + x.Proxies[0] + ",";
-      group += join(x.Proxies.begin() + 1, x.Proxies.end(), ",");
-      ini.set("{NONAME}", x.Name + " = " + group); // insert order
-      continue;
-    }
-
-    const auto &selectors = entry.selectors;
     const auto surge_remote_selector =
-        policyPathSelectorForGroup(x, selectors, ext.surge_policy_paths);
+        policyPathSelectorForGroup(x, ext.surge_policy_paths);
     const auto surfboard_remote_selector =
-        policyPathSelectorForGroup(x, selectors, ext.surfboard_policy_paths);
+        policyPathSelectorForGroup(x, ext.surfboard_policy_paths);
     const bool has_remote_selector =
         surfboard ? surfboard_remote_selector.resource != nullptr
                   : surge_remote_selector.resource != nullptr;
-    for (const auto &selector : selectors)
-      groupGenerate(selector, nodelist, filtered_nodelist, true, ext);
+
+    switch (x.Type) {
+    case ProxyGroupType::Select:
+    case ProxyGroupType::Smart:
+    case ProxyGroupType::URLTest:
+    case ProxyGroupType::Fallback:
+      break;
+    case ProxyGroupType::LoadBalance:
+      if (surge_ver < 1 && surge_ver != -3)
+        continue;
+      break;
+    case ProxyGroupType::SSID:
+      // A provider-only group has no literal default for the SSID header.
+      if (x.Proxies.empty())
+        continue;
+      group = x.TypeStr() + ",default=" + x.Proxies[0] + ",";
+      group += join(x.Proxies.begin() + 1, x.Proxies.end(), ",");
+      ini.set("{NONAME}", x.Name + " = " + group); // insert order
+      continue;
+    default:
+      continue;
+    }
+
+    for (const auto &y : x.Proxies)
+      groupGenerate(y, nodelist, filtered_nodelist, true, ext);
 
     // A policy-path supplies members at load time. Preserve the group when
     // local matching yields no nodes or only a built-in policy.
-    const size_t local_count = filtered_nodelist.size();
-    if (local_count == 0 && !has_remote_selector)
+    if (filtered_nodelist.empty() && !has_remote_selector)
       filtered_nodelist.emplace_back("DIRECT");
 
     if (filtered_nodelist.size() == 1 && !has_remote_selector) {
@@ -723,17 +728,11 @@ std::string generateSurgeConfig(
       case "reject"_hash:
       case "reject-tinygif"_hash:
         ini.set("Proxy", "{NONAME}", x.Name + " = " + group);
-        if (group_plan.tracing())
-          group_plan.recordGroup(
-              entry, local_count, 0,
-              local_count == 0 ? subscription::GroupFallback::Direct
-                               : subscription::GroupFallback::None,
-              subscription::GroupForm::Builtin);
         continue;
       }
     }
 
-    group = projection.type;
+    group = x.TypeStr();
     if (!filtered_nodelist.empty())
       group += "," + join(filtered_nodelist, ",");
     if (has_remote_selector) {
@@ -758,7 +757,9 @@ std::string generateSurgeConfig(
       }
       generation_stats.remote_references_emitted++;
     }
-    if (projection.probe) {
+    if (x.Type == ProxyGroupType::URLTest ||
+        x.Type == ProxyGroupType::Fallback ||
+        (!surfboard && x.Type == ProxyGroupType::LoadBalance)) {
       std::string test_url = x.Url;
       // Surfboard only accepts HTTP test URLs; keep this compatibility fallback.
       if (surfboard && !test_url.empty() &&
@@ -783,8 +784,6 @@ std::string generateSurgeConfig(
     }
 
     ini.set("{NONAME}", x.Name + " = " + group); // insert order
-    if (group_plan.tracing())
-      group_plan.recordGroup(entry, local_count, has_remote_selector ? 1 : 0);
   }
 
   if (surfboard_test_url_fallbacks) {
@@ -795,9 +794,9 @@ std::string generateSurgeConfig(
   }
 
   if (ext.enable_rule_generator)
-    rulesetToSurgePlanned(ini, ruleset_content_array, surge_ver,
-                          ext.overwrite_original_rules, ext.managed_config_prefix,
-                          ext.rule_stats, max_output_bytes, group_plan.ruleOutcomes());
+    rulesetToSurge(ini, ruleset_content_array, surge_ver,
+                   ext.overwrite_original_rules, ext.managed_config_prefix,
+                   ext.rule_stats, max_output_bytes);
 
   return ini.to_string(max_output_bytes);
 }

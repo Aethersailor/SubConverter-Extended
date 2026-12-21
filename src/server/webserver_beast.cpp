@@ -25,7 +25,6 @@
 #include <curl/curlver.h>
 
 #include "handler/settings.h"
-#include "handler/subscription_route.h"
 #include "handler/settings_view.h"
 #include "runtime/transport_admission.h"
 #include "server/webserver.h"
@@ -913,9 +912,6 @@ void BeastSession::process() {
       context_->setCostClass(RequestCostClass::Medium);
     auto settings = captureSettingsSnapshot();
     ScopedSettingsView settings_scope(settings);
-    // An existing alias owns this optional path, also after a settings reload.
-    const bool policy_alias = request.url == subscription::kPolicyRoute &&
-                              settings->aliases.contains(request.url);
     const auto &policy = settings->dashboardClientIpPolicy;
     const char *client_header =
         policy.enabled() ? client_ip::headerName(policy.header) : nullptr;
@@ -954,7 +950,7 @@ void BeastSession::process() {
     } else if (incoming.method() == http::verb::options) {
       std::string allowed;
       for (const auto &route : state_->server.responses) {
-        if (!policy_alias && route.path == request.url) {
+        if (route.path == request.url) {
           if (!allowed.empty())
             allowed += ',';
           allowed += route.method;
@@ -966,7 +962,7 @@ void BeastSession::process() {
         response.headers["Access-Control-Allow-Headers"] =
             "Content-Type,Authorization";
       }
-    } else if (const auto *route = policy_alias ? nullptr : findResponseRoute(
+    } else if (const auto *route = findResponseRoute(
                    state_->server.responses, request.method, request.url)) {
       if (incoming.method() == http::verb::post ||
           incoming.method() == http::verb::put ||

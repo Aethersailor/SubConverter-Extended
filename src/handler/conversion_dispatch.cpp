@@ -310,7 +310,7 @@ std::string runPipeline(Request &request, Response &response,
         if (request.context) {
           const bool high_cost =
               parsed_request.explain.subscription_url_count > 1 ||
-              effective_policy.configured_rule_count > 1 ||
+              effective_policy.custom_rulesets.size() > 1 ||
               parsed_request.generate_clash_script.get(false) ||
               !parsed_request.external_config.empty();
           request.context->setCostClass(
@@ -358,7 +358,7 @@ ConversionOutput convert(Request &request, const PreparedSubRequest &prepared,
     return output;
 
   writeLog(LOG_LEVEL_WARNING,
-           request.url + " 请求首次转换返回 5xx，正在进行一次服务端内部重试。");
+           "/sub 请求首次转换返回 5xx，正在进行一次服务端内部重试。");
   Request retry = request;
   auto second = run(retry, {});
   if (second.response.status_code < 500)

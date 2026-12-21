@@ -32,12 +32,14 @@ ClashHealthDefaultsByName collectClashHealthDefaults(
     const char *groups_field, std::string_view base_source);
 
 inline void applyClashHealthDefaults(YAML::Node &group,
-                                     const ClashHealthDefaultsByName &defaults,
-                                     std::string_view name,
-                                     std::string_view projected_type) {
-  const auto found = defaults.find(name);
-  if (found == defaults.end() || found->second.ambiguous ||
-      found->second.type != projected_type)
+                             const ClashHealthDefaultsByName &defaults,
+                             const ProxyGroupConfig &config) {
+  const auto found = defaults.find(config.Name);
+  if (found == defaults.end() || found->second.ambiguous)
+    return;
+  const std::string type = config.Type == ProxyGroupType::Smart
+      ? "url-test" : config.TypeStr();
+  if (found->second.type != type)
     return;
   constexpr std::array<const char *, 3> keys{"expected-status", "timeout", "lazy"};
   const YAML::Node &existing = group;

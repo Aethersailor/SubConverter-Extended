@@ -11,7 +11,6 @@
 
 #include "parser/config/canonical_proxy.h"
 #include "parser/param_compat.h"
-#include "policy/outcome.h"
 #include "utils/bounded_output.h"
 
 namespace {
@@ -190,50 +189,14 @@ YAML::Node jsonToYaml(const CanonicalProxy::Value &value,
   return result;
 }
 
-enum class OverlayAction { Inherit, Write, Fixed, Unsupported };
-
-// Consult the generated Mihomo capability table once. The serializer and
-// inspector use the same decision, including protocol-fixed parameters.
-OverlayAction applyBooleanOverlay(YAML::Node &mapping, const std::string &protocol,
-                                  const std::string &parameter,
-                                  const tribool &requested) {
-  if (requested.is_undef())
-    return OverlayAction::Inherit;
-  if (!mihomo::isParamSupported(protocol, parameter))
-    return OverlayAction::Unsupported;
-  if (mihomo::isParamHardcoded(protocol, parameter))
-    return OverlayAction::Fixed;
-  mapping[parameter] = requested.get();
-  return OverlayAction::Write;
-}
-
-void recordOverlay(subscription::NodeOptionOutcome &outcome, OverlayAction action,
-                   const CanonicalProxy::Value &canonical, const char *parameter,
-                   const tribool &requested, tribool http_flag = {}) {
-  if (action == OverlayAction::Inherit)
+void applyBooleanOverlay(YAML::Node &mapping, const std::string &protocol,
+                         const std::string &parameter,
+                         const tribool &requested) {
+  if (requested.is_undef() ||
+      !mihomo::isParamSupported(protocol, parameter) ||
+      mihomo::isParamHardcoded(protocol, parameter))
     return;
-  tribool emitted;
-  if (action == OverlayAction::Write) {
-    ++outcome.applied;
-    emitted = requested;
-  } else if (!http_flag.is_undef()) {
-    ++outcome.http_specific;
-    emitted = http_flag;
-  } else {
-    if (action == OverlayAction::Fixed)
-      ++outcome.fixed;
-    else
-      ++outcome.unsupported;
-    const auto field = canonical.FindMember(parameter);
-    if (field != canonical.MemberEnd() && field->value.IsBool())
-      emitted = field->value.GetBool();
-  }
-  if (emitted.is_undef())
-    ++outcome.no_boolean;
-  else if (emitted)
-    ++outcome.true_count;
-  else
-    ++outcome.false_count;
+  mapping[parameter] = requested.get();
 }
 
 // Use yaml-cpp's normal traversal for aliases, tags and collection styles.
@@ -269,11 +232,6 @@ YAML::Node buildQuotedYamlString(const std::string &value) {
 
 YAML::Node buildCanonicalClashProxy(const Proxy &proxy,
                                     const ClashProxyOverlay &overlay) {
-  return buildPlannedClashProxy(proxy, overlay, nullptr);
-}
-
-YAML::Node buildPlannedClashProxy(const Proxy &proxy, const ClashProxyOverlay &overlay,
-                                  subscription::MihomoOptionOutcomes *outcomes) {
   const auto &canonical = proxy.Canonical->mapping;
   YAML::Node result(YAML::NodeType::Map);
   result["name"] = stringToYaml(proxy.Remark);
@@ -284,8 +242,7 @@ YAML::Node buildPlannedClashProxy(const Proxy &proxy, const ClashProxyOverlay &o
   const std::string protocol(CanonicalProxy::text(canonical["type"]));
   // Explicit node:http links carry a request override even though the
   // compatibility table treats HTTP certificate verification as hardcoded.
-  const tribool http_flag = protocol == "http" ? proxy.AllowInsecure : tribool{};
-  bool insert_http_flag = !http_flag.is_undef();
+  bool insert_http_flag = protocol == "http" && !proxy.AllowInsecure.is_undef();
   for (const auto &item : canonical.GetObject()) {
     const std::string key(CanonicalProxy::text(item.name));
     if (key == "name" || key == "server" || key == "port")
@@ -302,17 +259,11 @@ YAML::Node buildPlannedClashProxy(const Proxy &proxy, const ClashProxyOverlay &o
   if (insert_http_flag)
     result["skip-cert-verify"] = proxy.AllowInsecure.get();
 
-  const auto udp = applyBooleanOverlay(result, protocol, "udp", overlay.udp);
-  const auto scv = applyBooleanOverlay(result, protocol, "skip-cert-verify",
-                                       overlay.skip_cert_verify);
-  const auto tfo = applyBooleanOverlay(result, protocol, "tfo", overlay.tfo);
+  applyBooleanOverlay(result, protocol, "udp", overlay.udp);
+  applyBooleanOverlay(result, protocol, "skip-cert-verify",
+                      overlay.skip_cert_verify);
+  applyBooleanOverlay(result, protocol, "tfo", overlay.tfo);
   applyBooleanOverlay(result, protocol, "xudp", overlay.xudp);
-  if (outcomes) {
-    recordOverlay(outcomes->udp, udp, canonical, "udp", overlay.udp);
-    recordOverlay(outcomes->skip_cert_verify, scv, canonical, "skip-cert-verify",
-                  overlay.skip_cert_verify, http_flag);
-    recordOverlay(outcomes->tfo, tfo, canonical, "tfo", overlay.tfo);
-  }
   return result;
 }
 

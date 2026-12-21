@@ -10,10 +10,7 @@
 #include <utility>
 
 #include "conversion_stages.h"
-#include "handler/legacy_policy.h"
 #include "handler/webget.h"
-#include "policy/document.h"
-#include "policy/rule_plan.h"
 #include "import_lines.h"
 #include "runtime/runtime_coordinator.h"
 #include "script/script_quickjs.h"
@@ -138,7 +135,6 @@ private:
     (void)working_admission_.resize(working_source_charge_bytes_);
     working_reservation_bytes_ = working_source_charge_bytes_;
     generation_structure_charge_bytes_ = 0;
-    pending_source_bytes_ = 0;
     external_config_charge_bytes_ = 0;
     pending_uploads_.clear();
     upload_index_ = 0;
@@ -492,13 +488,13 @@ private:
             ? &resolved_base_content_
             : nullptr;
     const uint64_t estimate = forceMaxGenerationWorkingEstimate(
-        subscription_->nodes, *policy_->groups,
-        fetch_plan_->ruleset_content, base, policy_->view().target.nodelist);
+        subscription_->nodes, policy_->custom_proxy_groups,
+        fetch_plan_->ruleset_content, base, policy_->generator.nodelist);
     const uint64_t structural_partition = remainingWorkingBytes() / 2;
     uint64_t script_native_limit = 0;
     bool group_script = false;
-    if (policy_->view().target.nodes.authorized) {
-      for (const ProxyGroupConfig &group : policy_->groups->configs()) {
+    if (policy_->generator.authorized) {
+      for (const ProxyGroupConfig &group : policy_->custom_proxy_groups) {
         if (std::any_of(group.Proxies.begin(), group.Proxies.end(),
                         [](const std::string &rule) {
                           return startsWith(rule, "script:");
@@ -530,8 +526,6 @@ private:
     };
     if (!retain(first_failure_charge_bytes_) ||
         !retain(external_config_charge_bytes_) ||
-        (parsed_->explain.policy_outcomes &&
-         !retain(parsed_->explain.policy_outcomes->inputBytes())) ||
         !retain(fetch_plan_->resolved_base_content.capacity()) ||
         !retain(total_estimate)) return false;
     for (const auto &[key, content] : resolved_imports_) {
@@ -541,8 +535,8 @@ private:
     // transient estimates with the retained graph and generation allowance.
     if (!working_admission_.resize(persistent)) return false;
     working_source_charge_bytes_ = working_reservation_bytes_ = persistent;
-    policy_->execution().force_max_group_script_limited = group_script;
-    policy_->execution().force_max_group_script_remaining_bytes =
+    policy_->generator.force_max_group_script_limited = group_script;
+    policy_->generator.force_max_group_script_remaining_bytes =
         static_cast<size_t>(std::min<uint64_t>(
             script_native_limit, std::numeric_limits<size_t>::max()));
     generation_structure_charge_bytes_ = total_estimate;
@@ -598,38 +592,30 @@ private:
     return true;
   }
 
-  SubStageResponse processSources(const Settings &settings,
-                                  const SubscriptionResolutionView &resolution) {
-    auto result = processSubscriptionNodes(request_, response_, settings, *parsed_,
-                                           *policy_, *subscription_, &resolution);
-    // A plan is retained only across a real wait. Return its reservation
-    // before measuring the space available to the generator.
-    if (subscription_->pending_sources) {
-      if (!pending_source_bytes_) {
-        pending_source_bytes_ = subscription_->pending_sources->retainedBytes();
-        if (!chargeWorkingBytes(pending_source_bytes_))
-          throw BoundedOutputExceeded();
-      }
-    } else if (pending_source_bytes_) {
-      working_source_charge_bytes_ -= pending_source_bytes_;
-      pending_source_bytes_ = 0;
-      (void)working_admission_.resize(working_source_charge_bytes_);
-      working_reservation_bytes_ = working_source_charge_bytes_;
-    }
-    return result;
-  }
-
   bool requiresQuickJsLane() const {
 #ifdef NO_JS_RUNTIME
     return false;
 #else
     if (!parsed_ || !policy_)
       return false;
-    const auto target = policy_->planFor(*parsed_, *settings_);
-    if (target.transforms.requiresScriptLane())
+    const extra_settings &generator = policy_->generator;
+    if (!settings_->filterScript.empty())
       return true;
-    if (target.transforms.nodes.authorized && policy_->groups) {
-      for (const ProxyGroupConfig &group : policy_->groups->configs())
+    if (generator.authorized && generator.sort_flag &&
+        !generator.sort_script.empty())
+      return true;
+    if (generator.authorized) {
+      const auto scripted_match = [](const RegexMatchConfigs &entries) {
+        return std::any_of(
+            entries.begin(), entries.end(),
+            [](const RegexMatchConfig &entry) {
+              return !entry.Script.empty();
+            });
+      };
+      if (scripted_match(generator.rename_array) ||
+          scripted_match(generator.emoji_array))
+        return true;
+      for (const ProxyGroupConfig &group : policy_->custom_proxy_groups)
         if (std::any_of(group.Proxies.begin(), group.Proxies.end(),
                         [](const std::string &rule) {
                           return startsWith(regTrim(rule), "script:");
@@ -656,7 +642,7 @@ private:
     SettingsSnapshot lane_snapshot =
         std::make_shared<const Settings>(std::move(lane_settings));
     ScopedSettingsView lane_view(lane_snapshot);
-    ExecutionState &generator = policy_->execution();
+    extra_settings &generator = policy_->generator;
     generator.js_runtime = nullptr;
     generator.js_context = &context;
     defer(generator.js_context = nullptr;)
@@ -673,7 +659,9 @@ private:
       resolution.missing = nullptr;
       resolution.resolved_imports = &resolved_imports_;
       resolution.missing_imports = &missing_imports_;
-      quickjs_stage_ = processSources(*lane_snapshot, resolution);
+      quickjs_stage_ = processSubscriptionNodes(
+          request_, response_, *lane_snapshot, *parsed_, *policy_,
+          *subscription_, &resolution);
       quickjs_generated_ = false;
       if (!missing_imports_.empty() || quickjs_stage_.complete)
         return;
@@ -826,7 +814,7 @@ private:
                           AsyncExternalConfigResult result) mutable {
           self->externalConfigReady(resumed, candidate,
                                     std::move(result));
-        }, std::max<uint64_t>(1, remainingWorkingBytes() / 4), parsed_->dialect);
+        }, std::max<uint64_t>(1, remainingWorkingBytes() / 4));
     if (!started)
       throw std::runtime_error("failed to start external config fetch");
   }
@@ -842,11 +830,12 @@ private:
       const bool effective =
           loaded && hasEffectiveExternalConfig(
                         result.config, result.template_arguments,
-                        template_local_base_, *parsed_->target_descriptor);
+                        template_local_base_, parsed_->target);
       const bool base_valid =
           effective && validateSelectedExternalBase(
-                           result.config, *parsed_->target_descriptor,
-                           policy_->view().target.nodelist,
+                           result.config, parsed_->target,
+                           parsed_->simple_subscription,
+                           policy_->generator.nodelist,
                            candidate.context);
       if (!loaded || !effective || !base_valid) {
         writeLog(LOG_LEVEL_WARNING,
@@ -864,14 +853,6 @@ private:
         return;
       }
       external_config_charge_bytes_ += result.working_source_bytes * 4;
-      if (result.config.document) {
-        const auto retained = result.config.document->retainedBytes();
-        if (!chargeWorkingBytes(retained)) {
-          finishWorkingCapacity(flow);
-          return;
-        }
-        external_config_charge_bytes_ += retained;
-      }
       selected_config_.emplace();
       selected_config_->config = std::move(result.config);
       selected_config_->template_arguments =
@@ -903,29 +884,6 @@ private:
 
   void preparePlan(ConversionFlow &flow) {
     try {
-      // The document holds group IDs, but binding many short references can
-      // expand one long display name into a much larger rule plan. Admit
-      // those copies and the entry arrays before building either plan.
-      const auto &config = selected_config_->config;
-      const auto target = policy_->planFor(*parsed_, *settings_);
-      uint64_t reservation = sizeof(GroupPlan);
-      if (config.document) {
-        if (target.fullConfig()) {
-          reservation += config.document->groups.size() * sizeof(PlannedGroup);
-          reservation += RulePlan::minimumDocumentBytes(*config.document);
-        }
-      } else {
-        const LegacyPolicyAdapter adapter{*settings_, *parsed_, *policy_};
-        reservation = GroupPlan::minimumLegacyBytes(adapter.selectedGroups(config),
-                                                      target.client.kind);
-        if (config.enable_rule_generator && target.fullConfig())
-          reservation += RulePlan::minimumLegacyBytes(adapter.selectedRules(config));
-      }
-      if (!chargeWorkingBytes(reservation)) {
-        finishWorkingCapacity(flow);
-        return;
-      }
-
       std::vector<AsyncConversionResourceRequest> requests;
       ConversionDependencyResolution planning;
       planning.requests = &requests;
@@ -939,17 +897,6 @@ private:
           return;
         }
       }
-      // Rebuilds refresh mutable resources and local path checks. Retain
-      // the selected groups and rule inputs only once across suspensions.
-      const uint64_t retained = policy_->groups->retainedBytes() +
-                                (policy_->rules ? policy_->rules->retainedBytes() : 0);
-      if (retained > reservation && !chargeWorkingBytes(retained - reservation)) {
-        finishWorkingCapacity(flow);
-        return;
-      }
-      external_config_charge_bytes_ += std::max(retained, reservation);
-      selected_config_->rules = policy_->rules;
-      selected_config_->groups = policy_->groups;
       if (!planRequestImports(flow, requests))
         return;
       if (!flow.setPhase(ConversionFlowPhase::FetchingRulesets))
@@ -1020,15 +967,6 @@ private:
     try {
       if (handleTemplateTerminal(flow, rendered.status))
         return;
-      if (fetch_plan_->structured &&
-          (rendered.status == AsyncTemplateStatus::RenderFailed ||
-           rendered.status == AsyncTemplateStatus::FetchFailed ||
-           (fetch_plan_->base_fetch_context == FetchContext::PublicRequest &&
-            rendered.output.empty()))) {
-        response_.status_code = 400;
-        finishRawBody(flow, "Invalid policy base template.\n策略基础模板无效。");
-        return;
-      }
       if (rendered.status == AsyncTemplateStatus::RenderFailed ||
           rendered.status == AsyncTemplateStatus::FetchFailed) {
         response_.status_code = 400;
@@ -1073,7 +1011,9 @@ private:
         return;
       }
 #endif
-      const SubStageResponse planned = processSources(*settings_, planning);
+      const SubStageResponse planned = processSubscriptionNodes(
+          request_, response_, *settings_, *parsed_, *policy_,
+          *subscription_, &planning);
       if (!missing_imports_.empty()) {
         resolveMissingImports(flow);
         return;
@@ -1143,16 +1083,10 @@ private:
 
   bool rebuildPolicy(ConversionFlow &flow) {
     response_ = {};
-    // Reuse the admitted inspector array across source waits. Only the
-    // final pass will serialize it.
-    auto outcomes = std::move(parsed_->explain.policy_outcomes);
     parsed_ = std::make_unique<ParsedSubRequest>();
-    parsed_->explain.policy_outcomes = std::move(outcomes);
     policy_ = std::make_unique<EffectiveSubPolicy>();
     fetch_plan_ = std::make_unique<ExternalConfigFetchPlan>();
-    auto pending = std::move(subscription_->pending_sources);
     subscription_ = std::make_unique<SubscriptionNodeState>();
-    subscription_->pending_sources = std::move(pending);
     generation_ = std::make_unique<TargetGenerationState>();
     std::string error = prepareConversionRequest(
         request_, response_, *settings_,
@@ -1226,7 +1160,9 @@ private:
               const string_icase_map &headers, SharedOwnedWebGetAsyncPayload &payload) {
             return self->lookupSubscription(url, context, headers, payload);
           };
-      const SubStageResponse parsed = processSources(*settings_, resolved);
+      const SubStageResponse parsed = processSubscriptionNodes(
+          request_, response_, *settings_, *parsed_, *policy_,
+          *subscription_, &resolved);
       if (!missing_imports_.empty()) {
         resolveMissingImports(flow);
         return;
@@ -1309,7 +1245,7 @@ private:
     retry_attempted_ = true;
     retry_requested_ = true;
     writeLog(LOG_LEVEL_WARNING,
-             request_.url + " force_max flow 首次转换返回 5xx，正在沿用绝对截止"
+             "/sub force_max flow 首次转换返回 5xx，正在沿用绝对截止"
              "时间进行一次内部 flow 重试。");
     (void)flow.complete();
   }
@@ -1571,7 +1507,6 @@ private:
   uint64_t working_reservation_bytes_ = 0;
   uint64_t working_limit_bytes_ = 0;
   uint64_t working_source_charge_bytes_ = 0;
-  uint64_t pending_source_bytes_ = 0;
   uint64_t generation_structure_charge_bytes_ = 0;
   uint64_t first_failure_charge_bytes_ = 0;
   uint64_t external_config_charge_bytes_ = 0;

@@ -1,18 +1,114 @@
 #include "conversion_request.h"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
+#include <string_view>
 #include <unordered_set>
 #include "config/proxy_provider_user_agent.h"
-#include "handler/legacy_policy.h"
 #include "handler/settings_view.h"
 #include "parser/mihomo_scheme_utils.h"
+#include "parser/subparser.h"
 #include "utils/logger.h"
 #include "utils/regexp.h"
 #include "utils/stl_extra.h"
 #include "utils/string.h"
+#include "utils/urlencode.h"
 
 namespace subscription {
+
+static constexpr std::array<TargetDescriptor, 22> kTargetDescriptors = {{
+    {"clash", NodeParserMode::MihomoOnly,
+     RemoteSubscriptionMode::ClashProxyProvider, false, 0},
+    {"clashr", NodeParserMode::MihomoOnly,
+     RemoteSubscriptionMode::ClashProxyProvider, false, 0},
+    {"surge", NodeParserMode::LegacyOnly,
+     RemoteSubscriptionMode::SurgePolicyPath, false, 0},
+    {"quan", NodeParserMode::LegacyOnly,
+     RemoteSubscriptionMode::ServerSideParse, false, 0},
+    {"quanx", NodeParserMode::LegacyOnly,
+     RemoteSubscriptionMode::QuanXServerRemote, false, 0},
+    {"loon", NodeParserMode::LegacyOnly,
+     RemoteSubscriptionMode::LoonRemoteProxy, false, 0},
+    {"surfboard", NodeParserMode::LegacyOnly,
+     RemoteSubscriptionMode::SurfboardPolicyPath, false, 0},
+    {"stash", NodeParserMode::LegacyOnly,
+     RemoteSubscriptionMode::StashProxyProvider, false, 0},
+    {"mellow", NodeParserMode::LegacyOnly,
+     RemoteSubscriptionMode::ServerSideParse, false, 0},
+    {"singbox", NodeParserMode::LegacyOnly,
+     RemoteSubscriptionMode::ServerSideParse, false, 0},
+    {"ss", NodeParserMode::LegacyOnly,
+     RemoteSubscriptionMode::ServerSideParse, true,
+     SingleLinkType::Shadowsocks},
+    {"ssd", NodeParserMode::LegacyOnly,
+     RemoteSubscriptionMode::ServerSideParse, true, 0},
+    {"ssr", NodeParserMode::LegacyOnly,
+     RemoteSubscriptionMode::ServerSideParse, true,
+     SingleLinkType::ShadowsocksR},
+    {"sssub", NodeParserMode::LegacyOnly,
+     RemoteSubscriptionMode::ServerSideParse, true, 0},
+    {"v2ray", NodeParserMode::LegacyOnly,
+     RemoteSubscriptionMode::ServerSideParse, true, SingleLinkType::VMess},
+    {"v2rayn", NodeParserMode::LegacyOnly,
+     RemoteSubscriptionMode::ServerSideParse, true, 0},
+    {"v2rayng", NodeParserMode::LegacyOnly,
+     RemoteSubscriptionMode::ServerSideParse, true, 0},
+    {"shadowrocket", NodeParserMode::LegacyOnly,
+     RemoteSubscriptionMode::ServerSideParse, true, 0},
+    {"trojan", NodeParserMode::LegacyOnly,
+     RemoteSubscriptionMode::ServerSideParse, true, SingleLinkType::Trojan},
+    {"vless", NodeParserMode::LegacyOnly,
+     RemoteSubscriptionMode::ServerSideParse, true, SingleLinkType::VLESS},
+    {"hysteria2", NodeParserMode::LegacyOnly,
+     RemoteSubscriptionMode::ServerSideParse, true,
+     SingleLinkType::Hysteria2},
+    {"mixed", NodeParserMode::LegacyOnly,
+     RemoteSubscriptionMode::ServerSideParse, true, SingleLinkType::Mixed},
+}};
+
+const TargetDescriptor *findTargetDescriptor(const std::string &name) {
+  const auto found =
+      std::find_if(kTargetDescriptors.begin(), kTargetDescriptors.end(),
+                   [&](const TargetDescriptor &target) {
+                     return name == target.name;
+                   });
+  return found == kTargetDescriptors.end() ? nullptr : &*found;
+}
+
+const char *nodeParserModeName(NodeParserMode mode) {
+  return mode == NodeParserMode::MihomoOnly ? "mihomo" : "legacy";
+}
+
+const char *remoteSubscriptionModeName(RemoteSubscriptionMode mode) {
+  switch (mode) {
+  case RemoteSubscriptionMode::ClashProxyProvider:
+    return "clash-proxy-provider";
+  case RemoteSubscriptionMode::QuanXServerRemote:
+    return "quanx-server-remote";
+  case RemoteSubscriptionMode::SurgePolicyPath:
+    return "surge-policy-path";
+  case RemoteSubscriptionMode::SurfboardPolicyPath:
+    return "surfboard-policy-path";
+  case RemoteSubscriptionMode::LoonRemoteProxy:
+    return "loon-remote-proxy";
+  case RemoteSubscriptionMode::StashProxyProvider:
+    return "stash-proxy-provider";
+  case RemoteSubscriptionMode::ServerSideParse:
+  default:
+    return "server-side-parse";
+  }
+}
+
+static std::string supportedTargets(const std::string &separator) {
+  std::string result;
+  for (const TargetDescriptor &target : kTargetDescriptors) {
+    if (!result.empty())
+      result += separator;
+    result += target.name;
+  }
+  return result;
+}
 
 static std::string trimProviderUserAgentCandidate(const std::string &ua) {
   size_t begin = ua.find_first_not_of(" \t");
@@ -186,6 +282,228 @@ void appendVaryHeader(Response &response, const std::string &field) {
   iter->second += ", " + field;
 }
 
+static bool extractLinkPrefix(const std::string &input,
+                              const std::string &prefix,
+                              std::string &value,
+                              std::string &remainder,
+                              bool &saw_bracketed) {
+  std::string trimmed = trimWhitespace(input, true, true);
+  size_t start = std::string::npos;
+  bool bracketed = false;
+  std::string bracket_prefix = "<" + prefix;
+  if (startsWith(trimmed, bracket_prefix)) {
+    start = bracket_prefix.size();
+    bracketed = true;
+  } else if (startsWith(trimmed, prefix)) {
+    start = prefix.size();
+  } else {
+    return false;
+  }
+
+  size_t comma_pos = trimmed.find(',', start);
+  if (comma_pos == std::string::npos)
+    return false;
+
+  value = trimmed.substr(start, comma_pos - start);
+  size_t link_pos = comma_pos + 1;
+  if (bracketed && link_pos < trimmed.size() && trimmed[link_pos] == '>')
+    link_pos++;
+  if (link_pos >= trimmed.size())
+    return false;
+
+  remainder = trimmed.substr(link_pos);
+  if (bracketed)
+    saw_bracketed = true;
+  return true;
+}
+
+static bool parseLinkPrefixes(const std::string &input, TaggedLink &result) {
+  std::string remainder = input;
+  bool saw_bracketed = false;
+  bool parsed = false;
+
+  while (true) {
+    std::string value;
+    std::string next;
+    if (extractLinkPrefix(remainder, "tag:", value, next, saw_bracketed)) {
+      parsed = true;
+      // For names the first nonempty value wins. Repeated transport
+      // options below are errors even when both values agree.
+      if (!value.empty() && !result.has_tag) {
+        result.tag = value;
+        result.has_tag = true;
+      }
+      remainder = next;
+      continue;
+    }
+    if (extractLinkPrefix(remainder, "provider:", value, next, saw_bracketed)) {
+      parsed = true;
+      if (!value.empty() && !result.has_provider) {
+        result.provider = value;
+        result.has_provider = true;
+      }
+      remainder = next;
+      continue;
+    }
+    if (extractLinkPrefix(remainder, "interval:", value, next,
+                          saw_bracketed)) {
+      parsed = true;
+      if (result.has_interval) {
+        result.error = TaggedLink::Error::DuplicateInterval;
+        return true;
+      }
+      if (!parseProxyProviderInterval(value, result.interval)) {
+        result.error = TaggedLink::Error::InvalidInterval;
+        return true;
+      }
+      result.has_interval = true;
+      remainder = next;
+      continue;
+    }
+    if (extractLinkPrefix(remainder, "proxy_direct:", value, next,
+                          saw_bracketed)) {
+      parsed = true;
+      if (result.has_proxy_direct) {
+        result.error = TaggedLink::Error::DuplicateProxyDirect;
+        return true;
+      }
+      if (!parseProxyProviderDirect(value, result.proxy_direct)) {
+        result.error = TaggedLink::Error::InvalidProxyDirect;
+        return true;
+      }
+      result.has_proxy_direct = true;
+      remainder = next;
+      continue;
+    }
+    if (startsWith(remainder, "node:")) {
+      parsed = true;
+      result.has_node = true;
+      remainder.erase(0, 5);
+      break;
+    }
+    if (extractLinkPrefix(remainder, "ua:", value, next, saw_bracketed)) {
+      parsed = true;
+      if (result.has_user_agent) {
+        result.error = TaggedLink::Error::DuplicateUserAgent;
+        return true;
+      }
+      result.has_user_agent = true;
+      if (!parseProxyProviderUserAgent(value, result.user_agent)) {
+        result.error = TaggedLink::Error::InvalidUserAgent;
+        return true;
+      }
+      remainder = std::move(next);
+      continue;
+    }
+    if (remainder.find("dialer-proxy:") != std::string::npos &&
+        extractLinkPrefix(remainder, "dialer-proxy:", value, next,
+                          saw_bracketed)) {
+      parsed = true;
+      if (!result.dialer_proxy.empty()) {
+        result.error = TaggedLink::Error::DuplicateDialerProxy;
+        return true;
+      }
+      if (trimWhitespace(value, true, true).empty()) {
+        result.error = TaggedLink::Error::InvalidDialerProxy;
+        return true;
+      }
+      result.dialer_proxy = std::move(value);
+      remainder = std::move(next);
+      continue;
+    }
+    break;
+  }
+
+  std::string lower_remainder =
+      toLower(trimWhitespace(remainder, true, true));
+  const bool starts_interval = startsWith(lower_remainder, "interval:") ||
+                               startsWith(lower_remainder, "<interval:");
+  const bool starts_proxy_direct =
+      startsWith(lower_remainder, "proxy_direct:") ||
+      startsWith(lower_remainder, "<proxy_direct:");
+  // An encoded comma can hide the delimiter until parseTaggedLink
+  // retries with a decoded prefix. Leave that input eligible for retry.
+  if (starts_interval && lower_remainder.find("%2c") == std::string::npos) {
+    result.error = TaggedLink::Error::InvalidInterval;
+    return true;
+  }
+  if (starts_proxy_direct &&
+      lower_remainder.find("%2c") == std::string::npos) {
+    result.error = TaggedLink::Error::InvalidProxyDirect;
+    return true;
+  }
+  if ((startsWith(lower_remainder, "ua:") ||
+       startsWith(lower_remainder, "<ua:")) &&
+      lower_remainder.find("%2c") == std::string::npos) {
+    result.error = TaggedLink::Error::InvalidUserAgent;
+    return true;
+  }
+  if ((startsWith(lower_remainder, "dialer-proxy:") ||
+       startsWith(lower_remainder, "<dialer-proxy:")) &&
+      lower_remainder.find("%2c") == std::string::npos) {
+    result.error = TaggedLink::Error::InvalidDialerProxy;
+    return true;
+  }
+
+  if (!parsed)
+    return false;
+
+  remainder = trimWhitespace(remainder, true, true);
+  if (saw_bracketed && !remainder.empty() && remainder.back() == '>')
+    remainder.pop_back();
+  result.link = remainder;
+  if (result.has_node &&
+      (result.has_provider || result.has_interval ||
+       result.has_proxy_direct ||
+       !mihomo::isExplicitHttpNodeUri(result.link)))
+    result.error = TaggedLink::Error::InvalidNode;
+  return true;
+}
+
+static bool looksLikeEncodedLinkPrefix(const std::string &input) {
+  const std::string lower = toLower(input);
+  if (lower.starts_with("node%3a"))
+    return true;
+
+  // Only decode a whole link when its prefix needs decoding. Escapes in
+  // the URL itself must otherwise survive for the destination parser.
+  std::string_view prefix = lower;
+  const bool bracketed = prefix.starts_with("%3c");
+  if (bracketed)
+    prefix.remove_prefix(3);
+  for (std::string_view name : {"tag", "provider", "interval", "proxy_direct",
+                                "ua", "dialer-proxy"}) {
+    if (!prefix.starts_with(name))
+      continue;
+    const auto delimiter = prefix.substr(name.size());
+    if (delimiter.starts_with("%3a"))
+      return true;
+    return delimiter.starts_with(':') &&
+           (bracketed || delimiter.find("%2c") != std::string_view::npos);
+  }
+  return false;
+}
+
+TaggedLink parseTaggedLink(const std::string &input) {
+  TaggedLink result;
+  std::string value = trimWhitespace(input, true, true);
+  if (parseLinkPrefixes(value, result))
+    return result;
+  if (looksLikeEncodedLinkPrefix(value)) {
+    TaggedLink decoded_result;
+    std::string decoded = urlDecode(value);
+    if (parseLinkPrefixes(decoded, decoded_result)) {
+      if (decoded_result.has_user_agent &&
+          !validEncodedProviderUserAgentPrefix(value))
+        decoded_result.error = TaggedLink::Error::InvalidUserAgent;
+      decoded_result.link_decoded = true;
+      return decoded_result;
+    }
+  }
+  result.link = value;
+  return result;
+}
+
 std::string providerLinkPrefixError(
     size_t item_index, TaggedLink::Error error) {
   const std::string item = std::to_string(item_index + 1);
@@ -275,7 +593,6 @@ static std::string parseSubRequestArguments(Request &request,
                                             const Settings &settings,
                                             ParsedSubRequest &parsed) {
   auto &argument = request.argument;
-  parsed.dialect = configDialect(request.url);
   parsed.target = getUrlArg(argument, "target");
   parsed.surge_version_text = getUrlArg(argument, "ver");
   parsed.explain_mode = isTruthyRequestValue(getUrlArg(argument, "explain"));
@@ -327,14 +644,14 @@ static std::string parseSubRequestArguments(Request &request,
            supportedTargets(", ") + ".\n" + "支持的 target：" +
            supportedTargets("、") + "。";
   }
-  const auto &target = *parsed.target_descriptor;
+  parsed.simple_subscription = parsed.target_descriptor->simple_subscription;
   parsed.explain.remote_subscription_backend = remoteSubscriptionModeName(
       parsed.target_descriptor->remote_subscription_mode);
   if (parsed.target_was_auto) {
     writeLog(LOG_LEVEL_INFO,
              "AUTO_TARGET_RESOLVED target=" + parsed.target +
                  " parser=" +
-                 nodeParserModeName(target.parserMode()) +
+                 nodeParserModeName(parsed.target_descriptor->parser_mode) +
                  " ua_family=" + parsed.user_agent_match.family);
   }
 
@@ -347,8 +664,6 @@ static std::string parseSubRequestArguments(Request &request,
       parsed.url.find("ua%3A") != std::string::npos ||
       parsed.url.find("ua%3a") != std::string::npos ||
       parsed.url.find("dialer-proxy") != std::string::npos) {
-    // Fail fast on these prefixes before resolving external configuration.
-    // Build the full catalog only after selecting the delivery policy.
     const string_array request_sources = split(parsed.url, "|");
     for (size_t index = 0; index < request_sources.size(); ++index) {
       const TaggedLink tagged = parseTaggedLink(regTrim(request_sources[index]));
@@ -359,7 +674,8 @@ static std::string parseSubRequestArguments(Request &request,
           response.status_code = 400;
           return providerLinkPrefixError(index, tagged.error);
         }
-        if (!target.mihomo() ||
+        if (parsed.target_descriptor->remote_subscription_mode !=
+                RemoteSubscriptionMode::ClashProxyProvider ||
             parsed.generate_node_list.get(false) || tagged.has_node ||
             !mihomo::isHttpSchemeLink(tagged.link)) {
           response.status_code = 400;
@@ -373,7 +689,7 @@ static std::string parseSubRequestArguments(Request &request,
           response.status_code = 400;
           return providerLinkPrefixError(index, tagged.error);
         }
-        if (!target.providerUserAgent() ||
+        if (parsed.target != "clash" ||
             isTruthyRequestValue(getUrlArg(argument, "list")) ||
             tagged.has_node || !mihomo::isHttpSchemeLink(tagged.link)) {
           response.status_code = 400;
@@ -386,7 +702,7 @@ static std::string parseSubRequestArguments(Request &request,
         response.status_code = 400;
         return providerLinkPrefixError(index, tagged.error);
       }
-      if (!target.mihomo()) {
+      if (parsed.target != "clash" && parsed.target != "clashr") {
         response.status_code = 400;
         return "Invalid request: node: is supported only for Clash/ClashR.\n"
                "无效请求：node: 仅支持 Clash/ClashR。";
@@ -398,13 +714,6 @@ static std::string parseSubRequestArguments(Request &request,
   parsed.include_remark = getUrlArg(argument, "include");
   parsed.exclude_remark = getUrlArg(argument, "exclude");
   parsed.external_config = getUrlArg(argument, "config");
-  if (parsed.dialect == ConfigDialect::Policy &&
-      (parsed.external_config.empty() || parsed.url.empty())) {
-    response.status_code = 400;
-    response.headers["Cache-Control"] = "private, no-store";
-    return "A policy request requires both config and url.\n"
-           "新版策略请求必须同时指定 config 和 url。";
-  }
   parsed.device_id = getUrlArg(argument, "dev_id");
   parsed.filename = getUrlArg(argument, "filename");
   parsed.update_interval = getUrlArg(argument, "interval");
@@ -449,7 +758,20 @@ static std::string buildEffectiveSubPolicy(Request &request,
                                            RuleConversionStats *rule_stats,
                                            ParsedSubRequest &parsed,
                                            EffectiveSubPolicy &policy) {
-  policy.execution().rule_stats = rule_stats;
+  policy.custom_proxy_groups = settings.customProxyGroups;
+  policy.custom_rulesets = settings.customRulesets;
+  policy.include_remarks = settings.includeRemarks;
+  policy.exclude_remarks = settings.excludeRemarks;
+  policy.generator.rule_stats = rule_stats;
+  policy.update_interval =
+      !parsed.update_interval.empty()
+          ? to_int(parsed.update_interval, settings.updateInterval)
+          : settings.updateInterval;
+  policy.update_strict = !parsed.update_strict.empty()
+                             ? parsed.update_strict == "true"
+                             : settings.updateStrict;
+  parsed.explain.simple_subscription = parsed.simple_subscription;
+
   if (parsed.include_remark == "(.*)*" || parsed.exclude_remark == "(.*)*") {
     response.status_code = 400;
     return "Invalid request: include or exclude filter is not allowed.\n"
@@ -457,6 +779,17 @@ static std::string buildEffectiveSubPolicy(Request &request,
            "Please remove blocked filter patterns and try again.\n"
            "请移除被拦截的过滤表达式后重试。";
   }
+
+  policy.clash_base = settings.clashBase;
+  policy.surge_base = settings.surgeBase;
+  policy.mellow_base = settings.mellowBase;
+  policy.surfboard_base = settings.surfboardBase;
+  policy.stash_base = settings.stashBase;
+  policy.quan_base = settings.quanBase;
+  policy.quanx_base = settings.quanXBase;
+  policy.loon_base = settings.loonBase;
+  policy.sssub_base = settings.SSSubBase;
+  policy.singbox_base = settings.singBoxBase;
 
   parsed.enable_insert.define(settings.enableInsert);
   if ((parsed.url.empty() &&
@@ -471,16 +804,15 @@ static std::string buildEffectiveSubPolicy(Request &request,
   }
 
   std::string provider_headers_error;
-  if (!parsed.provider_headers.empty() &&
-      !parsed.target_descriptor->providerHeaders()) {
+  if (!parsed.provider_headers.empty() && parsed.target != "clash" &&
+      parsed.target != "stash") {
     response.status_code = 400;
     return "Invalid request: provider_headers is supported only for "
            "target=clash or target=stash.\n"
            "无效请求：provider_headers 仅支持 target=clash 或 "
            "target=stash。";
   }
-  if (parsed.target_descriptor->kind == TargetKind::Stash &&
-      !parsed.provider_proxy_direct.is_undef()) {
+  if (parsed.target == "stash" && !parsed.provider_proxy_direct.is_undef()) {
     response.status_code = 400;
     return "Invalid request: provider_proxy_direct is a Mihomo-only option "
            "and cannot be applied to Stash proxy-providers.\n"
@@ -506,7 +838,78 @@ static std::string buildEffectiveSubPolicy(Request &request,
   policy.template_arguments.global_vars = settings.templateVars;
   policy.template_arguments.request_params = std::move(req_arg_map);
 
-  LegacyPolicyAdapter{settings, parsed, policy}.initialize();
+  policy.subscription_proxy =
+      parseProxy(settings.proxySubscription, settings.proxyBypass);
+  policy.requested_remote_node_filter =
+      !parsed.include_remark.empty() || !parsed.exclude_remark.empty();
+  policy.requested_remote_node_rename = !parsed.renames.empty();
+  policy.requested_remote_node_transform =
+      (settings.emojiEnabled &&
+       (!parsed.emoji.is_undef() || parsed.add_emoji.get(false) ||
+        parsed.remove_emoji.get(false))) ||
+      parsed.append_type.get(false) || parsed.sort.get(false) ||
+      parsed.filter_deprecated.get(false);
+  policy.requested_remote_node_option_override =
+      !parsed.tfo.is_undef() || !parsed.udp.is_undef() ||
+      !parsed.skip_cert_verify.is_undef() || !parsed.tls13.is_undef();
+  policy.generator.append_proxy_type =
+      parsed.append_type.get(settings.appendType);
+  // 上游项目默认在 clash 目标下自动把 expand 设为 true
+  // 本项目默认 expand=false（使用 rule-provider 模式不展开规则集）
+  // 若用户主动传入 expand=true，则按照用户意愿内联展开规则集
+  parsed.expand_rulesets.define(false);
+
+  policy.generator.clash_proxies_style = settings.clashProxiesStyle;
+  policy.generator.clash_proxy_groups_style = settings.clashProxyGroupsStyle;
+  policy.generator.stash_request_tfo = parsed.tfo;
+  policy.generator.stash_request_udp = parsed.udp;
+  policy.generator.stash_request_tls13 = parsed.tls13;
+  policy.generator.tfo.define(parsed.tfo).define(settings.TFOFlag);
+  policy.generator.udp.define(parsed.udp).define(settings.UDPFlag);
+  policy.generator.skip_cert_verify
+      .define(parsed.skip_cert_verify)
+      .define(settings.skipCertVerify);
+  policy.generator.tls13.define(parsed.tls13).define(settings.TLS13Flag);
+
+  policy.generator.sort_flag = parsed.sort.get(settings.enableSort);
+  parsed.use_sort_script.define(!settings.sortScript.empty());
+  if (policy.generator.sort_flag && parsed.use_sort_script)
+    policy.generator.sort_script = settings.sortScript;
+  policy.generator.filter_deprecated =
+      parsed.filter_deprecated.get(settings.filterDeprecated);
+  policy.generator.clash_new_field_name =
+      parsed.clash_new_field.get(settings.clashUseNewField);
+  policy.generator.clash_script = parsed.generate_clash_script.get();
+  policy.generator.clash_classical_ruleset =
+      parsed.generate_classical_rule_provider.get();
+  policy.generator.provider_proxy_direct =
+      parsed.provider_proxy_direct.get(settings.proxyProviderDirect);
+  policy.generator.provider_health_check_url =
+      settings.proxyProviderHealthCheckUrl;
+  // 无论 expand 取何值，均强制使用 Mihomo 新字段名（proxy-groups / rules）
+  // 避免因全局配置为旧字段名而导致 Mihomo 无法识别
+  policy.generator.clash_new_field_name = true;
+  if (parsed.expand_rulesets)
+    policy.generator.clash_script = false;
+  parsed.explain.expand_rulesets = parsed.expand_rulesets.get(false);
+
+  // Clash defaults to proxy-provider mode, while an explicit list=true keeps
+  // the traditional expanded-node behavior.
+  policy.generator.nodelist = parsed.generate_node_list.get(false);
+  parsed.explain.nodelist = policy.generator.nodelist;
+  policy.generator.surge_ssr_path = settings.surgeSSRPath;
+  policy.generator.quanx_dev_id = !parsed.device_id.empty()
+                                        ? parsed.device_id
+                                        : settings.quanXDevID;
+  policy.generator.enable_rule_generator = settings.enableRuleGen;
+  policy.generator.overwrite_original_rules = settings.overwriteOriginalRules;
+  if (!parsed.expand_rulesets)
+    policy.generator.managed_config_prefix = settings.managedConfigPrefix;
+  parsed.explain.rule_generator_enabled =
+      policy.generator.enable_rule_generator;
+  parsed.explain.managed_config =
+      !policy.generator.managed_config_prefix.empty();
+
   return "";
 }
 

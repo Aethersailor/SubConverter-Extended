@@ -4,13 +4,12 @@
 #include <limits>
 #include "conversion_pipeline.h"
 #include "conversion_request.h"
-#include "policy/source_plan.h"
 
 namespace subscription {
 
 struct ExternalConfigFetchPlan {
   bool user_provided_external_config = false;
-  bool structured = false;
+  bool config_load_success = false;
   FetchContext base_fetch_context = FetchContext::TrustedConfig;
   std::vector<RulesetContent> ruleset_content;
   std::string base_path;
@@ -22,27 +21,8 @@ struct ConversionDependencyResolution {
   const AsyncConversionResourceBatchResult *resolved = nullptr;
 };
 
-const ResolvedConversionResource *resolveOrPlanDependency(
-    ConversionDependencyResolution *resolution,
-    AsyncConversionResourceRequest request);
-
-std::string fetchContextName(FetchContext context);
-
-std::string resolveRuleResources(
-    const Settings &settings, const RulePlan &rules,
-    FetchContext context,
-    ExternalConfigFetchPlan &plan, Response &response,
-    ConversionDependencyResolution *resolution);
-
-std::string resolveExternalRules(
-    const Settings &settings, FetchContext context, const string_array &sources,
-    ConversionResourceKind kind, string_array &destination,
-    ConversionDependencyResolution *resolution);
-
 struct ResolvedExternalConfigSelection {
   ExternalConfig config;
-  std::shared_ptr<const GroupPlan> groups;
-  std::shared_ptr<const RulePlan> rules;
   template_args template_arguments;
   FetchContext context = FetchContext::TrustedConfig;
   bool fallback = false;
@@ -51,7 +31,6 @@ struct ResolvedExternalConfigSelection {
 struct SubscriptionNodeState {
   std::vector<Proxy> nodes;
   std::string subscription_info;
-  std::unique_ptr<const SourceDeliveryPlan> pending_sources;
 };
 
 struct SubscriptionResolutionView {
@@ -89,10 +68,11 @@ std::vector<ExternalConfigCandidate> externalConfigCandidates(
 bool hasEffectiveExternalConfig(const ExternalConfig &extconf,
                                 const template_args &tpl_args,
                                 const string_map &tpl_args_base,
-                                const TargetDescriptor &target);
+                                const std::string &target);
 
 bool validateSelectedExternalBase(const ExternalConfig &extconf,
-                                  const TargetDescriptor &target,
+                                  const std::string &target,
+                                  bool simple_subscription,
                                   bool nodelist,
                                   FetchContext context);
 
@@ -113,7 +93,7 @@ SubStageResponse processSubscriptionNodes(
 
 uint64_t forceMaxGenerationWorkingEstimate(
     const std::vector<Proxy> &nodes,
-    const GroupPlan &group_plan,
+    const ProxyGroupConfigs &groups,
     const std::vector<RulesetContent> &rulesets,
     const std::string *base_content, bool nodelist) noexcept;
 

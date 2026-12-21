@@ -8,13 +8,9 @@
 #include <rapidjson/stringbuffer.h>
 #include "parser/config/canonical_proxy.h"
 #include "generator/config/ruleconvert.h"
-#include "generator/config/clash_export.h"
-#include "generator/config/planned_export.h"
 #include "handler/multithread.h"
-#include "handler/policy_explain.h"
 #include "handler/upload.h"
 #include "handler/webget.h"
-#include "policy/document.h"
 #include "utils/base64/base64.h"
 #include "utils/bounded_output.h"
 #include "utils/file.h"
@@ -22,6 +18,7 @@
 #include "utils/redact.h"
 #include "utils/regexp.h"
 #include "utils/stl_extra.h"
+#include "utils/string_hash.h"
 #include "utils/urlencode.h"
 
 namespace subscription {
@@ -115,8 +112,8 @@ static void writeExplainConfigSection(
 
 static std::string serializeSubExplainReport(const SubExplainReport &report,
                                              const Response &response,
-                                             const TargetPlan &target,
-                                             size_t max_output_bytes) {
+                                             size_t max_output_bytes =
+                                                 std::numeric_limits<size_t>::max()) {
   // Stream into the bounded sink so the diagnostic response obeys the
   // same output limit as a generated subscription.
   BoundedOutputSink buffer(max_output_bytes);
@@ -287,11 +284,6 @@ static std::string serializeSubExplainReport(const SubExplainReport &report,
   }
   writer.EndArray();
 
-  if (report.policy_outcomes) {
-    writer.Key("policy_plan");
-    writePolicyPlan(writer, target, *report.policy_outcomes);
-  }
-
   writer.Key("output");
   writer.StartObject();
   writer.Key("bytes");
@@ -308,7 +300,7 @@ static std::string serializeSubExplainReport(const SubExplainReport &report,
 
 uint64_t forceMaxGenerationWorkingEstimate(
     const std::vector<Proxy> &nodes,
-    const GroupPlan &group_plan,
+    const ProxyGroupConfigs &groups,
     const std::vector<RulesetContent> &rulesets,
     const std::string *base_content, bool nodelist) noexcept {
   // Saturate on overflow. Wrapping would make an oversized conversion
@@ -436,7 +428,6 @@ uint64_t forceMaxGenerationWorkingEstimate(
       return UINT64_MAX;
   }
 
-  const auto &groups = group_plan.configs();
   for (const ProxyGroupConfig &group : groups) {
     uint64_t bytes = sizeof(ProxyGroupConfig);
     (void)add_to(bytes, string_bytes(group.Name));
@@ -445,21 +436,6 @@ uint64_t forceMaxGenerationWorkingEstimate(
     add_string_array(bytes, group.UsingProvider);
     if (!add(scaled(bytes, 8)) || !add(2048))
       return UINT64_MAX;
-  }
-
-  // Structured members bypass Proxies. Budget their generated references
-  // separately from the immutable input retained across suspensions.
-  if (group_plan.structured()) {
-    for (const auto &entry : group_plan.entries()) {
-      uint64_t bytes = scaled(entry.selectors.size(), sizeof(std::string));
-      for (const auto &selector : entry.selectors) {
-        if (!add_to(bytes, string_bytes(selector.original)) ||
-            !add_to(bytes, string_bytes(selector.target)))
-          return UINT64_MAX;
-      }
-      if (!add(scaled(bytes, 8)))
-        return UINT64_MAX;
-    }
   }
 
   // A node name may be repeated in every group. List output omits these
@@ -519,19 +495,6 @@ static void recordGenerationStats(SubExplainReport &report,
   report.unsupported_protocols = std::move(unsupported_protocols);
 }
 
-static PendingUpload planUpload(const ParsedSubRequest &parsed, bool list) {
-  const auto &client = *parsed.target_descriptor;
-  if (client.kind == TargetKind::Surge)
-    return {"surge" + parsed.surge_version_text + (list ? "list" : ""),
-            parsed.upload_path, true};
-  // Auto-detected Shadowrocket historically updated the mixed subscription.
-  if (client.single_link_types == SingleLinkType::Mixed ||
-      (client.kind == TargetKind::Shadowrocket && parsed.target_was_auto))
-    return {"sub", parsed.upload_path, false};
-  return {client.name, parsed.upload_path,
-          client.kind == TargetKind::Surfboard || client.kind == TargetKind::Mellow};
-}
-
 SubStageResponse dispatchTargetGenerator(
     Request &request, Response &response, const Settings &settings,
     ParsedSubRequest &parsed, EffectiveSubPolicy &policy,
@@ -543,8 +506,10 @@ SubStageResponse dispatchTargetGenerator(
   auto &argument = request.argument;
   int *status_code = &response.status_code;
   auto &target = parsed.target;
-  const auto &client = *parsed.target_descriptor;
+  auto &surge_version_text = parsed.surge_version_text;
   auto &group_name = parsed.group_name;
+  auto &upload_path = parsed.upload_path;
+  auto &upload = parsed.upload;
   auto &ext = policy.generator;
   auto &template_arguments = policy.template_arguments;
   auto &proxy = policy.subscription_proxy;
@@ -554,49 +519,19 @@ SubStageResponse dispatchTargetGenerator(
   const FetchContext base_context = fetch_plan.base_fetch_context;
   std::string base_content;
   std::string &output = generation.output;
-  auto &outcomes = parsed.explain.policy_outcomes;
-  if (outcomes) {
-    const size_t groups = policy.groups->structured() ? policy.document->groups.size() : 0;
-    reserveBoundedOutputBytes(groups * sizeof(GroupOutcome) +
-                              ruleset_content.size() * sizeof(RuleOutcome));
-    outcomes->groups.resize(groups);
-    outcomes->rules.resize(ruleset_content.size());
-  }
-  const ExportPlan groups(*policy.groups, outcomes.get());
-  static const GroupPlan list_groups;
+  ProxyGroupConfigs dummy_group;
   std::vector<RulesetContent> dummy_ruleset;
   // The async flow supplies an already rendered base. Rendering it twice
   // could reinterpret template syntax introduced by a substitution.
-  const bool structured = parsed.dialect == ConfigDialect::Policy;
-  auto renderBase = [&]() {
-    if (structured && ext.nodelist && !client.ssSub())
-      return 0;
-    const bool explicit_base = structured && base_context == FetchContext::PublicRequest;
-    bool failed = false;
-    int status = 0;
+  auto renderBase = [&](const std::string &path) {
     if (resolved_base_content) {
       base_content = *resolved_base_content;
-    } else {
-      auto source = fetchFile(policy.base_template, proxy, settings.cacheConfig,
-                              true, base_context);
-      if (explicit_base && source.empty())
-        failed = true;
-      else
-        status = render_template(source, template_arguments, base_content,
-                                 settings.templatePath, base_context,
-                                 structured ? &failed : nullptr);
+      return 0;
     }
-    if (structured && client.kind == TargetKind::SingBox &&
-        !ext.nodelist) {
-      const auto first = base_content.find_first_not_of(" \t\r\n");
-      if (first == std::string::npos || base_content[first] != '{')
-        failed = true;
-    }
-    if (structured && (failed || status || (explicit_base && base_content.empty()))) {
-      base_content = "Invalid policy base template.\n策略基础模板无效。";
-      return 1;
-    }
-    return status;
+    return render_template(
+        fetchFile(path, proxy, settings.cacheConfig, true, base_context),
+        template_arguments, base_content, settings.templatePath,
+        base_context);
   };
 
   std::string &managed_url = generation.managed_url;
@@ -605,15 +540,23 @@ SubStageResponse dispatchTargetGenerator(
   managed_url = base64Decode(getUrlArg(argument, "profile_data"));
   generation.managed_url_from_profile_data = !managed_url.empty();
   if (managed_url.empty())
-    managed_url = settings.managedConfigPrefix +
-                  subscriptionRoute(parsed.dialect) + "?" + joinArguments(argument);
+    managed_url =
+        settings.managedConfigPrefix + "/sub?" + joinArguments(argument);
+
+  std::vector<PendingUpload> pending_uploads;
+  bool upload_failed = false;
+  auto recordUpload = [&](const std::string &name, const std::string &path,
+                          const std::string &content, bool write_manage_url) {
+    (void)content;
+    pending_uploads.push_back({name, path, write_manage_url});
+  };
 
   auto prependManagedConfig = [&](bool include_interval) {
     if (ext.nodelist)
       return;
     if (settings.writeManagedConfig && !settings.managedConfigPrefix.empty())
       generation.managed_url_used = true;
-    if (!generation.managed_url_used || (structured && output.empty()))
+    if (!generation.managed_url_used)
       return;
     // The prefix and the joined string coexist with the retained body.
     // Reserve headroom for both allocations before building the header.
@@ -635,27 +578,19 @@ SubStageResponse dispatchTargetGenerator(
 
   proxy = parseProxy(settings.proxyConfig, settings.proxyBypass);
   prepareTargetTemplateArguments(parsed, policy);
-  ClashExport clash_output{policy.provider_health_interval};
-  std::string log_target = std::string("生成目标：") + client.label;
-  if (client.kind == TargetKind::Surge)
-    log_target += " " + std::to_string(parsed.surge_version);
-  writeLog(LOG_LEVEL_INFO, log_target);
-  switch (client.kind) {
-  case TargetKind::Clash:
-  case TargetKind::ClashR:
+  switch (hash_(target)) {
+  case "clash"_hash:
+  case "clashr"_hash:
+    writeLog(LOG_LEVEL_INFO, target == "clashr" ? "生成目标：ClashR" : "生成目标：Clash");
     response.headers["profile-update-interval"] =
         std::to_string(policy.update_interval / 3600);
-    if (!ext.nodelist && renderBase() != 0) {
+    if (!ext.nodelist && renderBase(policy.clash_base) != 0) {
       *status_code = 400;
       return {true, base_content};
     }
-    output = generateClashConfig(nodes, base_content, ruleset_content,
-                                 groups, client.kind == TargetKind::ClashR,
-                                 ext, max_output_bytes, clash_output);
-    if (structured) {
-      parsed.explain.generated_node_count = clash_output.emitted_nodes;
-      parsed.explain.unsupported_node_count = nodes.size() - clash_output.emitted_nodes;
-    }
+    output = proxyToClash(nodes, base_content, ruleset_content,
+                          policy.custom_proxy_groups, target == "clashr",
+                          ext, max_output_bytes);
     if (!ext.nodelist) {
       if (parsed.explain_mode) {
         for (size_t i = 0; i < ext.providers.size(); ++i)
@@ -667,16 +602,19 @@ SubStageResponse dispatchTargetGenerator(
         return {true, ext.external_rule_error};
       }
     }
+    if (upload)
+      recordUpload(target, upload_path, output, false);
     break;
 
-  case TargetKind::Surge:
-    if (!ext.nodelist && renderBase() != 0) {
+  case "surge"_hash:
+    writeLog(LOG_LEVEL_INFO, "生成目标：Surge " + std::to_string(parsed.surge_version));
+    if (!ext.nodelist && renderBase(policy.surge_base) != 0) {
       *status_code = 400;
       return {true, base_content};
     }
-    output = generateSurgeConfig(nodes, base_content,
+    output = proxyToSurge(nodes, base_content,
                           ext.nodelist ? dummy_ruleset : ruleset_content,
-                          ext.nodelist ? ExportPlan(list_groups) : groups,
+                          ext.nodelist ? dummy_group : policy.custom_proxy_groups,
                           parsed.surge_version, ext, max_output_bytes);
     recordGenerationStats(parsed.explain, ext.surge_generation_stats,
                           "SURGE_NODE_GENERATION");
@@ -688,16 +626,21 @@ SubStageResponse dispatchTargetGenerator(
               "selected by any compatible proxy group.\n"
               "无效请求：没有兼容的策略组选择该 Surge policy-path 订阅。"};
     }
+    if (upload)
+      recordUpload(ext.nodelist ? "surge" + surge_version_text + "list"
+                                : "surge" + surge_version_text,
+                   upload_path, output, true);
     prependManagedConfig(policy.update_interval != 0);
     break;
 
-  case TargetKind::Surfboard:
-    if (renderBase() != 0) {
+  case "surfboard"_hash:
+    writeLog(LOG_LEVEL_INFO, "生成目标：Surfboard");
+    if (renderBase(policy.surfboard_base) != 0) {
       *status_code = 400;
       return {true, base_content};
     }
-    output = generateSurgeConfig(nodes, base_content, ruleset_content,
-                          groups, -3, ext,
+    output = proxyToSurge(nodes, base_content, ruleset_content,
+                          policy.custom_proxy_groups, -3, ext,
                           max_output_bytes);
     recordGenerationStats(parsed.explain, ext.surfboard_generation_stats,
                           "SURFBOARD_NODE_GENERATION");
@@ -710,16 +653,19 @@ SubStageResponse dispatchTargetGenerator(
               "无效请求：没有兼容的策略组选择该 Surfboard policy-path "
               "订阅。"};
     }
+    if (upload)
+      recordUpload("surfboard", upload_path, output, true);
     prependManagedConfig(policy.update_interval > 0);
     break;
 
-  case TargetKind::Stash: {
-    if (renderBase() != 0) {
+  case "stash"_hash: {
+    writeLog(LOG_LEVEL_INFO, "生成目标：Stash");
+    if (renderBase(policy.stash_base) != 0) {
       *status_code = 400;
       return {true, base_content};
     }
-    output = generateStashConfig(nodes, base_content, ruleset_content,
-                          groups, ext, max_output_bytes);
+    output = proxyToStash(nodes, base_content, ruleset_content,
+                          policy.custom_proxy_groups, ext, max_output_bytes);
     const auto &rules = ext.stash_rule_stats;
     parsed.explain.rule_provider_count = rules.final_provider_count;
     parsed.explain.inline_rule_source_count = rules.inline_sources;
@@ -738,74 +684,145 @@ SubStageResponse dispatchTargetGenerator(
               "无效请求：每个 Stash proxy-provider 都必须被兼容的策略组"
               "选中。"};
     }
+    if (upload)
+      recordUpload("stash", upload_path, output, false);
     break;
   }
 
-  case TargetKind::Mellow:
-    if (renderBase() != 0) {
+  case "mellow"_hash:
+    writeLog(LOG_LEVEL_INFO, "生成目标：Mellow");
+    if (renderBase(policy.mellow_base) != 0) {
       *status_code = 400;
       return {true, base_content};
     }
-    output = generateMellowConfig(nodes, base_content, ruleset_content,
-                           groups, ext, max_output_bytes);
+    output = proxyToMellow(nodes, base_content, ruleset_content,
+                           policy.custom_proxy_groups, ext, max_output_bytes);
+    if (upload)
+      recordUpload("mellow", upload_path, output, true);
     break;
 
-  case TargetKind::SSSub:
-    if (renderBase() != 0) {
+  case "sssub"_hash:
+    writeLog(LOG_LEVEL_INFO, "生成目标：SS Subscription");
+    if (renderBase(policy.sssub_base) != 0) {
       *status_code = 400;
       return {true, base_content};
     }
     output = proxyToSSSub(base_content, nodes, ext, max_output_bytes);
+    if (upload)
+      recordUpload("sssub", upload_path, output, false);
     break;
 
-  case TargetKind::SingleLink:
-    output = proxyToSingle(nodes, client.single_link_types, ext, max_output_bytes);
+  case "ss"_hash:
+    writeLog(LOG_LEVEL_INFO, "生成目标：SS");
+    output = proxyToSingle(nodes, parsed.target_descriptor->single_link_types,
+                           ext, max_output_bytes);
+    if (upload)
+      recordUpload("ss", upload_path, output, false);
     break;
-
-  case TargetKind::V2RayN:
-  case TargetKind::V2RayNG:
-    output = proxyToV2RayClient(nodes,
-                                client.kind == TargetKind::V2RayN
-                                    ? V2RayClientTarget::V2RayN
-                                    : V2RayClientTarget::V2RayNG,
-                                ext, max_output_bytes);
+  case "ssr"_hash:
+    writeLog(LOG_LEVEL_INFO, "生成目标：SSR");
+    output = proxyToSingle(nodes, parsed.target_descriptor->single_link_types,
+                           ext, max_output_bytes);
+    if (upload)
+      recordUpload("ssr", upload_path, output, false);
     break;
-
-  case TargetKind::Shadowrocket:
+  case "v2ray"_hash:
+    writeLog(LOG_LEVEL_INFO, "生成目标：Legacy VMess Subscription");
+    output = proxyToSingle(nodes, parsed.target_descriptor->single_link_types,
+                           ext, max_output_bytes);
+    if (upload)
+      recordUpload("v2ray", upload_path, output, false);
+    break;
+  case "v2rayn"_hash:
+    writeLog(LOG_LEVEL_INFO, "生成目标：v2rayN");
+    output = proxyToV2RayClient(nodes, V2RayClientTarget::V2RayN, ext,
+                                max_output_bytes);
+    if (upload)
+      recordUpload("v2rayn", upload_path, output, false);
+    break;
+  case "v2rayng"_hash:
+    writeLog(LOG_LEVEL_INFO, "生成目标：v2rayNG");
+    output = proxyToV2RayClient(nodes, V2RayClientTarget::V2RayNG, ext,
+                                max_output_bytes);
+    if (upload)
+      recordUpload("v2rayng", upload_path, output, false);
+    break;
+  case "shadowrocket"_hash:
+    writeLog(LOG_LEVEL_INFO, "生成目标：Shadowrocket");
     output = proxyToShadowrocket(nodes, ext, max_output_bytes);
+    if (upload)
+      // Shadowrocket UA requests historically resolved to mixed and updated
+      // the default Gist path "sub". Preserve that path for smooth upgrades.
+      recordUpload(parsed.target_was_auto ? "sub" : "shadowrocket", upload_path,
+                   output, false);
+    break;
+  case "trojan"_hash:
+    writeLog(LOG_LEVEL_INFO, "生成目标：Trojan");
+    output = proxyToSingle(nodes, parsed.target_descriptor->single_link_types,
+                           ext, max_output_bytes);
+    if (upload)
+      recordUpload("trojan", upload_path, output, false);
+    break;
+  case "vless"_hash:
+    writeLog(LOG_LEVEL_INFO, "生成目标：vless");
+    output = proxyToSingle(nodes, parsed.target_descriptor->single_link_types,
+                           ext, max_output_bytes);
+    if (upload)
+      recordUpload("vless", upload_path, output, false);
+    break;
+  case "hysteria2"_hash:
+    writeLog(LOG_LEVEL_INFO, "生成目标：hysteria2");
+    output = proxyToSingle(nodes, parsed.target_descriptor->single_link_types,
+                           ext, max_output_bytes);
+    if (upload)
+      recordUpload("hysteria2", upload_path, output, false);
+    break;
+  case "mixed"_hash:
+    writeLog(LOG_LEVEL_INFO, "生成目标：Standard Subscription");
+    output = proxyToSingle(nodes, parsed.target_descriptor->single_link_types,
+                           ext, max_output_bytes);
+    if (upload)
+      recordUpload("sub", upload_path, output, false);
     break;
 
-  case TargetKind::Quan:
+  case "quan"_hash:
+    writeLog(LOG_LEVEL_INFO, "生成目标：Quantumult");
     if (!ext.nodelist) {
-      if (renderBase() != 0) {
+      if (renderBase(policy.quan_base) != 0) {
         *status_code = 400;
         return {true, base_content};
       }
     }
-    output = generateQuanConfig(nodes, base_content, ruleset_content,
-                         groups, ext, max_output_bytes);
+    output = proxyToQuan(nodes, base_content, ruleset_content,
+                         policy.custom_proxy_groups, ext, max_output_bytes);
+    if (upload)
+      recordUpload("quan", upload_path, output, false);
     break;
 
-  case TargetKind::QuanX:
+  case "quanx"_hash:
+    writeLog(LOG_LEVEL_INFO, "生成目标：Quantumult X");
     if (!ext.nodelist) {
-      if (renderBase() != 0) {
+      if (renderBase(policy.quanx_base) != 0) {
         *status_code = 400;
         return {true, base_content};
       }
     }
-    output = generateQuanXConfig(nodes, base_content, ruleset_content,
-                          groups, ext, max_output_bytes);
+    output = proxyToQuanX(nodes, base_content, ruleset_content,
+                          policy.custom_proxy_groups, ext, max_output_bytes);
+    if (upload)
+      recordUpload("quanx", upload_path, output, false);
     break;
 
-  case TargetKind::Loon:
+  case "loon"_hash:
+    writeLog(LOG_LEVEL_INFO, "生成目标：Loon");
     if (!ext.nodelist) {
-      if (renderBase() != 0) {
+      if (renderBase(policy.loon_base) != 0) {
         *status_code = 400;
         return {true, base_content};
       }
     }
-    output = generateLoonConfig(nodes, base_content, ruleset_content,
-                         groups, ext, max_output_bytes);
+    output = proxyToLoon(nodes, base_content, ruleset_content,
+                         policy.custom_proxy_groups, ext, max_output_bytes);
     recordGenerationStats(parsed.explain, ext.loon_generation_stats,
                           "LOON_NODE_GENERATION");
     if (!ext.loon_remote_proxies.empty() &&
@@ -816,26 +833,35 @@ SubStageResponse dispatchTargetGenerator(
               "the Remote Proxy subscription.\n"
               "无效请求：没有兼容的 Loon 策略组选择 Remote Proxy 订阅。"};
     }
+    if (upload)
+      recordUpload("loon", upload_path, output, false);
     break;
 
-  case TargetKind::SSD:
+  case "ssd"_hash:
+    writeLog(LOG_LEVEL_INFO, "生成目标：SSD");
     output = proxyToSSD(nodes, group_name, subscription_info, ext,
                         max_output_bytes);
+    if (upload)
+      recordUpload("ssd", upload_path, output, false);
     break;
 
-  case TargetKind::SingBox:
+  case "singbox"_hash:
+    writeLog(LOG_LEVEL_INFO, "生成目标：sing-box");
     if (!ext.nodelist) {
-      if (renderBase() != 0) {
+      if (renderBase(policy.singbox_base) != 0) {
         *status_code = 400;
         return {true, base_content};
       }
     }
-    output = generateSingBoxConfig(nodes, base_content, ruleset_content,
-                            groups, ext,
+    output = proxyToSingBox(nodes, base_content, ruleset_content,
+                            policy.custom_proxy_groups, ext,
                             max_output_bytes);
+    if (upload)
+      recordUpload("singbox", upload_path, output, false);
     break;
 
   default:
+    writeLog(LOG_LEVEL_INFO, "生成目标：未指定");
     *status_code = 500;
     return {true,
             "Internal error: target passed validation but no generator handled "
@@ -847,7 +873,7 @@ SubStageResponse dispatchTargetGenerator(
 
   // A native remote reference is usable output even when no individual
   // nodes could be serialized for this target.
-  if (client.parserMode() == NodeParserMode::LegacyOnly) {
+  if (parsed.target_descriptor->parser_mode == NodeParserMode::LegacyOnly) {
     const TargetGenerationStats &stats = ext.target_generation_stats;
     recordGenerationStats(parsed.explain, stats,
                           "TARGET_NODE_GENERATION target=" + target);
@@ -861,32 +887,21 @@ SubStageResponse dispatchTargetGenerator(
     }
   }
 
-  if (structured && output.empty()) {
-    response.status_code = 400;
-    return {true, "Policy generation produced no configuration.\n策略生成结果为空。"};
-  }
-  if (policy.reject_unsupported_nodes &&
-      (client.mihomo()
-           ? clash_output.emitted_nodes != nodes.size()
-           : ext.target_generation_stats.unsupported_nodes() != 0)) {
-    response.status_code = 400;
-    return {true, "This policy disallows dropping unsupported nodes.\n"
-                  "此策略不允许跳过目标客户端不支持的节点。"};
-  }
-
   // The asynchronous caller owns upload scheduling. Defer only the
   // destination metadata and keep a single copy of the generated output.
-  if (deferred_uploads)
-    deferred_uploads->clear();
-  if (parsed.upload) {
-    auto pending = planUpload(parsed, ext.nodelist);
-    if (deferred_uploads)
-      deferred_uploads->push_back(std::move(pending));
-    else if (uploadGist(pending.name, pending.path, output,
-                        pending.write_manage_url) != 0)
-      writeLog(LOG_LEVEL_WARNING,
-               "GIST_OPTIONAL_UPLOAD_FAILED action=return-conversion-result");
+  if (deferred_uploads) {
+    *deferred_uploads = std::move(pending_uploads);
+  } else {
+    for (const PendingUpload &pending : pending_uploads) {
+      if (uploadGist(pending.name, pending.path, output,
+                     pending.write_manage_url) != 0)
+        upload_failed = true;
+    }
   }
+
+  if (upload_failed)
+    writeLog(LOG_LEVEL_WARNING,
+             "GIST_OPTIONAL_UPLOAD_FAILED action=return-conversion-result");
   writeLog(LOG_LEVEL_INFO, "生成完成。");
   return {};
 } catch (const RulesetConversionError &error) {
@@ -905,13 +920,6 @@ std::string assembleSubResponse(
   std::string &argTarget = parsed.target;
   bool explainMode = parsed.explain_mode;
   SubExplainReport &explain = parsed.explain;
-  if (explain.mapped_groups || explain.skipped_groups ||
-      explain.adjusted_probes)
-    writeLog(LOG_LEVEL_WARNING,
-             "POLICY_GROUP_PROJECTION mapped=" +
-                 std::to_string(explain.mapped_groups) +
-                 " skipped=" + std::to_string(explain.skipped_groups) +
-                 " adjusted_probes=" + std::to_string(explain.adjusted_probes));
   tribool &argClashNewField = parsed.clash_new_field;
   int intSurgeVer = parsed.surge_version;
   std::string &argGroupName = parsed.group_name;
@@ -937,8 +945,7 @@ std::string assembleSubResponse(
   tribool &argProviderProxyDirect = parsed.provider_proxy_direct;
   string_array &lIncludeRemarks = policy.include_remarks;
   string_array &lExcludeRemarks = policy.exclude_remarks;
-  const TargetOptions &ext = policy.view().target;
-  const ExecutionState &execution = policy.execution();
+  extra_settings &ext = policy.generator;
   int interval = policy.update_interval;
   bool strict = policy.update_strict;
   std::map<std::string, std::string> &provider_headers =
@@ -1049,10 +1056,12 @@ std::string assembleSubResponse(
                      ? "applied"
                      : "ignored",
                  "Used as node/provider exclude filter when valid.");
-    const std::string route = subscriptionRoute(parsed.dialect);
-    const auto ignored = "This compatibility parameter is not consumed by " + route + ".";
-    addParameter("groups", "not consumed", "ignored", ignored, true);
-    addParameter("ruleset", "not consumed", "ignored", ignored, true);
+    addParameter("groups", "not consumed", "ignored",
+                 "This compatibility parameter is not consumed by /sub.",
+                 true);
+    addParameter("ruleset", "not consumed", "ignored",
+                 "This compatibility parameter is not consumed by /sub.",
+                 true);
     const bool request_config_provided = !parsed.external_config.empty();
     std::string config_effective = explain.external_config_loaded
                                        ? "loaded"
@@ -1103,7 +1112,7 @@ std::string assembleSubResponse(
                  "Effective update interval in seconds.");
     addParameter("strict", boolString(strict), "applied",
                  "Managed config strict flag.");
-    addParameter("rename", std::to_string(ext.nodes.rename_array.size()) +
+    addParameter("rename", std::to_string(ext.rename_array.size()) +
                                " rename rule(s)",
                   argRenames.empty() ? "ignored" : "applied",
                   "Request rename rules override configured rename rules.",
@@ -1126,7 +1135,7 @@ std::string assembleSubResponse(
     // A provider-only response has no local node names to transform.
     // Report the provider switch separately from the node defaults.
     const bool only_clash_providers =
-        !execution.providers.empty() && explain.total_node_count == 0;
+        !ext.providers.empty() && explain.total_node_count == 0;
     if (!settings.emojiEnabled) {
       for (const char *name : {"emoji", "add_emoji", "remove_emoji"})
         addParameter(name, "false", "ignored",
@@ -1135,9 +1144,9 @@ std::string assembleSubResponse(
     } else {
       addParameter(
           "emoji", boolString(only_clash_providers ? ext.provider_emoji_enabled
-                                                  : ext.nodes.add_emoji),
+                                                  : ext.add_emoji),
           "applied",
-          execution.providers.empty()
+          ext.providers.empty()
               ? "Sets add_emoji and remove_emoji together."
               : "Clash providers require explicit emoji=true; server-parsed "
                 "nodes keep the original emoji behavior.");
@@ -1147,26 +1156,26 @@ std::string assembleSubResponse(
                        "Clash provider emoji processing is controlled by emoji, "
                        "not the independent switches.");
       } else {
-        addSwitchParameter("add_emoji", ext.nodes.add_emoji, argAddEmoji);
-        addSwitchParameter("remove_emoji", ext.nodes.remove_emoji, argRemoveEmoji);
+        addSwitchParameter("add_emoji", ext.add_emoji, argAddEmoji);
+        addSwitchParameter("remove_emoji", ext.remove_emoji, argRemoveEmoji);
       }
     }
-    addSwitchParameter("append_type", ext.nodes.append_proxy_type, argAppendType);
-    addSwitchParameter("tfo", ext.nodes.tfo.get(false), ext.nodes.tfo);
-    addSwitchParameter("udp", ext.nodes.udp.get(false), ext.nodes.udp);
+    addSwitchParameter("append_type", ext.append_proxy_type, argAppendType);
+    addSwitchParameter("tfo", ext.tfo.get(false), ext.tfo);
+    addSwitchParameter("udp", ext.udp.get(false), ext.udp);
     addParameter("list", boolString(ext.nodelist), "applied",
                   ext.nodelist
                       ? "Explicit node-list mode expands subscription sources."
-                      : (parsed.target_descriptor->kind == TargetKind::QuanX
+                      : (argTarget == "quanx"
                              ? "Quantumult X full-config output uses client-managed "
                                "server_remote resources when the request can be "
                                "represented without losing advanced semantics."
-                             : (parsed.target_descriptor->kind == TargetKind::Stash
+                             : (argTarget == "stash"
                                     ? "Stash full-config output uses named client-managed "
                                       "proxy-providers when the request can be represented "
                                       "without losing advanced semantics."
                                     : "Clash-compatible output defaults to provider mode.")));
-    addSwitchParameter("sort", ext.nodes.sort_flag, argSort);
+    addSwitchParameter("sort", ext.sort_flag, argSort);
     addParameter("sort_script",
                  argUseSortScript ? "enabled" : "disabled",
                  argUseSortScript ? "applied" : "ignored",
@@ -1174,9 +1183,9 @@ std::string assembleSubResponse(
     addSwitchParameter("script", ext.clash_script, argGenClashScript);
     addSwitchParameter("insert", argEnableInsert.get(settings.enableInsert),
                        argEnableInsert);
-    addSwitchParameter("scv", ext.nodes.skip_cert_verify.get(false),
-                       ext.nodes.skip_cert_verify);
-    addSwitchParameter("fdn", ext.nodes.filter_deprecated, argFilterDeprecated);
+    addSwitchParameter("scv", ext.skip_cert_verify.get(false),
+                       ext.skip_cert_verify);
+    addSwitchParameter("fdn", ext.filter_deprecated, argFilterDeprecated);
     addSwitchParameter("expand", explain.expand_rulesets, argExpandRulesets);
     addSwitchParameter("append_info",
                        argAppendUserinfo.get(settings.appendUserinfo),
@@ -1185,7 +1194,7 @@ std::string assembleSubResponse(
                        argPrependInsert);
     addSwitchParameter("classic", ext.clash_classical_ruleset,
                        argGenClassicalRuleProvider);
-    addSwitchParameter("tls13", ext.nodes.tls13.get(false), ext.nodes.tls13);
+    addSwitchParameter("tls13", ext.tls13.get(false), ext.tls13);
     addSwitchParameter("provider_proxy_direct", ext.provider_proxy_direct,
                        argProviderProxyDirect);
     std::string profile_effective = "not used";
@@ -1238,8 +1247,8 @@ std::string assembleSubResponse(
       parameter.effective_value = "";
       parameter.note = parameter.name == "[redacted-name]"
                            ? "The parameter name and value were redacted."
-                           : "This parameter is not recognized by " + route +
-                                 "; its value was redacted.";
+                           : "This parameter is not recognized by /sub; its "
+                             "value was redacted.";
       parameter.sensitive = true;
       explain.unrecognized_parameters.push_back(std::move(parameter));
     }
@@ -1275,14 +1284,14 @@ std::string assembleSubResponse(
       addConfigSection("custom_groups", "effective", "loaded",
                        std::to_string(explain.custom_group_count) +
                            " custom group(s).");
-    if (!ext.nodes.rename_array.empty())
+    if (!ext.rename_array.empty())
       addConfigSection("rename", argRenames.empty() ? "configured" : "request",
                        "loaded",
-                       std::to_string(ext.nodes.rename_array.size()) +
+                       std::to_string(ext.rename_array.size()) +
                            " rename rule(s).");
-    if (!ext.nodes.emoji_array.empty())
+    if (!ext.emoji_array.empty())
       addConfigSection("emoji", "configured", "loaded",
-                       std::to_string(ext.nodes.emoji_array.size()) +
+                       std::to_string(ext.emoji_array.size()) +
                            " emoji rule(s).");
     if (!lIncludeRemarks.empty() || !lExcludeRemarks.empty())
       addConfigSection("filters", "effective", "loaded",
@@ -1315,15 +1324,9 @@ std::string assembleSubResponse(
       addConfigSection("managed_config", "global", "enabled",
                        "Managed config prefix is available.");
 
-    if (parsed.dialect == ConfigDialect::Policy) {
-      addConfigSection("policy", "sce/v1", "applied",
-                       "mapped_groups=" + std::to_string(explain.mapped_groups) +
-                       " skipped_groups=" + std::to_string(explain.skipped_groups) +
-                       " adjusted_probes=" + std::to_string(explain.adjusted_probes));
-    }
     explain.output_bytes = output_content.size();
     writeLog(LOG_LEVEL_INFO,
-             "已生成 " + route + " explain JSON 诊断结果：target=" + argTarget +
+             "已生成 /sub explain JSON 诊断结果：target=" + argTarget +
                  ", status=" + std::to_string(response.status_code) +
                  ", providers=" + std::to_string(explain.provider_count) +
                  ", remote_resources=" +
@@ -1338,8 +1341,7 @@ std::string assembleSubResponse(
     // staging/result pair so the force_max owner envelope is not triple-held.
     std::string().swap(output_content);
     response.content_type = "application/json; charset=utf-8";
-    return serializeSubExplainReport(explain, response, policy.planFor(parsed, settings),
-                                     max_output_bytes);
+    return serializeSubExplainReport(explain, response, max_output_bytes);
   }
   if (!argFilename.empty())
     response.headers.emplace("Content-Disposition",

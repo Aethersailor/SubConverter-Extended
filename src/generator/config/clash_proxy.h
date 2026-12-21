@@ -10,10 +10,6 @@
 
 #include "parser/config/proxy.h"
 
-namespace subscription {
-struct MihomoOptionOutcomes;
-}
-
 struct ClashProxyOverlay {
   tribool udp;
   tribool skip_cert_verify;
@@ -26,9 +22,6 @@ struct ClashProxyOverlay {
 // global overlays are changed.
 YAML::Node buildCanonicalClashProxy(const Proxy &proxy,
                                     const ClashProxyOverlay &overlay);
-
-YAML::Node buildPlannedClashProxy(const Proxy &proxy, const ClashProxyOverlay &overlay,
-                                  subscription::MihomoOptionOutcomes *outcomes);
 
 // Preserve string scalars that YAML readers would otherwise resolve as other types.
 YAML::Node buildYamlString(const std::string &value);

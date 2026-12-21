@@ -3,26 +3,66 @@
 
 #include <cstddef>
 #include <map>
-#include <memory>
 #include <string>
 #include <vector>
 
 #include "generator/config/nodemanip.h"
 #include "generator/config/subexport.h"
 #include "generator/template/templates.h"
-#include "handler/generator_bindings.h"
-#include "handler/subscription_route.h"
-#include "policy/group_plan.h"
-#include "policy/outcome.h"
-#include "policy/policy.h"
-#include "policy/source.h"
-#include "policy/target.h"
-#include "policy/target_plan.h"
 #include "server/webserver.h"
 #include "settings.h"
 #include "user_agent.h"
 
 namespace subscription {
+
+enum class RemoteSubscriptionMode {
+  ServerSideParse,
+  ClashProxyProvider,
+  QuanXServerRemote,
+  SurgePolicyPath,
+  SurfboardPolicyPath,
+  LoonRemoteProxy,
+  StashProxyProvider,
+};
+
+struct TargetDescriptor {
+  const char *name;
+  NodeParserMode parser_mode;
+  RemoteSubscriptionMode remote_subscription_mode;
+  bool simple_subscription;
+  SingleLinkTypes single_link_types;
+};
+
+struct TaggedLink {
+  enum class Error {
+    None,
+    InvalidInterval,
+    DuplicateInterval,
+    InvalidProxyDirect,
+    DuplicateProxyDirect,
+    InvalidUserAgent,
+    DuplicateUserAgent,
+    InvalidDialerProxy,
+    DuplicateDialerProxy,
+    InvalidNode,
+  };
+
+  std::string tag;
+  std::string provider;
+  std::string link;
+  std::string user_agent;
+  std::string dialer_proxy;
+  int interval = 0;
+  bool proxy_direct = kDefaultProxyProviderDirect;
+  bool has_tag = false;
+  bool has_provider = false;
+  bool has_interval = false;
+  bool has_proxy_direct = false;
+  bool has_node = false;
+  bool has_user_agent = false;
+  bool link_decoded = false;
+  Error error = Error::None;
+};
 
 struct SubExplainProvider {
   std::string backend = "mihomo";
@@ -98,10 +138,6 @@ struct SubExplainReport {
   size_t total_node_count = 0;
   size_t generated_node_count = 0;
   size_t unsupported_node_count = 0;
-  size_t mapped_groups = 0;
-  size_t skipped_groups = 0;
-  size_t adjusted_probes = 0;
-  std::unique_ptr<PolicyOutcomes> policy_outcomes;
   string_array unsupported_protocols;
   size_t ruleset_count = 0;
   size_t rule_provider_count = 0;
@@ -118,7 +154,6 @@ struct SubExplainReport {
 };
 
 struct ParsedSubRequest {
-  ConfigDialect dialect = ConfigDialect::Legacy;
   std::string target;
   std::string surge_version_text;
   bool target_was_auto = false;
@@ -128,6 +163,7 @@ struct ParsedSubRequest {
   tribool clash_new_field;
   int surge_version = 3;
   const TargetDescriptor *target_descriptor = nullptr;
+  bool simple_subscription = false;
 
   std::string url;
   std::string group_name;
@@ -164,34 +200,54 @@ struct ParsedSubRequest {
   tribool provider_proxy_direct;
 };
 
-struct EffectiveSubPolicy : PolicySpec {
+struct EffectiveSubPolicy {
+  ProxyGroupConfigs custom_proxy_groups;
+  RulesetConfigs custom_rulesets;
+  string_array include_remarks;
+  string_array exclude_remarks;
   extra_settings generator;
+  int update_interval = 0;
+  bool update_strict = false;
+
+  std::string clash_base;
+  std::string surge_base;
+  std::string mellow_base;
+  std::string surfboard_base;
+  std::string stash_base;
+  std::string quan_base;
+  std::string quanx_base;
+  std::string loon_base;
+  std::string sssub_base;
+  std::string singbox_base;
+
+  std::map<std::string, std::string> provider_headers;
   template_args template_arguments;
   ProxyPolicy subscription_proxy;
 
-  const TargetOptions options = bindTargetOptions(generator);
-  ExecutionState execution_state{generator};
-
-  PolicyView view() const & { return {*this, options}; }
-  PolicyView view() const && = delete;
-  ExecutionState &execution() { return execution_state; }
-
-  TargetPlan planFor(const ParsedSubRequest &request, const Settings &settings) const & {
-    return {view(), *request.target_descriptor, request.surge_version, request.url,
-            {options.nodes, node_overrides, include_remarks, exclude_remarks,
-             request.group_name, settings.filterScript},
-            request.provider_proxy_direct.get(false)};
-  }
-  TargetPlan planFor(const ParsedSubRequest &&, const Settings &) const & = delete;
-  TargetPlan planFor(const ParsedSubRequest &, const Settings &&) const & = delete;
-  TargetPlan planFor(const ParsedSubRequest &, const Settings &) const && = delete;
+  // Client-managed remote resources cannot consume server-side node
+  // transformations. Preserve explicit request semantics by selecting the
+  // Legacy route, while configured defaults remain applicable to direct
+  // nodes without disabling native remote subscriptions for existing
+  // deployments.
+  bool requested_remote_node_filter = false;
+  bool requested_remote_node_rename = false;
+  bool requested_remote_node_transform = false;
+  bool requested_remote_node_option_override = false;
 };
 
 inline std::string boolString(bool value) { return value ? "true" : "false"; }
 
+const TargetDescriptor *findTargetDescriptor(const std::string &name);
+
+const char *nodeParserModeName(NodeParserMode mode);
+
+const char *remoteSubscriptionModeName(RemoteSubscriptionMode mode);
+
 std::string providerUserAgentFromRequest(const Request &request);
 
 void appendVaryHeader(Response &response, const std::string &field);
+
+TaggedLink parseTaggedLink(const std::string &input);
 
 std::string providerLinkPrefixError(
     size_t item_index, TaggedLink::Error error);
