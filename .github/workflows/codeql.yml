@@ -3,9 +3,11 @@ name: CodeQL
   push:
     branches:
     - dev
+    - v2
   pull_request:
     branches:
     - dev
+    - v2
   schedule:
   - cron: 20 4 * * *
   workflow_dispatch: {}
@@ -17,7 +19,7 @@ concurrency:
 jobs:
   analyze:
     name: Analyze (${{ matrix.language }}${{ matrix.os && format(' / {0}', matrix.os) || '' }})
-    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/dev'
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/dev' || github.ref == 'refs/heads/v2'
     runs-on: ${{ matrix.os || 'ubuntu-24.04' }}
     timeout-minutes: 90
     env:

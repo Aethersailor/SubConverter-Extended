@@ -10,6 +10,8 @@ import subprocess
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+
+DEVELOPMENT_CHANNELS = {"dev", "v2"}
 RELEASE_RE = re.compile(r"^v[0-9]+\.[0-9]+\.[0-9]+$")
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 
@@ -49,9 +51,11 @@ def resolve_build_metadata(
     elif event_name == "pull_request":
         mode = "pr"
         version = f"pr-{sha_short}"
-    elif ref == "refs/heads/dev":
+    elif ref.startswith("refs/heads/") and ref.removeprefix("refs/heads/") in DEVELOPMENT_CHANNELS:
+        # Share the development build matrix, but keep the binary version,
+        # OCI identity and publication channel tied to the source branch.
         mode = "dev"
-        version = "dev"
+        version = ref.removeprefix("refs/heads/")
     elif ref == "refs/heads/master":
         mode = "master"
         version = f"master-{sha_short}"
