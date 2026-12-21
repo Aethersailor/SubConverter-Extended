@@ -276,7 +276,7 @@ jobs:
 
       - name: Restore C++ compiler cache
         if: needs.prepare.outputs.mode == 'dev' && matrix.arch == 'amd64'
-        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: build/ci-export/ccache
           key: ccache-v2-${{ matrix.arch }}-${{ github.sha }}
@@ -486,7 +486,7 @@ jobs:
           cache-dependency-path: bridge/go.sum
 
       - name: Set up MSYS2
-        uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c # v2
+        uses: msys2/setup-msys2@44f5200f40cc9c28b5d3fdc83540783f92d61f5e # v2
         with:
           msystem: UCRT64
           path-type: inherit
