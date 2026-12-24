@@ -3,8 +3,8 @@
 
 The GHCR package API exposes manifests as package versions.  A version may be
 untagged while still being a required child of a multi-platform image, so this
-script computes the complete manifest graph reachable from latest, dev and
-vX.Y.Z before deleting anything.
+script protects the complete manifest graph reachable from latest, dev, v2,
+vX.Y.Z and any transient tags outside the cleanup selection.
 """
 
 from __future__ import annotations
@@ -17,13 +17,14 @@ import subprocess
 import sys
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode, urlparse
 from urllib.request import Request, urlopen
 
 
-ALLOWED_TAG_RE = re.compile(r"^(?:latest|dev|v[0-9]+\.[0-9]+\.[0-9]+)$")
+ALLOWED_TAG_RE = re.compile(r"^(?:latest|dev|v2|v[0-9]+\.[0-9]+\.[0-9]+)$")
 TRANSIENT_TAG_RE = re.compile(r"^(?:ci-|buildcache-)")
 DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 MANIFEST_ACCEPT = ", ".join(
@@ -245,30 +246,35 @@ class GhcrManifestClient:
             raise CleanupError(f"GHCR returned invalid manifest metadata for {reference}")
         return digest, data
 
+    def manifests(self, references: list[str]) -> list[tuple[str, dict[str, Any]]]:
+        # Parallelize GETs only. Each verification pass must read the registry
+        # again, and a failed lookup must abort the pass before any deletion.
+        with ThreadPoolExecutor(max_workers=16) as pool:
+            return list(pool.map(self.manifest, references))
+
     def reachable(self, allowed_tags: list[str]) -> set[str]:
         reachable: set[str] = set()
-        queue = list(allowed_tags)
-        while queue:
-            reference = queue.pop()
-            if DIGEST_RE.fullmatch(reference) and reference in reachable:
-                continue
-            digest, manifest = self.manifest(reference)
-            if digest in reachable:
-                continue
-            reachable.add(digest)
-            children = manifest.get("manifests", [])
-            if children is None:
-                children = []
-            if not isinstance(children, list):
-                raise CleanupError("GHCR returned an invalid manifest index")
-            for child in children:
-                child_digest = child.get("digest", "") if isinstance(child, dict) else ""
-                if not isinstance(child_digest, str) or not DIGEST_RE.fullmatch(
-                    child_digest
-                ):
-                    raise CleanupError("GHCR returned an invalid child digest")
-                if child_digest not in reachable:
-                    queue.append(child_digest)
+        pending = set(allowed_tags)
+        while pending:
+            batch = self.manifests(sorted(pending))
+            pending.clear()
+            for digest, manifest in batch:
+                if digest in reachable:
+                    continue
+                reachable.add(digest)
+                children = manifest.get("manifests")
+                if children is None:
+                    continue
+                if not isinstance(children, list):
+                    raise CleanupError("GHCR returned an invalid manifest index")
+                for child in children:
+                    child_digest = child.get("digest", "") if isinstance(child, dict) else ""
+                    if not isinstance(child_digest, str) or not DIGEST_RE.fullmatch(
+                        child_digest
+                    ):
+                        raise CleanupError("GHCR returned an invalid child digest")
+                    pending.add(child_digest)
+            pending.difference_update(reachable)
         return reachable
 
 
@@ -277,7 +283,8 @@ def all_package_tags(versions: list[dict[str, Any]]) -> set[str]:
 
 
 def allowed_snapshot(client: GhcrManifestClient, tags: set[str]) -> dict[str, str]:
-    return {tag: client.manifest(tag)[0] for tag in sorted(tags) if ALLOWED_TAG_RE.fullmatch(tag)}
+    allowed = sorted(tag for tag in tags if ALLOWED_TAG_RE.fullmatch(tag))
+    return {tag: digest for tag, (digest, _) in zip(allowed, client.manifests(allowed), strict=True)}
 
 
 def ensure_known_tags(tags: set[str]) -> None:
@@ -455,7 +462,6 @@ def main() -> int:
     versions = list_github_versions(args.github_owner, args.repository, github_token)
     package_tags = all_package_tags(versions)
     ensure_known_tags(package_tags)
-    allowed_tags = sorted(tag for tag in package_tags if ALLOWED_TAG_RE.fullmatch(tag))
     client = GhcrManifestClient(args.github_owner, args.repository)
     ghcr_allowed_before = allowed_snapshot(client, package_tags)
     ghcr_targets = {
@@ -463,13 +469,8 @@ def main() -> int:
         for tag in package_tags
         if TRANSIENT_TAG_RE.match(tag) and (args.prune_all or selected(tag))
     }
-    protected_roots = sorted(
-        tag
-        for tag in package_tags
-        if ALLOWED_TAG_RE.fullmatch(tag)
-        or (TRANSIENT_TAG_RE.match(tag) and tag not in ghcr_targets)
-    )
-    reachable = client.reachable(protected_roots)
+    protected_roots = package_tags - ghcr_targets
+    reachable = client.reachable(sorted(protected_roots))
     detach = detach_reachable_transient_tags(
         client, versions, reachable, ghcr_targets, apply=args.apply
     )
@@ -507,19 +508,20 @@ def main() -> int:
     else:
         versions = list_github_versions(args.github_owner, args.repository, github_token)
 
-    reachable = client.reachable(allowed_tags)
+    # GHCR deletes whole versions. Recheck other builds' tags and children
+    # after detachment, even when they are themselves temporary.
+    if all_package_tags(versions) - ghcr_targets != protected_roots:
+        raise CleanupError("protected GHCR tags changed before version deletion")
+    reachable = client.reachable(sorted(protected_roots))
     tagged_delete: list[dict[str, Any]] = []
     for version in versions:
         tags = version_tags(version)
-        selected = [tag for tag in tags if tag in ghcr_targets]
-        if not selected:
+        if not ghcr_targets.intersection(tags):
             continue
-        if any(ALLOWED_TAG_RE.fullmatch(tag) for tag in tags):
-            raise CleanupError("refusing to delete a GHCR version with an allowed tag")
-        if any(not TRANSIENT_TAG_RE.match(tag) for tag in tags):
-            raise CleanupError("refusing to delete a GHCR version with an unknown tag")
+        if not ghcr_targets.issuperset(tags):
+            raise CleanupError("refusing to delete a GHCR version with a non-target tag")
         if version_digest(version) in reachable:
-            raise CleanupError("refusing to delete a GHCR version reachable from an allowed tag")
+            raise CleanupError("refusing to delete a GHCR version reachable from a protected tag")
         tagged_delete.append(version)
     delete_github_versions(
         args.github_owner, args.repository, github_token, tagged_delete
@@ -528,12 +530,9 @@ def main() -> int:
     if args.prune_all or args.prune_orphans:
         versions = list_github_versions(args.github_owner, args.repository, github_token)
         tags_for_prune = all_package_tags(versions)
-        protected_roots = sorted(
-            tag
-            for tag in tags_for_prune
-            if ALLOWED_TAG_RE.fullmatch(tag) or TRANSIENT_TAG_RE.match(tag)
-        )
-        reachable = client.reachable(protected_roots)
+        if tags_for_prune - ghcr_targets != protected_roots:
+            raise CleanupError("protected GHCR tags changed before orphan deletion")
+        reachable = client.reachable(sorted(tags_for_prune))
         orphan_delete = [
             version
             for version in versions
@@ -558,17 +557,12 @@ def main() -> int:
     remaining_ghcr = ghcr_targets.intersection(tags_after)
     if remaining_ghcr:
         raise CleanupError("transient GHCR tags remain after cleanup")
+    if tags_after != protected_roots:
+        raise CleanupError("protected GHCR tags changed during cleanup")
     if allowed_snapshot(client, tags_after) != ghcr_allowed_before:
         raise CleanupError("allowed GHCR tags changed during cleanup")
     if args.prune_all or args.prune_orphans:
-        protected_roots = sorted(
-            tag
-            for tag in tags_after
-            if ALLOWED_TAG_RE.fullmatch(tag) or TRANSIENT_TAG_RE.match(tag)
-        )
-        reachable_after = client.reachable(
-            protected_roots
-        )
+        reachable_after = client.reachable(sorted(tags_after))
         leftovers = [
             version
             for version in versions_after
@@ -577,7 +571,7 @@ def main() -> int:
         if leftovers:
             raise CleanupError("unreachable untagged GHCR versions remain after cleanup")
 
-    print("Registry cleanup completed without changing latest, dev or release tags.")
+    print("Registry cleanup completed without changing latest, dev, v2 or release tags.")
     return 0
 
 

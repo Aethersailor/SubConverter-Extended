@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-IMAGE="${1:?builder image tag is required}"
+OUTPUT="${1:?builder output directory is required}"
 MODE="${2:?extract mode is required: shared or root}"
 EXTRACT_GENERATED="${EXTRACT_GENERATED:-false}"
 
@@ -13,15 +13,9 @@ case "${MODE}" in
     ;;
 esac
 
-CID="$(docker create "${IMAGE}")"
-cleanup() {
-  docker rm "${CID}" >/dev/null 2>&1 || true
-}
-trap cleanup EXIT
-
-docker cp "${CID}:/src/subconverter" ./subconverter
+cp -a "${OUTPUT}/src/subconverter" ./subconverter
 chmod +x ./subconverter
-docker cp "${CID}:/src/subconverter-update" ./subconverter-update
+cp -a "${OUTPUT}/src/subconverter-update" ./subconverter-update
 chmod +x ./subconverter-update
 
 rm -rf build/bridge-output
@@ -29,34 +23,34 @@ mkdir -p build/bridge-output
 
 case "${MODE}" in
   shared)
-    docker cp "${CID}:/runtime-libs" ./runtime-libs
-    docker cp "${CID}:/src/bridge/libmihomo.so" build/bridge-output/libmihomo.so
+    cp -a "${OUTPUT}/runtime-libs" ./runtime-libs
+    cp -a "${OUTPUT}/src/bridge/libmihomo.so" build/bridge-output/libmihomo.so
     ;;
   root)
-    docker cp "${CID}:/runtime-root" ./runtime-root
-    docker cp "${CID}:/src/bridge/libmihomo.a" build/bridge-output/libmihomo.a
+    cp -a "${OUTPUT}/runtime-root" ./runtime-root
+    cp -a "${OUTPUT}/src/bridge/libmihomo.a" build/bridge-output/libmihomo.a
     ;;
 esac
 
 if [ "${EXTRACT_GENERATED}" = "true" ]; then
-  docker cp "${CID}:/src/bridge/go.mod" bridge/go.mod
-  docker cp "${CID}:/src/bridge/go.sum" bridge/go.sum
-  docker cp "${CID}:/src/bridge/libmihomo.h" bridge/libmihomo.h
+  cp -a "${OUTPUT}/src/bridge/go.mod" bridge/go.mod
+  cp -a "${OUTPUT}/src/bridge/go.sum" bridge/go.sum
+  cp -a "${OUTPUT}/src/bridge/libmihomo.h" bridge/libmihomo.h
   bridge_outputs="$(bash scripts/ci/generate-bridge.sh --outputs)"
   while IFS= read -r path; do
-    docker cp "${CID}:/src/$path" "$path"
+    cp -a "${OUTPUT}/src/$path" "$path"
   done <<< "$bridge_outputs"
 
-  docker cp "${CID}:/src/include/nlohmann/json.hpp" include/nlohmann/json.hpp
-  docker cp "${CID}:/src/include/inja.hpp" include/inja.hpp
-  docker cp "${CID}:/src/include/jpcre2.hpp" include/jpcre2.hpp
-  docker cp "${CID}:/src/include/quickjspp.hpp" include/quickjspp.hpp
+  cp -a "${OUTPUT}/src/include/nlohmann/json.hpp" include/nlohmann/json.hpp
+  cp -a "${OUTPUT}/src/include/inja.hpp" include/inja.hpp
+  cp -a "${OUTPUT}/src/include/jpcre2.hpp" include/jpcre2.hpp
+  cp -a "${OUTPUT}/src/include/quickjspp.hpp" include/quickjspp.hpp
 
   rm -rf include/libcron include/date include/toml11 include/toml.hpp
-  docker cp "${CID}:/src/include/libcron" include/
-  docker cp "${CID}:/src/include/date" include/
-  docker cp "${CID}:/src/include/toml.hpp" include/toml.hpp
-  docker cp "${CID}:/src/include/toml11" include/
+  cp -a "${OUTPUT}/src/include/libcron" include/
+  cp -a "${OUTPUT}/src/include/date" include/
+  cp -a "${OUTPUT}/src/include/toml.hpp" include/toml.hpp
+  cp -a "${OUTPUT}/src/include/toml11" include/
 
   find include/libcron include/date include/toml11 -type f -print0 | xargs -0 sed -i 's/[[:blank:]]\+$//'
   sed -i 's/[[:blank:]]\+$//' include/toml.hpp

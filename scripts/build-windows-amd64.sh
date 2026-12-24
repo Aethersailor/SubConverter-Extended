@@ -19,21 +19,6 @@ mkdir -p "${DEPS_DIR}/include" "${DEPS_DIR}/lib" "${BUILD_DIR}"
 
 cd "${ROOT}"
 
-checkout_dependency() {
-  local repository="$1"
-  local revision="$2"
-  local destination="$3"
-  local with_submodules="${4:-false}"
-
-  git init "${destination}"
-  git -C "${destination}" remote add origin "${repository}"
-  git -C "${destination}" fetch --depth=1 origin "${revision}"
-  git -C "${destination}" checkout --detach FETCH_HEAD
-  if [ "${with_submodules}" = "true" ]; then
-    git -C "${destination}" submodule update --init --recursive --depth=1
-  fi
-}
-
 BUILD_ID="$(printf '%.7s' "${REVISION}")"
 if [ -n "${BUILD_ID}" ]; then
   sed -i "s/#define BUILD_ID \"\"/#define BUILD_ID \"${BUILD_ID}\"/ " src/version.h || true
@@ -45,6 +30,7 @@ if [ -n "${BUILD_DATE}" ]; then
   sed -i "s/#define BUILD_DATE \"\"/#define BUILD_DATE \"${BUILD_DATE}\"/" src/version.h || true
 fi
 
+# The bridge and native dependencies only meet at the application configure step.
 (
   cd bridge
   go mod download
@@ -53,10 +39,11 @@ fi
     go build -trimpath -ldflags="-s -w" -o "${WORK_DIR}/subconverter-update.exe" ./cmd/portable-updater
   CGO_ENABLED=1 GOOS=windows GOARCH=amd64 CC=gcc \
     go build -trimpath -buildmode=c-archive -ldflags="-s -w" -o libmihomo.a .
-)
+) &
+bridge_pid=$!
+trap 'wait "$bridge_pid" || true' EXIT
 
-checkout_dependency \
-  https://github.com/ftk/quickjspp.git "${QUICKJSPP_REF}" "${WORK_DIR}/quickjspp" true
+bash scripts/ci/fetch-cpp-dependencies.sh "$WORK_DIR"
 cmake -S "${WORK_DIR}/quickjspp" -B "${WORK_DIR}/quickjspp-build" \
   -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build "${WORK_DIR}/quickjspp-build" --target quickjs -j "${THREADS}"
@@ -67,9 +54,7 @@ cp "${WORK_DIR}/quickjspp/quickjs/quickjs.h" \
    "${DEPS_DIR}/include/quickjs/"
 cp "${WORK_DIR}/quickjspp/quickjspp.hpp" "${DEPS_DIR}/include/"
 
-checkout_dependency \
-  https://github.com/PerMalmberg/libcron.git "${LIBCRON_REF}" "${WORK_DIR}/libcron" true
-cmake -S "${WORK_DIR}/libcron" -B "${WORK_DIR}/libcron-build" \
+cmake -S "${WORK_DIR}/libcron/libcron" -B "${WORK_DIR}/libcron-build" \
   -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build "${WORK_DIR}/libcron-build" --target libcron -j "${THREADS}"
 mkdir -p "${DEPS_DIR}/include/libcron" "${DEPS_DIR}/include/date"
@@ -77,10 +62,10 @@ cp "${WORK_DIR}/libcron/libcron/out/Release/liblibcron.a" "${DEPS_DIR}/lib/"
 cp "${WORK_DIR}/libcron/libcron/include/libcron/"* "${DEPS_DIR}/include/libcron/"
 cp "${WORK_DIR}/libcron/libcron/externals/date/include/date/"* "${DEPS_DIR}/include/date/"
 
-checkout_dependency \
-  https://github.com/ToruNiina/toml11.git "${TOML11_REF}" "${WORK_DIR}/toml11"
 cp -a "${WORK_DIR}/toml11/include/." "${DEPS_DIR}/include/"
 
+trap - EXIT
+wait "$bridge_pid"
 cmake -S "${ROOT}" -B "${BUILD_DIR}" -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_PREFIX_PATH="${DEPS_DIR};/ucrt64" \

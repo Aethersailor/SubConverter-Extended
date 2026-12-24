@@ -7,16 +7,18 @@ import argparse
 import json
 from pathlib import Path
 
+if __package__:
+    from .build_metadata import DEVELOPMENT_CHANNELS, RELEASE_RE
+else:
+    from build_metadata import DEVELOPMENT_CHANNELS, RELEASE_RE
+
 
 AMD64 = {
     "arch": "amd64",
     "runner": "ubuntu-latest",
     "dockerfile": "./Dockerfile",
-    "builder_platform": "linux/amd64",
     "image_platform": "linux/amd64",
-    "builder_tag": "subconverter-temp:amd64-builder",
-    "threads": "16",
-    "cache_scope": "subconverter-alpine",
+    "threads": "6",
     "extract_mode": "shared",
     "extract_generated": "true",
 }
@@ -24,11 +26,8 @@ ARM64 = {
     "arch": "arm64",
     "runner": "ubuntu-24.04-arm",
     "dockerfile": "./Dockerfile",
-    "builder_platform": "linux/arm64",
     "image_platform": "linux/arm64",
-    "builder_tag": "subconverter-temp:arm64-builder",
     "threads": "4",
-    "cache_scope": "subconverter-alpine-arm64",
     "extract_mode": "shared",
     "extract_generated": "false",
 }
@@ -36,11 +35,8 @@ ARMV7 = {
     "arch": "armv7",
     "runner": "ubuntu-latest",
     "dockerfile": "./docker/Dockerfile.armv7-cross",
-    "builder_platform": "linux/amd64",
     "image_platform": "linux/arm/v7",
-    "builder_tag": "subconverter-temp:armv7-builder",
-    "threads": "2",
-    "cache_scope": "subconverter-armv7-cross",
+    "threads": "4",
     "extract_mode": "root",
     "extract_generated": "false",
 }
@@ -60,9 +56,13 @@ def image_tags(mode: str, version: str) -> list[str]:
     if mode not in MODES:
         raise ValueError(f"unsupported build mode: {mode}")
     if mode == "release":
+        if not RELEASE_RE.fullmatch(version):
+            raise ValueError(f"invalid release version: {version}")
         tag = version
     elif mode == "dev":
-        tag = "dev"
+        if version not in DEVELOPMENT_CHANNELS:
+            raise ValueError(f"invalid development channel: {version}")
+        tag = version
     else:
         return []
     return [

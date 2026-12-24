@@ -5,6 +5,7 @@ on:
   push:
     branches:
       - dev
+      - v2
     paths-ignore:
       - 'README.md'
       - 'README-*.md'
@@ -80,7 +81,11 @@ jobs:
       contents: read
     runs-on: ubuntu-latest
     needs: source-head
-    if: needs.source-head.outputs.current == 'true' && (github.ref != 'refs/heads/dev' || (!contains(github.event.head_commit.message, '[skip ci]') && !contains(github.event.head_commit.message, '[ci skip]')))
+    if: >-
+      needs.source-head.outputs.current == 'true' &&
+      (!startsWith(github.ref, 'refs/heads/') ||
+       (!contains(github.event.head_commit.message, '[skip ci]') &&
+        !contains(github.event.head_commit.message, '[ci skip]')))
     outputs:
       sha: ${{ steps.metadata.outputs.sha }}
       sha_short: ${{ steps.metadata.outputs.sha_short }}
@@ -101,8 +106,14 @@ jobs:
       - name: Resolve build metadata
         id: metadata
         shell: bash
+        env:
+          REFRESH_DEPENDENCIES: ${{ inputs.refresh_dependencies }}
         run: |
           set -euo pipefail
+          if [[ "$REFRESH_DEPENDENCIES" == true && "$GITHUB_REF" != refs/heads/dev ]]; then
+            echo "::error::Refresh dependencies on dev and merge the resulting snapshot into the target branch."
+            exit 1
+          fi
           python3 scripts/ci/build_metadata.py \
             --github-output "$GITHUB_OUTPUT"
 
@@ -163,7 +174,7 @@ jobs:
           done
 
       - name: Refresh dependency snapshot on dev
-        if: steps.metadata.outputs.mode == 'dev' && inputs.refresh_dependencies
+        if: github.ref == 'refs/heads/dev' && inputs.refresh_dependencies
         shell: bash
         run: |
           set -euo pipefail
@@ -226,7 +237,6 @@ jobs:
     timeout-minutes: 90
     strategy:
       fail-fast: false
-      max-parallel: 2
       matrix: ${{ fromJSON(needs.prepare.outputs.linux_matrix) }}
     steps:
       - name: Checkout
@@ -266,8 +276,8 @@ jobs:
           SHA: ${{ needs.prepare.outputs.sha }}
           VERSION: ${{ needs.prepare.outputs.version }}
           BUILD_DATE: ${{ needs.prepare.outputs.build_date }}
-          REFRESH_GO_DEPS: ${{ needs.prepare.outputs.mode == 'dev' && inputs.refresh_dependencies && matrix.extract_generated == 'true' }}
-          REFRESH_HEADERS: ${{ needs.prepare.outputs.mode == 'dev' && inputs.refresh_dependencies && matrix.extract_generated == 'true' }}
+          REFRESH_GO_DEPS: ${{ github.ref == 'refs/heads/dev' && inputs.refresh_dependencies && matrix.extract_generated == 'true' }}
+          REFRESH_HEADERS: ${{ github.ref == 'refs/heads/dev' && inputs.refresh_dependencies && matrix.extract_generated == 'true' }}
         run: |
           {
             echo 'args<<EOF'
@@ -275,32 +285,31 @@ jobs:
             echo 'EOF'
           } >> "$GITHUB_OUTPUT"
 
-      - name: Build candidate image once
+      - name: Restore C++ compiler cache
+        if: needs.prepare.outputs.mode == 'dev' && matrix.arch == 'amd64'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: build/ci-export/ccache
+          key: ccache-v3-${{ needs.prepare.outputs.version }}-${{ matrix.arch }}-${{ github.sha }}
+          restore-keys: ccache-v3-${{ needs.prepare.outputs.version }}-${{ matrix.arch }}-
+
+      - name: Build candidate image and export CI files
         id: build_image
         shell: bash
         env:
           BUILD_ARGS: ${{ steps.docker_args.outputs.args }}
+          CACHE_CPP: ${{ needs.prepare.outputs.mode == 'dev' && matrix.arch == 'amd64' }}
         run: |
           bash scripts/ci/build-candidate-image.sh \
             "${{ matrix.arch }}" \
             "${{ matrix.dockerfile }}" \
             "${{ matrix.image_platform }}"
 
-      - name: Export CI artifacts from the existing cache
-        shell: bash
-        env:
-          BUILD_ARGS: ${{ steps.docker_args.outputs.args }}
-        run: |
-          bash scripts/ci/export-ci-image.sh \
-            "${{ matrix.dockerfile }}" \
-            "${{ matrix.builder_tag }}" \
-            "${{ matrix.builder_platform }}"
-
       - name: Extract builder output
         shell: bash
         env:
           EXTRACT_GENERATED: ${{ matrix.extract_generated }}
-        run: bash scripts/ci/extract-builder-output.sh "${{ matrix.builder_tag }}" "${{ matrix.extract_mode }}"
+        run: bash scripts/ci/extract-builder-output.sh build/ci-export "${{ matrix.extract_mode }}"
 
       - name: Package Release Artifacts (Linux ${{ matrix.arch }})
         if: needs.prepare.outputs.is_release == 'true'
@@ -316,6 +325,7 @@ jobs:
         with:
           name: linux-${{ matrix.arch }}
           path: SubConverter-Extended-*.tar.gz
+          compression-level: 0
           retention-days: 1
 
       - name: Clean release packaging files
@@ -333,11 +343,11 @@ jobs:
           fi
 
       - name: Verify frozen generated inputs outside dev
-        if: steps.check_changes.outputs.changed == 'true' && needs.prepare.outputs.mode != 'dev'
+        if: steps.check_changes.outputs.changed == 'true' && github.ref != 'refs/heads/dev'
         shell: bash
         run: |
           git status --short -- scripts/ci/dependencies.lock.json bridge/go.mod bridge/go.sum bridge/libmihomo.h bridge/mihomo_capabilities.json bridge/proxy_validation_generated.go src/parser/mihomo_schemes.h src/parser/param_compat.h include/nlohmann/json.hpp include/inja.hpp include/jpcre2.hpp include/quickjspp.hpp include/libcron include/date include/toml.hpp include/toml11
-          echo "::error::Frozen dependency/generated inputs are stale. Refresh and commit them on dev before building master or a release."
+          echo "::error::Frozen dependency/generated inputs are stale. Refresh on dev and sync the snapshot before building this ref."
           exit 1
 
       - name: Export built image archive (${{ matrix.arch }})
@@ -446,6 +456,7 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: openwrt-${{ matrix.arch }}
+          compression-level: 0
           retention-days: 1
           path: |
             SubConverter-Extended-*-openwrt-*.apk
@@ -486,7 +497,7 @@ jobs:
           cache-dependency-path: bridge/go.sum
 
       - name: Set up MSYS2
-        uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c # v2
+        uses: msys2/setup-msys2@44f5200f40cc9c28b5d3fdc83540783f92d61f5e # v2
         with:
           msystem: UCRT64
           path-type: inherit
@@ -520,11 +531,16 @@ jobs:
         with:
           name: windows-amd64
           path: SubConverter-Extended-*.zip
+          compression-level: 0
           retention-days: 1
 
   merge-manifest:
     name: "🔗 Publish Version Docker Images"
     runs-on: ubuntu-latest
+    # Cleanup verifies that published tags keep their digests throughout the job.
+    concurrency:
+      group: container-registry-cleanup
+      queue: max
     needs: [prepare, build-linux, build-windows-amd64]
     if: >-
       always() &&
@@ -537,7 +553,7 @@ jobs:
       dockerhub_digest: ${{ steps.published.outputs.dockerhub_digest }}
       ghcr_digest: ${{ steps.published.outputs.ghcr_digest }}
     steps:
-      - name: Prevent stale dev image promotion
+      - name: Prevent stale development image promotion
         if: needs.prepare.outputs.mode == 'dev'
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
         env:
@@ -566,6 +582,7 @@ jobs:
             const generatedCommitTitle =
               'chore: update generated development inputs after build [skip ci]';
             const isExpectedGeneratedChild =
+              branch === 'dev' &&
               currentCommit.parents.length === 1 &&
               currentCommit.parents[0].sha === sourceSha &&
               currentCommit.commit.message.split('\n', 1)[0] === generatedCommitTitle &&
@@ -700,7 +717,7 @@ jobs:
 
           arch_digests=()
           for arch in "${ARCHES[@]}"; do
-            candidate="ci-${{ needs.prepare.outputs.mode }}-${arch}"
+            candidate="ci-${{ needs.prepare.outputs.version }}-${arch}"
             if [ "${{ needs.prepare.outputs.mode }}" = "release" ]; then
               candidate="ci-${{ needs.prepare.outputs.version }}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${arch}"
             fi
@@ -753,7 +770,7 @@ jobs:
           for IMAGE_NAME in "${IMAGE_NAMES[@]}"; do
             SOURCES=()
             for arch in "${ARCHES[@]}"; do
-              candidate="ci-dev-${arch}"
+              candidate="ci-${{ needs.prepare.outputs.version }}-${arch}"
               SOURCES+=("${IMAGE_NAME}:${candidate}")
             done
             for TAG in $TAGS; do
@@ -1095,6 +1112,9 @@ jobs:
   finalize-release:
     name: "🔒 Freeze Release and Advance latest"
     runs-on: ubuntu-latest
+    concurrency:
+      group: container-registry-cleanup
+      queue: max
     needs: [prepare, merge-manifest, create-release]
     if: >-
       always() &&
@@ -1292,7 +1312,7 @@ jobs:
       packages: write
     concurrency:
       group: container-registry-cleanup
-      cancel-in-progress: false
+      queue: max
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6
@@ -1320,7 +1340,7 @@ jobs:
         run: |
           set -euo pipefail
           if [ "$MODE" = "dev" ]; then
-            selector=(--current-tag ci-dev-amd64)
+            selector=(--current-tag "ci-${VERSION}-amd64")
           else
             selector=(--current-prefix "ci-${VERSION}-${GITHUB_RUN_ID}-")
           fi

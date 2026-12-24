@@ -10,7 +10,7 @@ permissions:
 
 concurrency:
   group: container-registry-cleanup
-  cancel-in-progress: false
+  queue: max
 
 jobs:
   cleanup:

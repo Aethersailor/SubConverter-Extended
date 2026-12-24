@@ -312,6 +312,8 @@ void proxyToQuan(std::vector<Proxy> &nodes, INIReader &ini,
     case ProxyGroupType::SSID: {
       // SSID policies put the default and cellular choices in the header.
       // Wi-Fi mappings follow on separate lines in the same encoded record.
+      if (x.Proxies.empty())
+        continue;
       singlegroup = x.Name + " : wifi = " + x.Proxies[0];
       std::string content, celluar,
           celluar_matcher = R"(^(.*?),?celluar\s?=\s?(.*?)(,.*)$)", rem_a,

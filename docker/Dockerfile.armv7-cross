@@ -8,7 +8,7 @@ ARG DEBIAN_IMAGE=mirror.gcr.io/library/debian:latest
 ARG ALPINE_IMAGE=mirror.gcr.io/library/alpine:latest
 ARG DEBIAN_TRIXIE_IMAGE=mirror.gcr.io/library/debian:trixie
 ARG DEBIAN_TRIXIE_SLIM_IMAGE=mirror.gcr.io/library/debian:trixie-slim
-FROM --platform=$BUILDPLATFORM ${GO_IMAGE} AS go-builder
+FROM --platform=$BUILDPLATFORM ${GO_IMAGE} AS go-bridge
 
 ARG TARGETARCH
 ARG ARM_DEB_ARCH
@@ -65,16 +65,6 @@ COPY scripts/generate_*.go ../scripts/
 COPY scripts/ci/generate-bridge.sh ../scripts/ci/
 RUN bash ../scripts/ci/generate-bridge.sh .
 
-RUN CGO_ENABLED=0 \
-    GOOS=linux \
-    GOARCH=arm \
-    GOARM=${ARM_GOARM} \
-    go build \
-      -trimpath \
-      -ldflags='-s -w' \
-      -o subconverter-update \
-      ./cmd/portable-updater
-
 RUN echo "==> Cross-compiling Go bridge with GOARM=${ARM_GOARM}" && \
     CGO_ENABLED=1 \
     GOOS=linux \
@@ -87,7 +77,16 @@ RUN echo "==> Cross-compiling Go bridge with GOARM=${ARM_GOARM}" && \
       -o libmihomo.a \
       .
 
-RUN ls -lh libmihomo.a libmihomo.h
+FROM --platform=$BUILDPLATFORM go-bridge AS go-builder
+RUN CGO_ENABLED=0 \
+    GOOS=linux \
+    GOARCH=arm \
+    GOARM=${ARM_GOARM} \
+    go build \
+      -trimpath \
+      -ldflags='-s -w' \
+      -o subconverter-update \
+      ./cmd/portable-updater
 
 # ========== C++ CROSS BUILD STAGE ==========
 FROM --platform=$BUILDPLATFORM ${DEBIAN_TRIXIE_IMAGE} AS builder
@@ -97,9 +96,6 @@ ARG ARM_TRIPLET
 ARG ARM_CPU_FLAGS
 
 ARG THREADS="4"
-ARG SHA=""
-ARG VERSION="dev"
-ARG BUILD_DATE=""
 ARG REFRESH_HEADERS=false
 ARG SOURCE_DEPS_CACHE_BUST=stable
 ARG QUICKJSPP_REF
@@ -120,7 +116,7 @@ RUN dpkg --add-architecture ${ARM_DEB_ARCH} && \
     apt-get update && \
     apt-get install -y --no-install-recommends \
       git build-essential crossbuild-essential-${ARM_DEB_ARCH} \
-      cmake ninja-build ccache pkg-config curl ca-certificates file python3 \
+      cmake ninja-build pkg-config curl ca-certificates file python3 \
       tzdata \
       libboost-dev \
       libcurl4-openssl-dev:${ARM_DEB_ARCH} \
@@ -132,14 +128,11 @@ RUN dpkg --add-architecture ${ARM_DEB_ARCH} && \
 
 COPY cmake/linux-armv7hf.cmake /opt/armv7-toolchain.cmake
 
-RUN set -xe && \
+RUN --mount=type=bind,source=scripts/ci/fetch-cpp-dependencies.sh,target=/fetch-deps.sh \
     echo "SOURCE_DEPS_CACHE_BUST=${SOURCE_DEPS_CACHE_BUST}" && \
-    git init quickjspp && \
-    git -C quickjspp remote add origin https://github.com/ftk/quickjspp.git && \
-    git -C quickjspp fetch --depth=1 origin "${QUICKJSPP_REF}" && \
-    git -C quickjspp checkout --detach FETCH_HEAD && \
-    git -C quickjspp submodule update --init --recursive --depth=1 && \
-    cd quickjspp && \
+    bash /fetch-deps.sh /
+
+RUN cd quickjspp && \
     cmake -DCMAKE_TOOLCHAIN_FILE=/opt/armv7-toolchain.cmake -DARM_TRIPLET="${ARM_TRIPLET}" -DARM_CPU_FLAGS="${ARM_CPU_FLAGS}" -DCMAKE_BUILD_TYPE=Release . && \
     make quickjs -j ${THREADS} && \
     install -d /opt/armv7/lib/quickjs/ && \
@@ -148,15 +141,8 @@ RUN set -xe && \
     install -m644 quickjs/quickjs.h quickjs/quickjs-libc.h /opt/armv7/include/quickjs/ && \
     install -m644 quickjspp.hpp /opt/armv7/include/
 
-RUN set -xe && \
-    echo "SOURCE_DEPS_CACHE_BUST=${SOURCE_DEPS_CACHE_BUST}" && \
-    git init libcron && \
-    git -C libcron remote add origin https://github.com/PerMalmberg/libcron.git && \
-    git -C libcron fetch --depth=1 origin "${LIBCRON_REF}" && \
-    git -C libcron checkout --detach FETCH_HEAD && \
-    git -C libcron submodule update --init --recursive --depth=1 && \
-    cd libcron && \
-    cmake -DCMAKE_TOOLCHAIN_FILE=/opt/armv7-toolchain.cmake -DARM_TRIPLET="${ARM_TRIPLET}" -DARM_CPU_FLAGS="${ARM_CPU_FLAGS}" -DCMAKE_BUILD_TYPE=Release . && \
+RUN cd libcron && \
+    cmake -DCMAKE_TOOLCHAIN_FILE=/opt/armv7-toolchain.cmake -DARM_TRIPLET="${ARM_TRIPLET}" -DARM_CPU_FLAGS="${ARM_CPU_FLAGS}" -DCMAKE_BUILD_TYPE=Release -S libcron -B . && \
     make libcron -j ${THREADS} && \
     install -d /opt/armv7/lib/ && \
     install -m644 libcron/out/Release/liblibcron.a /opt/armv7/lib/ && \
@@ -165,25 +151,19 @@ RUN set -xe && \
     install -d /opt/armv7/include/date/ && \
     install -m644 libcron/externals/date/include/date/* /opt/armv7/include/date/
 
-RUN set -xe && \
-    echo "SOURCE_DEPS_CACHE_BUST=${SOURCE_DEPS_CACHE_BUST}" && \
-    git init toml11 && \
-    git -C toml11 remote add origin https://github.com/ToruNiina/toml11.git && \
-    git -C toml11 fetch --depth=1 origin "${TOML11_REF}" && \
-    git -C toml11 checkout --detach FETCH_HEAD && \
-    cd toml11 && \
+RUN cd toml11 && \
     install -d /opt/armv7/include && \
     cp -a include/. /opt/armv7/include/
 
-COPY --from=go-builder /build/bridge/libmihomo.a /usr/lib/
-COPY --from=go-builder /build/bridge/libmihomo.h /usr/include/
+COPY --from=go-bridge /build/bridge/libmihomo.a /usr/lib/
+COPY --from=go-bridge /build/bridge/libmihomo.h /usr/include/
 
 WORKDIR /src
 COPY . /src
-COPY --from=go-builder /build/bridge/go.mod /src/bridge/go.mod
-COPY --from=go-builder /build/bridge/go.sum /src/bridge/go.sum
-COPY --from=go-builder /build/bridge/proxy_validation_generated.go /src/bridge/proxy_validation_generated.go
-COPY --from=go-builder /build/bridge/mihomo_schemes.h /build/bridge/param_compat.h /src/src/parser/
+COPY --from=go-bridge /build/bridge/go.mod /src/bridge/go.mod
+COPY --from=go-bridge /build/bridge/go.sum /src/bridge/go.sum
+COPY --from=go-bridge /build/bridge/proxy_validation_generated.go /src/bridge/proxy_validation_generated.go
+COPY --from=go-bridge /build/bridge/mihomo_schemes.h /build/bridge/param_compat.h /src/src/parser/
 
 RUN set -xe && \
     if [ "${REFRESH_HEADERS}" = "true" ]; then \
@@ -207,6 +187,9 @@ RUN set -xe && \
       echo "Using committed header libraries"; \
     fi
 
+ARG SHA=""
+ARG VERSION="dev"
+ARG BUILD_DATE=""
 RUN set -xe && \
     BUILD_ID="$(printf '%.7s' "${SHA}")" && \
     [ -n "${BUILD_ID}" ] && sed -i "s/#define BUILD_ID \"\"/#define BUILD_ID \"${BUILD_ID}\"/ " src/version.h || true && \
@@ -215,13 +198,9 @@ RUN set -xe && \
     mkdir -p bridge && \
     cp /usr/lib/libmihomo.a bridge/ && \
     cp /usr/include/libmihomo.h bridge/ && \
-    export PATH="/usr/lib/ccache:$PATH" && \
-    export CCACHE_DIR=/tmp/ccache && \
-    export CCACHE_COMPILERCHECK=content && \
     cmake -GNinja \
       -DCMAKE_TOOLCHAIN_FILE=/opt/armv7-toolchain.cmake -DARM_TRIPLET="${ARM_TRIPLET}" -DARM_CPU_FLAGS="${ARM_CPU_FLAGS}" \
       -DCMAKE_BUILD_TYPE=Release \
-      -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
       -DCMAKE_PREFIX_PATH=/opt/armv7 \
       -DCMAKE_INTERPROCEDURAL_OPTIMIZATION=OFF \
       -DCMAKE_POSITION_INDEPENDENT_CODE=OFF \

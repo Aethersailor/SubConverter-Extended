@@ -67,12 +67,7 @@ COPY scripts/generate_*.go ../scripts/
 COPY scripts/ci/generate-bridge.sh ../scripts/ci/
 RUN bash ../scripts/ci/generate-bridge.sh .
 
-FROM go-sources AS go-builder
-RUN CGO_ENABLED=0 go build \
-    -trimpath \
-    -ldflags='-s -w' \
-    -o subconverter-update \
-    ./cmd/portable-updater
+FROM go-sources AS go-bridge
 
 # Build the shared library used by the Alpine runtime.
 # 关键修改：
@@ -87,15 +82,22 @@ RUN set -xe && \
     -o libmihomo.so \
     .
 
-RUN ls -lh libmihomo.so libmihomo.h subconverter-update
+# The updater is only consumed by ci-export. Let C++ start as soon as the
+# bridge is ready, while BuildKit builds the updater for the other target.
+FROM go-bridge AS go-builder
+RUN CGO_ENABLED=0 go build \
+    -trimpath \
+    -ldflags='-s -w' \
+    -o subconverter-update \
+    ./cmd/portable-updater
+
+# Dev CI overrides this empty stage with a local Buildx context.
+FROM scratch AS ccache-seed
 
 # ========== C++ BUILD STAGE ==========
 # 使用 Debian (glibc) 编译，运行时再搬运依赖到 Alpine
 FROM ${DEBIAN_IMAGE} AS builder
 ARG THREADS="4"
-ARG SHA=""
-ARG VERSION="dev"
-ARG BUILD_DATE=""
 ARG REFRESH_HEADERS=false
 ARG SOURCE_DEPS_CACHE_BUST=stable
 ARG QUICKJSPP_REF
@@ -110,21 +112,18 @@ WORKDIR /
 # 安装 Debian 构建依赖
 RUN apt-get update && \
     apt-get install -y --no-install-recommends \
-    git g++ build-essential cmake python3 python3-pip \
+    git g++ build-essential cmake python3 \
     pkg-config curl \
     libcurl4-openssl-dev libpcre2-dev libboost-dev rapidjson-dev \
     ca-certificates ninja-build ccache && \
     rm -rf /var/lib/apt/lists/*
 
-# quickjspp
-RUN set -xe && \
+RUN --mount=type=bind,source=scripts/ci/fetch-cpp-dependencies.sh,target=/fetch-deps.sh \
     echo "SOURCE_DEPS_CACHE_BUST=${SOURCE_DEPS_CACHE_BUST}" && \
-    git init quickjspp && \
-    git -C quickjspp remote add origin https://github.com/ftk/quickjspp.git && \
-    git -C quickjspp fetch --depth=1 origin "${QUICKJSPP_REF}" && \
-    git -C quickjspp checkout --detach FETCH_HEAD && \
-    git -C quickjspp submodule update --init --recursive --depth=1 && \
-    cd quickjspp && \
+    bash /fetch-deps.sh /
+
+# quickjspp
+RUN cd quickjspp && \
     cmake -DCMAKE_BUILD_TYPE=Release . && \
     make quickjs -j ${THREADS} && \
     install -d /usr/lib/quickjs/ && \
@@ -134,15 +133,8 @@ RUN set -xe && \
     install -m644 quickjspp.hpp /usr/include
 
 # libcron
-RUN set -xe && \
-    echo "SOURCE_DEPS_CACHE_BUST=${SOURCE_DEPS_CACHE_BUST}" && \
-    git init libcron && \
-    git -C libcron remote add origin https://github.com/PerMalmberg/libcron.git && \
-    git -C libcron fetch --depth=1 origin "${LIBCRON_REF}" && \
-    git -C libcron checkout --detach FETCH_HEAD && \
-    git -C libcron submodule update --init --recursive --depth=1 && \
-    cd libcron && \
-    cmake -DCMAKE_BUILD_TYPE=Release . && \
+RUN cd libcron && \
+    cmake -DCMAKE_BUILD_TYPE=Release -S libcron -B . && \
     make libcron -j ${THREADS} && \
     install -m644 libcron/out/Release/liblibcron.a /usr/lib/ && \
     install -d /usr/include/libcron/ && \
@@ -150,27 +142,21 @@ RUN set -xe && \
     install -d /usr/include/date/ && \
     install -m644 libcron/externals/date/include/date/* /usr/include/date/
 
-RUN set -xe && \
-    echo "SOURCE_DEPS_CACHE_BUST=${SOURCE_DEPS_CACHE_BUST}" && \
-    git init toml11 && \
-    git -C toml11 remote add origin https://github.com/ToruNiina/toml11.git && \
-    git -C toml11 fetch --depth=1 origin "${TOML11_REF}" && \
-    git -C toml11 checkout --detach FETCH_HEAD && \
-    cd toml11 && \
+RUN cd toml11 && \
     cmake -DCMAKE_CXX_STANDARD=11 . && \
     make install -j ${THREADS}
 
-# Copy Go shared library and module files from go-builder stage
-COPY --from=go-builder /build/bridge/libmihomo.so /usr/lib/
-COPY --from=go-builder /build/bridge/libmihomo.h /usr/include/
+# Copy Go shared library and module files from the bridge build.
+COPY --from=go-bridge /build/bridge/libmihomo.so /usr/lib/
+COPY --from=go-bridge /build/bridge/libmihomo.h /usr/include/
 # build SubConverter-Extended from THIS repository source
 WORKDIR /src
 COPY . /src
-COPY --from=go-builder /build/bridge/go.mod /src/bridge/go.mod
-COPY --from=go-builder /build/bridge/go.sum /src/bridge/go.sum
-COPY --from=go-builder /build/bridge/mihomo_capabilities.json /src/bridge/mihomo_capabilities.json
-COPY --from=go-builder /build/bridge/proxy_validation_generated.go /src/bridge/proxy_validation_generated.go
-COPY --from=go-builder /build/bridge/mihomo_schemes.h /build/bridge/param_compat.h /src/src/parser/
+COPY --from=go-bridge /build/bridge/go.mod /src/bridge/go.mod
+COPY --from=go-bridge /build/bridge/go.sum /src/bridge/go.sum
+COPY --from=go-bridge /build/bridge/mihomo_capabilities.json /src/bridge/mihomo_capabilities.json
+COPY --from=go-bridge /build/bridge/proxy_validation_generated.go /src/bridge/proxy_validation_generated.go
+COPY --from=go-bridge /build/bridge/mihomo_schemes.h /build/bridge/param_compat.h /src/src/parser/
 
 RUN set -xe && \
     if [ "${REFRESH_HEADERS}" = "true" ]; then \
@@ -196,6 +182,10 @@ RUN set -xe && \
 
 RUN python3 scripts/ci/patch_quickjspp_allocator.py include/quickjspp.hpp
 
+ARG SHA=""
+ARG VERSION="dev"
+ARG BUILD_DATE=""
+ARG CACHE_CPP=false
 RUN set -xe && \
     BUILD_ID="$(printf '%.7s' "${SHA}")" && \
     [ -n "${BUILD_ID}" ] && sed -i "s/#define BUILD_ID \"\"/#define BUILD_ID \"${BUILD_ID}\"/ " src/version.h || true && \
@@ -205,20 +195,31 @@ RUN set -xe && \
     rm -f bridge/libmihomo.so bridge/libmihomo.a && \
     cp /usr/lib/libmihomo.so bridge/ && \
     cp /usr/include/libmihomo.h bridge/ && \
-    export PATH="/usr/lib/ccache:$PATH" && \
-    export CCACHE_DIR=/tmp/ccache && \
-    export CCACHE_COMPILERCHECK=content && \
+    launcher="" && \
+    if [ "$CACHE_CPP" = true ]; then launcher=ccache; fi && \
     cmake -GNinja \
     -DCMAKE_BUILD_TYPE=Release \
-    -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+    -DCMAKE_CXX_COMPILER_LAUNCHER="$launcher" \
     -DCMAKE_INTERPROCEDURAL_OPTIMIZATION=OFF \
     -DCMAKE_POSITION_INDEPENDENT_CODE=OFF \
     .
 
-RUN export PATH="/usr/lib/ccache:$PATH" && \
-    export CCACHE_DIR=/tmp/ccache && \
-    export CCACHE_COMPILERCHECK=content && \
-    ninja -j ${THREADS}
+COPY --from=ccache-seed / /tmp/ccache/
+# Direct mode checks the contents of previously included headers. Also hash
+# the search tree so a new shadowing header or __has_include match invalidates
+# old manifests. Include extensionless headers and symlink destinations.
+RUN if [ "$CACHE_CPP" = true ]; then \
+      export CCACHE_DIR=/tmp/ccache && \
+      export CCACHE_COMPILERCHECK=content CCACHE_MAXSIZE=64M && \
+      ninja -j "$THREADS" page_resources && \
+      find /src /usr/include /usr/local/include /usr/lib/gcc -printf '%y %p %l\0' > /tmp/header-paths && \
+      LC_ALL=C sort -z /tmp/header-paths > /tmp/sorted-paths && \
+      sha256sum "$(g++ -print-prog-name=cc1plus)" /usr/bin/as /tmp/sorted-paths > /tmp/compiler-inputs && \
+      export CCACHE_EXTRAFILES=/tmp/compiler-inputs && \
+      ccache --zero-stats && ninja -j "$THREADS" && ccache --show-stats; \
+    else \
+      ninja -j "$THREADS"; \
+    fi
 
 # 收集 glibc 运行时依赖（动态探测，避免固定版本）
 RUN set -xe && \
@@ -271,6 +272,9 @@ COPY --from=builder /src/src/parser/mihomo_schemes.h /src/src/parser/mihomo_sche
 COPY --from=builder /src/src/parser/param_compat.h /src/src/parser/param_compat.h
 COPY --from=builder /src/include /src/include
 CMD ["/src/subconverter"]
+
+FROM ci-export AS ci-export-with-cache
+COPY --from=builder /tmp/ccache/ /ccache/
 
 # ========== FINAL STAGE ==========
 # Alpine 运行时 + 搬运 glibc 依赖（不固定版本）
