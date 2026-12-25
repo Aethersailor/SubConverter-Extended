@@ -132,7 +132,9 @@ RUN --mount=type=bind,source=scripts/ci/fetch-cpp-dependencies.sh,target=/fetch-
     echo "SOURCE_DEPS_CACHE_BUST=${SOURCE_DEPS_CACHE_BUST}" && \
     bash /fetch-deps.sh /
 
-RUN cd quickjspp && \
+RUN --mount=type=bind,source=scripts/ci/patch-quickjs-opcode.sh,target=/patch-opcode.sh \
+    bash /patch-opcode.sh quickjspp && \
+    cd quickjspp && \
     cmake -DCMAKE_TOOLCHAIN_FILE=/opt/armv7-toolchain.cmake -DARM_TRIPLET="${ARM_TRIPLET}" -DARM_CPU_FLAGS="${ARM_CPU_FLAGS}" -DCMAKE_BUILD_TYPE=Release . && \
     make quickjs -j ${THREADS} && \
     install -d /opt/armv7/lib/quickjs/ && \

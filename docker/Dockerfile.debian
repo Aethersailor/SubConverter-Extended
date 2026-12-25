@@ -105,6 +105,7 @@ RUN apt-get update && \
     rm -rf /var/lib/apt/lists/*
 
 # quickjspp
+COPY scripts/ci/patch-quickjs-opcode.sh /patch-opcode.sh
 RUN set -xe && \
     git init quickjspp && \
     cd quickjspp && \
@@ -112,6 +113,7 @@ RUN set -xe && \
     git fetch --depth=1 origin "${QUICKJSPP_REF}" && \
     git checkout --detach FETCH_HEAD && \
     git submodule update --init && \
+    bash /patch-opcode.sh . && \
     cmake -DCMAKE_BUILD_TYPE=Release . && \
     make quickjs -j ${THREADS} && \
     install -d /usr/lib/quickjs/ && \

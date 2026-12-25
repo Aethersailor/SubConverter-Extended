@@ -51,6 +51,7 @@ case "${1:?prepare or build is required}" in
     release_flags="-Og -DNDEBUG"
     checkout_dependency https://github.com/ftk/quickjspp.git \
       "${QUICKJSPP_REF:?missing locked QuickJS revision}" "$WORK_DIR/quickjspp"
+    bash "$ROOT/scripts/ci/patch-quickjs-opcode.sh" "$WORK_DIR/quickjspp"
     cmake -S "$WORK_DIR/quickjspp" -B "$WORK_DIR/quickjspp-build" \
       -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_FLAGS_RELEASE="$release_flags" \
       -DCMAKE_INTERPROCEDURAL_OPTIMIZATION_RELEASE=OFF

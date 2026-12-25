@@ -123,7 +123,9 @@ RUN --mount=type=bind,source=scripts/ci/fetch-cpp-dependencies.sh,target=/fetch-
     bash /fetch-deps.sh /
 
 # quickjspp
-RUN cd quickjspp && \
+RUN --mount=type=bind,source=scripts/ci/patch-quickjs-opcode.sh,target=/patch-opcode.sh \
+    bash /patch-opcode.sh quickjspp && \
+    cd quickjspp && \
     cmake -DCMAKE_BUILD_TYPE=Release . && \
     make quickjs -j ${THREADS} && \
     install -d /usr/lib/quickjs/ && \

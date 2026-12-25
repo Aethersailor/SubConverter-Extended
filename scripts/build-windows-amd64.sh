@@ -44,6 +44,7 @@ bridge_pid=$!
 trap 'wait "$bridge_pid" || true' EXIT
 
 bash scripts/ci/fetch-cpp-dependencies.sh "$WORK_DIR"
+bash scripts/ci/patch-quickjs-opcode.sh "$WORK_DIR/quickjspp"
 cmake -S "${WORK_DIR}/quickjspp" -B "${WORK_DIR}/quickjspp-build" \
   -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build "${WORK_DIR}/quickjspp-build" --target quickjs -j "${THREADS}"

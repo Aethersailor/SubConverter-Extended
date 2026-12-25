@@ -100,6 +100,7 @@ build_static() (
 # These two archives have no dependencies on the HTTP stack. Build them
 # during its serial configure checks, without installing into the sysroot.
 (
+  bash /src/scripts/ci/patch-quickjs-opcode.sh "$src/quickjspp"
   configure quick "$src/quickjspp" -DBUILD_TESTING=OFF
   ninja -C quick -j "$threads" quickjs
   configure cron "$src/libcron/libcron"
