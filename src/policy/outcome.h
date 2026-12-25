@@ -18,7 +18,7 @@ struct SourceOutcome {
   SourceAction action;
 };
 
-enum class GroupFallback { None, Direct, AllNodes };
+enum class GroupFallback { None, Direct, AllNodes, Reject };
 enum class GroupForm { Planned, Static, Builtin };
 
 struct GroupOutcome {

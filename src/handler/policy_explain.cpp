@@ -106,6 +106,7 @@ void writeGroup(Writer &writer, size_t index, const PolicyGroup &input,
   switch (result.fallback) {
   case GroupFallback::None: writer.String("none"); break;
   case GroupFallback::Direct: writer.String("direct"); break;
+  case GroupFallback::Reject: writer.String("reject"); break;
   case GroupFallback::AllNodes: writer.String("all-nodes"); break;
   }
   writer.EndObject();

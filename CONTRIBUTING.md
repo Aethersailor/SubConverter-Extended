@@ -100,7 +100,9 @@ curl --get 'http://127.0.0.1:25500/v2/sub' \
 | `groups` | `action` 说明类型是否原生支持、映射、跳过或未启用。`planned_type` 和 `emitted_type` 分别为计划类型和实际生成形式。组只有一项时可能降为 `static` 或折叠为 `builtin`。`probe_adjusted` 包含这类运行期变化带来的探测选项损失。原有 `adjusted_probes` 汇总仍只统计规划时已知的调整。 |
 | `rules` | `acquisition` 说明输入由服务端读取（含本地文件）、交给客户端、使用内联值或未启用。`emitted` 列出实际写出的内联规则 `inline`、展开规则 `expanded`、原生引用 `direct` 和托管引用 `managed`。一个来源可同时产生多种形式。空数组表示该输入未写出规则，例如被过滤或已达到规则数量上限。 |
 
-`local_members` 包含组引用和内置动作，按自动兜底前的结果统计。`remote_references` 是客户端引用的资源数。若组有远程引用，`membership` 为 `dynamic` 或 `mixed`，实际节点数要等客户端更新后才能确定。选择结果为空时可用 `fallback` 查看生成器是否填入了 `DIRECT` 或全部节点。
+`local_members` 包含组引用和内置动作，按移除空组引用后、自动兜底前的结果统计。`remote_references` 是客户端引用的资源数。若组有远程引用，`membership` 为 `dynamic` 或 `mixed`，实际节点数要等客户端更新后才能确定。
+
+Clash 和 ClashR 的空组使用 `REJECT` 兜底，并保留显式指定的 `DIRECT` 和中继链的必要跳点。仅含 Provider 的组保留远程引用，`fallback: reject` 表示客户端筛选不到节点时拒绝流量。使用新版策略且已启用 Provider 时，如果组既没有本地成员，也没有选中任何 Provider，仍会在生成前报错。其他目标仍按各自的规则兜底。
 
 当 `clash` 或 `clashr` 为 `udp`、`scv`（`skip-cert-verify`）、`tfo` 设置了覆盖值时，`node_options` 列出各项的配置值及实际写出情况。只统计 Mihomo 解析器生成的本地节点映射。
 

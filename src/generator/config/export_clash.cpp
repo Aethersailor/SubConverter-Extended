@@ -4,6 +4,7 @@
 #include <functional>
 #include <limits>
 #include <type_traits>
+#include <unordered_map>
 
 #include "external_rules.h"
 #include "generator/config/clash_proxy.h"
@@ -1068,6 +1069,83 @@ static bool addPolicyProviders(YAML::Node &group, const GroupSelectors &selector
   return true;
 }
 
+struct ClashGroupCandidates {
+  size_t remaining = 0;
+  size_t provider_count = 0;
+  std::vector<ClashGroupCandidates *> parents;
+};
+
+using ClashCandidatesByName =
+    std::unordered_map<std::string_view, ClashGroupCandidates>;
+
+// References may precede their definitions. Propagate emptiness through nested
+// groups once, without rerunning selectors/scripts or recursing on user input.
+void pruneEmptyClashCandidates(YAML::Node groups, ClashCandidatesByName &by_name,
+                               std::vector<ClashGroupCandidates *> &empty,
+                               bool structured) {
+  // Prepay vector growth in small batches of actual group references. Avoid
+  // acquiring the shared memory budget for every edge in a large template.
+  constexpr size_t batch_size = 64;
+  size_t prepaid = 0;
+  for (const auto &group : groups) {
+    auto &parent = by_name.at(group["name"].Scalar());
+    const auto proxies = group["proxies"];
+    // Relay members are mandatory hops. Removing one would change the route.
+    if (!parent.remaining || !proxies || group["type"].Scalar() == "relay")
+      continue;
+    for (const auto &proxy : proxies) {
+      auto child = by_name.find(proxy.Scalar());
+      if (child == by_name.end())
+        continue;
+      if (!prepaid) {
+        reserveBoundedOutputBytes(batch_size * 2 * sizeof(ClashGroupCandidates *));
+        prepaid = batch_size;
+      }
+      --prepaid;
+      child->second.parents.push_back(&parent);
+    }
+  }
+  while (!empty.empty()) {
+    auto *child = empty.back();
+    empty.pop_back();
+    for (auto *parent : child->parents)
+      if (--parent->remaining == 0)
+        empty.push_back(parent);
+  }
+
+  for (auto group : groups) {
+    auto proxies = group["proxies"];
+    if (!proxies || group["type"].Scalar() == "relay")
+      continue;
+    size_t kept = 0;
+    for (size_t i = 0; i < proxies.size(); ++i) {
+      const auto proxy = proxies[i];
+      const auto &name = proxy.Scalar();
+      const auto child = by_name.find(name);
+      if (child != by_name.end() && !child->second.remaining)
+        continue;
+      if (kept != i) {
+        // Keep numeric and boolean-looking policy names quoted after pruning.
+        if (structured)
+          proxies[kept] = buildYamlString(name);
+        else
+          proxies[kept] = name;
+      }
+      ++kept;
+    }
+    if (kept == 0) {
+      if (group["use"]) {
+        group.remove("proxies");
+        group["empty-fallback"] = "REJECT";
+        continue;
+      }
+      proxies[kept++] = "REJECT";
+    }
+    while (proxies.size() > kept)
+      proxies.remove(proxies.size() - 1);
+  }
+}
+
 void populateClashConfig(std::vector<Proxy> &nodes, YAML::Node &yamlnode,
                          const subscription::ExportPlan &group_plan,
                          bool clashR, extra_settings &ext,
@@ -1224,22 +1302,24 @@ void populateClashConfig(std::vector<Proxy> &nodes, YAML::Node &yamlnode,
                  " 个 proxy provider。");
   }
 
-  std::unordered_set<std::string_view> emitted_group_names;
-  if (extra_proxy_group.size() > 1) {
-    constexpr size_t name_bytes = sizeof(std::string_view) + 128;
+  ClashCandidatesByName candidates;
+  std::vector<ClashGroupCandidates *> empty_groups;
+  if (!extra_proxy_group.empty()) {
+    constexpr size_t name_bytes = sizeof(ClashCandidatesByName::value_type) +
+        sizeof(ClashGroupCandidates *) + 128;
     if (extra_proxy_group.size() >
         std::numeric_limits<size_t>::max() / name_bytes)
       throw BoundedOutputExceeded();
     reserveBoundedOutputBytes(extra_proxy_group.size() * name_bytes);
-    emitted_group_names.reserve(extra_proxy_group.size());
+    candidates.reserve(extra_proxy_group.size());
+    empty_groups.reserve(extra_proxy_group.size());
   }
   for (const auto &entry : group_plan.entries()) {
     const auto &x = entry.config;
     const auto &projection = entry.projection;
     if (projection.action == subscription::GroupAction::Skip)
       continue;
-    const bool first = extra_proxy_group.size() == 1 ||
-        emitted_group_names.emplace(x.Name).second;
+    const auto [candidate, first] = candidates.try_emplace(x.Name);
     // All emitted groups share one arena. A duplicate still executes the
     // complete generation path, but its temporary result is discarded.
     YAML::Node singlegroup = first
@@ -1346,17 +1426,27 @@ void populateClashConfig(std::vector<Proxy> &nodes, YAML::Node &yamlnode,
       }
     }
 
-    const size_t local_count = filtered_nodelist.size();
     if (!x.UsingProvider.empty()) {
       YAML::Node use = singlegroup["use"];
       if (use.IsDefined())
         use = YAML::Node();
       fillClashStringSequence(use, x.UsingProvider);
-    } else {
-      // 在 proxy-provider 模式下，不自动添加 DIRECT
-      // 策略组应该只引用 provider 或其他策略组
-      if (local_count == 0 && !ext.use_proxy_provider)
-        filtered_nodelist.emplace_back("DIRECT");
+    }
+    if (first) {
+      // A provider can supply nodes later. Only a genuinely empty group needs
+      // a placeholder for rules referencing it; never invent a direct route.
+      const auto use = static_cast<const YAML::Node &>(singlegroup)["use"];
+      auto &state = candidate->second;
+      state.provider_count = use ? use.size() : 0;
+      state.remaining = filtered_nodelist.size() + (state.provider_count ? 1 : 0);
+      if (!state.remaining) {
+        empty_groups.push_back(&state);
+        filtered_nodelist.emplace_back("REJECT");
+      } else if (filtered_nodelist.empty()) {
+        // Mihomo otherwise uses COMPATIBLE (direct) when a provider filter
+        // returns no nodes. Keep the provider live for future refreshes.
+        singlegroup["empty-fallback"] = "REJECT";
+      }
     }
     if (!filtered_nodelist.empty()) {
       if (group_plan.structured()) {
@@ -1373,13 +1463,21 @@ void populateClashConfig(std::vector<Proxy> &nodes, YAML::Node &yamlnode,
       singlegroup.SetStyle(YAML::EmitterStyle::Block);
     else
       singlegroup.SetStyle(YAML::EmitterStyle::Flow);
-    if (first && group_plan.tracing()) {
-      const YAML::Node &emitted = singlegroup;
-      const YAML::Node use = emitted["use"];
-      const bool direct = local_count == 0 && !filtered_nodelist.empty();
-      group_plan.recordGroup(entry, local_count, use.IsDefined() ? use.size() : 0,
-                             direct ? subscription::GroupFallback::Direct
-                                    : subscription::GroupFallback::None);
+  }
+  if (!empty_groups.empty())
+    pruneEmptyClashCandidates(original_groups, candidates, empty_groups,
+                               group_plan.structured());
+  if (group_plan.tracing()) {
+    // One live slot represents all providers during propagation. Report the
+    // actual reference count and exclude the synthetic REJECT placeholder.
+    for (const auto &entry : group_plan.entries()) {
+      if (entry.projection.action == subscription::GroupAction::Skip)
+        continue;
+      const auto &state = candidates.at(entry.config.Name);
+      const auto local = state.remaining - (state.provider_count ? 1 : 0);
+      group_plan.recordGroup(entry, local, state.provider_count,
+                             local ? subscription::GroupFallback::None
+                                   : subscription::GroupFallback::Reject);
     }
   }
   if (group_compact)
