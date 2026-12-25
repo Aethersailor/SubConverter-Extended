@@ -597,7 +597,8 @@ int render_template(const std::string &content, const template_args &vars,
 const std::string clash_script_template = R"(def main(ctx, md):
   host = md["host"]
 {% for rule in rules %}
-{% include "group_template" %}
+{% if existsIn(rule, "exact_domain") %}  if host.lower() == "{{ rule.exact_domain }}":
+    return "{{ rule.group }}"{% else %}{% include "group_template" %}{% endif %}
 {% endfor %}
 
 {% if exists("geoips") %}  geoips = { {{ geoips }} }
@@ -689,7 +690,16 @@ std::string renderClashScriptPlanned(
             strLine = materializeRulesetContent(x).substr(2);
             if(script)
             {
-                if(startsWith(strLine, "MATCH") || startsWith(strLine, "FINAL"))
+                if(x.delivery == RulesetDelivery::StructuredInline && strLine.starts_with("DOMAIN,"))
+                {
+                    if(limitReached())
+                        continue;
+                    const auto domain = toLower(strLine.substr(std::string_view("DOMAIN,").size()));
+                    data["rules"].push_back({{"exact_domain", python_string_escape(domain)},
+                                             {"group", python_string_escape(rule_group)}});
+                    local_stats.add();
+                }
+                else if(startsWith(strLine, "MATCH") || startsWith(strLine, "FINAL"))
                     match_group = rule_group;
                 else if(startsWith(strLine, "GEOIP"))
                 {
@@ -714,7 +724,7 @@ std::string renderClashScriptPlanned(
             continue;
         }
 
-        // Script mode counts provider groups. Keep reading inline GEOIP and MATCH entries.
+        // After provider groups or typed domains use the quota, still read inline GEOIP and MATCH.
         if(script && limitReached())
             continue;
         const bool native = subscription::isClashRuleset(x.rule_type);

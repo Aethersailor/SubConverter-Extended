@@ -4,10 +4,12 @@
 
 #include "handler/import_lines.h"
 #include "handler/legacy_policy.h"
+#include "handler/multithread.h"
 #include "policy/group_plan.h"
 #include "policy/rule_plan.h"
 #include "utils/bounded_output.h"
 #include "utils/file.h"
+#include "utils/network.h"
 
 namespace subscription {
 
@@ -22,21 +24,30 @@ std::string readLocalPolicy(const std::string &path, FetchContext context) {
   }
 }
 
-ExternalConfigLoadResult parseExternalPolicy(const std::string &content,
-                                             const Settings &settings,
-                                             ExternalConfig &config) {
-  if (content.empty())
-    return {ExternalConfigLoadStatus::FetchFailed};
-  if (content.size() > kMaxPolicyBytes)
-    return {ExternalConfigLoadStatus::ParseFailed};
+ExternalConfigLoadResult loadExternalPolicy(const std::string &path, FetchContext context,
+                                           const Settings &settings, ExternalConfig &config) {
+  const auto proxy = parseProxy(settings.proxyConfig, settings.proxyBypass);
+  PolicyReader reader;
+  std::string source = path;
+  for (;;) {
+    const auto content = isLink(source)
+        ? fetchFile(source, proxy, settings.cacheConfig, false, context)
+        : readLocalPolicy(source, context);
+    if (content.empty())
+      return {ExternalConfigLoadStatus::FetchFailed};
 
-  // Structured documents bypass Inja, import expansion and the legacy
-  // parsed-template cache. The ordinary fetch cache still applies.
-  auto document = parsePolicyDocument(content, settings.maxAllowedRulesets);
-  if (!document)
-    return {ExternalConfigLoadStatus::ParseFailed};
-  config.document = std::make_shared<const PolicyDocument>(std::move(*document));
-  return {ExternalConfigLoadStatus::Success};
+    PolicyDocument document;
+    switch (reader.read(path, content, settings.maxAllowedRulesets, document)) {
+    case PolicyReadStatus::Invalid:
+      return {ExternalConfigLoadStatus::ParseFailed};
+    case PolicyReadStatus::NeedsParent:
+      source = reader.pending().parent;
+      break;
+    case PolicyReadStatus::Complete:
+      config.document = std::make_shared<const PolicyDocument>(std::move(document));
+      return {ExternalConfigLoadStatus::Success};
+    }
+  }
 }
 
 static std::string groupPlanError(GroupPlanError error) {

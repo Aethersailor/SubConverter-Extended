@@ -17,6 +17,9 @@ public:
   const ProxyGroupConfigs &configs() const { return groups_.configs(); }
   const std::vector<PlannedGroup> &entries() const { return groups_.entries(); }
   bool structured() const { return groups_.structured(); }
+  void validateNodeNames(const std::unordered_set<std::string_view> &names) const {
+    groups_.validateNodeNames(names);
+  }
   bool tracing() const { return outcomes_ != nullptr; }
   MihomoOptionOutcomes *mihomoOptions() const {
     return outcomes_ ? &outcomes_->mihomo : nullptr;

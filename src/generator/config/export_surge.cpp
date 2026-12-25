@@ -682,6 +682,7 @@ std::string generateSurgeConfig(
   ini.set_current_section("Proxy Group");
   ini.erase_section();
   size_t surfboard_test_url_fallbacks = 0;
+  group_plan.validateNodeNames(used_remarks);
   for (const auto &entry : group_plan.entries()) {
     const auto &x = entry.config;
     const auto &projection = entry.projection;

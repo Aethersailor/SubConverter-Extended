@@ -1019,7 +1019,6 @@ static std::string proxyToStashImpl(
         base_remark_keys.find(group.Name) != base_remark_keys.end() ||
         !planned_custom_group_names.insert(group.Name).second)
       return fail_base_schema("custom proxy-group name"), std::string();
-    base_remark_storage.push_back(group.Name);
   }
   // GroupNodes also borrows references. Reserve room for every accepted
   // node before adding the first group member.
@@ -1027,12 +1026,20 @@ static std::string proxyToStashImpl(
   emitted_nodes.reserve(nodes.size());
   GroupNodes group_nodes;
   RemarkSet used_remarks;
-  used_remarks.reserve(nodes.size() + base_remark_storage.size() +
+  used_remarks.reserve(nodes.size() + base_remark_storage.size() + planned_groups.size() +
                        built_in_policy_names.size());
   for (const std::string &name : built_in_policy_names)
     used_remarks.emplace(name);
   for (const std::string &name : base_remark_storage)
     used_remarks.emplace(name);
+  for (const auto &entry : planned_groups) {
+    // Reserving a name chosen by an override could suffix an existing node
+    // and silently break an exact selector. Check those names after export.
+    if (entry.projection.name_overridden)
+      used_remarks.erase(entry.config.Name);
+    else
+      used_remarks.emplace(entry.config.Name);
+  }
 
   for (const Proxy &original : nodes) {
     TargetNodeGenerationTracker tracker(stats, original.Type);
@@ -1074,6 +1081,7 @@ static std::string proxyToStashImpl(
     used_remarks.emplace(emitted_nodes.back().Remark);
     tracker.markEmitted();
   }
+  group_plan.validateNodeNames(used_remarks);
   root["proxies"] = generated_nodes;
 
   YAML::Node providers = root["proxy-providers"].IsMap()
@@ -1624,6 +1632,8 @@ std::string generateStashConfig(
   } catch (const BoundedOutputExceeded &) {
     throw;
   } catch (const RulesetConversionError &) {
+    throw;
+  } catch (const subscription::PolicyNameConflict &) {
     throw;
   } catch (const std::exception &e) {
     writeLog(LOG_LEVEL_ERROR,

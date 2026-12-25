@@ -45,6 +45,9 @@ PlannedRule::PlannedRule(const PolicyRule &rule, const PolicyDocument &document)
     : PolicyRule(rule) {
   if (group_index)
     group = document.destination(rule);
+  // Script mode must distinguish a typed domain from a legacy []DOMAIN.
+  if (kind == RuleSourceKind::Domain)
+    delivery = RulesetDelivery::StructuredInline;
 }
 
 PlannedRule::PlannedRule(const RulesetConfig &config) {

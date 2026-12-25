@@ -6,6 +6,16 @@
 
 namespace subscription {
 
+void GroupPlan::validateNodeNames(const std::unordered_set<std::string_view> &names) const {
+  if (!document_ || !document_->override_layers || names.empty())
+    return;
+  // Only the exporter knows the names after protocol filtering, prefixes
+  // and deduplication. A renamed group must not become its own member.
+  for (const auto &entry : entries_)
+    if (entry.projection.name_overridden && names.contains(entry.config.Name))
+      throw PolicyNameConflict{};
+}
+
 GroupPlan::GroupPlan(const ProxyGroupConfigs &groups, TargetKind kind, int version)
     : configs_(groups) {
   if (isSimpleTarget(kind))
@@ -48,6 +58,7 @@ GroupPlanResult planDocumentGroups(const std::shared_ptr<const PolicyDocument> &
     if (kind == TargetKind::SingBox && singbox_clash_modes && group.Name == "GLOBAL")
       return {Error::GlobalConflict, nullptr};
     auto projection = projectGroup(kind, group.Type, version);
+    projection.name_overridden = groups[index].name_overridden;
     if (projection.action == GroupAction::Skip || projection.action == GroupAction::Reject) {
       if (limits.reject_unsupported_groups)
         return {Error::UnsupportedType, nullptr};

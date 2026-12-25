@@ -82,11 +82,17 @@ void bindRules(const RulePlan &plan, const Settings &settings, FetchContext cont
                "规则集选项 no-resolve 仅适用于 clash-ipcidr，已对策略组 '" +
                    rule.group + "' 安全忽略。");
 
-    const std::string_view literal = rule.literal();
+    std::string text;
+    if (rule.isInline()) {
+      text = rule.kind == RuleSourceKind::Domain ? "[]DOMAIN," : "[]";
+      text += rule.literal();
+    }
     if (!resolution) {
-      if (rule.isInline())
+      if (rule.kind == RuleSourceKind::Domain)
+        writeLog(LOG_LEVEL_INFO, "正在添加策略中的精确域名规则。");
+      else if (rule.isInline())
         writeLog(LOG_LEVEL_INFO, "正在添加规则：'" +
-                 std::string(literal) + "," + rule.group + "'。");
+                 text.substr(2) + "," + rule.group + "'。");
       else
         writeLog(LOG_LEVEL_INFO, "正在更新规则集 URL：'" +
                  summarizeUrlForLog(rule.source) + "'，策略组：'" + rule.group + "'。");
@@ -102,12 +108,10 @@ void bindRules(const RulePlan &plan, const Settings &settings, FetchContext cont
     content.options = rule.options;
     content.delivery = rule.delivery;
     if (rule.isInline()) {
-      std::string text = "[]";
-      text += literal;
       if (resolution) {
         // Legacy inline markers may have leading text in the original URL.
-        content.rule_path_typed = rule.kind == RuleSourceKind::Final
-                                      ? text : rule.source;
+        content.rule_path_typed = rule.kind == RuleSourceKind::LegacyInline
+                                      ? rule.source : text;
         content.update_interval = rule.interval;
         content.resolved_content = std::make_shared<const std::string>(std::move(text));
       } else {

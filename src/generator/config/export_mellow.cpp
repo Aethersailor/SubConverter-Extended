@@ -170,6 +170,7 @@ static void populateMellowConfig(
 
   ini.set_current_section("EndpointGroup");
 
+  group_plan.validateNodeNames(used_remarks);
   for (const auto &entry : group_plan.entries()) {
     const auto &x = entry.config;
     string_array filtered_nodelist;

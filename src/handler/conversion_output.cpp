@@ -889,6 +889,12 @@ SubStageResponse dispatchTargetGenerator(
   }
   writeLog(LOG_LEVEL_INFO, "生成完成。");
   return {};
+} catch (const PolicyNameConflict &) {
+  response.status_code = 400;
+  response.content_type = "text/plain; charset=utf-8";
+  response.headers["Cache-Control"] = "private, no-store";
+  return {true, "A policy override conflicts with an emitted node name.\n"
+                "个人策略指定的组名与生成的节点名冲突。"};
 } catch (const RulesetConversionError &error) {
   response.status_code = 400;
   response.content_type = "text/plain; charset=utf-8";

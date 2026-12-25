@@ -17,6 +17,7 @@ struct GroupProjection {
   bool probe = false; // Write the configured probe settings, not client defaults.
   RemoteGroupPolicy remote = RemoteGroupPolicy::Check;
   bool adjusted_probe = false;
+  bool name_overridden = false;
 };
 
 // Decide before evaluating selectors. Member-count fallbacks, SSID syntax and

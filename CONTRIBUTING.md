@@ -112,13 +112,38 @@ Clash 和 ClashR 的空组使用 `REJECT` 兜底，并保留显式指定的 `DIR
 
 ### 文档结构
 
-策略为单份 YAML，根字段为 `apiVersion: sce/v1`、`kind: Policy`、必填的 `groups` 及可选的 `rules`、`targets`、`compatibility`。策略本身不执行 Inja、脚本或导入。客户端基础模板仍按原流程渲染。文档及组名引用累计展开量分别限 1 MiB，YAML 最多 65,536 个节点、五层集合。未知或重复字段、空值、自定义标签、锚点、别名、循环或缺失的组引用都会被拒绝。整数和布尔值使用未加引号的十进制数和 `true` / `false`。
+完整策略是一份 YAML，根字段为 `apiVersion: sce/v1`、`kind: Policy`、必填的 `groups` 及可选的 `rules`、`targets`、`compatibility`。策略本身不执行 Inja、脚本或传统模板导入。客户端基础模板仍按原流程渲染。文档及组名引用累计展开量分别限 1 MiB，YAML 最多 65,536 个节点、五层集合。未知或重复字段、空值、自定义标签、锚点、别名、循环或缺失的组引用都会被拒绝。整数和布尔值使用未加引号的十进制数和 `true` / `false`。
 
 - **策略组**　每组使用唯一的 `id` 和显示名称 `name`。ID 由英文字母、数字、点、下划线和连字符组成。允许前向引用。更改显示名称时，成员与规则继续引用 ID。
 - **成员**　`members` 按书写顺序处理。每项可写成 `{group: auto}`、`{builtin: DIRECT}`、`{builtin: REJECT}` 或 `{match: '^HK'}`。正则可附带 `source-id: 0` 或 `source-tag: '^East$'`，二选一。混合输入中的直链也占据来源位置。Mihomo 的一个组只支持一套 Provider 过滤条件，来源之间无法共用时请拆组。
 - **类型**　支持 `select`、`relay`、`url-test`、`fallback`、`load-balance` 和 `smart`。后四种需指定 `health-check.url` 与正整数 `interval`，可选非负 `timeout`、`tolerance`。`load-balance` 另支持 `strategy: consistent-hashing` 或 `round-robin`。
 - **分流规则**　按顺序填写 `source` 和 `policy`，后者引用组 ID 或内置动作。可指定 `format`（`surge`、`quanx`、`clash-domain`、`clash-ipcidr`、`clash-classic`）、`interval` 和 `no-resolve`。`no-resolve` 沿用 Clash IP-CIDR 的目标限制。终结项 `{final: main}` 只能出现在最后，也计入规则集上限。缺省或空的规则列表不会导入服务端默认规则集。使用本地 Clash 格式规则集时可用 `expand=true` 避免生成不可下载的客户端地址。
 - **客户端选项**　`targets` 下的 `mihomo` 对应 `clash` 和 `clashr`，其余键为 `surge`、`surfboard`、`loon`、`stash`、`quan`、`quanx`、`mellow`、`singbox`。各目标可用 `base` 指定基础模板。Mihomo 还支持 `prefer-providers`、`provider-health-check`（含 `url` 和 `interval`），Surge 支持 `prefer-policy-path` 和 `minimum-version`。显式关闭原生订阅会要求后端解析。
+
+### 继承公共模板并覆盖个人设置
+
+将[公共策略](base/config/example_policy.yml)和[个人覆盖文件](base/config/example_policy_personal.yml)一起放到实例的 `base/` 目录。沿用上面的请求，把 `config` 改成 `base/example_policy_personal.yml`，订阅地址仍只通过请求的 `url` 传入。生成结果会把 `auto` 改名为“我的自动选择”，并在公共策略的规则前插入 `DOMAIN,example.org,我的自动选择`。
+
+也可以只写差异，用绝对 HTTP(S) 地址引用另一份策略。
+
+```yaml
+extends: https://example.com/public-policy.yaml
+overrides:
+  groups:
+    - id: auto
+      name: 我的自动选择
+  rules:
+    prepend:
+      - domain: example.org
+        policy: auto
+```
+
+- 覆盖文件必须同时提供 `extends` 和非空的 `overrides`。可同时省略 `apiVersion` 和 `kind`。父文档可以是另一层覆盖，最终必须指向完整的 `sce/v1` 策略。
+- `groups` 只按已有 ID 调整显示名。其他组和规则对它的引用随之更新。同层改名同时生效，可互换名称。重复 ID、未知 ID、组间重名或显式指定的组名与生成的本地节点重名会被拒绝。
+- `rules.prepend` 接受规则来源或精确域名，不允许 `final`。各层内部保持书写顺序，个人层优先，然后是父层，最后是公共策略原有规则。客户端基础模板原有规则的顺序不变。完整策略的 `rules` 也支持 `domain`，使用 ASCII 域名或 Punycode，不含通配符、端口、路径或末尾的点。精确域名不匹配子域，无需下载规则集。
+- 父策略的 `targets` 和 `compatibility` 保持生效。覆盖文件不能放宽订阅下载限制。各层配置仍需由服务端读取。远程文件只能继承 HTTP(S) 地址。本地文件还可引用实例工作目录下允许读取的相对路径，路径以实例工作目录为准。
+- 整条链含完整策略最多 8 份，共用 1 MiB 文档预算、65,536 个 YAML 节点及 `max_allowed_rulesets` 配额。循环、加载失败或校验失败时拒绝转换，不回退到默认模板。
+- 使用 `explain=true` 或 `/inspect` 查看合并后的规则顺序。继承时 `policy_plan.override_layers` 和 `prepended_rules` 分别给出覆盖层数和前置规则总数。诊断只显示域名规则的类型与处理结果。
 
 ### 兼容策略
 

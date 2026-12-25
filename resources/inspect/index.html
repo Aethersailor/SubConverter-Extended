@@ -1505,6 +1505,7 @@
                     reject: "REJECT",
                     none: text("None", "无"),
                     ruleset: text("Ruleset", "规则集"),
+                    domain: text("Exact domain", "精确域名"),
                     final: text("Final rule", "兜底规则"),
                     server: text("Server fetch", "服务端获取"),
                     inline: text("Inline", "内联"),
@@ -1525,9 +1526,15 @@
                 var options = Array.isArray(plan.node_options) ? plan.node_options.filter(function (item) {
                     return item && ["udp", "scv", "tfo"].includes(item.name) && typeof item.value === "boolean";
                 }) : [];
-                setText("policy-order", options.length
+                var order = options.length
                     ? text("Sources, groups and rules follow input order, starting at 0.", "输入源、策略组和规则按输入顺序排列，序号从 0 开始。")
-                    : text("Each list follows input order, starting at 0.", "各列表按输入顺序排列，序号从 0 开始。"));
+                    : text("Each list follows input order, starting at 0.", "各列表按输入顺序排列，序号从 0 开始。");
+                if (Number.isSafeInteger(plan.override_layers) && plan.override_layers > 0) {
+                    order = text("Override layers: ", "个人覆盖层数 ") + planCount(plan.override_layers)
+                        + text(" · Prepended rules: ", " · 前置规则数 ") + planCount(plan.prepended_rules)
+                        + text(". Indexes follow merged order, starting at 0.", "。序号按合并后的顺序从 0 开始。");
+                }
+                setText("policy-order", order);
                 renderPlanTable("policy-sources", text("Sources", "输入源"), plan.sources,
                     ["#", text("Type", "类型"), text("Delivery", "处理方式")], function (item) {
                         return [planCount(item.index), label(item.kind), label(item.delivery)];

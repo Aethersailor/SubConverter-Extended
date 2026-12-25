@@ -118,7 +118,10 @@ void writeRule(Writer &writer, size_t index, const PolicyRule &input,
   writer.Key("index");
   writer.Uint64(index);
   writer.Key("kind");
-  writer.String(input.kind == RuleSourceKind::Final ? "final" : "ruleset");
+  if (input.kind == RuleSourceKind::Domain)
+    writer.String("domain");
+  else
+    writer.String(input.kind == RuleSourceKind::Final ? "final" : "ruleset");
   writer.Key("acquisition");
   if (!planned)
     writer.String("inactive");
@@ -149,6 +152,12 @@ void writePolicyPlan(Writer &writer, const TargetPlan &target,
   writer.StartObject();
   writer.Key("schema");
   writer.String("sce/v1");
+  if (document.override_layers) {
+    writer.Key("override_layers");
+    writer.Uint64(document.override_layers);
+    writer.Key("prepended_rules");
+    writer.Uint64(document.prepended_rules);
+  }
   writer.Key("sources");
   writer.StartArray();
   for (size_t index = 0; index < outcomes.sources.size(); ++index) {

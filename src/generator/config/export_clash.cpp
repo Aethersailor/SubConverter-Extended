@@ -616,7 +616,7 @@ void addClashHysteriaTls(YAML::Node &singleproxy, const Proxy &x, tribool scv) {
     singleproxy["alpn"].push_back(x.Alpn);
 }
 
-void forEachClashProxy(
+RemarkSet forEachClashProxy(
     std::vector<Proxy> &nodes, bool clashR, const extra_settings &ext,
     subscription::MihomoOptionOutcomes *outcomes,
     const std::function<void(const Proxy &, const YAML::Node &)> &emit) {
@@ -988,6 +988,7 @@ void forEachClashProxy(
     emit(x, singleproxy);
     used_remarks.emplace(x.Remark);
   }
+  return used_remarks;
 }
 
 std::string dumpClashList(std::vector<Proxy> &nodes, bool clashR,
@@ -1160,12 +1161,13 @@ void populateClashConfig(std::vector<Proxy> &nodes, YAML::Node &yamlnode,
   const bool group_compact = ext.clash_proxy_groups_style == "compact";
   YAML::Node proxies, original_groups;
   GroupNodes nodelist;
-  forEachClashProxy(nodes, clashR, ext, options, [&](const Proxy &proxy, const YAML::Node &item) {
-    ++output.emitted_nodes;
-    proxies.push_back(item);
-    if (!extra_proxy_group.empty())
-      nodelist.emplace_back(proxy);
-  });
+  group_plan.validateNodeNames(forEachClashProxy(
+      nodes, clashR, ext, options, [&](const Proxy &proxy, const YAML::Node &item) {
+        ++output.emitted_nodes;
+        proxies.push_back(item);
+        if (!extra_proxy_group.empty())
+          nodelist.emplace_back(proxy);
+      }));
   if (ext.clash_proxies_style == "compact")
     proxies.SetStyle(YAML::EmitterStyle::Flow);
 

@@ -152,12 +152,7 @@ std::string buildExternalConfigFetchPlan(
       extconf.tpl_args = &policy.template_arguments;
       ExternalConfigLoadResult loaded;
       if (parsed.dialect == ConfigDialect::Policy) {
-        const auto proxy = parseProxy(settings.proxyConfig, settings.proxyBypass);
-        const auto content = isLink(candidate.path)
-            ? fetchFile(candidate.path, proxy, settings.cacheConfig, false,
-                        candidate.context)
-            : readLocalPolicy(candidate.path, candidate.context);
-        loaded = parseExternalPolicy(content, settings, extconf);
+        loaded = loadExternalPolicy(candidate.path, candidate.context, settings, extconf);
       } else {
         loaded = loadExternalConfig(candidate.path, extconf, candidate.context);
       }

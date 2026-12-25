@@ -111,8 +111,11 @@ public:
         completion_(std::move(completion)),
         max_output_bytes_(max_output_bytes) {}
 
-  void start() {
-    fetchSource(path_, context_,
+  void start() { fetchConfig(path_); }
+
+private:
+  void fetchConfig(const std::string &source) {
+    fetchSource(source, context_,
                 [self = shared_from_this()](
                     ExternalConfigLoadStatus status,
                     std::string content) mutable {
@@ -122,7 +125,8 @@ public:
                       return;
                     }
                     if (self->dialect_ == subscription::ConfigDialect::Policy &&
-                        self->max_output_bytes_ && content.size() > self->max_output_bytes_) {
+                        self->max_output_bytes_ &&
+                        content.size() > self->max_output_bytes_ - self->working_source_bytes_) {
                       self->finish(ExternalConfigLoadStatus::ResourceLimitExceeded,
                                    "policy_retention");
                       return;
@@ -194,7 +198,6 @@ public:
         }, max_output_bytes_);
   }
 
-private:
   using SourceCompletion =
       std::function<void(ExternalConfigLoadStatus, std::string)>;
 
@@ -326,13 +329,30 @@ private:
     ScopedSettingsView settings_view(settings_);
     ScopedRequestContext request_scope(request_context_);
     if (dialect_ == subscription::ConfigDialect::Policy) {
-      ExternalConfig policy;
-      const auto loaded = subscription::parseExternalPolicy(
-          base_content_, *settings_, policy);
-      if (!loaded.ok()) {
-        finish(loaded.status, "policy_parse");
+      subscription::PolicyDocument document;
+      const auto state = policy_reader_.read(path_, base_content_,
+                                             settings_->maxAllowedRulesets, document);
+      if (state == subscription::PolicyReadStatus::Invalid) {
+        finish(ExternalConfigLoadStatus::ParseFailed, "policy_parse");
         return;
       }
+      if (state == subscription::PolicyReadStatus::NeedsParent) {
+        // The next fetch uses the same context, deadline and cancellation
+        // token. Only compact typed changes survive the wait.
+        const auto raw_bytes = base_content_.size();
+        std::string().swap(base_content_);
+        retained_.release(raw_bytes);
+        const auto &layer = policy_reader_.pending();
+        if (!retain(layer.retainedBytes())) {
+          finish(ExternalConfigLoadStatus::ResourceLimitExceeded, "policy_retention");
+          return;
+        }
+        fetchConfig(layer.parent);
+        return;
+      }
+      ExternalConfig policy;
+      policy.document = std::make_shared<const subscription::PolicyDocument>(
+          std::move(document));
       finishSuccess(std::move(policy), std::move(template_arguments_));
       return;
     }
@@ -475,6 +495,7 @@ private:
   AsyncExternalConfigCompletion completion_;
   const uint64_t max_output_bytes_ = 0;
   uint64_t working_source_bytes_ = 0;
+  subscription::PolicyReader policy_reader_;
   std::string base_content_;
   std::string rendered_content_;
   string_map resolved_imports_;

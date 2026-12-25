@@ -847,6 +847,7 @@ static void buildSingBoxOutbounds(std::vector<Proxy> &nodes,
     return;
   }
 
+  group_plan.validateNodeNames(used_remarks);
   for (const auto &entry : group_plan.entries()) {
     const auto &x = entry.config;
     const auto &projection = entry.projection;

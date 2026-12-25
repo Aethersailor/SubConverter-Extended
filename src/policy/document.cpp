@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <charconv>
+#include <iterator>
 #include <set>
 #include <sstream>
 #include <string_view>
@@ -10,6 +11,7 @@
 #include <yaml-cpp/yaml.h>
 
 #include "utils/http_url.h"
+#include "utils/network.h"
 #include "utils/regexp.h"
 
 namespace subscription {
@@ -27,8 +29,12 @@ void require(bool valid) {
 // Check the stream before allocating a YAML graph. A byte limit alone allows
 // large numbers of tiny nodes. The deepest collection in v1 is a member map.
 class PolicyLimits final : public YAML::EventHandler {
+public:
+  explicit PolicyLimits(size_t &used) : nodes(used) {}
+
+private:
   static constexpr size_t max_nodes = 65536;
-  size_t nodes = 0;
+  size_t &nodes;
   size_t depth = 0;
   CompiledRegex single_line{R"([^\x00-\x1f\x7f-\x9f\x{2028}\x{2029}]+)",
                             CompiledRegexMode::FullMatch};
@@ -37,7 +43,7 @@ class PolicyLimits final : public YAML::EventHandler {
     require(!anchor && tag == "?" && ++depth <= 5 && ++nodes <= max_nodes);
   }
 
-  void OnDocumentStart(const YAML::Mark &) override { require(!nodes); }
+  void OnDocumentStart(const YAML::Mark &) override {}
   void OnDocumentEnd() override {}
   void OnNull(const YAML::Mark &, YAML::anchor_t) override { throw InvalidPolicy{}; }
   void OnAlias(const YAML::Mark &, YAML::anchor_t) override { throw InvalidPolicy{}; }
@@ -58,11 +64,11 @@ class PolicyLimits final : public YAML::EventHandler {
   void OnSequenceEnd() override { --depth; }
 };
 
-Node readYaml(const std::string &content) {
+Node readYaml(const std::string &content, size_t &nodes) {
   require(content.size() <= kMaxPolicyBytes && content.find('\0') == std::string::npos);
   std::istringstream input(content);
   YAML::Parser parser(input);
-  PolicyLimits limits;
+  PolicyLimits limits(nodes);
   require(parser.HandleNextDocument(limits) && !parser.HandleNextDocument(limits));
   return YAML::Load(content);
 }
@@ -200,18 +206,111 @@ void checkAcyclic(const std::vector<PolicyGroup> &groups) {
   require(ready.size() == groups.size());
 }
 
+bool validId(const std::string &id) {
+  return !builtin(id) && regMatch(id, "[a-zA-Z0-9_.-]+");
+}
+
+// Names are also emitted as INI keys and comma-delimited rule policies.
+std::string groupName(const Node &node) {
+  const auto &name = scalar(node);
+  require(!builtin(name) && name.find_first_of(",=\";#[]\\|`{}") == std::string::npos &&
+          !name.starts_with("!!") && !name.starts_with("script:"));
+  return name;
+}
+
+bool validDomain(std::string_view host) {
+  if (host.empty() || host.size() > 253 || host.back() == '.')
+    return false;
+  while (!host.empty()) {
+    const auto label = host.substr(0, host.find('.'));
+    if (label.empty() || label.size() > 63 || label.front() == '-' ||
+        label.back() == '-' ||
+        label.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-") !=
+            std::string_view::npos)
+      return false;
+    if (label.size() == host.size())
+      break;
+    host.remove_prefix(label.size() + 1);
+  }
+  return true;
+}
+
+// Keep destination IDs unresolved until the base document is available.
+PolicyRules readRules(const Node &rules, size_t max_rulesets, bool prepend) {
+  require(rules.IsSequence() && (!max_rulesets || rules.size() <= max_rulesets));
+  PolicyRules output;
+  output.reserve(rules.size());
+  for (const auto &node : rules) {
+    require(node.IsMap());
+    auto &rule = output.emplace_back();
+    const bool final = node["final"].IsDefined();
+    rule.group = scalar(node[final ? "final" : "policy"]);
+    require(builtin(rule.group) || validId(rule.group));
+    if (final) {
+      require(!prepend && node.size() == 1 && output.size() == rules.size());
+      rule.kind = RuleSourceKind::Final;
+    } else if (const auto domain = node["domain"]) {
+      fields(node, {"policy", "domain"});
+      rule.kind = RuleSourceKind::Domain;
+      rule.source = scalar(domain);
+      require(validDomain(rule.source));
+    } else {
+      fields(node, {"policy", "source", "format", "interval", "no-resolve"});
+      rule.source = location(node["source"], true);
+      if (const auto format = node["format"]) {
+        rule.format = ruleFormat(scalar(format));
+        require(rule.format.has_value());
+      }
+      if (const auto interval = node["interval"])
+        rule.interval = number(interval);
+      if (const auto no_resolve = node["no-resolve"])
+        rule.options.no_resolve = boolean(no_resolve);
+    }
+  }
+  return output;
+}
+
+PolicyOverrides readOverrides(const Node &root, bool allow_local, size_t max_rulesets) {
+  fields(root, {"apiVersion", "kind", "extends", "overrides"});
+  if (root["apiVersion"] || root["kind"])
+    require(scalar(root["apiVersion"]) == "sce/v1" && scalar(root["kind"]) == "Policy");
+  PolicyOverrides result;
+  result.parent = location(root["extends"], allow_local);
+  const auto changes = root["overrides"];
+  fields(changes, {"groups", "rules"});
+  if (const auto names = changes["groups"]) {
+    require(names.IsSequence() && names.size());
+    for (const auto &entry : names) {
+      fields(entry, {"id", "name"});
+      const auto id = scalar(entry["id"]);
+      require(validId(id) && result.names.emplace(id, groupName(entry["name"])).second);
+    }
+  }
+  if (const auto rules = changes["rules"]) {
+    fields(rules, {"prepend"});
+    result.prepend = readRules(rules["prepend"], max_rulesets, true);
+    require(!result.prepend.empty());
+  }
+  require(!result.names.empty() || !result.prepend.empty());
+  return result;
+}
+
 class GroupIndex {
   std::vector<PolicyGroup> &groups;
   std::map<std::string, size_t> ids;
   // Repeated short IDs must not expand to an unbounded volume of long names.
   size_t name_budget = kMaxPolicyBytes;
 
+  void chargeName(size_t index) {
+    const auto length = groups[index].config.Name.size();
+    require(length <= name_budget);
+    name_budget -= length;
+  }
+
   size_t resolve(const std::string &id) {
     const auto it = ids.find(id);
     require(it != ids.end());
-    const auto &name = groups[it->second].config.Name;
-    require(name.size() <= name_budget);
-    name_budget -= name.size();
+    chargeName(it->second);
     return it->second;
   }
 
@@ -224,15 +323,11 @@ public:
     for (const auto &node : nodes) {
       fields(node, {"id", "name", "type", "members", "health-check", "strategy"});
       const auto id = scalar(node["id"]);
-      const auto name = scalar(node["name"]);
-      require(!builtin(id) && regMatch(id, "[a-zA-Z0-9_.-]+") &&
-              ids.emplace(id, groups.size()).second);
-      // Names are also emitted as INI keys and comma-delimited rule policies.
-      require(!builtin(name) && name.find_first_of(",=\";#[]\\|`{}") == std::string::npos &&
-              !name.starts_with("!!") && !name.starts_with("script:") &&
+      auto name = groupName(node["name"]);
+      require(validId(id) && ids.emplace(id, groups.size()).second &&
               names.insert(name).second);
       auto &group = groups.emplace_back().config;
-      group.Name = name;
+      group.Name = std::move(name);
       groupOptions(node, group);
     }
 
@@ -259,33 +354,50 @@ public:
     checkAcyclic(groups);
   }
 
-  void readRules(const Node &rules, size_t max_rulesets, PolicyRules &output) {
-    require(rules.IsSequence() && (!max_rulesets || rules.size() <= max_rulesets));
-    output.reserve(rules.size());
-    for (const auto &node : rules) {
-      require(node.IsMap());
-      auto &rule = output.emplace_back();
-      const bool final = node["final"].IsDefined();
-      const auto policy = scalar(node[final ? "final" : "policy"]);
-      if (builtin(policy))
-        rule.group = policy;
-      else
-        rule.group_index = resolve(policy);
-      if (final) {
-        require(node.size() == 1 && output.size() == rules.size());
-        rule.kind = RuleSourceKind::Final;
+  void bindRules(PolicyRules &rules) {
+    for (auto &rule : rules) {
+      if (builtin(rule.group))
         continue;
+      rule.group_index = resolve(rule.group);
+      rule.group.clear();
+    }
+  }
+
+  void apply(std::vector<PolicyOverrides> &layers, PolicyRules &rules) {
+    // Validate each generation independently. All renames within one
+    // generation are simultaneous, so swapping two names is well-defined.
+    for (auto it = layers.rbegin(); it != layers.rend(); ++it) {
+      if (!it->names.empty()) {
+        for (auto &[id, name] : it->names) {
+          const auto found = ids.find(id);
+          require(found != ids.end());
+          auto &group = groups[found->second];
+          group.config.Name = std::move(name);
+          group.name_overridden = true;
+        }
+        std::set<std::string_view> names;
+        name_budget = kMaxPolicyBytes;
+        for (const auto &group : groups) {
+          require(names.insert(group.config.Name).second);
+          for (const auto ref : group.references)
+            chargeName(ref);
+        }
+        for (const auto &rule : rules)
+          if (rule.group_index)
+            chargeName(*rule.group_index);
       }
-      fields(node, {"policy", "source", "format", "interval", "no-resolve"});
-      rule.source = location(node["source"], true);
-      if (const auto format = node["format"]) {
-        rule.format = ruleFormat(scalar(format));
-        require(rule.format.has_value());
-      }
-      if (const auto interval = node["interval"])
-        rule.interval = number(interval);
-      if (const auto no_resolve = node["no-resolve"])
-        rule.options.no_resolve = boolean(no_resolve);
+      bindRules(it->prepend);
+      rules.insert(rules.begin(), std::make_move_iterator(it->prepend.begin()),
+                   std::make_move_iterator(it->prepend.end()));
+    }
+
+    // Only group references need rebinding. Never rewrite regexes, builtin
+    // actions or rule text on a display-name match.
+    for (auto &group : groups) {
+      size_t ref = 0;
+      for (auto &member : group.members)
+        if (member.kind == SelectorKind::Literal && !builtin(member.original))
+          member.original = groups[group.references.at(ref++)].config.Name;
     }
   }
 };
@@ -356,9 +468,9 @@ uint64_t PolicyDocument::retainedBytes() const noexcept {
   // target or list request. They remain alive in the selected document.
   uint64_t bytes = sizeof(PolicyDocument) + groups.capacity() * sizeof(PolicyGroup) +
                    rules.capacity() * sizeof(PolicyRule);
-  for (const auto &[config, selectors, references] : groups)
-    bytes += config.Name.capacity() + config.Url.capacity() +
-             selectorStorageBytes(selectors) + references.capacity() * sizeof(size_t);
+  for (const auto &group : groups)
+    bytes += group.config.Name.capacity() + group.config.Url.capacity() +
+             selectorStorageBytes(group.members) + group.references.capacity() * sizeof(size_t);
   for (const auto &rule : rules)
     bytes += rule.group.capacity() + rule.source.capacity() +
              rule.options.stash_format.capacity();
@@ -368,27 +480,74 @@ uint64_t PolicyDocument::retainedBytes() const noexcept {
   return bytes;
 }
 
-std::optional<PolicyDocument> parsePolicyDocument(const std::string &content,
-                                                  size_t max_rulesets) {
+uint64_t PolicyOverrides::retainedBytes() const noexcept {
+  uint64_t bytes = sizeof(PolicyOverrides) + parent.capacity() +
+                   prepend.capacity() * sizeof(PolicyRule);
+  for (const auto &entry : names)
+    bytes += sizeof(entry) + 4 * sizeof(void *) + entry.first.capacity() +
+             entry.second.capacity();
+  for (const auto &rule : prepend)
+    bytes += rule.group.capacity() + rule.source.capacity() +
+             rule.options.stash_format.capacity();
+  return bytes;
+}
+
+PolicyReadStatus PolicyReader::read(const std::string &root_path,
+                                    const std::string &content, size_t max_rulesets,
+                                    PolicyDocument &result) {
   try {
-    const auto root = readYaml(content);
+    require(content.size() <= kMaxPolicyBytes - bytes_);
+    bytes_ += content.size();
+    const auto root = readYaml(content, nodes_);
+    if (root["extends"]) {
+      // Reject a cycle or excess depth before contacting the next source.
+      require(layers_.size() + 1 < kMaxPolicyLayers && bytes_ < kMaxPolicyBytes);
+      const auto &current = layers_.empty() ? root_path : pending().parent;
+      auto layer = readOverrides(root, !isLink(current), max_rulesets);
+      require(layer.parent != root_path &&
+              std::none_of(layers_.begin(), layers_.end(), [&](const auto &entry) {
+                return entry.parent == layer.parent;
+              }));
+      prepended_ += layer.prepend.size();
+      require(!max_rulesets || prepended_ <= max_rulesets);
+      layers_.push_back(std::move(layer));
+      return PolicyReadStatus::NeedsParent;
+    }
+
     fields(root, {"apiVersion", "kind", "groups", "rules", "targets", "compatibility"});
     require(scalar(root["apiVersion"]) == "sce/v1" && scalar(root["kind"]) == "Policy");
-    PolicyDocument result;
-    GroupIndex groups(result.groups);
+    PolicyDocument document;
+    GroupIndex groups(document.groups);
     groups.read(root["groups"]);
-    if (const auto rules = root["rules"])
-      groups.readRules(rules, max_rulesets, result.rules);
+    if (const auto rules = root["rules"]) {
+      require(!max_rulesets || rules.size() <= max_rulesets - prepended_);
+      document.rules = readRules(rules, max_rulesets, false);
+      groups.bindRules(document.rules);
+    }
     if (const auto targets = root["targets"])
-      readTargets(targets, result);
+      readTargets(targets, document);
     if (const auto compatibility = root["compatibility"])
-      readCompatibility(compatibility, result.requirements);
-    return result;
+      readCompatibility(compatibility, document.requirements);
+    if (!layers_.empty()) {
+      groups.apply(layers_, document.rules);
+      document.override_layers = layers_.size();
+      document.prepended_rules = prepended_;
+    }
+    result = std::move(document);
+    return PolicyReadStatus::Complete;
   } catch (const InvalidPolicy &) {
-    return std::nullopt;
+    return PolicyReadStatus::Invalid;
   } catch (const YAML::Exception &) {
-    return std::nullopt;
+    return PolicyReadStatus::Invalid;
   }
+}
+
+std::optional<PolicyDocument> parsePolicyDocument(const std::string &content,
+                                                  size_t max_rulesets) {
+  PolicyDocument result;
+  if (PolicyReader{}.read({}, content, max_rulesets, result) != PolicyReadStatus::Complete)
+    return std::nullopt;
+  return result;
 }
 
 } // namespace subscription

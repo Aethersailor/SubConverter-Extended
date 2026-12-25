@@ -12,7 +12,8 @@ enum class RulesetDelivery
 {
     ServerFetched,
     NativeStashProvider,
-    ClashProvider
+    ClashProvider,
+    StructuredInline
 };
 
 enum class RulesetRefreshMode
@@ -25,7 +26,7 @@ enum class RulesetRefreshMode
 
 namespace subscription {
 
-enum class RuleSourceKind { Ruleset, Final, LegacyInline };
+enum class RuleSourceKind { Ruleset, Final, LegacyInline, Domain };
 
 // An omitted format and an explicit "surge" have the same syntax but
 // different URLs when a client fetches a converted ruleset later.

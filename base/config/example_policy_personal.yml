@@ -1,0 +1,14 @@
+# Place both example files in the instance's base/ directory.
+# Pass this file as config to /v2/sub. Supply the subscription via url.
+apiVersion: sce/v1
+kind: Policy
+extends: base/example_policy.yml
+
+overrides:
+  groups:
+    - id: auto
+      name: 我的自动选择
+  rules:
+    prepend:
+      - domain: example.org
+        policy: auto

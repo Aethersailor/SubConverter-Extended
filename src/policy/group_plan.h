@@ -3,6 +3,8 @@
 
 #include <cstdint>
 #include <memory>
+#include <string_view>
+#include <unordered_set>
 
 #include "policy/group_projection.h"
 #include "policy/selector.h"
@@ -10,6 +12,7 @@
 namespace subscription {
 
 struct PolicyDocument;
+struct PolicyNameConflict {};
 
 // One entry per selected group, in input order, including duplicates.
 struct PlannedGroup {
@@ -40,6 +43,7 @@ public:
                                      TargetKind kind) noexcept;
   uint64_t retainedBytes() const noexcept;
   bool structured() const { return document_ != nullptr; }
+  void validateNodeNames(const std::unordered_set<std::string_view> &names) const;
 
   const ProxyGroupConfigs &configs() const { return configs_; }
   const std::vector<PlannedGroup> &entries() const { return entries_; }

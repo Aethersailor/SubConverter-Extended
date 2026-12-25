@@ -12,9 +12,8 @@ struct PolicyResources;
 
 std::string readLocalPolicy(const std::string &path, FetchContext context);
 
-ExternalConfigLoadResult parseExternalPolicy(const std::string &content,
-                                             const Settings &settings,
-                                             ExternalConfig &config);
+ExternalConfigLoadResult loadExternalPolicy(const std::string &path, FetchContext context,
+                                           const Settings &settings, ExternalConfig &config);
 
 std::string applyPolicyDocument(const PolicyDocument &document,
                                 const Settings &settings, ParsedSubRequest &request,

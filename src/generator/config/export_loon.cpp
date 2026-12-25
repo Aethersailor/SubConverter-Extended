@@ -509,6 +509,7 @@ std::string generateLoonConfig(
 
   size_t loon_group_index = 0;
   size_t generated_remote_filters = 0;
+  group_plan.validateNodeNames(used_remarks);
   for (const auto &entry : group_plan.entries()) {
     const size_t current_group_index = ++loon_group_index;
     const auto &x = entry.config;
