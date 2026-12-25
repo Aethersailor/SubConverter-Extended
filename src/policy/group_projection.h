@@ -1,10 +1,22 @@
 #ifndef SUBCONVERTER_POLICY_GROUP_PROJECTION_H
 #define SUBCONVERTER_POLICY_GROUP_PROJECTION_H
 
+#include <algorithm>
+#include <array>
+#include <string_view>
+
 #include "config/proxygroup.h"
 #include "policy/target_kind.h"
 
 namespace subscription {
+
+inline constexpr std::array<std::string_view, 4> stashBuiltinPolicies = {
+    "DIRECT", "REJECT", "REJECT-DROP", "PASS"};
+
+inline bool stashReservedName(std::string_view name) {
+  return std::find(stashBuiltinPolicies.begin(), stashBuiltinPolicies.end(), name) !=
+         stashBuiltinPolicies.end();
+}
 
 // Local output and native subscription support are independent. For example,
 // Surge emits Smart groups but cannot attach a policy-path to one.

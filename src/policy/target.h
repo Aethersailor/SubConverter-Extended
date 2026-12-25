@@ -2,6 +2,7 @@
 #define SUBCONVERTER_POLICY_TARGET_H
 
 #include <string>
+#include <span>
 
 #include "policy/node.h"
 #include "policy/source.h"
@@ -49,6 +50,7 @@ struct TargetDescriptor {
 };
 
 const TargetDescriptor *findTargetDescriptor(const std::string &name);
+std::span<const TargetDescriptor> targetDescriptors();
 std::string supportedTargets(const std::string &separator);
 const char *nodeParserModeName(NodeParserMode mode);
 const char *remoteSubscriptionModeName(RemoteSubscriptionMode mode);

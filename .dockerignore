@@ -34,6 +34,8 @@ resources/package-defaults/**
 !base/config/example_external_config.ini
 !base/config/example_external_config.toml
 !base/config/example_external_config.yml
+!base/config/example_policy.yml
+!base/config/example_policy_personal.yml
 !base/pref.example.ini
 !base/pref.example.toml
 !base/pref.example.yml

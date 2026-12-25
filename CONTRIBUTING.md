@@ -75,6 +75,61 @@ Surge iOS 6.0.0 和 Surge Mac 6.12.0 起可使用原生 VLESS 策略。将 Clash
 
 使用保留地址和测试凭据构造样例，将生成的策略放入完整测试配置，再用 [Surge 官方配置校验服务](https://manual.nssurge.com/tools/profile-validation.html) 检查语法。传输与安全组合见 [Surge VLESS 手册](https://manual.nssurge.com/policies/vless.html)。
 
+## SCE Policy 编辑与预检
+
+在 `v2` 实例中打开 `/v2/editor`。可以从示例开始，也可以导入完整策略或个人覆盖文件。编辑器支持修改组、成员、探测参数、规则顺序、客户端选项和兼容策略。改动组 ID 时会更新当前文档中的引用。导入后直接下载可保留原文，表单修改会重新排版 YAML 并移除注释。需要保留注释时请用源码模式编辑。
+
+编辑和导出在浏览器本地完成。离线副本内嵌解析器和初始示例，不包含当前草稿。离线页不发送预检请求。页面使用随仓库分发的 [js-yaml 4.3.3](https://github.com/nodeca/js-yaml/tree/4.3.3)，[MIT 许可](resources/policy/vendor/js-yaml.LICENSE.txt)也随页面提供。
+
+**只有主动选择预检时**，页面才向同源的 `POST /v2/analyze` 提交所列文档、模拟来源及选项。服务会读到策略中的域名、规则地址、父文档地址等内容。请勿提交真实订阅、凭据或含私人参数的地址。预检不下载任何资源、不读取本地资源路径，不运行模板、脚本或生成上传。需要保密的策略可用本机命令行预检。
+
+### 命令行离线预检
+
+在仓库根目录执行以下命令，或将示例路径改成自己的文件。
+
+```sh
+subconverter --analyze-policy < base/config/example_policy.yml
+```
+
+该命令只读标准输入，使用内置默认选项。它不读取实例偏好、不启动 HTTP 服务，也不请求网络。输入为单份 YAML 时模拟一个本地节点。使用 `--analyze-policy --json` 可以传入与 HTTP 接口相同的 JSON。合法策略会返回矩阵并退出 0，部分目标受阻也会列在矩阵中。无效输入退出 2。
+
+### 跨客户端预检接口
+
+HTTP 预检使用实例生效的参数，接受 `application/yaml`、`text/yaml` 或 `application/json`，请求不带查询参数。可将下面的示例管道输出直接送给 `subconverter --analyze-policy --json`，也可以提交给本地服务。
+
+```sh
+python3 -c 'import json, pathlib
+files = ["example_policy_personal.yml", "example_policy.yml"]
+print(json.dumps({
+    "documents": [(pathlib.Path("base/config") / name).read_text(encoding="utf-8") for name in files],
+    "sources": [{"type":"remote", "tag":"East"}, {"type":"node"}],
+    "surge_version": 6, "list": False, "expand": False
+}))' | curl --fail-with-body -H 'Content-Type: application/json' \
+  --data-binary @- http://127.0.0.1:25500/v2/analyze
+```
+
+- `documents` 为 1 到 8 个 YAML 字符串，从当前文件依次到直接父文档，最后为完整策略。提供的父文档用作本次模拟，服务不会核实它们与远程版本是否相同。缺少父文档时返回 `parent-required`。
+- `sources` 为 1 至 32 个模拟来源，顺序从 0 开始，省略时按一个 `node` 处理。`remote` 表示普通远程订阅，`node` 表示本地直链。不接受 URL。可选 `tag` 限 64 个 UTF-8 字节。`surge_version` 是 1 至 99 的整数，默认 3。`list`、`expand` 必须是布尔值，默认关闭。
+- `targets` 按目标给出 `ready`、`warning`、`blocked` 或 `nodes-only`，后者只输出节点。查看 `reason`、`fallback`、可选的 `group_index`、`rule_index` 定位原因，索引均从 0 开始。`group_details` 最多展示前 128 组，汇总统计覆盖全部已规划项。受阻后未继续规划的项目不计数。
+- `rules.inline/client/server` 表示规则输入的获取方式。某些客户端还会在最终配置中直接引用服务端已读取的来源。预检不验证真实节点、文件可读性、规则内容、联网结果或客户端实际加载情况。对实际转换使用 `/v2/sub?explain=true` 和 `/inspect`。
+- 请求正文最多 2 MiB，文档仍共用 1 MiB 限制。语法或参数错误返回 400，超出正文限制返回 413，错误媒体类型返回 415。遇到 503 时降低并发并按 `Retry-After` 重试。只提交模板，避免把私人来源作为模拟标签。
+
+### 本地生成文件
+
+在偏好文件所在目录准备 `generate.ini`，将两个策略示例放到该目录的 `base/` 下。例如下面的配置只使用一个保留测试地址。
+
+```ini
+[personal]
+path=personal.yaml
+target=clash
+config=base/example_policy_personal.yml
+url=trojan://sample@192.0.2.1:443#Example
+```
+
+运行 `subconverter --gen-policy -f /absolute/path/to/pref.ini --artifact personal`。省略 `--artifact` 会处理所有生成项。也可用 `profile` 指定配置档。每个生成项独立写入，单项失败保留该项原文件并返回非零退出码，已成功的其他项不会回滚。仅下载、上传、诊断输出和 `profile_data` 不用于此模式。原有 `-g` / `--gen` 继续处理传统模板。
+
+本地生成不启动 HTTP 服务，不经公共转换实例，关闭自动托管更新头。它会按偏好和策略访问所需资源，包括远程策略、规则集及允许下载的订阅。只想断网检查时使用 `--analyze-policy`。本地生成默认要求展开规则集，仍遵守目标的原生交付方式。若已规划的规则来源完全没有写出结果，生成失败。原有规则数量上限和节点过滤依旧生效。配置中仍可能包含节点凭据和 Provider 地址，应保护本地文件及日志。
+
 ## SCE Policy 开发版验证
 
 开发分支提供可选的 `GET /v2/sub` 和 `HEAD /v2/sub`。原有 `/sub`、CLI 和 INI、YAML、TOML 外部配置继续按原语义处理。使用新格式时，显式指定 `target`、`url` 和 `config`。旧配置加载失败与新策略加载失败相互独立，新入口不会尝试默认外部配置。已有的同名路径别名保留优先权。

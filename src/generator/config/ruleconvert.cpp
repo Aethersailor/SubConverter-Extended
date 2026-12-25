@@ -28,6 +28,7 @@
 #include "utils/md5/md5_interface.h"
 #include "utils/network.h"
 #include "utils/regexp.h"
+#include "utils/redact.h"
 #include "utils/string.h"
 #include "utils/rapidjson_extra.h"
 #include "subexport.h"
@@ -947,7 +948,7 @@ static RuleConversionStats forEachClashRule(const std::vector<RulesetContent> &s
         std::string content = materializeInlineRuleset(source, max_output_bytes);
         if(content.empty())
         {
-            writeLog(LOG_LEVEL_WARNING, "获取规则集失败或规则集为空：'" + source.rule_path + "'。");
+            writeLog(LOG_LEVEL_WARNING, "获取规则集失败或规则集为空：" + summarizeUrlForLog(source.rule_path) + "。");
             continue;
         }
         if(content.starts_with("[]"))
@@ -1159,7 +1160,7 @@ void rulesetToSurgePlanned(
             {.domain_regex = false, .ipv6 = target.ipv6()});
         if(content.empty())
         {
-            writeLog(LOG_LEVEL_WARNING, "获取规则集失败或规则集为空：'" + x.rule_path + "'。");
+            writeLog(LOG_LEVEL_WARNING, "获取规则集失败或规则集为空：" + summarizeUrlForLog(x.rule_path) + "。");
             continue;
         }
 
@@ -1539,7 +1540,7 @@ void rulesetToSingBoxPlanned(
         std::string content = materializeInlineRuleset(source, max_output_bytes);
         if(content.empty())
         {
-            writeLog(LOG_LEVEL_WARNING, "获取规则集失败或规则集为空：'" + source.rule_path + "'。");
+            writeLog(LOG_LEVEL_WARNING, "获取规则集失败或规则集为空：" + summarizeUrlForLog(source.rule_path) + "。");
             continue;
         }
 

@@ -1,0 +1,1243 @@
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="robots" content="noindex,nofollow,noarchive">
+    <meta name="referrer" content="no-referrer">
+    <meta name="color-scheme" content="light dark">
+    <link rel="icon" href="data:,">
+    <title>SCE Policy · SubConverter-Extended</title>
+    <style>
+        :root {
+            --bg: #f2f6fb;
+            --panel: #fff;
+            --soft: #f5f8fc;
+            --line: #dce4ed;
+            --border: #cad6e2;
+            --ink: #172438;
+            --muted: #536579;
+            --accent: #036c9c;
+            --tint: #e7f5fc;
+            --good: #047657;
+            --bad: #be3140;
+            --warn: #a55a06;
+            --grid: #6b849511;
+            --shadow: 0 12px 38px #2139500a;
+            --mono: ui-monospace, "Cascadia Code", Menlo, Consolas, monospace;
+            font: 14px/1.55 system-ui, "Segoe UI", "Microsoft YaHei", "PingFang SC", sans-serif;
+            color: var(--ink);
+            background: var(--bg);
+        }
+        @media (prefers-color-scheme: dark) {
+            :root {
+                --bg: #0c1421;
+                --panel: #131f31;
+                --soft: #19283b;
+                --line: #293c52;
+                --border: #3a516c;
+                --ink: #e5effb;
+                --muted: #a6b9d0;
+                --accent: #63d2fb;
+                --tint: #15364b;
+                --good: #5ae0b3;
+                --bad: #ff909a;
+                --warn: #ffd081;
+                --grid: #8bb9df0a;
+                --shadow: 0 12px 38px #0002;
+            }
+        }
+        * { box-sizing: border-box; min-width: 0; }
+        body {
+            min-height: 100vh;
+            margin: 0;
+            background: radial-gradient(ellipse at 60% 0%, #09aacf12, transparent 65%),
+                linear-gradient(var(--grid) 1px, transparent 1px) center / 34px 34px,
+                linear-gradient(90deg, var(--grid) 1px, transparent 1px) center / 34px 34px;
+        }
+        h1,h2,h3,p { margin: 0; overflow-wrap: anywhere; }
+        h1 { font-size: clamp(24px, 3vw, 32px); line-height: 1.25; letter-spacing: -.025em; }
+        h2 { font-size: 18px; }
+        h3 { font-size: 15px; }
+        p,small,.muted { font-size: 13px; color: var(--muted); }
+        button,input,select,textarea {
+            font: inherit;
+            color: inherit;
+            border: 1px solid var(--border);
+            background: var(--panel);
+            border-radius: 8px;
+            padding: 7px 10px;
+        }
+        input,select,textarea { width: 100%; }
+        textarea { resize: vertical; font: 13px/1.6 var(--mono); }
+        label { display: grid; align-content: start; gap: 5px; font-size: 13px; font-weight: 500; }
+        label :is(select,input) { font-weight: 400; font-size: 14px; }
+        button,summary { cursor: pointer; }
+        button {
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            gap: 7px;
+            font-weight: 550;
+            line-height: 1.35;
+            min-height: 36px;
+        }
+        button:hover:enabled { color: var(--accent); background: var(--tint); border-color: var(--accent); }
+        button:disabled { opacity: .45; cursor: default; }
+        :focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
+        .icon { width: 17px; height: 17px; flex: none; }
+        .primary { color: #fff; background: #0375a6; border-color: #0375a6; }
+        button.primary:hover:enabled { background: #005983; color: white; }
+        .quiet,.tool,.title { border-color: transparent; background: transparent; }
+        .quiet,.tool { color: var(--muted); font-size: 13px; }
+        .tool { padding: 6px; min-height: 32px; }
+        button.danger:hover:enabled { color: var(--bad); border-color: var(--bad); background: transparent; }
+        .link { color: var(--accent); background: var(--tint); border-color: transparent; }
+        .row,.bar,.tools { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+        .bar { justify-content: space-between; gap: 12px; }
+        .tools { gap: 1px; flex: none; flex-wrap: nowrap; }
+        .stack { display: grid; gap: 15px; align-content: start; }
+        .fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+        .wide { grid-column: 1/-1; }
+        .grow { flex: 1; }
+        .cut { text-overflow: ellipsis; white-space: nowrap; overflow: hidden; }
+        .pill {
+            display: inline-flex;
+            align-items: center;
+            font: 600 12px/1.6 var(--mono);
+            padding: 2px 8px;
+            border-radius: 6px;
+            background: var(--soft);
+            color: var(--muted);
+            overflow-wrap: anywhere;
+        }
+        .active,.selected { color: var(--accent); background: var(--tint); border-color: transparent; }
+        .good { color: var(--good); }
+        .bad { color: var(--bad); }
+        .warn { color: var(--warn); }
+        main { max-width: 1240px; margin: auto; padding: 22px 30px 52px; }
+        .brand { font-size: 16px; font-weight: 700; letter-spacing: -.02em; }
+        .brand svg { width: 38px; height: 38px; }
+        .heading { margin: 30px 0 20px; }
+        .heading p { margin-top: 6px; }
+        .panel {
+            background: var(--panel);
+            border: 1px solid var(--line);
+            border-radius: 16px;
+            box-shadow: var(--shadow);
+        }
+        .workspace { display: grid; grid-template-columns: minmax(0, 1.5fr) minmax(335px, 1fr); gap: 18px; align-items: start; }
+        .tabs,.code-head { padding: 12px; border-bottom: 1px solid var(--line); }
+        .tabs { gap: 4px; }
+        .tabs button { border-color: transparent; }
+        .tabs .primary { margin-left: auto; }
+        .tabs .quiet { font-size: 14px; }
+        .body { padding: 20px; }
+        .card { border: 1px solid var(--line); border-radius: 12px; background: var(--panel); }
+        .card.open { border-color: var(--border); }
+        .card-head { padding: 6px; flex-wrap: nowrap; gap: 5px; }
+        .open > .card-head { background: var(--soft); border-radius: 12px 12px 0 0; }
+        .title { justify-content: start; flex: 1; text-align: left; }
+        .card-body { padding: 16px; }
+        .item { display: grid; grid-template-columns: auto minmax(0,1fr) auto; gap: 8px; align-items: center; }
+        .item .fields { gap: 8px; }
+        .item + .item { padding-top: 12px; border-top: 1px dashed var(--line); }
+        .number { font: 12px var(--mono); color: var(--muted); }
+        .source { position: sticky; top: 16px; }
+        .code-head { padding-inline: 18px; }
+        #yaml {
+            display: block;
+            height: clamp(300px, 65vh, 740px);
+            padding: 16px 18px;
+            color: var(--ink);
+            tab-size: 2;
+            background: var(--soft);
+            border: none;
+            border-radius: 0;
+            white-space: pre;
+        }
+        #yaml:focus-visible { outline-offset: -3px; }
+        .code-foot { padding: 14px 18px; border-top: 1px solid var(--line); }
+        .hint { padding: 12px 14px; border-radius: 10px; background: var(--soft); }
+        .preview { max-height: 220px; overflow: auto; font: 13px/1.6 var(--mono); padding: 10px; background: var(--soft); }
+        .jump { display: none; }
+        table { width: 100%; border-collapse: collapse; font-size: 13px; text-align: left; }
+        td,th { padding: 12px 10px; vertical-align: top; border-bottom: 1px solid var(--line); }
+        th { color: var(--muted); font-weight: 550; background: var(--soft); white-space: nowrap; }
+        td { overflow-wrap: anywhere; }
+        summary { color: var(--accent); }
+        details[open] summary { margin-bottom: 8px; }
+        .facts { display: grid; gap: 7px; grid-template-columns: repeat(auto-fit, minmax(184px,1fr)); }
+        .detail td { background: var(--soft); }
+        .status { font-weight: 600; white-space: nowrap; }
+        .check-grid { display: grid; grid-template-columns: 1.15fr 1fr; gap: 24px; }
+        .check-grid > .stack + .stack { border-left: 1px solid var(--line); padding-left: 24px; }
+        #toast:not(:empty) {
+            position: fixed;
+            z-index: 2;
+            inset: auto 0 24px;
+            margin: auto;
+            width: fit-content;
+            max-width: min(90%, 600px);
+            border: 1px solid var(--border);
+            border-radius: 12px;
+            background: var(--panel);
+            padding: 12px 18px;
+            box-shadow: 0 5px 30px #0002;
+        }
+        [hidden] { display: none !important; }
+        @media (max-width: 1000px) {
+            main { padding: 16px; }
+            .workspace { grid-template-columns: minmax(0, 1fr) minmax(305px, .72fr); gap: 12px; }
+            .body,.card-body { padding: 14px; }
+            .tabs button { padding: 7px; }
+        }
+        @media (max-width: 920px) {
+            .check-table :is(thead, .extra) { display: none; }
+            .check-table tr { display: grid; grid-template-columns: 1fr auto; border-bottom: 1px solid var(--line); }
+            .check-table td { border: none; padding: 7px 5px; }
+            .check-table .note,.detail td { grid-column: 1/-1; }
+            .check-table td.note:empty { display: none; }
+        }
+        @media (max-width: 810px) {
+            .jump { display: inline-flex; }
+            .workspace,.check-grid { grid-template-columns: 1fr; }
+            .check-grid > .stack + .stack { padding: 16px 0 0; border: none; border-top: 1px solid var(--line); }
+            .source { position: static; }
+            .heading { margin: 20px 0 14px; }
+        }
+        @media (max-width: 540px) {
+            main { padding: 12px 10px 32px; }
+            .brand { font-size: 14px; }
+            .brand svg { width: 32px; height: 32px; }
+            .heading .row { gap: 5px; }
+            button { font-size: 13px; padding: 7px; }
+            .tabs { padding: 8px; }
+            .tabs button,.tabs .quiet { font-size: 13px; }
+            .tabs .primary { margin-left: 0; }
+            .fields { grid-template-columns: 1fr; }
+            .item { grid-template-columns: 1fr auto; }
+            .item .fields { grid-column: 1/-1; grid-row: 2; }
+            .item .number { padding-left: 4px; }
+            .body,.card-body { padding: 12px; }
+            .stack { gap: 12px; }
+            .title .pill { display: none; }
+            label :is(select,input),textarea { font-size: 16px; }
+            #yaml { font-size: 14px; }
+        }
+    </style>
+</head>
+<body>
+    <main>
+        <header class="bar">
+            <div class="row brand">
+                <svg viewBox="0 0 64 64" fill="none" stroke-width="6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <rect x="2" y="2" width="60" height="60" rx="13" fill="var(--panel)" stroke="var(--border)" stroke-width="2"/>
+                    <path d="M18 20h25M40 11l10 9-10 9" stroke="#06aed0"/>
+                    <path d="M46 44H21M24 35l-10 9 10 9" stroke="#77b823"/>
+                    <path d="M24 31c0-6 4-10 9-10 3 0 6 1 8 3M40 33c0 6-4 10-9 10-3 0-6-1-8-3" stroke="currentColor" stroke-width="5"/>
+                </svg>
+                SubConverter-Extended
+            </div>
+            <div class="row" id="tools"></div>
+        </header>
+        <div class="heading bar" id="heading"></div>
+        <section id="edit" class="workspace">
+            <section class="panel">
+                <nav class="tabs row" id="tabs"></nav>
+                <div class="body stack" id="form"></div>
+            </section>
+            <section class="source panel">
+                <div class="bar code-head" id="code-head"></div>
+                <textarea id="yaml" spellcheck="false" autocapitalize="off" autocomplete="off" wrap="off" aria-label="YAML"></textarea>
+                <div class="code-foot stack" id="code-foot"></div>
+            </section>
+        </section>
+        <section id="check" class="panel body stack" hidden></section>
+        <p id="toast" role="status"></p>
+    </main>
+    <script>@SCE_YAML_JS@</script>
+    <script>
+    'use strict';
+    (() => {
+        // Snapshot only the original, unhydrated page. No editor contents go into offline copies.
+        const offlinePage = '<!doctype html>\n' + document.documentElement.outerHTML;
+        const online = ['https:', 'http:'].includes(location.protocol);
+        const $ = id => document.getElementById(id);
+        const bytes = text => new TextEncoder().encode(text).length;
+        const limit = 1024 * 1024;
+        let chinese = (navigator.languages || [navigator.language]).some(s => /^zh\b/i.test(s));
+        const t = (zh, en) => chinese ? zh : en;
+        const text = value => String(value ?? '');
+        const owns = (obj, key) => Object.prototype.hasOwnProperty.call(obj, key);
+        const icons = {
+            up: 'M5 15l7-7 7 7', down: 'M5 9l7 7 7-7',
+            remove: 'M4 6h16M9 6V3h6v3M6 6l1 15h10l1-15M10 10v7M14 10v7',
+            add: 'M12 5v14M5 12h14', copy: 'M9 9h11v12H9zM5 15H3V3h11v2',
+            back: 'M9 5l-7 7 7 7M2 12h19', right: 'M9 5l7 7-7 7',
+            check: 'M3 12l5 5L20 5M20 13v7H4', file: 'M6 3h8l5 5v13H6ZM14 3v6h5M9 13h7M9 17h5',
+            download: 'M12 3v12M7 10l5 5 5-5M4 15v5h16v-5',
+            upload: 'M12 15V3M7 8l5-5 5 5M4 15v5h16v-5',
+            code: 'M7 6l-5 6 5 6M17 6l5 6-5 6M14 4l-4 16'
+        };
+
+        function el(tag, cls, ...children) {
+            const node = document.createElement(tag);
+            node.className = cls;
+            node.append(...children.filter(child => child != null));
+            return node;
+        }
+        function icon(key) {
+            const ns = 'http://www.w3.org/2000/svg';
+            const svg = document.createElementNS(ns, 'svg');
+            const path = document.createElementNS(ns, 'path');
+            svg.setAttribute('class', 'icon');
+            svg.setAttribute('viewBox', '0 0 24 24');
+            svg.setAttribute('aria-hidden', 'true');
+            path.setAttribute('stroke', 'currentColor');
+            path.setAttribute('stroke-width', '1.9');
+            path.setAttribute('stroke-linejoin', 'round');
+            path.setAttribute('stroke-linecap', 'round');
+            path.setAttribute('fill', 'none');
+            path.setAttribute('d', icons[key]);
+            svg.append(path);
+            return svg;
+        }
+        const box = (cls, ...children) => el('div', cls, ...children);
+        const note = (msg, cls = '') => el('p', cls, msg);
+        const title = msg => el('h2', '', msg);
+        const sub = msg => el('h3', '', msg);
+        const pill = msg => el('span', 'pill', msg);
+        const label = (name, field, cls = '') => el('label', cls, name, field);
+        function button(name, run, cls = '', symbol = '') {
+            const b = el('button', cls, symbol ? icon(symbol) : null, name);
+            b.type = 'button';
+            b.onclick = run;
+            return b;
+        }
+        function tool(name, symbol, run, disabled = false) {
+            const b = button('', run, 'tool' + (symbol === 'remove' ? ' danger' : ''), symbol);
+            b.title = name;
+            b.setAttribute('aria-label', name);
+            b.disabled = disabled;
+            return b;
+        }
+        function input(value, change, placeholder = '') {
+            const node = el('input', '');
+            node.autocomplete = 'off';
+            node.spellcheck = false;
+            node.value = text(value);
+            node.placeholder = placeholder;
+            node.oninput = () => change(node.value);
+            return node;
+        }
+        function select(value, options, change) {
+            const node = el('select', '');
+            for (const item of options) {
+                const [key, name] = Array.isArray(item) ? item : [item, item];
+                node.add(new Option(name, key));
+            }
+            node.value = text(value);
+            if (node.selectedIndex < 0) node.add(new Option(text(value) || '—', text(value), true, true));
+            node.onchange = () => change(node.value);
+            return node;
+        }
+        let notification;
+        function notify(message) {
+            $('toast').textContent = message;
+            clearTimeout(notification);
+            notification = setTimeout(() => $('toast').textContent = '', 4200);
+        }
+        function save(name, content, type) {
+            const link = el('a', '');
+            link.href = URL.createObjectURL(new Blob([content], {type}));
+            link.download = name;
+            link.click();
+            setTimeout(() => URL.revokeObjectURL(link.href), 30000);
+        }
+        async function copy() {
+            try {
+                await navigator.clipboard.writeText(raw);
+                notify(t('已复制当前 YAML', 'YAML copied'));
+            } catch {
+                $('yaml').focus();
+                $('yaml').select();
+                notify(t('已选中 YAML，请手动复制。', 'YAML selected. Use your copy shortcut.'));
+            }
+        }
+        function importFile(receive) {
+            const picker = el('input', '');
+            picker.type = 'file';
+            picker.accept = '.yml,.yaml,text/yaml,application/yaml';
+            picker.onchange = async () => {
+                const file = picker.files[0];
+                if (!file) return;
+                if (file.size > limit) return notify(tooLarge());
+                try {
+                    const decoder = new TextDecoder('utf-8', {fatal: true, ignoreBOM: true});
+                    receive(decoder.decode(await file.arrayBuffer()));
+                } catch {
+                    notify(t('无法读取文件，请选择 UTF-8 YAML。', 'Choose a readable UTF-8 YAML file.'));
+                }
+            };
+            picker.click();
+        }
+
+        const tooLarge = () => t('文档合计不能超过 1 MiB。', 'Documents must total at most 1 MiB.');
+        const builtin = ['DIRECT', 'REJECT'];
+        const types = ['select', 'url-test', 'fallback', 'load-balance', 'smart', 'relay'];
+        const targetNames = ['mihomo', 'surge', 'surfboard', 'loon', 'stash', 'quan', 'quanx', 'mellow', 'singbox'];
+        const probe = () => ({url: 'https://www.gstatic.com/generate_204', interval: 300});
+        const dump = obj => jsyaml.dump(obj, {lineWidth: -1, noRefs: true});
+        function example(personal) {
+            const header = {apiVersion: 'sce/v1', kind: 'Policy'};
+            if (personal) return dump({...header,
+                extends: 'base/example_policy.yml',
+                overrides: {
+                    groups: [{id: 'auto', name: t('我的自动选择', 'My automatic selection')}],
+                    rules: {prepend: [{domain: 'example.org', policy: 'auto'}]}
+                }
+            });
+            return dump({...header,
+                groups: [
+                    {id: 'main', name: t('节点选择', 'Proxy'), type: 'select',
+                        members: [{group: 'auto'}, {builtin: 'DIRECT'}]},
+                    {id: 'auto', name: t('自动选择', 'Automatic'), type: 'url-test',
+                        members: [{match: '.*'}], 'health-check': {...probe(), tolerance: 50}}
+                ],
+                rules: [{final: 'main'}],
+                targets: {mihomo: {'prefer-providers': true}, surge: {'prefer-policy-path': true}},
+                compatibility: {'unsupported-group': 'error', 'unsupported-node': 'skip',
+                    'approximate-mapping': 'warn', 'server-side-subscription': 'deny'}
+            });
+        }
+
+        // Only unambiguous policy scalars are typed. Keep names, dates and regexes like 1.0 as written.
+        const schema = jsyaml.FAILSAFE_SCHEMA.extend({implicit: [
+            new jsyaml.Type('tag:yaml.org,2002:int', {kind: 'scalar',
+                resolve: s => /^(0|[1-9]\d*)$/.test(s) && Number.isSafeInteger(Number(s)), construct: Number}),
+            new jsyaml.Type('tag:yaml.org,2002:bool', {kind: 'scalar',
+                resolve: s => s === 'true' || s === 'false', construct: s => s === 'true'})
+        ]});
+        const isMap = obj => obj !== null && typeof obj === 'object' && !Array.isArray(obj);
+        const scalarFields = new Set([
+            'id', 'name', 'type', 'group', 'builtin', 'match', 'source-id', 'source-tag', 'strategy',
+            'url', 'interval', 'timeout', 'tolerance', 'domain', 'policy', 'source', 'no-resolve', 'format',
+            'final', 'prefer-providers', 'prefer-policy-path', 'minimum-version', 'base', 'unsupported-group',
+            'unsupported-node', 'approximate-mapping', 'server-side-subscription'
+        ]);
+        function readYaml(source) {
+            if (bytes(source) > limit) throw new Error(tooLarge());
+            let nodes = 0;
+            const value = jsyaml.load(source, {
+                schema, maxDepth: 16,
+                listener(event, state) {
+                    if (event === 'open' && ++nodes > 131072)
+                        throw new Error(t('YAML 节点过多。', 'Too many YAML nodes.'));
+                    if (event === 'close' && state.anchor != null)
+                        throw new Error(t('不支持锚点或别名。', 'Anchors and aliases are unsupported.'));
+                }
+            });
+            const seen = new Set();
+            function inspect(obj, depth) {
+                if (obj === null || typeof obj !== 'object') return;
+                if (depth > 5 || seen.has(obj) || owns(obj, '__proto__'))
+                    throw new Error(t('请检查嵌套深度、重复引用或特殊键。', 'Check depth, repeated references or unsafe keys.'));
+                seen.add(obj);
+                for (const child of Object.values(obj)) inspect(child, depth + 1);
+            }
+            inspect(value, 1);
+            return value;
+        }
+
+        // Check only the shapes the form needs. Retain untouched fields in the original tree.
+        // Policy validity, reference resolution and target planning belong to /v2/analyze.
+        function editable(root) {
+            function requireShape(ok, field) {
+                if (!ok) throw new Error(t('请在 YAML 中检查字段 ', 'Check the YAML structure of ') + field);
+            }
+            function map(obj, field = 'YAML') {
+                requireShape(isMap(obj), field);
+                for (const [key, val] of Object.entries(obj)) {
+                    if (scalarFields.has(key)) requireShape(typeof val !== 'object' && !/[\n\r]/.test(val), key);
+                }
+            }
+            function optional(obj, key) {
+                if (owns(obj, key)) map(obj[key], key);
+                return obj[key] || {};
+            }
+            function list(obj, key) {
+                if (!owns(obj, key)) return [];
+                requireShape(Array.isArray(obj[key]) && obj[key].every(isMap), key);
+                return obj[key];
+            }
+            requireShape(isMap(root), 'Policy');
+            const personal = owns(root, 'extends') || owns(root, 'overrides');
+            requireShape(personal || owns(root, 'groups'), 'groups');
+            if (personal) requireShape(isMap(root.overrides) && typeof root.extends === 'string' &&
+                !/[\n\r]/.test(root.extends), 'extends / overrides');
+            const content = personal ? root.overrides : root;
+            for (const group of list(content, 'groups')) {
+                map(group);
+                list(group, 'members').forEach(member => map(member));
+                optional(group, 'health-check');
+            }
+            const rules = personal ? list(optional(content, 'rules'), 'prepend') : list(root, 'rules');
+            rules.forEach(rule => map(rule));
+            optional(root, 'compatibility');
+            const targets = optional(root, 'targets');
+            for (const key of targetNames) optional(optional(targets, key), 'provider-health-check');
+            return root;
+        }
+
+        let doc, raw = '', original = '', parseError = '', parseTimer;
+        let section = 'groups', selected = 0, selectedTarget = 'mihomo', memberPage = 0;
+        let parents = [], sources = [{type: 'remote'}], version = '6', listOnly = false, expand = false;
+        let report, request, checking = false, collapsed = false;
+        const personal = () => doc && owns(doc, 'overrides');
+        const content = () => personal() ? doc.overrides : doc;
+        const groups = () => content().groups || [];
+        const rules = () => (personal() ? content().rules?.prepend : doc.rules) || [];
+
+        function invalidate() {
+            report = null;
+            if (request) request.abort();
+            request = null;
+            $('result')?.replaceChildren();
+            if ($('send')) $('send').disabled = !online;
+        }
+        function updateSize() {
+            const size = bytes(raw);
+            $('size').textContent = size > limit ? tooLarge() : (size / 1024).toFixed(1) + ' KiB';
+            $('size').className = size > limit ? 'bad' : 'muted';
+            $('restore').disabled = raw === original;
+        }
+        function sync(rebuild = false) {
+            invalidate();
+            raw = dump(doc);
+            $('yaml').value = raw;
+            updateSize();
+            if (rebuild) renderForm();
+        }
+        function parse() {
+            clearTimeout(parseTimer);
+            parseError = '';
+            try {
+                doc = editable(readYaml(raw));
+                if (personal() && !['groups', 'rules'].includes(section)) section = 'groups';
+            } catch (error) {
+                doc = null;
+                parseError = error.mark ? t('YAML 语法错误，行 ', 'YAML error at line ') +
+                    (error.mark.line + 1) + ', ' + (error.mark.column + 1) + ' · ' + error.reason : error.message;
+            }
+            renderForm();
+        }
+        function replaceDocument(source, parent = null) {
+            if (raw !== original && !confirm(t('替换当前编辑内容？', 'Replace your current edits?'))) return;
+            invalidate();
+            raw = original = source;
+            parents = parent === null ? [] : [parent];
+            section = 'groups';
+            collapsed = false;
+            selected = memberPage = 0;
+            $('yaml').value = raw;
+            parse();
+            render();
+        }
+        function limitPaste(field) {
+            field.onpaste = event => {
+                if (event.clipboardData && bytes(event.clipboardData.getData('text')) > limit) {
+                    event.preventDefault();
+                    notify(tooLarge());
+                }
+            };
+        }
+        limitPaste($('yaml'));
+        $('yaml').oninput = event => {
+            invalidate();
+            clearTimeout(parseTimer);
+            raw = event.target.value;
+            updateSize();
+            doc = null;
+            collapsed = false;
+            parseError = '';
+            renderForm();
+            parseTimer = setTimeout(parse, 250);
+        };
+
+        function render() {
+            document.documentElement.lang = chinese ? 'zh-CN' : 'en';
+            $('tools').replaceChildren(
+                button(t('English', '中文'), () => { chinese = !chinese; render(); })
+            );
+            $('heading').replaceChildren(box('', titleLine(), note(checking
+                ? t('模拟不同客户端的转换计划。不会下载规则、模板或订阅。', 'Simulate conversion plans without fetching rules, templates or subscriptions.')
+                : t('仅在本页编辑，不自动保存。关闭前请下载 YAML。', 'Edits stay in this tab. Download your YAML before closing.'))));
+            const samples = select('', [['', t('加载示例', 'Examples')], ['base', t('完整策略', 'Full policy')],
+                ['personal', t('个人覆盖', 'Personal overrides')]], key => {
+                samples.value = '';
+                if (key) replaceDocument(example(key === 'personal'), key === 'personal' ? example(false) : null);
+            });
+            samples.setAttribute('aria-label', t('加载示例', 'Examples'));
+            samples.style.width = 'auto';
+            $('heading').append(checking
+                ? button(t('返回编辑', 'Back to editor'), () => { checking = false; render(); }, '', 'back')
+                : box('row', samples, button(t('导入 YAML', 'Import YAML'), () => importFile(replaceDocument), '', 'upload'),
+                    button(t('下载 YAML', 'Download YAML'), () => save('policy.yml', raw, 'application/yaml'), '', 'download')));
+            $('edit').hidden = checking;
+            $('check').hidden = !checking;
+            if (checking) return renderCheck();
+            $('check').replaceChildren();
+
+            const size = el('small', '');
+            size.id = 'size';
+            const restore = button(t('恢复原文', 'Restore original'), () => {
+                if (confirm(t('恢复初始 YAML 并丢弃本次编辑？', 'Discard edits and restore the original YAML?'))) {
+                    raw = original;
+                    $('yaml').value = raw;
+                    invalidate();
+                    parse();
+                    updateSize();
+                }
+            }, 'quiet');
+            restore.id = 'restore';
+            $('code-head').replaceChildren(box('row', icon('code'), sub('YAML'), size),
+                box('row', restore, button(t('复制', 'Copy'), copy, 'link', 'copy')));
+            $('code-foot').replaceChildren(note(t('可直接粘贴 YAML。表单改动会重新排版并移除注释。导入原文可随时恢复。',
+                'Paste YAML here. Form edits reformat it and remove comments. You can restore the original import.')),
+                box('bar', button(t('下载离线编辑器', 'Offline editor'), () => save('sce-editor.html', offlinePage, 'text/html'), 'quiet', 'download'),
+                    button(t('返回表单', 'Form'), () => $('tabs').scrollIntoView(), 'link jump', 'up')));
+            updateSize();
+            renderForm();
+        }
+        function titleLine() {
+            return el('h1', 'row', checking ? t('客户端预检', 'Client preflight') : t('策略编辑器', 'Policy editor'), pill('sce/v1'));
+        }
+
+        function renderForm() {
+            const tabs = $('tabs'), form = $('form');
+            tabs.replaceChildren();
+            form.replaceChildren();
+            if (!doc) {
+                form.append(title(t('YAML 源码', 'YAML source')),
+                    note(parseError || t('正在读取…', 'Reading…'), parseError ? 'bad' : ''),
+                    note(t('原文保留在 YAML 编辑框中。', 'Your original text remains in the YAML editor.')),
+                    button(t('编辑 YAML', 'Edit YAML'), () => $('yaml').focus(), 'link', 'code'));
+                return;
+            }
+            const sections = [
+                ['groups', personal() ? t('组名覆盖', 'Renames') : t('策略组', 'Groups'), renderGroups],
+                ['rules', personal() ? t('前置规则', 'Prepend') : t('分流规则', 'Rules'), renderRules]
+            ];
+            if (!personal()) sections.push(['targets', t('客户端', 'Targets'), renderTargets],
+                ['compat', t('兼容性', 'Compatibility'), renderCompatibility]);
+            for (const [key, name, draw] of sections) {
+                const b = button(name, () => { section = key; collapsed = false; selected = memberPage = 0; renderForm(); },
+                    section === key ? 'active' : 'quiet');
+                b.setAttribute('aria-pressed', section === key);
+                tabs.append(b);
+                if (section === key) {
+                    if (personal()) form.append(field(doc, 'extends', t('父策略路径或 URL', 'Parent path or URL')),
+                        note(t('仅编辑当前层。可在预检时手动提供父文档。', 'Edit this layer only. Supply parent YAML manually during preflight.')));
+                    draw(form);
+                }
+            }
+            tabs.append(button('YAML', () => $('yaml').focus(), 'quiet jump', 'code'),
+                button(t('客户端预检', 'Preflight'), () => { checking = true; render(); }, 'primary', 'check'));
+        }
+
+        function field(obj, key, name, {placeholder, numeric, optional, onedit, wide, copies = 1} = {}) {
+            const node = input(obj[key], value => {
+                // One ID edit can expand into many references. Bound it before serializing.
+                if (bytes(value) * copies > limit) {
+                    node.value = text(obj[key]);
+                    notify(tooLarge());
+                    return;
+                }
+                if (value === '' && optional) delete obj[key];
+                else obj[key] = numeric && /^\d+$/.test(value) && Number.isSafeInteger(+value) ? +value : value;
+                if (onedit) onedit(value);
+                sync();
+            }, placeholder);
+            if (numeric) node.inputMode = 'numeric';
+            return label(name, node, wide ? 'wide' : '');
+        }
+        function choice(obj, key, name, options, onedit) {
+            return label(name, select(obj[key], options, value => {
+                if (!value) delete obj[key];
+                else obj[key] = value;
+                if (onedit) onedit(value);
+                sync(true);
+            }));
+        }
+        const defaultOption = () => ['', t('默认', 'Default')];
+        function toggle(obj, key, name, onedit) {
+            return label(name, select(obj[key], [defaultOption(), ['true', t('是', 'Yes')], ['false', t('否', 'No')]], value => {
+                if (value === '') delete obj[key];
+                else obj[key] = value === 'true';
+                if (onedit) onedit();
+                sync(true);
+            }));
+        }
+        function controls(index, count, move, remove, locked = false, last = count - 1) {
+            return box('tools',
+                tool(t('上移', 'Move up'), 'up', () => move(index - 1), locked || !index),
+                tool(t('下移', 'Move down'), 'down', () => move(index + 1), locked || index >= last),
+                tool(t('删除', 'Delete'), 'remove', remove));
+        }
+        function reorder(items, index, next) {
+            items.splice(next, 0, ...items.splice(index, 1));
+        }
+
+        // Paginate long lists and mount only one group or rule editor at a time.
+        const pageSize = 10;
+        function page(list, start, change, display) {
+            const out = box('stack');
+            if (list.length > pageSize) {
+                const n = Math.floor(start / pageSize);
+                const pager = box('bar', button(t('上一页', 'Previous'), () => change(start - pageSize), 'quiet'),
+                    pill((n + 1) + ' / ' + Math.ceil(list.length / pageSize)),
+                    button(t('下一页', 'Next'), () => change(start + pageSize), 'quiet'));
+                pager.firstChild.disabled = !n;
+                pager.lastChild.disabled = start + pageSize >= list.length;
+                out.append(pager);
+            }
+            for (let i = start; i < Math.min(start + pageSize, list.length); ++i) out.append(display(list[i], i));
+            return out;
+        }
+        function entries(form, list, heading, addName, add, summarize, draw, canRemove) {
+            const isRule = section === 'rules';
+            const finalAt = isRule ? list.findIndex(r => owns(r, 'final')) : -1;
+            const activate = index => { selected = index; memberPage = 0; collapsed = false; };
+            const open = index => {
+                activate(index);
+                renderForm();
+                $('active')?.scrollIntoView({block: 'nearest'});
+            };
+            form.append(box('bar', box('row', title(heading), pill(list.length)),
+                button(addName, () => {
+                    activate(add(finalAt));
+                    sync(true);
+                    $('active')?.scrollIntoView({block: 'nearest'});
+                }, 'link', 'add')));
+            if (!list.length) return;
+            selected = Math.min(list.length - 1, selected);
+            form.append(page(list, selected - selected % pageSize, open, (item, i) => {
+                const active = selected === i && !collapsed;
+                const [name, type] = summarize(item);
+                const header = button('', () => {
+                    if (!active) return open(i);
+                    collapsed = true;
+                    renderForm();
+                }, 'title', active ? 'down' : 'right');
+                header.setAttribute('aria-expanded', active);
+                const description = el('span', 'cut', name);
+                header.append(description, pill(type));
+                const actions = controls(i, list.length, next => {
+                    reorder(list, i, next);
+                    activate(next);
+                    sync(true);
+                }, () => {
+                    if (canRemove && !canRemove(item)) return;
+                    if (!confirm(t('删除此项？', 'Remove this item?'))) return;
+                    list.splice(i, 1);
+                    if (personal() && !list.length) {
+                        if (isRule) delete doc.overrides.rules;
+                        else delete doc.overrides.groups;
+                    }
+                    activate(Math.max(0, Math.min(i, list.length - 1)));
+                    sync(true);
+                }, i === finalAt, finalAt < 0 ? list.length - 1 : finalAt - 1);
+                const card = box('card' + (active ? ' open' : ''), box('row card-head', header, actions));
+                if (active) {
+                    card.id = 'active';
+                    const body = box('card-body stack');
+                    draw(body, item, () => description.textContent = summarize(item)[0]);
+                    card.append(body);
+                }
+                return card;
+            }));
+        }
+
+        function references(id) {
+            const refs = [];
+            if (personal() || !id || builtin.includes(id)) return refs;
+            for (const group of groups()) {
+                for (const member of group.members || []) if (text(member.group) === id) refs.push([member, 'group']);
+            }
+            for (const rule of rules()) {
+                for (const key of ['policy', 'final']) if (text(rule[key]) === id) refs.push([rule, key]);
+            }
+            return refs;
+        }
+        function destination(obj, key, name, current, onedit) {
+            const actions = current ? [] : builtin;
+            if (personal() || groups().length > 256)
+                return field(obj, key, name, {placeholder: actions.join(' / ') || 'ID', onedit});
+            const options = groups().filter(g => g !== current).map(g => [text(g.id), text(g.name).slice(0, 60) + ' · ' + text(g.id).slice(0, 60)]);
+            return choice(obj, key, name, [...options, ...actions], onedit);
+        }
+        function renderGroups(form) {
+            entries(form, groups(), personal() ? t('修改显示名称', 'Display names') : t('策略组', 'Proxy groups'),
+                personal() ? t('添加改名', 'Add rename') : t('添加组', 'Add group'), () => {
+                    const list = content().groups ??= [];
+                    const ids = new Set(list.map(g => text(g.id)));
+                    let n = list.length + 1;
+                    while (ids.has('group-' + n)) ++n;
+                    list.push(personal() ? {id: '', name: ''} : {
+                        id: 'group-' + n, name: t('策略组 ', 'Group ') + n, type: 'select', members: [{match: '.*'}]
+                    });
+                    return list.length - 1;
+                }, g => [text(g.name) || text(g.id) || '—', personal() ? text(g.id) : text(g.type)],
+                drawGroup, g => {
+                    if (!references(text(g.id)).length) return true;
+                    notify(t('请先移除其他组或规则对此组的引用。', 'Remove references to this group from members and rules first.'));
+                    return false;
+                });
+        }
+        function drawGroup(body, group, refresh) {
+            // Capture reference owners once. Intermediate IDs typed during editing may collide.
+            const id = text(group.id);
+            const refs = groups().filter(g => text(g.id) === id).length === 1 ? references(id) : [];
+            const fields = box('fields',
+                field(group, 'id', personal() ? t('父策略中的 ID', 'ID in parent') : t('组 ID', 'Group ID'),
+                    {copies: refs.length + 1, onedit: value => { for (const [owner, key] of refs) owner[key] = value; refresh(); }}),
+                field(group, 'name', t('显示名称', 'Display name'), {onedit: refresh}));
+            body.append(fields);
+            if (personal()) return;
+            fields.append(choice(group, 'type', t('组类型', 'Group type'), types, value => {
+                if (value !== 'load-balance') delete group.strategy;
+                if (['select', 'relay'].includes(value)) delete group['health-check'];
+                else group['health-check'] ??= probe();
+            }));
+            if (group.type === 'load-balance')
+                fields.append(choice(group, 'strategy', t('负载策略', 'Strategy'), [defaultOption(), 'consistent-hashing', 'round-robin']));
+            if (!['select', 'relay'].includes(group.type)) {
+                const check = group['health-check'] || {};
+                const attach = () => group['health-check'] = check;
+                fields.append(
+                    field(check, 'url', t('健康检查 URL', 'Health check URL'), {wide: true, onedit: attach}),
+                    field(check, 'interval', t('间隔（秒）', 'Interval (s)'), {numeric: true, onedit: attach}),
+                    field(check, 'timeout', t('超时', 'Timeout'), {numeric: true, optional: true, onedit: attach}),
+                    field(check, 'tolerance', t('容差', 'Tolerance'), {numeric: true, optional: true, onedit: attach}));
+            }
+            const members = group.members || [];
+            body.append(box('bar', sub(t('有序成员', 'Ordered members') + ' · ' + members.length),
+                button(t('添加成员', 'Add member'), () => {
+                    (group.members ??= []).push({builtin: 'DIRECT'});
+                    memberPage = Math.floor((group.members.length - 1) / pageSize);
+                    sync(true);
+                }, 'link', 'add')));
+            memberPage = Math.max(0, Math.min(memberPage, Math.ceil(members.length / pageSize) - 1));
+            body.append(page(members, memberPage * pageSize, start => { memberPage = start / pageSize; renderForm(); },
+                (member, i) => drawMember(group, member, i)));
+        }
+        function drawMember(group, member, i) {
+            const kinds = [['group', t('引用组', 'Group')], ['builtin', t('内置动作', 'Built-in')], ['match', t('正则匹配', 'Regex')]];
+            const kind = kinds.find(([key]) => owns(member, key))?.[0];
+            const other = groups().find(g => g !== group);
+            const fields = box('fields', label(t('成员类型', 'Member type'), select(kind, kinds, key => {
+                for (const prop of ['group', 'builtin', 'match', 'source-id', 'source-tag']) delete member[prop];
+                member[key] = key === 'group' ? text(other?.id) : key === 'builtin' ? 'DIRECT' : '.*';
+                sync(true);
+            })));
+            if (kind === 'group') fields.append(destination(member, kind, t('目标组', 'Group'), group));
+            if (kind === 'builtin') fields.append(choice(member, kind, t('内置动作', 'Action'), builtin));
+            if (kind === 'match') {
+                const filter = ['source-id', 'source-tag'].find(key => owns(member, key));
+                fields.append(field(member, 'match', t('节点名称正则', 'Name regex')),
+                    label(t('筛选来源', 'Source filter'), select(filter,
+                        [['', t('全部来源', 'All sources')], 'source-id', 'source-tag'], key => {
+                            delete member['source-id'];
+                            delete member['source-tag'];
+                            if (key) member[key] = key === 'source-id' ? 0 : '^East$';
+                            sync(true);
+                        })));
+                if (filter) fields.append(field(member, filter, filter === 'source-id'
+                    ? t('来源编号（从 0 开始）', 'Source index (from 0)') : t('标签正则', 'Tag regex'),
+                    {numeric: filter === 'source-id'}));
+            }
+            const list = group.members;
+            return box('item', el('span', 'number', '#' + (i + 1)), fields, controls(i, list.length, next => {
+                reorder(list, i, next);
+                memberPage = Math.floor(next / pageSize);
+                sync(true);
+            }, () => { list.splice(i, 1); sync(true); }));
+        }
+
+        function renderRules(form) {
+            entries(form, rules(), personal() ? t('前置规则', 'Prepended rules') : t('分流规则', 'Routing rules'),
+                t('添加规则', 'Add rule'), finalAt => {
+                    const list = personal() ? ((doc.overrides.rules ??= {}).prepend ??= []) : (doc.rules ??= []);
+                    const index = finalAt < 0 ? list.length : finalAt;
+                    list.splice(index, 0, {domain: 'example.org', policy: 'DIRECT'});
+                    return index;
+                }, rule => {
+                    const key = ['source', 'domain', 'final'].find(k => owns(rule, k));
+                    return [key ? text(rule[key]) || '—' : '—', key || '?'];
+                }, drawRule);
+            form.append(note(personal()
+                ? t('当前层的规则优先于父策略，不支持 final。', 'These rules precede the parent rules. No final rule is allowed here.')
+                : t('规则依次匹配。final 只能出现一次，并始终置于末尾。', 'Rules run in order. A single final rule can appear at the end.')));
+        }
+        function drawRule(body, rule, refresh) {
+            const kinds = [['domain', t('精确域名', 'Exact domain')], ['source', t('规则集', 'Rule set')]];
+            if (!personal() && !rules().some(r => r !== rule && owns(r, 'final')))
+                kinds.push(['final', t('兜底规则', 'Final')]);
+            const kind = ['source', 'domain', 'final'].find(k => owns(rule, k));
+            const fields = box('fields', label(t('规则类型', 'Rule type'), select(kind, kinds, key => {
+                const target = rule.policy ?? rule.final ?? 'DIRECT';
+                for (const prop of ['source', 'domain', 'format', 'interval', 'no-resolve', 'policy', 'final']) delete rule[prop];
+                if (key === 'final') {
+                    rule.final = target;
+                    selected = rules().length - 1;
+                    reorder(rules(), rules().indexOf(rule), selected);
+                } else {
+                    rule[key] = key === 'domain' ? 'example.org' : '';
+                    rule.policy = target;
+                }
+                sync(true);
+            })), destination(rule, kind === 'final' ? 'final' : 'policy', t('组 ID 或内置动作', 'Group ID or action'), null, refresh));
+            if (kind === 'domain') fields.append(field(rule, 'domain', t('域名（ASCII 或 Punycode）', 'Domain (ASCII or Punycode)'),
+                {wide: true, onedit: refresh}));
+            if (kind === 'source') fields.append(
+                field(rule, 'source', t('规则集路径或 URL', 'Rule set path or URL'), {wide: true, onedit: refresh}),
+                choice(rule, 'format', t('格式', 'Format'), [defaultOption(), 'surge', 'quanx', 'clash-domain', 'clash-ipcidr', 'clash-classic']),
+                field(rule, 'interval', t('更新间隔（秒）', 'Update interval (s)'), {optional: true, numeric: true}),
+                toggle(rule, 'no-resolve', 'no-resolve'));
+            body.append(fields);
+        }
+
+        function renderTargets(form) {
+            const key = selectedTarget;
+            const opts = doc.targets?.[key] || {};
+            function attach() {
+                if (Object.keys(opts).length) (doc.targets ??= {})[key] = opts;
+                else if (doc.targets) {
+                    delete doc.targets[key];
+                    if (!Object.keys(doc.targets).length) delete doc.targets;
+                }
+            }
+            const fields = box('fields',
+                label(t('客户端', 'Client'), select(key, targetNames, value => { selectedTarget = value; renderForm(); })),
+                field(opts, 'base', t('基础模板路径或 URL', 'Base template path or URL'), {optional: true, onedit: attach}));
+            if (key === 'mihomo') {
+                const check = opts['provider-health-check'];
+                fields.append(toggle(opts, 'prefer-providers', t('优先使用 Provider', 'Prefer providers'), attach),
+                    label(t('Provider 健康检查', 'Provider health check'), select(check ? 'yes' : '',
+                        [defaultOption(), ['yes', t('自定义', 'Custom')]], value => {
+                            if (value) opts['provider-health-check'] = probe();
+                            else delete opts['provider-health-check'];
+                            attach();
+                            sync(true);
+                        })));
+                if (check) fields.append(field(check, 'url', t('探测 URL', 'Probe URL')),
+                    field(check, 'interval', t('间隔（秒）', 'Interval (s)'), {numeric: true}));
+            }
+            if (key === 'surge') fields.append(toggle(opts, 'prefer-policy-path', t('优先使用 policy-path', 'Prefer policy-path'), attach),
+                field(opts, 'minimum-version', t('最低版本', 'Minimum version'), {optional: true, numeric: true, onedit: attach}));
+            form.append(title(t('客户端选项', 'Target options')), fields, note(t(
+                'Mihomo 选项同时用于 Clash 和 ClashR。关闭原生订阅会要求服务端解析。',
+                'Mihomo applies to Clash and ClashR. Disabling native subscriptions requires server-side parsing.')));
+        }
+        function renderCompatibility(form) {
+            const opts = doc.compatibility || {};
+            function attach() {
+                if (Object.keys(opts).length) doc.compatibility = opts;
+                else delete doc.compatibility;
+            }
+            const options = [
+                ['unsupported-group', t('不支持的组', 'Unsupported groups'), 'error', 'skip'],
+                ['unsupported-node', t('不支持的节点', 'Unsupported nodes'), 'skip', 'error'],
+                ['approximate-mapping', t('近似映射', 'Approximate mapping'), 'warn', 'error'],
+                ['server-side-subscription', t('服务端下载订阅', 'Server-side subscription downloads'), 'allow', 'deny']
+            ];
+            const names = {error: '报错', skip: '跳过', warn: '警告', allow: '允许', deny: '禁止'};
+            const option = key => [key, t(names[key] + ' · ' + key, key)];
+            form.append(title(t('兼容策略', 'Compatibility policy')), box('fields', ...options.map(([key, name, normal, alt]) =>
+                choice(opts, key, name, [['', t('默认', 'Default') + ' · ' + normal], option(normal), option(alt)], attach))),
+                note(t('禁止下载订阅时，服务端仍可读取策略、基础模板和规则集。客户端仍可更新原生订阅。',
+                    'Denying subscription downloads still allows policies, base templates, rule sets and client-side updates.'), 'hint'));
+        }
+
+        function checkSettings() {
+            const panel = box('stack', title(t('模拟来源', 'Simulated sources')),
+                note(t('按请求顺序排列，从 0 开始编号。标签可留空。请勿输入订阅、节点地址或凭据。',
+                    'Order starts at 0. Tags are optional. Never enter subscription URLs, node links or credentials.')));
+            const redraw = () => { invalidate(); renderCheck(); };
+            sources.forEach((source, index) => {
+                const type = select(source.type, [['remote', t('远程订阅', 'Subscription')], ['node', t('直链节点', 'Direct node')]],
+                    value => { source.type = value; invalidate(); });
+                const tag = input(source.tag, value => {
+                    if (value) source.tag = value;
+                    else delete source.tag;
+                    invalidate();
+                }, t('短标签，例如 East', 'Tag, e.g. East'));
+                type.setAttribute('aria-label', t('来源类型 ', 'Source type ') + index);
+                tag.setAttribute('aria-label', t('来源标签 ', 'Source tag ') + index);
+                const tools = controls(index, sources.length, next => { reorder(sources, index, next); redraw(); },
+                    () => { sources.splice(index, 1); redraw(); });
+                tools.lastChild.disabled = sources.length === 1;
+                panel.append(box('item', el('span', 'number', '#' + index), box('fields', type, tag), tools));
+            });
+            if (sources.length < 32) panel.append(button(t('添加来源', 'Add source'),
+                () => { sources.push({type: 'node'}); redraw(); }, 'link', 'add'));
+            const surge = input(version, value => { version = value; invalidate(); });
+            surge.inputMode = 'numeric';
+            panel.append(box('fields', label(t('Surge 版本', 'Surge version'), surge),
+                label(t('输出模式', 'Output mode'), select(String(listOnly),
+                    [['false', t('完整配置', 'Full configuration')], ['true', t('仅节点', 'Nodes only')]],
+                    value => { listOnly = value === 'true'; invalidate(); })),
+                label(t('展开规则集', 'Expand rule sets'), select(String(expand), ['false', 'true'],
+                    value => { expand = value === 'true'; invalidate(); }))));
+            return panel;
+        }
+
+        function parentInputs() {
+            const panel = box('stack', title(t('预检文档', 'Documents to send')),
+                el('details', 'hint', el('summary', '', t('当前策略', 'Current policy') + ' · ' +
+                    (bytes(raw) / 1024).toFixed(1) + ' KiB'), el('pre', 'preview', raw)));
+            if (!personal()) return panel;
+            panel.append(note(t('依次添加直接父文档、上一级父文档，直至完整策略。共限 8 份、1 MiB。仅用于本次预检。',
+                'Add the immediate parent first, ending with the full policy. Up to 8 documents and 1 MiB total. Parents are used only for preflight.')));
+            const redraw = () => { invalidate(); renderCheck(); };
+            parents.forEach((parent, i) => {
+                const name = t('父文档 ', 'Parent ') + (i + 1);
+                const area = el('textarea', '');
+                area.rows = 5;
+                area.value = parent;
+                area.placeholder = t('粘贴父文档 YAML', 'Paste parent YAML');
+                area.setAttribute('aria-label', name);
+                area.spellcheck = false;
+                area.autocomplete = 'off';
+                limitPaste(area);
+                area.oninput = () => { parents[i] = area.value; invalidate(); };
+                const load = button(t('导入', 'Import'), () => importFile(value => {
+                    if (!area.isConnected) return;
+                    parents[i] = area.value = value;
+                    invalidate();
+                }), 'quiet', 'upload');
+                panel.append(box('', box('bar', sub(name), box('row', load,
+                    controls(i, parents.length, next => { reorder(parents, i, next); redraw(); },
+                        () => { parents.splice(i, 1); redraw(); }))), area));
+            });
+            if (parents.length < 7) panel.append(button(t('添加父文档', 'Add parent'), () => { parents.push(''); redraw(); }, 'link', 'add'));
+            return panel;
+        }
+
+        function renderCheck() {
+            const send = button(t('发送并预检', 'Send for preflight'), analyze, 'primary', 'check');
+            send.id = 'send';
+            send.disabled = !online || !!request;
+            const output = box('stack');
+            output.id = 'result';
+            output.setAttribute('aria-live', 'polite');
+            $('check').replaceChildren(box('check-grid', checkSettings(), parentInputs()),
+                note(online ? t('点击后会向本实例 /v2/analyze 发送当前 YAML、所有父文档、模拟来源和选项。请先移除机密信息。预检只分析策略，不验证实际节点。',
+                    'This sends the current YAML, all supplied parents, simulated sources and options to /v2/analyze on this instance. Remove secrets first. Preflight cannot verify actual nodes.')
+                    : t('离线模式不发送请求。请在可信实例的 /v2/editor 中预检。',
+                        'Offline mode sends no requests. Open /v2/editor on a trusted instance to run preflight.'), 'hint'),
+                send, output);
+            if (request) output.append(note(t('正在预检…', 'Checking…')));
+            if (report) renderResult();
+        }
+        function requestBody() {
+            const docs = personal() ? [raw, ...parents] : [raw];
+            if (docs.reduce((n, s) => n + bytes(s), 0) > limit) throw new Error(tooLarge());
+            if (!/^[1-9]\d?$/.test(version)) throw new Error(t('Surge 版本应为 1 至 99 的整数。', 'Use a Surge version from 1 to 99.'));
+            for (const {tag} of sources) {
+                if (tag && (bytes(tag) > 64 || /[\s\x00-\x1f\x7f-\x9f,|:/\\@?#=&%]/u.test(tag)))
+                    throw new Error(t('标签最多 64 字节，不可含空白、链接或分隔符。', 'Tags must fit 64 bytes without whitespace, URLs or delimiters.'));
+            }
+            docs.slice(1).forEach((parent, i) => {
+                const name = t('父文档 ', 'Parent ') + (i + 1);
+                if (!parent.trim()) throw new Error(name + t(' 为空。', ' is empty.'));
+                try { editable(readYaml(parent)); }
+                catch { throw new Error(name + t(' 的 YAML 格式错误。', ' has invalid YAML.')); }
+            });
+            const body = JSON.stringify({documents: docs, sources, surge_version: Number(version), list: listOnly, expand});
+            if (bytes(body) > limit * 2) throw new Error(t('请求超过 2 MiB。', 'Request exceeds 2 MiB.'));
+            return body;
+        }
+        async function analyze() {
+            if (!online || request) return;
+            invalidate();
+            let body;
+            try { body = requestBody(); }
+            catch (error) { $('result').replaceChildren(note(error.message, 'bad')); return; }
+            const current = request = new AbortController();
+            const timeout = setTimeout(() => current.abort(), 30000);
+            $('send').disabled = true;
+            $('result').replaceChildren(note(t('正在预检…', 'Checking…')));
+            let status;
+            try {
+                const response = await fetch('/v2/analyze', {
+                    method: 'POST', mode: 'same-origin', cache: 'no-store', credentials: 'same-origin', redirect: 'error',
+                    headers: {'Content-Type': 'application/json'}, body, signal: current.signal
+                });
+                status = response.status;
+                if ([401, 403, 413].includes(status)) throw new Error();
+                const data = await response.json();
+                if (request !== current) return;
+                if (data.ok !== false && (!response.ok || data.ok !== true || !Array.isArray(data.targets)))
+                    throw new Error();
+                report = data;
+                if (checking) renderResult();
+            } catch {
+                if (request !== current) return;
+                report = null;
+                const errors = {
+                    401: t('请先登录本实例。', 'Sign in to this instance first.'),
+                    403: t('无权访问预检接口。', 'Access to preflight was denied.'),
+                    413: t('请求超过实例允许的大小。', 'Request exceeds the server size limit.')
+                };
+                const message = status ? 'HTTP ' + status + ' · ' + (errors[status] ??
+                    t('预检响应格式异常。', 'Unexpected preflight response.')) :
+                    t('无法连接预检接口。', 'Could not reach the preflight endpoint.');
+                if (checking) $('result').replaceChildren(note(message, 'bad'));
+            } finally {
+                clearTimeout(timeout);
+                if (request === current) {
+                    request = null;
+                    if (checking) $('send').disabled = false;
+                }
+            }
+        }
+
+        function explain(code) {
+            const messages = {
+                'invalid-request': ['请检查模拟来源和请求选项', 'Check the mock sources and options'],
+                'unsupported-media-type': ['实例不接受此请求格式', 'Unsupported request format'],
+                'input-limit': ['输入超过实例限制', 'Input exceeds server limits'],
+                'invalid-policy': ['检查 YAML 结构、字段名和版本', 'Check YAML structure, field names and schema'],
+                'invalid-group': ['检查组类型、成员和探测参数', 'Check group type, members and probes'],
+                'invalid-selector': ['检查成员的正则和来源选择条件', 'Check regex and source selectors'],
+                'duplicate-id': ['组 ID 重复', 'Duplicate group ID'],
+                'duplicate-name': ['组显示名称重复', 'Duplicate group name'],
+                'unknown-group': ['引用了不存在的组 ID', 'Unknown group ID'],
+                'group-cycle': ['组之间存在循环引用', 'Circular group reference'],
+                'invalid-rule': ['检查规则格式、目标和顺序', 'Check rule format, destination and order'],
+                'invalid-target': ['检查客户端选项', 'Check target options'],
+                'invalid-override': ['检查父路径和覆盖项', 'Check parent path and overrides'],
+                'parent-required': ['请提供下一层父文档', 'Supply the next parent'],
+                'unexpected-parent': ['存在多余的父文档', 'Unexpected extra parent'],
+                'privacy-limit': ['检查订阅下载限制', 'Check subscription download restrictions'],
+                'busy': ['实例繁忙，请稍后再试', 'Server busy, try again later'],
+                'minimum-version': ['未达到最低版本', 'Below minimum version'],
+                'list-unsupported': ['不支持仅节点模式', 'Node list mode not supported'],
+                'global-conflict': ['组名与 GLOBAL 冲突', 'Name conflicts with GLOBAL'],
+                'reserved-group-name': ['组名与 Stash 内置策略名冲突', 'Group name conflicts with a built-in Stash policy'],
+                'unsupported-group': ['不支持此组类型', 'Unsupported group type'],
+                'mapping-disallowed': ['兼容策略禁止近似映射', 'Approximate mapping is disabled'],
+                'probe-loss': ['无法保留探测设置', 'Probe settings would be lost'],
+                'endpoint-reference': ['无法引用该成员', 'Unsupported endpoint reference'],
+                'reject-member': ['不支持 REJECT 成员', 'REJECT member unsupported'],
+                'dangling-reference': ['跳过组后存在悬空引用', 'A skipped group is still referenced'],
+                'reject-destination': ['规则不能指向 REJECT', 'REJECT rule destination unsupported'],
+                'subscription-fetch-denied': ['策略禁止服务端下载订阅', 'Server subscription download denied'],
+                'local-rule-requires-expand': ['请启用规则集展开', 'Enable rule set expansion'],
+                'no-provider-match': ['没有匹配的 Provider', 'No matching provider'],
+                'incompatible-provider-filters': ['Provider 筛选条件不兼容', 'Incompatible provider filters'],
+                'source-transform': ['来源转换受限', 'Source transformation restricted'],
+                'version': ['客户端版本受限', 'Client version restricted'],
+                'unreferenced-provider': ['存在未引用的 Provider', 'Unreferenced provider'],
+                'disabled-by-config': ['设置已关闭原生订阅', 'Native delivery disabled'],
+                'target-default': ['客户端默认走服务端解析', 'Target defaults to server parsing'],
+                'disabled-by-policy': ['策略关闭了原生订阅', 'Native delivery disabled by policy'],
+                'node-filters': ['需在服务端过滤节点', 'Node filters require server parsing'],
+                'provider-rename': ['需重命名 Provider', 'Provider rename required'],
+                'node-transform': ['需转换节点', 'Node transformation required'],
+                'node-option-override': ['需覆盖节点选项', 'Node option overrides required'],
+                'unsafe-group-regex': ['此组正则无法用于原生订阅', 'Regex incompatible with native delivery'],
+                'list-mode': ['仅节点模式', 'Nodes-only mode'],
+                'unsupported-target-version': ['版本不支持原生订阅', 'Native delivery unavailable on this version'],
+                'multiple-remote-subscriptions': ['多个远程订阅', 'Multiple remote subscriptions'],
+                'unsupported-group-type': ['原生模式不支持此组类型', 'Group requires server parsing'],
+                'no-remote-policy-group': ['无可用的远程组', 'No remote policy group'],
+                'multiple-group-selectors': ['同组内有多个选择器', 'Multiple group selectors'],
+                'unsupported-group-selector': ['不支持此选择器', 'Unsupported group selector']
+            };
+            return owns(messages, code) ? t(...messages[code]) : text(code);
+        }
+        function counts(...values) { return values.join(' / '); }
+        function renderResult() {
+            const result = $('result');
+            result.replaceChildren();
+            if (!report.ok) {
+                const prefix = report.document === 0 ? t('当前策略', 'Current policy')
+                    : report.document ? t('父文档 ', 'Parent ') + report.document : t('预检失败', 'Preflight failed');
+                result.append(note(prefix + ' · ' + explain(report.error) + ' (' + report.error + ')', 'bad'));
+                return;
+            }
+            const statuses = {
+                ready: [t('静态通过', 'Static pass'), 'good'], warning: [t('有调整', 'Warning'), 'warn'],
+                blocked: [t('受阻', 'Blocked'), 'bad'], 'nodes-only': [t('仅节点', 'Nodes only'), 'muted']
+            };
+            const summary = box('row');
+            for (const [status, [name, cls]] of Object.entries(statuses)) {
+                const count = report.targets.filter(target => target.status === status).length;
+                summary.append(el('span', 'pill ' + cls, name + ' ' + count));
+            }
+            result.append(box('bar', title(t('客户端能力矩阵', 'Client compatibility')), summary),
+                note(t('组 / 规则 / 覆盖层 / 前置规则', 'Groups / rules / override layers / prepended rules') + ' · ' +
+                    counts(report.group_count, report.rule_count, report.override_layers, report.prepended_rules)),
+                note(t('展开客户端查看详情。组和规则从 0 编号。规则按计划的获取方式统计，最终写出形式可能不同。',
+                    'Expand a client for details. Group and rule indexes start at 0. Rule counts show planned acquisition. Output formats may differ.')));
+            const headings = [t('客户端', 'Client'), t('状态', 'Status'), t('来源处理', 'Delivery'),
+                t('组 · 原生 / 映射 / 跳过', 'Groups · native / mapped / skipped'),
+                t('规则获取 · 内联 / 客户端 / 服务端', 'Rule inputs · inline / client / server'), t('原因', 'Reason')];
+            const rows = el('tbody', '');
+            for (const target of report.targets) {
+                const [name, cls] = owns(statuses, target.status) ? statuses[target.status] : [text(target.status), ''];
+                const g = target.groups, r = target.rules;
+                const details = el('tr', 'detail');
+                details.hidden = true;
+                const toggle = button(target.label, () => {
+                    details.hidden = !details.hidden;
+                    toggle.setAttribute('aria-expanded', !details.hidden);
+                    toggle.firstChild.replaceWith(icon(details.hidden ? 'right' : 'down'));
+                    if (!details.hidden && !details.childNodes.length) {
+                        const cell = el('td', '', targetDetails(target));
+                        cell.colSpan = headings.length;
+                        details.append(cell);
+                    }
+                }, 'quiet', 'right');
+                toggle.setAttribute('aria-expanded', false);
+                const notes = [target.reason, target.fallback].filter(Boolean).map(explain);
+                if (Number.isInteger(target.group_index)) notes.unshift(t('组 #', 'Group #') + target.group_index);
+                if (Number.isInteger(target.rule_index)) notes.unshift(t('规则 #', 'Rule #') + target.rule_index);
+                if (g.adjusted_probes) notes.push(t('调整探测 ', 'Adjusted probes ') + g.adjusted_probes);
+                const reasons = notes.join(' · ');
+                rows.append(el('tr', '', el('td', '', toggle), el('td', 'status ' + cls, name),
+                    el('td', 'extra', target.delivery), el('td', 'extra', counts(g.native, g.mapped, g.skipped)),
+                    el('td', 'extra', counts(r.inline, r.client, r.server)), el('td', 'note', reasons)), details);
+            }
+            result.append(el('table', 'check-table', el('thead', '', el('tr', '', ...headings.map(h => el('th', '', h)))), rows));
+        }
+
+        function targetDetails(target) {
+            const g = target.groups, r = target.rules;
+            const panel = box('stack', box('facts',
+                note(t('解析器', 'Parser') + ' · ' + target.parser),
+                note(t('来源处理', 'Delivery') + ' · ' + target.delivery),
+                note(t('远程 / 本地来源', 'Remote / local sources') + ' · ' + counts(target.remote_sources, target.local_sources)),
+                note(t('原生 / 映射 / 跳过组', 'Native / mapped / skipped') + ' · ' + counts(g.native, g.mapped, g.skipped)),
+                note(t('探测调整', 'Adjusted probes') + ' · ' + g.adjusted_probes),
+                note(t('规则获取 · 内联 / 客户端 / 服务端', 'Rule inputs · inline / client / server') + ' · ' + counts(r.inline, r.client, r.server))));
+            if (target.reason || target.fallback)
+                panel.append(note([target.reason, target.fallback].filter(Boolean).join(' · ')));
+            if (target.group_details?.length) {
+                panel.append(sub(t('组明细（按输入编号）', 'Groups by input index')));
+                for (const item of target.group_details)
+                    panel.append(box('row', pill('#' + item.index), item.input_type, '→', item.planned_type || '—', pill(item.action),
+                        item.probe_adjusted ? note(t('调整探测', 'Probe adjusted'), 'warn') : null));
+                if (target.group_details.length < report.group_count)
+                    panel.append(note(t('仅显示前 ', 'Showing first ') + target.group_details.length + t(' 组', ' groups')));
+            }
+            return panel;
+        }
+        replaceDocument(example(false));
+    })();
+    </script>
+</body>
+</html>

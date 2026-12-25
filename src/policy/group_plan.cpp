@@ -56,34 +56,34 @@ GroupPlanResult planDocumentGroups(const std::shared_ptr<const PolicyDocument> &
     const auto &group = groups[index].config;
     const auto &members = groups[index].members;
     if (kind == TargetKind::SingBox && singbox_clash_modes && group.Name == "GLOBAL")
-      return {Error::GlobalConflict, nullptr};
+      return {Error::GlobalConflict, nullptr, index};
     auto projection = projectGroup(kind, group.Type, version);
     projection.name_overridden = groups[index].name_overridden;
     if (projection.action == GroupAction::Skip || projection.action == GroupAction::Reject) {
       if (limits.reject_unsupported_groups)
-        return {Error::UnsupportedType, nullptr};
+        return {Error::UnsupportedType, nullptr, index};
       skipped[index] = true;
       ++changes.skipped;
       continue;
     }
     if (projection.action == GroupAction::Mapped) {
       if (limits.reject_approximate)
-        return {Error::MappingDisallowed, nullptr};
+        return {Error::MappingDisallowed, nullptr, index};
       ++changes.mapped;
     }
     projection.adjusted_probe = losesProbeOptions(kind, group);
     if (projection.adjusted_probe) {
       if (limits.reject_approximate)
-        return {Error::ProbeLoss, nullptr};
+        return {Error::ProbeLoss, nullptr, index};
       ++changes.adjusted_probes;
     }
     for (const auto &member : members) {
       if (member.kind != SelectorKind::Literal)
         continue;
       if (kind == TargetKind::Mellow)
-        return {Error::EndpointReference, nullptr};
+        return {Error::EndpointReference, nullptr, index};
       if (kind == TargetKind::SingBox && member.literalValue() == "REJECT")
-        return {Error::RejectMember, nullptr};
+        return {Error::RejectMember, nullptr, index};
     }
     selected.push_back({group, projection, members, index});
   }
@@ -96,15 +96,17 @@ GroupPlanResult planDocumentGroups(const std::shared_ptr<const PolicyDocument> &
     for (const auto &entry : selected)
       for (const size_t destination : groups[entry.input_index].references)
         if (skipped[destination])
-          return {Error::DanglingReference, nullptr};
-    for (const auto &rule : document->rules)
+          return {Error::DanglingReference, nullptr, entry.input_index};
+    for (size_t i = 0; i < document->rules.size(); ++i) {
+      const auto &rule = document->rules[i];
       if (rule.group_index && skipped[*rule.group_index])
-        return {Error::DanglingReference, nullptr};
+        return {Error::DanglingReference, nullptr, std::nullopt, i};
+    }
   }
   if (kind == TargetKind::SingBox)
-    for (const auto &rule : document->rules)
-      if (rule.group == "REJECT")
-        return {Error::RejectDestination, nullptr};
+    for (size_t i = 0; i < document->rules.size(); ++i)
+      if (document->rules[i].group == "REJECT")
+        return {Error::RejectDestination, nullptr, std::nullopt, i};
 
   return {Error::None,
           std::make_shared<const GroupPlan>(document, std::move(selected), changes)};

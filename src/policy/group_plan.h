@@ -3,6 +3,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string_view>
 #include <unordered_set>
 
@@ -72,6 +73,8 @@ enum class GroupPlanError {
 struct GroupPlanResult {
   GroupPlanError error;
   std::shared_ptr<const GroupPlan> groups;
+  std::optional<size_t> group_index = std::nullopt;
+  std::optional<size_t> rule_index = std::nullopt;
 };
 
 GroupPlanResult planDocumentGroups(const std::shared_ptr<const PolicyDocument> &document,

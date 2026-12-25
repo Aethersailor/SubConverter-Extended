@@ -74,12 +74,14 @@ public:
   PolicyReadStatus read(const std::string &root_path, const std::string &content,
                         size_t max_rulesets, PolicyDocument &result);
   const PolicyOverrides &pending() const { return layers_.back(); }
+  const char *error() const noexcept { return error_; }
 
 private:
   std::vector<PolicyOverrides> layers_;
   size_t bytes_ = 0;
   size_t nodes_ = 0;
   size_t prepended_ = 0;
+  const char *error_ = "invalid-policy";
 };
 
 // Parse the explicit sce/v1 dialect without issuing requests or invoking

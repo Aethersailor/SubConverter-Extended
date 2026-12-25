@@ -50,39 +50,47 @@ ExternalConfigLoadResult loadExternalPolicy(const std::string &path, FetchContex
   }
 }
 
-static std::string groupPlanError(GroupPlanError error) {
+static PolicyIssue groupPlanError(GroupPlanError error) {
   switch (error) {
   case GroupPlanError::None:
     return {};
   case GroupPlanError::GlobalConflict:
-    return "The generated sing-box GLOBAL group already uses this name.\n"
-           "组名与自动生成的 sing-box GLOBAL 组冲突。";
+    return {"global-conflict",
+            "The generated sing-box GLOBAL group already uses this name.\n"
+            "组名与自动生成的 sing-box GLOBAL 组冲突。"};
   case GroupPlanError::UnsupportedType:
-    return "An unsupported policy group cannot be exported to this target.\n"
-           "目标客户端不支持策略中的组类型。";
+    return {"unsupported-group",
+            "An unsupported policy group cannot be exported to this target.\n"
+            "目标客户端不支持策略中的组类型。"};
   case GroupPlanError::MappingDisallowed:
-    return "This policy disallows the required group type mapping.\n"
-           "此策略禁止目标客户端所需的策略组兼容映射。";
+    return {"mapping-disallowed",
+            "This policy disallows the required group type mapping.\n"
+            "此策略禁止目标客户端所需的策略组兼容映射。"};
   case GroupPlanError::ProbeLoss:
-    return "The target cannot preserve the required group probe settings.\n"
-           "目标客户端不能完整保留策略组的探测设置。";
+    return {"probe-loss",
+            "The target cannot preserve the required group probe settings.\n"
+            "目标客户端不能完整保留策略组的探测设置。"};
   case GroupPlanError::EndpointReference:
-    return "Mellow cannot preserve references in endpoint groups.\n"
-           "Mellow 端点组不支持引用策略组或内置动作。";
+    return {"endpoint-reference",
+            "Mellow cannot preserve references in endpoint groups.\n"
+            "Mellow 端点组不支持引用策略组或内置动作。"};
   case GroupPlanError::RejectMember:
-    return "REJECT is not a selectable sing-box outbound.\n"
-           "REJECT 不是可选择的 sing-box 出站。";
+    return {"reject-member",
+            "REJECT is not a selectable sing-box outbound.\n"
+            "REJECT 不是可选择的 sing-box 出站。"};
   case GroupPlanError::DanglingReference:
-    return "Skipping unsupported groups would leave an invalid policy.\n"
-           "跳过不支持的策略组后，策略将为空或含有无效引用。";
+    return {"dangling-reference",
+            "Skipping unsupported groups would leave an invalid policy.\n"
+            "跳过不支持的策略组后，策略将为空或含有无效引用。"};
   case GroupPlanError::RejectDestination:
-    return "REJECT is not a sing-box route destination.\n"
-           "REJECT 不是可引用的 sing-box 路由出站。";
+    return {"reject-destination",
+            "REJECT is not a sing-box route destination.\n"
+            "REJECT 不是可引用的 sing-box 路由出站。"};
   }
   return {};
 }
 
-std::string applyPolicyDocument(const PolicyDocument &document,
+PolicyIssue applyPolicyDocument(const PolicyDocument &document,
                                 const Settings &settings, ParsedSubRequest &request,
                                 EffectiveSubPolicy &policy, PolicyResources &resources) {
   const auto &limits = document.requirements;
@@ -90,8 +98,9 @@ std::string applyPolicyDocument(const PolicyDocument &document,
   const auto *options = document.targetFor(target.client.kind);
   if (options) {
     if (options->minimum_version && target.version < options->minimum_version)
-      return "The requested client version is below the policy minimum.\n"
-             "客户端版本低于策略要求的最低版本。";
+      return {"minimum-version",
+            "The requested client version is below the policy minimum.\n"
+            "客户端版本低于策略要求的最低版本。"};
     policy.prefer_native = options->prefer_native;
     if (!options->health_url.empty()) {
       policy.generator.provider_health_check_url = options->health_url;
@@ -106,10 +115,11 @@ std::string applyPolicyDocument(const PolicyDocument &document,
   if (limits.deny_subscription_fetch &&
       (import_lines::hasMarker(request.url) ||
        (request.enable_insert.get(false) && import_lines::hasMarker(settings.insertUrls))))
-    return "Subscription imports are disabled by this policy.\n"
-           "此策略禁止后端导入订阅来源。";
+    return {"subscription-fetch-denied",
+            "Subscription imports are disabled by this policy.\n"
+            "此策略禁止后端导入订阅来源。"};
 
-  if (limits.deny_subscription_fetch) {
+  if (limits.deny_subscription_fetch || settings.generatorMode) {
     // A base can use Inja's fetch callback. Keep private subscription inputs
     // out of both its request variables and the derived request._args.
     for (const char *key : {"url", "config", "profile_data", "provider_headers"})
@@ -118,8 +128,9 @@ std::string applyPolicyDocument(const PolicyDocument &document,
   const auto kind = target.client.kind;
   if (target.policy.target.nodelist &&
       (kind == TargetKind::Stash || kind == TargetKind::Mellow))
-    return "This policy target does not support list output.\n"
-           "该策略目标不支持仅输出节点列表。";
+    return {"list-unsupported",
+            "This policy target does not support list output.\n"
+            "该策略目标不支持仅输出节点列表。"};
   policy.configured_rule_count = document.rules.size();
   if (target.client.simpleSubscription() || target.policy.target.nodelist) {
     if (!policy.groups)
@@ -137,8 +148,12 @@ std::string applyPolicyDocument(const PolicyDocument &document,
   if (!policy.groups) {
     auto result = planDocumentGroups(policy.document, kind, target.version,
                                      settings.singBoxAddClashModes);
-    if (result.error != GroupPlanError::None)
-      return groupPlanError(result.error);
+    if (result.error != GroupPlanError::None) {
+      auto issue = groupPlanError(result.error);
+      issue.group_index = result.group_index;
+      issue.rule_index = result.rule_index;
+      return issue;
+    }
     policy.groups = std::move(result.groups);
   }
 

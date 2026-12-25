@@ -150,9 +150,7 @@ std::string resolveRuleResources(
     const auto &path = rule.source;
     if (rule.isInline() || isLink(path) || startsWith(path, "data:"))
       continue;
-    if (plan.structured && isClashRuleset(rule.type()) &&
-        (mode == RulesetRefreshMode::PreferClashProviders ||
-         mode == RulesetRefreshMode::PreferClashClassicalProviders)) {
+    if (plan.structured && requiresLocalExpansion(rule.type(), mode)) {
       response.status_code = 400;
       return "Local Clash rule sources require inline expansion (expand=true).\n"
              "本地 Clash 格式的规则集需要使用 expand=true 内联展开。";

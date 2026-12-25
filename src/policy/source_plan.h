@@ -44,6 +44,8 @@ struct SourceDeliveryPlan {
 
 SourceDeliveryPlan planSources(const TargetPlan &target, const GroupPlan &groups,
                                SourcePlanOptions options);
+SourceDeliveryPlan planSources(const TargetPlan &target, const GroupPlan &groups,
+                               SourcePlanOptions options, SourceCatalog sources);
 
 enum class SourceError {
   None,

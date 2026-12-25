@@ -3,11 +3,14 @@
 #include <algorithm>
 #include <cstdio>
 #include <ctime>
+#include <memory>
 #include <utility>
 
 #include "multithread.h"
 #include "parser/subscription_userinfo.h"
 #include "settings.h"
+#include "settings_view.h"
+#include "subscription_route.h"
 #include "utils/file.h"
 #include "utils/ini_reader/ini_reader.h"
 #include "utils/logger.h"
@@ -18,18 +21,40 @@
 
 namespace {
 
-bool loadGeneratorProfile(const std::string &paths, string_multimap &arguments) {
+bool validPolicyOptions(const INIReader &ini, const std::string &section) {
+  const auto *items = ini.section_items(section);
+  if (!items)
+    return false;
+  // Inspect every occurrence, including options on a profile wrapper. A
+  // diagnostic body or a direct download must never replace a configuration.
+  for (const auto &[key, value] : *items) {
+    if (key == "profile_data" || key == "upload_path" ||
+        ((key == "direct" || key == "upload" || key == "explain") &&
+         value != "false" && value != "0")) {
+      writeLog(LOG_LEVEL_ERROR, "--gen-policy 不支持此选项：" + key);
+      return false;
+    }
+  }
+  return true;
+}
+
+bool loadGeneratorProfile(const std::string &paths, string_multimap &arguments,
+                          bool policy) {
   const auto profiles = split(paths, "|");
   for (size_t i = 0; i < profiles.size(); ++i) {
     INIReader ini;
     if (ini.parse(fileGet(profiles[i], true)) != INIREADER_EXCEPTION_NONE ||
         !ini.section_exist("Profile")) {
+      if (policy)
+        return false;
       writeLog(i == 0 ? LOG_LEVEL_ERROR : LOG_LEVEL_WARNING,
                "无法读取生成配置档：" + profiles[i]);
       if (i == 0)
         return false;
       continue;
     }
+    if (policy && !validPolicyOptions(ini, "Profile"))
+      return false;
     // Only the first profile supplies options. The rest contribute URLs.
     if (i == 0) {
       ini.get_items("Profile", arguments);
@@ -40,8 +65,11 @@ bool loadGeneratorProfile(const std::string &paths, string_multimap &arguments) 
       continue;
     }
     auto url = ini.get("Profile", "url");
-    if (url.empty())
+    if (url.empty()) {
+      if (policy)
+        return false;
       continue;
+    }
     auto first = arguments.find("url");
     if (first == arguments.end())
       arguments.emplace("url", std::move(url));
@@ -93,9 +121,7 @@ std::string subInfoToMessage(const std::string &subinfo) {
   return retdata;
 }
 
-} // namespace
-
-int simpleGenerator() {
+int generateArtifacts(bool policy) {
   writeLog(LOG_LEVEL_INFO, "正在读取生成器配置...");
   const std::string config = fileGet("generate.ini");
   if (config.empty()) {
@@ -112,6 +138,10 @@ int simpleGenerator() {
   writeLog(LOG_LEVEL_INFO, "生成器配置读取完成。\n");
 
   string_array sections = ini.get_section_names();
+  if (policy && sections.empty()) {
+    writeLog(LOG_LEVEL_ERROR, "生成器配置中没有生成项。");
+    return -2;
+  }
   // Validate the entire selection before replacing any output files.
   // A later misspelled section must not leave a partially updated batch.
   if (!global.generateProfiles.empty()) {
@@ -141,6 +171,10 @@ int simpleGenerator() {
       failed = true;
       continue;
     }
+    if (policy && !validPolicyOptions(ini, x)) {
+      failed = true;
+      continue;
+    }
     const bool profile = ini.item_exist("profile");
     const bool direct = !profile && ini.get_bool("direct");
     std::string content;
@@ -155,7 +189,7 @@ int simpleGenerator() {
     } else {
       Request request;
       if (profile) {
-        if (!loadGeneratorProfile(ini.get("profile"), request.argument)) {
+        if (!loadGeneratorProfile(ini.get("profile"), request.argument, policy)) {
           writeLog(LOG_LEVEL_ERROR, "生成项 '" + x + "' 无法加载配置档。");
           failed = true;
           continue;
@@ -165,9 +199,23 @@ int simpleGenerator() {
         request.argument.erase("path");
       }
       request.argument.emplace("expand", "true");
-      content = subconverter(request, response);
+      if (policy) {
+        request.url = subscription::kPolicyRoute;
+        try {
+          content = subconverter(request, response);
+        } catch (...) {
+          // Parser exceptions can include untrusted input.
+          writeLog(LOG_LEVEL_ERROR, "生成项 '" + x + "' 转换异常，保留原文件。");
+          failed = true;
+          continue;
+        }
+      } else {
+        content = subconverter(request, response);
+      }
       if (response.status_code != 200) {
-        writeLog(LOG_LEVEL_ERROR, "生成项 '" + x + "' 生成失败！原因：" + content);
+        writeLog(LOG_LEVEL_ERROR, "生成项 '" + x + "' 生成失败！" +
+                     (policy ? "status=" + std::to_string(response.status_code)
+                             : "原因：" + content));
         failed = true;
         continue;
       }
@@ -192,7 +240,7 @@ int simpleGenerator() {
     if (direct)
       continue;
     const auto iter = response.headers.find("Subscription-UserInfo");
-    if (iter != response.headers.end())
+    if (!policy && iter != response.headers.end())
       writeLog(LOG_LEVEL_INFO,
                "生成项 '" + x + "' 的用户信息：" + subInfoToMessage(iter->second));
     writeLog(LOG_LEVEL_INFO, "生成项 '" + x + "' 生成成功！\n");
@@ -203,4 +251,17 @@ int simpleGenerator() {
   }
   writeLog(LOG_LEVEL_INFO, "所有生成项已生成，正在退出...");
   return 0;
+}
+
+} // namespace
+
+int simpleGenerator() { return generateArtifacts(false); }
+
+int simplePolicyGenerator() {
+  // Keep the CLI request out of Surge/Surfboard update URLs, even when
+  // write_managed_config is enabled in the shared HTTP preferences.
+  auto settings = std::make_shared<Settings>(*captureEffectiveSettingsSnapshot());
+  settings->writeManagedConfig = false;
+  ScopedSettingsView scope(std::move(settings));
+  return generateArtifacts(true);
 }

@@ -91,13 +91,13 @@ std::string buildExternalConfigFetchPlan(
     if (config.document) {
       selected.emplace();
       policy.document = config.document;
-      auto error = applyPolicyDocument(*config.document, settings, parsed,
-                                       policy, *selected);
-      if (!error.empty()) {
+      const auto issue = applyPolicyDocument(*config.document, settings, parsed,
+                                              policy, *selected);
+      if (issue.code) {
         response.status_code = 400;
         response.headers["Cache-Control"] = "private, no-store";
       }
-      return error;
+      return issue.message;
     }
     selected = adapter.apply(config, context);
     return {};

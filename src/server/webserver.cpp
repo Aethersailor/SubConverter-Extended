@@ -214,11 +214,15 @@ std::size_t forceMaxRequestBodyLimit(uint64_t transport_active_bytes,
       body_bytes, std::min<uint64_t>(compatibility_limit, SIZE_MAX)));
 }
 
+std::string httpTargetPath(std::string_view target) {
+  return decodeTargetComponent(target.substr(0, target.find_first_of("?#")), false);
+}
+
 void parseHttpTarget(std::string_view target, std::string &path,
                      string_multimap &arguments) {
   target = target.substr(0, target.find('#'));
   const auto separator = target.find('?');
-  path = decodeTargetComponent(target.substr(0, separator), false);
+  path = httpTargetPath(target);
   if (separator == std::string_view::npos)
     return;
 

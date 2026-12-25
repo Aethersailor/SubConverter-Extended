@@ -7,6 +7,7 @@
 #include <unordered_map>
 
 #include "external_rules.h"
+#include "policy/provider_filter.h"
 #include "generator/config/clash_proxy.h"
 #include "generator/config/clash_group_defaults.h"
 #include "generator/config/clash_export.h"
@@ -1017,56 +1018,26 @@ std::string dumpClashList(std::vector<Proxy> &nodes, bool clashR,
   });
 }
 
-// A Mihomo group has one filter for every provider in its use list. Preserve
-// the union of compatible selectors, and reject a lossy cross-provider merge.
 static bool addPolicyProviders(YAML::Node &group, const GroupSelectors &selectors,
                                const std::vector<ProxyProvider> &providers,
                                bool has_local_members) {
-  std::vector<std::string_view> filters;
-  std::vector<std::string_view> selected;
-  std::unordered_set<std::string_view> seen;
+  using Filter = subscription::ProviderFilter;
+  Filter filter(selectors);
   for (const auto &provider : providers) {
-    selected.clear();
-    seen.clear();
-    for (const auto &selector : selectors) {
-      if (matchesRemoteSource(selector, provider.groupId, provider.tag) &&
-          seen.insert(selector.remarkPattern()).second)
-        selected.emplace_back(selector.remarkPattern());
-    }
-    if (selected.empty())
+    const auto match = filter.add(provider.groupId, provider.tag);
+    if (match == Filter::Match::None)
       continue;
-    if (filters.empty()) {
-      filters = selected;
-    } else if (filters.size() != seen.size() ||
-               !std::all_of(filters.begin(), filters.end(),
-                            [&](auto pattern) { return seen.contains(pattern); })) {
+    if (match == Filter::Match::Incompatible)
       return false;
-    }
-    // Provider names do not appear in the node/group working estimate.
-    // Charge just the actual references before allocating their YAML nodes.
     reserveBoundedOutputBytes(512 + 4 * provider.name.size());
     group["use"].push_back(buildYamlString(provider.name));
   }
-  if (filters.empty())
+  if (filter.empty())
     return has_local_members;
-  if (filters.size() == 1) {
-    group["filter"] = buildYamlString(std::string(filters.front()));
-    return true;
-  }
-  std::string combined;
-  for (const auto &filter : filters) {
-    // Combining captures can change the numbering of a backreference.
-    if (regFind(std::string(filter), R"((?:^|[^\\])(?:\\\\)*\\(?:[1-9]|g|k))"))
-      return false;
-    if (!combined.empty())
-      combined += '|';
-    combined += "(?:";
-    combined += filter;
-    combined += ')';
-  }
-  if (!regValid(combined))
+  const auto pattern = filter.pattern();
+  if (!pattern)
     return false;
-  group["filter"] = combined;
+  group["filter"] = buildYamlString(*pattern);
   return true;
 }
 

@@ -597,12 +597,19 @@ void BeastSession::onHeader(beast::error_code error, std::size_t) {
       started_at_ +
           std::chrono::milliseconds(state_->args->request_deadline_ms));
   const auto &incoming = parser_->get();
+  auto body_limit = state_->request_body_limit;
+  if (incoming.method() == http::verb::post &&
+      httpTargetPath({incoming.target().data(), incoming.target().size()}) ==
+          subscription::kAnalyzeRoute) {
+    body_limit = std::min(body_limit, subscription::kMaxAnalysisBytes);
+    parser_->body_limit(body_limit);
+  }
   const uint64_t expected_body = parser_->content_length()
                                      ? *parser_->content_length()
                                      : (parser_->chunked()
-                                            ? state_->request_body_limit
+                                            ? body_limit
                                             : 0);
-  if (expected_body > state_->request_body_limit) {
+  if (expected_body > body_limit) {
     context_->suggestFailure(RequestFailureAttribution::User);
     context_->recordAdmissionOnce(RequestContext::Clock::now());
     writeImmediateError(http::status::payload_too_large,
@@ -907,14 +914,18 @@ void BeastSession::process() {
     request.client_address = client_ip::parseAddress(request.remote_addr);
     request.context = context_;
     if (request.url == "/healthz" || request.url == "/version" ||
-        request.url == "/inspect")
+        request.url == "/inspect" || request.url == subscription::kEditorRoute)
       context_->setCostClass(RequestCostClass::Low);
+    else if (request.url == subscription::kAnalyzeRoute)
+      context_->setCostClass(RequestCostClass::High);
     else if (request.url == "/getruleset")
       context_->setCostClass(RequestCostClass::Medium);
     auto settings = captureSettingsSnapshot();
     ScopedSettingsView settings_scope(settings);
     // An existing alias owns this optional path, also after a settings reload.
-    const bool policy_alias = request.url == subscription::kPolicyRoute &&
+    const bool policy_alias = (request.url == subscription::kPolicyRoute ||
+                               request.url == subscription::kEditorRoute ||
+                               request.url == subscription::kAnalyzeRoute) &&
                               settings->aliases.contains(request.url);
     const auto &policy = settings->dashboardClientIpPolicy;
     const char *client_header =

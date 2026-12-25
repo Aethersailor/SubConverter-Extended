@@ -19,6 +19,7 @@ void refreshRulesets(RulesetConfigs &ruleset_list,
                          nullptr);
 bool readConf();
 int simpleGenerator();
+int simplePolicyGenerator();
 std::string convertRuleset(const std::string &content, int type);
 
 std::string getRuleset(RESPONSE_CALLBACK_ARGS);

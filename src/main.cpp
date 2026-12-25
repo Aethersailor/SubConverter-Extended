@@ -8,6 +8,7 @@
 #include <iostream>
 #include <rapidjson/stringbuffer.h>
 #include <string>
+#include <string_view>
 #include <unistd.h>
 
 #include <dirent.h>
@@ -21,6 +22,7 @@
 #include "handler/conversion_service.h"
 #include "handler/dashboard_page.h"
 #include "handler/inspect_page.h"
+#include "handler/policy_analysis.h"
 #include "handler/interfaces.h"
 #include "handler/multithread.h"
 #include "handler/settings.h"
@@ -116,6 +118,41 @@ LogRedirectResult redirectStderrToAppendFile(const char *path) {
   return {true, "none", 0};
 }
 
+// Legacy invocation accepts unknown switches. For policy generation, reject
+// ambiguous selections before creating preferences, opening logs or writing files.
+static bool validPolicyArguments(int argc, char *argv[]) {
+  bool mode = false, file = false, log = false, artifact = false;
+  for (int i = 1; i < argc; ++i) {
+    const std::string_view key(argv[i]);
+    if (key == "--gen-policy" && !mode) {
+      mode = true;
+      continue;
+    }
+    if ((key == "-f" || key == "--file") && !file)
+      file = true;
+    else if ((key == "-l" || key == "--log") && !log)
+      log = true;
+    else if (key == "--artifact" && !artifact)
+      artifact = true;
+    else
+      return false;
+    if (++i == argc || argv[i][0] == '-' || trimWhitespace(argv[i], true, true).empty())
+      return false;
+    if (key == "--artifact") {
+      std::string_view names(argv[i]);
+      for (;;) {
+        const auto end = names.find(',');
+        if (names.substr(0, end).find_first_not_of(" \t\n\r\f\v") == std::string_view::npos)
+          return false;
+        if (end == std::string_view::npos)
+          break;
+        names.remove_prefix(end + 1);
+      }
+    }
+  }
+  return mode;
+}
+
 void chkArg(int argc, char *argv[]) {
   for (int i = 1; i < argc; i++) {
     if (strcmp(argv[i], "-cfw") == 0) {
@@ -124,7 +161,8 @@ void chkArg(int argc, char *argv[]) {
     } else if (strcmp(argv[i], "-f") == 0 || strcmp(argv[i], "--file") == 0) {
       if (i < argc - 1)
         global.prefPath.assign(argv[++i]);
-    } else if (strcmp(argv[i], "-g") == 0 || strcmp(argv[i], "--gen") == 0) {
+    } else if (strcmp(argv[i], "-g") == 0 || strcmp(argv[i], "--gen") == 0 ||
+               strcmp(argv[i], "--gen-policy") == 0) {
       global.generatorMode = true;
     } else if (strcmp(argv[i], "--artifact") == 0) {
       if (i < argc - 1)
@@ -252,6 +290,28 @@ std::string publishRuntimeState() {
 }
 
 int main(int argc, char *argv[]) {
+  bool policy_generator = false;
+  for (int i = 1; i < argc; ++i) {
+    const std::string_view arg(argv[i]);
+    if (arg == "--gen-policy" || arg.starts_with("--gen-policy="))
+      policy_generator = true;
+    if ((arg == "--analyze-policy" && i != 1) || arg.starts_with("--analyze-policy=")) {
+      std::cerr << "Usage: subconverter --analyze-policy [--json] < input\n";
+      return 2;
+    }
+  }
+  if (policy_generator && !validPolicyArguments(argc, argv)) {
+    std::cerr << "Usage: subconverter --gen-policy [-f PREF] [--artifact NAME[,NAME]] [-l LOG]\n";
+    return 2;
+  }
+  // Analyze stdin without changing directories, writing preferences,
+  // initializing network workers or loading the operator's subscriptions.
+  if (argc >= 2 && strcmp(argv[1], "--analyze-policy") == 0) {
+    if (argc == 2 || (argc == 3 && strcmp(argv[2], "--json") == 0))
+      return subscription::analyzePolicyStdin(argc == 3);
+    std::cerr << "Usage: subconverter --analyze-policy [--json] < input\n";
+    return 2;
+  }
 #ifdef _WIN32
   const UINT original_console_output_code_page = GetConsoleOutputCP();
   const bool console_output_code_page_changed =
@@ -338,14 +398,14 @@ int main(int argc, char *argv[]) {
   if (!commitRuntimeCoordinator())
     return 1;
   statistics::initialize();
-  if (!global.updateRulesetOnRequest)
+  if (!policy_generator && !global.updateRulesetOnRequest)
     refreshRulesets(global.customRulesets, global.rulesetsContent);
   startResourceControlRuntime();
 
   publishSettingsSnapshot(std::make_shared<const Settings>(global));
 
   if (global.generatorMode)
-    return simpleGenerator();
+    return policy_generator ? simplePolicyGenerator() : simpleGenerator();
 
   webServer.append_response("GET", "/version/favicon-dark.svg",
                             "image/svg+xml; charset=utf-8",
@@ -358,6 +418,10 @@ int main(int argc, char *argv[]) {
                             version_page::page);
   webServer.append_response("GET", "/inspect", "text/html; charset=utf-8",
                             inspect_page::page);
+  webServer.append_response("GET", subscription::kEditorRoute,
+                            "text/html; charset=utf-8", subscription::policyEditor);
+  webServer.append_response("POST", subscription::kAnalyzeRoute,
+                            "application/json; charset=utf-8", subscription::analyzePolicy);
   if (global.statisticsEnabled) {
     webServer.append_response(
         "GET", "/dashboard", "text/html; charset=utf-8",

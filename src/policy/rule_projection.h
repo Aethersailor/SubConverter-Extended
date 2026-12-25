@@ -1,7 +1,7 @@
 #ifndef SUBCONVERTER_POLICY_RULE_PROJECTION_H
 #define SUBCONVERTER_POLICY_RULE_PROJECTION_H
 
-#include "config/ruleset.h"
+#include "policy/rule_spec.h"
 #include "policy/target_kind.h"
 
 namespace subscription {
@@ -21,6 +21,12 @@ constexpr const char *clashRulesetBehavior(ruleset_type type) {
 
 constexpr bool isClashRuleset(ruleset_type type) {
   return clashRulesetBehavior(type) != nullptr;
+}
+
+constexpr bool requiresLocalExpansion(ruleset_type type, RulesetRefreshMode mode) {
+  return isClashRuleset(type) &&
+         (mode == RulesetRefreshMode::PreferClashProviders ||
+          mode == RulesetRefreshMode::PreferClashClassicalProviders);
 }
 
 // Literal [] rules bypass path resolution and ruleset conversion.

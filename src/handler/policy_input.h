@@ -15,7 +15,14 @@ std::string readLocalPolicy(const std::string &path, FetchContext context);
 ExternalConfigLoadResult loadExternalPolicy(const std::string &path, FetchContext context,
                                            const Settings &settings, ExternalConfig &config);
 
-std::string applyPolicyDocument(const PolicyDocument &document,
+struct PolicyIssue {
+  const char *code = nullptr;
+  const char *message = "";
+  std::optional<size_t> group_index = std::nullopt;
+  std::optional<size_t> rule_index = std::nullopt;
+};
+
+PolicyIssue applyPolicyDocument(const PolicyDocument &document,
                                 const Settings &settings, ParsedSubRequest &request,
                                 EffectiveSubPolicy &policy, PolicyResources &resources);
 

@@ -44,6 +44,10 @@ static constexpr std::array<TargetDescriptor, 22> kTargetDescriptors = {{
     singleLink("mixed", "Standard Subscription", SingleLinkType::Mixed),
 }};
 
+std::span<const TargetDescriptor> targetDescriptors() {
+  return kTargetDescriptors;
+}
+
 const TargetDescriptor *findTargetDescriptor(const std::string &name) {
   const auto found =
       std::find_if(kTargetDescriptors.begin(), kTargetDescriptors.end(),

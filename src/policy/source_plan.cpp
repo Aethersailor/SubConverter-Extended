@@ -391,9 +391,15 @@ static const char *namedRemoteFallbackReason(
 // original spellings for imports and the legacy provider-prefix rules.
 SourceDeliveryPlan planSources(const TargetPlan &target, const GroupPlan &groups,
                                SourcePlanOptions options) {
+  return planSources(target, groups, options,
+                     classifySources(target.sources, target.client.remote_subscription_mode));
+}
+
+SourceDeliveryPlan planSources(const TargetPlan &target, const GroupPlan &groups,
+                               SourcePlanOptions options, SourceCatalog sources) {
   SourceDeliveryPlan plan;
   const auto mode = target.client.remote_subscription_mode;
-  plan.sources = classifySources(target.sources, mode);
+  plan.sources = std::move(sources);
   plan.native_target = target.client.nativeRemote();
   if (target.policy.target.nodelist || !target.policy.spec.prefer_native) {
     plan.reason = target.policy.target.nodelist ? "list-mode" : "disabled-by-policy";

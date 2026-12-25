@@ -554,7 +554,11 @@ SubStageResponse dispatchTargetGenerator(
   const FetchContext base_context = fetch_plan.base_fetch_context;
   std::string base_content;
   std::string &output = generation.output;
+  const bool structured = parsed.dialect == ConfigDialect::Policy;
+  const bool verify_rules = structured && settings.generatorMode && !ruleset_content.empty();
   auto &outcomes = parsed.explain.policy_outcomes;
+  if (verify_rules && !outcomes)
+    outcomes = std::make_unique<PolicyOutcomes>();
   if (outcomes) {
     const size_t groups = policy.groups->structured() ? policy.document->groups.size() : 0;
     reserveBoundedOutputBytes(groups * sizeof(GroupOutcome) +
@@ -567,7 +571,6 @@ SubStageResponse dispatchTargetGenerator(
   std::vector<RulesetContent> dummy_ruleset;
   // The async flow supplies an already rendered base. Rendering it twice
   // could reinterpret template syntax introduced by a substitution.
-  const bool structured = parsed.dialect == ConfigDialect::Policy;
   auto renderBase = [&]() {
     if (structured && ext.nodelist && !client.ssSub())
       return 0;
@@ -861,6 +864,15 @@ SubStageResponse dispatchTargetGenerator(
     }
   }
 
+  // A partial result must not replace a working local artifact. Count
+  // actual output paths, including client-managed rules with no local data.
+  if (verify_rules &&
+      std::any_of(outcomes->rules.begin(), outcomes->rules.end(), [](const auto &rule) {
+        return !(rule.inline_rule || rule.expanded || rule.direct || rule.managed);
+      })) {
+    response.status_code = 400;
+    return {true, "A policy rule source produced no output.\n策略规则来源未产生输出。"};
+  }
   if (structured && output.empty()) {
     response.status_code = 400;
     return {true, "Policy generation produced no configuration.\n策略生成结果为空。"};

@@ -124,6 +124,7 @@ const responseRoute *findResponseRoute(
     const std::string &path) noexcept;
 std::string invokeResponseRoute(const responseRoute &route, Request &request,
                                 Response &response);
+std::string httpTargetPath(std::string_view target);
 void parseHttpTarget(std::string_view target, std::string &path,
                      string_multimap &arguments);
 std::string httpStaticContentType(const std::string &path);

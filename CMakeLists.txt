@@ -66,6 +66,7 @@ SET_PROPERTY(SOURCE src/generator/config/clash_proxy.cpp APPEND PROPERTY
 
 SET(SUBCONVERTER_EXPORT_SOURCES
     src/policy/group_plan.cpp
+    src/policy/provider_filter.cpp
     src/policy/selector.cpp
     src/generator/config/node_matcher.cpp
     src/generator/config/subexport.cpp
@@ -119,6 +120,9 @@ ENDFUNCTION()
 EMBED_PAGE_RESOURCE(dashboard_html dashboard/index.html)
 EMBED_PAGE_RESOURCE(dashboard_link dashboard/link.html)
 EMBED_PAGE_RESOURCE(inspect_html inspect/index.html)
+EMBED_PAGE_RESOURCE(policy_editor_html policy/index.html)
+EMBED_PAGE_RESOURCE(policy_yaml_js policy/vendor/js-yaml.min.js)
+EMBED_PAGE_RESOURCE(policy_yaml_license policy/vendor/js-yaml.LICENSE.txt)
 EMBED_PAGE_RESOURCE(version_html version/index.html)
 EMBED_PAGE_RESOURCE(favicon_dark version/favicon-dark.svg)
 EMBED_PAGE_RESOURCE(favicon_light version/favicon-light.svg)
@@ -154,6 +158,8 @@ SET(SUBCONVERTER_RUNTIME_SOURCES
     src/handler/conversion_plan.cpp
     src/handler/legacy_policy.cpp
     src/handler/policy_input.cpp
+    src/handler/policy_analysis.cpp
+    src/handler/policy_editor.cpp
     src/handler/policy_explain.cpp
     src/handler/rule_resources.cpp
     src/handler/conversion_request.cpp

@@ -19,11 +19,13 @@ namespace {
 
 using YAML::Node;
 
-struct InvalidPolicy {};
+struct InvalidPolicy {
+  const char *code;
+};
 
-void require(bool valid) {
+void require(bool valid, const char *code = "invalid-policy") {
   if (!valid)
-    throw InvalidPolicy{};
+    throw InvalidPolicy{code};
 }
 
 // Check the stream before allocating a YAML graph. A byte limit alone allows
@@ -45,8 +47,8 @@ private:
 
   void OnDocumentStart(const YAML::Mark &) override {}
   void OnDocumentEnd() override {}
-  void OnNull(const YAML::Mark &, YAML::anchor_t) override { throw InvalidPolicy{}; }
-  void OnAlias(const YAML::Mark &, YAML::anchor_t) override { throw InvalidPolicy{}; }
+  void OnNull(const YAML::Mark &, YAML::anchor_t) override { require(false); }
+  void OnAlias(const YAML::Mark &, YAML::anchor_t) override { require(false); }
   void OnScalar(const YAML::Mark &, const std::string &tag, YAML::anchor_t anchor,
                 const std::string &value) override {
     require(!anchor && (tag == "?" || tag == "!") && ++nodes <= max_nodes &&
@@ -141,7 +143,7 @@ std::string expression(const Node &node) {
   require(!pattern.starts_with("!!") && !pattern.starts_with("[]") &&
           !pattern.starts_with("script:") && pattern.find("://") == std::string::npos &&
           pattern.find("{{") == std::string::npos && pattern.find("{%") == std::string::npos &&
-          pattern.find('`') == std::string::npos && regValid(pattern));
+          pattern.find('`') == std::string::npos && regValid(pattern), "invalid-selector");
   return pattern;
 }
 
@@ -203,7 +205,7 @@ void checkAcyclic(const std::vector<PolicyGroup> &groups) {
     for (size_t to : groups[ready[i]].references)
       if (!--incoming[to])
         ready.push_back(to);
-  require(ready.size() == groups.size());
+  require(ready.size() == groups.size(), "group-cycle");
 }
 
 bool validId(const std::string &id) {
@@ -237,7 +239,8 @@ bool validDomain(std::string_view host) {
 
 // Keep destination IDs unresolved until the base document is available.
 PolicyRules readRules(const Node &rules, size_t max_rulesets, bool prepend) {
-  require(rules.IsSequence() && (!max_rulesets || rules.size() <= max_rulesets));
+  require(rules.IsSequence(), "invalid-rule");
+  require(!max_rulesets || rules.size() <= max_rulesets, "input-limit");
   PolicyRules output;
   output.reserve(rules.size());
   for (const auto &node : rules) {
@@ -247,13 +250,13 @@ PolicyRules readRules(const Node &rules, size_t max_rulesets, bool prepend) {
     rule.group = scalar(node[final ? "final" : "policy"]);
     require(builtin(rule.group) || validId(rule.group));
     if (final) {
-      require(!prepend && node.size() == 1 && output.size() == rules.size());
+      require(!prepend && node.size() == 1 && output.size() == rules.size(), "invalid-rule");
       rule.kind = RuleSourceKind::Final;
     } else if (const auto domain = node["domain"]) {
       fields(node, {"policy", "domain"});
       rule.kind = RuleSourceKind::Domain;
       rule.source = scalar(domain);
-      require(validDomain(rule.source));
+      require(validDomain(rule.source), "invalid-rule");
     } else {
       fields(node, {"policy", "source", "format", "interval", "no-resolve"});
       rule.source = location(node["source"], true);
@@ -303,13 +306,13 @@ class GroupIndex {
 
   void chargeName(size_t index) {
     const auto length = groups[index].config.Name.size();
-    require(length <= name_budget);
+    require(length <= name_budget, "input-limit");
     name_budget -= length;
   }
 
   size_t resolve(const std::string &id) {
     const auto it = ids.find(id);
-    require(it != ids.end());
+    require(it != ids.end(), "unknown-group");
     chargeName(it->second);
     return it->second;
   }
@@ -318,14 +321,15 @@ public:
   explicit GroupIndex(std::vector<PolicyGroup> &output) : groups(output) {}
 
   void read(const Node &nodes) {
-    require(nodes && nodes.IsSequence() && nodes.size());
+    require(nodes && nodes.IsSequence() && nodes.size(), "invalid-group");
     std::set<std::string> names;
     for (const auto &node : nodes) {
       fields(node, {"id", "name", "type", "members", "health-check", "strategy"});
       const auto id = scalar(node["id"]);
       auto name = groupName(node["name"]);
-      require(validId(id) && ids.emplace(id, groups.size()).second &&
-              names.insert(name).second);
+      require(validId(id), "invalid-group");
+      require(ids.emplace(id, groups.size()).second, "duplicate-id");
+      require(names.insert(name).second, "duplicate-name");
       auto &group = groups.emplace_back().config;
       group.Name = std::move(name);
       groupOptions(node, group);
@@ -370,7 +374,7 @@ public:
       if (!it->names.empty()) {
         for (auto &[id, name] : it->names) {
           const auto found = ids.find(id);
-          require(found != ids.end());
+          require(found != ids.end(), "unknown-group");
           auto &group = groups[found->second];
           group.config.Name = std::move(name);
           group.name_overridden = true;
@@ -378,7 +382,7 @@ public:
         std::set<std::string_view> names;
         name_budget = kMaxPolicyBytes;
         for (const auto &group : groups) {
-          require(names.insert(group.config.Name).second);
+          require(names.insert(group.config.Name).second, "duplicate-name");
           for (const auto ref : group.references)
             chargeName(ref);
         }
@@ -412,7 +416,7 @@ void readTargets(const Node &targets, PolicyDocument &result) {
   require(targets.IsMap());
   for (const auto &entry : targets) {
     const auto it = kinds.find(scalar(entry.first));
-    require(it != kinds.end());
+    require(it != kinds.end(), "invalid-target");
     const auto kind = it->second;
     const auto [position, inserted] = result.targets.try_emplace(kind);
     require(inserted);
@@ -496,20 +500,21 @@ PolicyReadStatus PolicyReader::read(const std::string &root_path,
                                     const std::string &content, size_t max_rulesets,
                                     PolicyDocument &result) {
   try {
-    require(content.size() <= kMaxPolicyBytes - bytes_);
+    require(content.size() <= kMaxPolicyBytes - bytes_, "input-limit");
     bytes_ += content.size();
     const auto root = readYaml(content, nodes_);
     if (root["extends"]) {
       // Reject a cycle or excess depth before contacting the next source.
-      require(layers_.size() + 1 < kMaxPolicyLayers && bytes_ < kMaxPolicyBytes);
+      require(layers_.size() + 1 < kMaxPolicyLayers && bytes_ < kMaxPolicyBytes,
+              "input-limit");
       const auto &current = layers_.empty() ? root_path : pending().parent;
       auto layer = readOverrides(root, !isLink(current), max_rulesets);
       require(layer.parent != root_path &&
               std::none_of(layers_.begin(), layers_.end(), [&](const auto &entry) {
                 return entry.parent == layer.parent;
-              }));
+              }), "invalid-override");
       prepended_ += layer.prepend.size();
-      require(!max_rulesets || prepended_ <= max_rulesets);
+      require(!max_rulesets || prepended_ <= max_rulesets, "input-limit");
       layers_.push_back(std::move(layer));
       return PolicyReadStatus::NeedsParent;
     }
@@ -520,7 +525,7 @@ PolicyReadStatus PolicyReader::read(const std::string &root_path,
     GroupIndex groups(document.groups);
     groups.read(root["groups"]);
     if (const auto rules = root["rules"]) {
-      require(!max_rulesets || rules.size() <= max_rulesets - prepended_);
+      require(!max_rulesets || rules.size() <= max_rulesets - prepended_, "input-limit");
       document.rules = readRules(rules, max_rulesets, false);
       groups.bindRules(document.rules);
     }
@@ -535,7 +540,8 @@ PolicyReadStatus PolicyReader::read(const std::string &root_path,
     }
     result = std::move(document);
     return PolicyReadStatus::Complete;
-  } catch (const InvalidPolicy &) {
+  } catch (const InvalidPolicy &error) {
+    error_ = error.code;
     return PolicyReadStatus::Invalid;
   } catch (const YAML::Exception &) {
     return PolicyReadStatus::Invalid;

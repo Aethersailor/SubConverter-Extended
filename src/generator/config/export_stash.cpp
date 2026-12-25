@@ -969,16 +969,11 @@ static std::string proxyToStashImpl(
   std::vector<std::string> base_remark_storage;
   base_remark_storage.reserve(generated_nodes.size() + base_groups.size());
   std::unordered_set<std::string> base_remark_keys;
-  const std::unordered_set<std::string> built_in_policy_names = {
-      "DIRECT", "REJECT", "REJECT-DROP", "PASS"};
-  auto is_built_in_policy_name = [&](const std::string &name) {
-    return built_in_policy_names.find(name) != built_in_policy_names.end();
-  };
   for (const YAML::Node &item : generated_nodes) {
     if (!item.IsMap() || !item["name"].IsScalar())
       return fail_base_schema("proxies"), std::string();
     const std::string name = item["name"].as<std::string>();
-    if (name.empty() || is_built_in_policy_name(name) ||
+    if (name.empty() || subscription::stashReservedName(name) ||
         !base_remark_keys.insert(name).second)
       return fail_base_schema("proxies.name"), std::string();
     base_remark_storage.push_back(name);
@@ -994,7 +989,7 @@ static std::string proxyToStashImpl(
            !group["use"].IsSequence()))
         return fail_base_schema("proxy-groups"), std::string();
       const std::string name = group["name"].as<std::string>();
-      if (name.empty() || is_built_in_policy_name(name) ||
+      if (name.empty() || subscription::stashReservedName(name) ||
           base_remark_keys.find(name) != base_remark_keys.end() ||
           !base_group_names.insert(name).second)
         return fail_base_schema("proxy-groups.name"), std::string();
@@ -1015,7 +1010,7 @@ static std::string proxyToStashImpl(
   const auto &planned_groups = group_plan.entries();
   for (const auto &entry : planned_groups) {
     const auto &group = entry.config;
-    if (group.Name.empty() || is_built_in_policy_name(group.Name) ||
+    if (group.Name.empty() || subscription::stashReservedName(group.Name) ||
         base_remark_keys.find(group.Name) != base_remark_keys.end() ||
         !planned_custom_group_names.insert(group.Name).second)
       return fail_base_schema("custom proxy-group name"), std::string();
@@ -1027,8 +1022,8 @@ static std::string proxyToStashImpl(
   GroupNodes group_nodes;
   RemarkSet used_remarks;
   used_remarks.reserve(nodes.size() + base_remark_storage.size() + planned_groups.size() +
-                       built_in_policy_names.size());
-  for (const std::string &name : built_in_policy_names)
+                       subscription::stashBuiltinPolicies.size());
+  for (const auto name : subscription::stashBuiltinPolicies)
     used_remarks.emplace(name);
   for (const std::string &name : base_remark_storage)
     used_remarks.emplace(name);
