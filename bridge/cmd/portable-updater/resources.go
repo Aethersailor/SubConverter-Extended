@@ -341,6 +341,11 @@ func migrateExchangedResources() error {
 	} else if err != nil || !info.IsDir() {
 		return errors.New("previous portable root is not a directory")
 	}
+	// Only a link to the active transaction under this lock holder's PID
+	// proves that the current updater already migrated the installation.
+	if preparedMigration(state, pid) {
+		return nil
+	}
 	// Stop this dedicated helper if the updater or its validation child exits.
 	done := make(chan struct{})
 	defer close(done)

@@ -98,6 +98,10 @@ func requiresCleanRuntimeShutdown() bool {
 	return false
 }
 
+func ownedScript(*os.File, os.FileInfo) bool {
+	return false
+}
+
 func canUpdateWhileRunning() bool {
 	return false
 }

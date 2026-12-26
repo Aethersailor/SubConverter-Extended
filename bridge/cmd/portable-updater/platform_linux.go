@@ -56,6 +56,16 @@ func requiresCleanRuntimeShutdown() bool {
 	return true
 }
 
+func ownedScript(file *os.File, info os.FileInfo) bool {
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || stat.Uid != uint32(os.Geteuid()) {
+		return false
+	}
+	var prefix [2]byte
+	_, err := file.ReadAt(prefix[:], 0)
+	return err == nil && string(prefix[:]) == "#!"
+}
+
 func canUpdateWhileRunning() bool {
 	return true
 }

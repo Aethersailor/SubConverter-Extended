@@ -98,7 +98,7 @@ func defaultConfig() updateConfig {
 	}
 }
 
-func newUpdater() (*updater, error) {
+func newUpdater(explicitRoot string) (*updater, error) {
 	executable, err := os.Executable()
 	if err != nil {
 		return nil, fmt.Errorf("resolve updater executable: %w", err)
@@ -107,11 +107,16 @@ func newUpdater() (*updater, error) {
 	if err != nil {
 		return nil, fmt.Errorf("resolve updater executable symlinks: %w", err)
 	}
-	root, err := resolvePortableRoot(executable)
+	var root string
+	if explicitRoot == "" {
+		root, err = resolvePortableRoot(executable)
+	} else {
+		root, err = existingPortableRoot(explicitRoot)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("resolve portable root: %w", err)
 	}
-	if root == string(filepath.Separator) {
+	if filepath.Dir(root) == root {
 		return nil, errors.New("refusing to use the filesystem root as the portable root")
 	}
 
@@ -150,6 +155,52 @@ func newUpdater() (*updater, error) {
 		return nil, err
 	}
 	return u, nil
+}
+
+// Validate an explicit installation before creating or changing its state
+// directory. The first rename of an interrupted exchange can leave only the
+// persistent transaction, so the external recovery command also accepts it.
+func existingPortableRoot(path string) (string, error) {
+	root, err := filepath.Abs(path)
+	if err != nil {
+		return "", err
+	}
+	if filepath.Dir(root) == root {
+		return "", errors.New("expected a portable installation, not a filesystem root")
+	}
+	parent, err := filepath.EvalSymlinks(filepath.Dir(root))
+	if err != nil {
+		return "", err
+	}
+	root = filepath.Join(parent, filepath.Base(root))
+	u := updater{root: root, stateDir: root + ".update"}
+	info, err := os.Lstat(root)
+	if errors.Is(err, os.ErrNotExist) {
+		if dir, err := os.Lstat(u.stateDir); err != nil || !dir.IsDir() {
+			return "", errors.New("portable installation and recovery state are missing")
+		}
+		pending := filepath.Join(u.stateDir, "pending.json")
+		var tx pendingTransaction
+		if file, err := os.Lstat(pending); err != nil || !file.Mode().IsRegular() {
+			return "", errors.New("missing portable recovery transaction")
+		}
+		if err := readJSONFile(pending, maxStateFileSize, &tx); err != nil || tx.Root != root || tx.Schema != stateSchema {
+			return "", errors.New("invalid portable recovery transaction")
+		}
+		_, err = u.transactionLocation(tx)
+		return root, err
+	}
+	if err != nil || !info.IsDir() {
+		return "", fmt.Errorf("expected an existing portable installation at %s", root)
+	}
+	if base, err := os.Lstat(filepath.Join(root, "base")); err != nil || !base.IsDir() {
+		return "", errors.New("portable installation has no real base directory")
+	}
+	if err := validateCandidateLayout(root); err != nil {
+		return "", err
+	}
+	_, err = u.currentBuildInfo(root)
+	return root, err
 }
 
 func (u *updater) loadConfig() error {
@@ -296,6 +347,11 @@ func (u *updater) withLock(operation func() (int, error)) (int, error) {
 		if readErr == nil && parseErr == nil && processAlive(pid) {
 			return 1, fmt.Errorf("another updater process is active with pid %d", pid)
 		}
+		if readErr == nil && parseErr == nil && pid > 0 && preparedMigration(u.stateDir, pid) {
+			if err := os.Remove(preparedMigrationPath(u.stateDir, pid)); err != nil {
+				return 1, fmt.Errorf("remove interrupted migration marker: %w", err)
+			}
+		}
 		if removeErr := os.Remove(u.lockPath); removeErr != nil {
 			return 1, fmt.Errorf("remove stale updater lock: %w", removeErr)
 		}
@@ -376,6 +432,7 @@ func writeJSONAtomic(path string, value any, mode os.FileMode) error {
 
 func usage() {
 	fmt.Fprintln(os.Stderr, "Usage: subconverter-update {status|check|apply|rollback|recover|auto|enable-auto|disable-auto|set-proxy <auto|gh-proxy|yylx|direct>}")
+	fmt.Fprintln(os.Stderr, "       subconverter-update {status|check|apply|rollback|recover} --root <portable-directory>")
 }
 
 func main() {
@@ -388,14 +445,27 @@ func main() {
 		}
 		return
 	}
-	u, err := newUpdater()
-	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		os.Exit(1)
-	}
 	command := "status"
 	if len(os.Args) > 1 {
 		command = os.Args[1]
+	}
+	var root string
+	if len(os.Args) > 2 && command != "set-proxy" {
+		switch command {
+		case "status", "check", "apply", "rollback", "recover":
+			if len(os.Args) == 4 && os.Args[2] == "--root" {
+				root = os.Args[3]
+			}
+		}
+		if strings.TrimSpace(root) == "" {
+			usage()
+			os.Exit(2)
+		}
+	}
+	u, err := newUpdater(root)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
 	}
 	exitCode := 0
 

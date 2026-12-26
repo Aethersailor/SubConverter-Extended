@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -30,13 +31,10 @@ func (u *updater) preservePortableData(from string, old buildInfo, to string, ne
 	}
 	defer target.Close()
 
-	data := mutableTree{updater: u, source: source, target: target}
+	data := mutableTree{updater: u, source: source, target: target, rollback: backup != nil}
 	paths := []string{"base/pref.toml", "base/pref.yml", "base/pref.yaml", "base/pref.ini", "stats"}
 	addWorkingFiles := func(dir string) {
 		for _, name := range []string{"generate.ini", "gistconf.ini", "profiles", "cache", "stats"} {
-			if dir == "." && name == "stats" {
-				continue
-			}
 			paths = append(paths, filepath.Join(dir, name))
 		}
 	}
@@ -59,28 +57,15 @@ func (u *updater) preservePortableData(from string, old buildInfo, to string, ne
 				return err
 			}
 			// The service resolves relative resources beside the preference.
-			// Only a dedicated in-package configuration directory may be
-			// mirrored. Never copy the program root or bundled runtime trees.
 			localPreference = name
 			dir := filepath.Dir(name)
-			first, _, _ := strings.Cut(filepath.ToSlash(dir), "/")
-			if runtime.GOOS == "windows" {
-				first = strings.ToLower(first)
+			first, _, directory := strings.Cut(filepath.ToSlash(name), "/")
+			if name == "." || programEntry(first, directory) {
+				return fmt.Errorf("PREF_PATH must not use a program path: %q", name)
 			}
-			switch first {
-			case ".":
-				switch strings.ToLower(filepath.Ext(name)) {
-				case ".toml", ".ini", ".yaml", ".yml", ".conf":
-				default:
-					return fmt.Errorf("unexpected top-level preference name %q", name)
-				}
-				paths = append(paths, name)
-				addWorkingFiles(dir)
+			switch dataKey(first) {
 			case "base":
-				relative := filepath.ToSlash(dir)
-				if runtime.GOOS == "windows" {
-					relative = strings.ToLower(relative)
-				}
+				relative := dataKey(filepath.ToSlash(dir))
 				if _, nested, ok := strings.Cut(relative, "/"); ok {
 					// Other custom files below base/ follow the factory inventory.
 					child, _, _ := strings.Cut(nested, "/")
@@ -93,11 +78,10 @@ func (u *updater) preservePortableData(from string, old buildInfo, to string, ne
 				}
 			case "stats":
 				// Already covered by the top-level statistics tree.
-			case "bin", "lib", "lib64", "usr", "etc":
-				return fmt.Errorf("PREF_PATH must not use a bundled runtime directory: %q", dir)
 			default:
-				data.privateDir = dir
-				paths = append(paths, dir)
+				if dir != "." {
+					data.privateDir = dir
+				}
 			}
 		}
 	}
@@ -129,10 +113,7 @@ func (u *updater) preservePortableData(from string, old buildInfo, to string, ne
 		managed[relative] = true
 	}
 	for _, path := range paths {
-		key := filepath.ToSlash(path)
-		if runtime.GOOS == "windows" {
-			key = strings.ToLower(key)
-		}
+		key := dataKey(filepath.ToSlash(path))
 		if relative, inside := strings.CutPrefix(key, "base/"); inside {
 			managed[relative] = true
 		}
@@ -168,7 +149,7 @@ func (u *updater) preservePortableData(from string, old buildInfo, to string, ne
 			return fmt.Errorf("preserve mutable data %q: %w", path, err)
 		}
 	}
-	return nil
+	return data.mirrorChildren(".")
 }
 
 func preferenceExample(name string) string {
@@ -187,6 +168,7 @@ type mutableTree struct {
 	updater                      *updater
 	source, target               *os.Root
 	privateDir, saved, generated string
+	rollback                     bool
 }
 
 func (data *mutableTree) mirror(name string) error {
@@ -199,9 +181,9 @@ func (data *mutableTree) mirror(name string) error {
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	if data.privateDir != "" && pathWithin(data.privateDir, name) {
+	if rootResource(name) || data.privateDir != "" && pathWithin(data.privateDir, name) {
 		if src != nil && src.Mode()&os.ModeSymlink != 0 || dst != nil && dst.Mode()&os.ModeSymlink != 0 {
-			return fmt.Errorf("refusing link in private preference directory: %q", name)
+			return fmt.Errorf("refusing link in portable user resources: %q", name)
 		}
 	}
 	if src == nil && (dst == nil || strings.EqualFold(name, data.generated)) {
@@ -216,34 +198,8 @@ func (data *mutableTree) mirror(name string) error {
 				return err
 			}
 		}
-		names := make(map[string]string)
-		for _, tree := range []*os.Root{source, target} {
-			if tree == source && src == nil {
-				continue
-			}
-			dir, err := tree.Open(name)
-			if err != nil {
-				return err
-			}
-			entries, err := dir.Readdirnames(-1)
-			dir.Close()
-			if err != nil {
-				return err
-			}
-			for _, entry := range entries {
-				key := entry
-				if runtime.GOOS == "windows" {
-					key = strings.ToLower(key)
-				}
-				if _, ok := names[key]; !ok {
-					names[key] = entry
-				}
-			}
-		}
-		for _, key := range names {
-			if err := data.mirror(filepath.Join(name, key)); err != nil {
-				return err
-			}
+		if err := data.mirrorChildren(name); err != nil {
+			return err
 		}
 		if src == nil && (data.generated == "" || !pathWithin(name, data.generated)) {
 			return target.Remove(name) // empty directory only
@@ -273,19 +229,29 @@ func (data *mutableTree) mirror(name string) error {
 		return target.Symlink(link, name)
 	}
 	if dst != nil && src.Size() == dst.Size() && src.Mode().IsRegular() {
+		checkpoint, err := data.validateFile(name, src)
+		if err != nil {
+			return err
+		}
 		same, err := sameMutableFile(source, target, name, src.Size())
 		if err != nil {
 			return err
 		}
 		if same {
-			if src.Size() <= maxMutableFileSize && src.ModTime().Equal(dst.ModTime()) && (runtime.GOOS == "windows" || dst.Mode().Perm() == 0o600) {
-				return nil
+			if src.ModTime().Equal(dst.ModTime()) {
+				reuse, err := reusableMutableFile(source, name, src, dst, checkpoint)
+				if err != nil || reuse {
+					return err
+				}
 			}
 			// Re-create the file, never change a possibly hard-linked inode.
 			dst = nil
 		}
 	}
 	if dst != nil {
+		if !data.rollback && rootResource(name) {
+			return fmt.Errorf("portable resource conflicts with a packaged file: %q", name)
+		}
 		if err := data.backup(name, dst); err != nil {
 			return err
 		}
@@ -293,10 +259,27 @@ func (data *mutableTree) mirror(name string) error {
 	return data.copyFile(source, target, name, src)
 }
 
-func sameMutableFile(source, target *os.Root, name string, size int64) (bool, error) {
-	if size > maxCheckpointSize {
-		return false, fmt.Errorf("unsupported portable data size at %q", name)
+// When a volume does not support the transaction link, recheck the copy
+// in place. In particular, never allocate another identical large slot.
+func reusableMutableFile(source *os.Root, name string, src, dst os.FileInfo, checkpoint bool) (bool, error) {
+	mode := portableDataMode(name, src)
+	if checkpoint || (rootResource(name) && src.Mode()&0o100 != 0) {
+		file, err := source.Open(name)
+		if err != nil {
+			return false, err
+		}
+		defer file.Close()
+		if checkpoint && !validCheckpointEnvelope(file, src.Size()) {
+			return false, fmt.Errorf("invalid large statistics checkpoint %q", name)
+		}
+		if rootResource(name) && src.Mode()&0o100 != 0 && ownedScript(file, src) {
+			mode |= 0o100
+		}
 	}
+	return runtime.GOOS == "windows" || dst.Mode().Perm() == mode, nil
+}
+
+func sameMutableFile(source, target *os.Root, name string, size int64) (bool, error) {
 	digest := func(tree *os.Root) (string, error) {
 		in, err := tree.Open(name)
 		if err != nil {
@@ -350,10 +333,38 @@ func (data *mutableTree) backup(name string, info os.FileInfo) error {
 	}
 }
 
+// Regular root resources are streamed through a size-bounded reader. Keep
+// the existing limits for managed state and check large statistics envelopes.
+func (data *mutableTree) validateFile(name string, info os.FileInfo) (checkEnvelope bool, err error) {
+	if !info.Mode().IsRegular() || info.Size() < 0 || info.Size() == math.MaxInt64 {
+		return false, fmt.Errorf("unsupported portable data file %q", name)
+	}
+	if info.Size() <= maxMutableFileSize {
+		return false, nil
+	}
+	if data.checkpointPath(name) {
+		if info.Size() > maxCheckpointSize {
+			return false, fmt.Errorf("statistics checkpoint exceeds the size limit: %q", name)
+		}
+		return true, nil
+	}
+	if !rootResource(name) {
+		return false, fmt.Errorf("unsupported portable data size at %q", name)
+	}
+	return false, nil
+}
+
+func portableDataMode(name string, src os.FileInfo) os.FileMode {
+	if rootResource(name) {
+		return src.Mode().Perm() & 0o600
+	}
+	return 0o600
+}
+
 func (data *mutableTree) copyFile(source, target *os.Root, name string, src os.FileInfo) error {
-	large := src.Size() > maxMutableFileSize
-	if !src.Mode().IsRegular() || large && !data.checkpointPath(name, src.Size()) {
-		return fmt.Errorf("unsupported portable data file %q", name)
+	checkpoint, err := data.validateFile(name, src)
+	if err != nil {
+		return err
 	}
 	in, err := source.Open(name)
 	if err != nil {
@@ -361,17 +372,23 @@ func (data *mutableTree) copyFile(source, target *os.Root, name string, src os.F
 	}
 	defer in.Close()
 	tmp := filepath.Join(filepath.Dir(name), ".mutable-"+rand.Text())
-	out, err := target.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
+	out, err := target.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_RDWR, portableDataMode(name, src))
 	if err != nil {
 		return err
 	}
 	defer target.Remove(tmp)
 	n, err := io.Copy(out, io.LimitReader(in, src.Size()+1))
-	if err == nil && n != src.Size() {
-		err = fmt.Errorf("portable data size changed at %q", name)
+	if err == nil {
+		current, statErr := in.Stat()
+		if statErr != nil || !os.SameFile(src, current) || n != src.Size() || !current.ModTime().Equal(src.ModTime()) {
+			err = fmt.Errorf("portable data changed during migration at %q", name)
+		}
 	}
-	if err == nil && large && !validCheckpointEnvelope(out, n) {
+	if err == nil && checkpoint && !validCheckpointEnvelope(out, n) {
 		err = fmt.Errorf("invalid large statistics checkpoint %q", name)
+	}
+	if err == nil && rootResource(name) && src.Mode()&0o100 != 0 && ownedScript(in, src) {
+		err = out.Chmod(src.Mode().Perm() & 0o700)
 	}
 	// Disk cache freshness uses the original mtime, not the install date.
 	if err == nil {
@@ -393,12 +410,12 @@ func (data *mutableTree) copyFile(source, target *os.Root, name string, src os.F
 // 32 MiB file budget. Extend it only for a verified checkpoint in stats/.
 const maxCheckpointSize = (128 << 20) + 44
 
-func (data *mutableTree) checkpointPath(name string, size int64) bool {
-	dir := filepath.Dir(name)
-	if size > maxCheckpointSize || (dir != "stats" && dir != filepath.Join("base", "stats") && dir != filepath.Join(data.privateDir, "stats")) {
+func (data *mutableTree) checkpointPath(name string) bool {
+	dir := dataKey(filepath.Dir(name))
+	if dir != "stats" && dir != filepath.Join("base", "stats") && dir != dataKey(filepath.Join(data.privateDir, "stats")) {
 		return false
 	}
-	switch filepath.Base(name) {
+	switch dataKey(filepath.Base(name)) {
 	case "statistics-v2-a.bin", "statistics-v2-b.bin":
 		return true
 	}

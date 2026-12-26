@@ -117,7 +117,7 @@ func (u *updater) apply() (int, error) {
 		}
 		return 1, err
 	}
-	if err := u.validateRuntime(u.root, candidate, false); err != nil {
+	if err := u.validatePreparedRoot(pending); err != nil {
 		rollbackErr := atomicSwapDirectories(u.root, candidateRoot)
 		if rollbackErr != nil {
 			return 1, fmt.Errorf("post-install validation failed: %v; rollback failed: %w", err, rollbackErr)
@@ -223,7 +223,7 @@ func (u *updater) rollback() (int, error) {
 	}
 	pending.Phase = "rollback-exchanged"
 	_ = writeJSONAtomic(u.pending, pending, 0o600)
-	if err := u.validateRuntime(u.root, rollbackInfo, false); err != nil {
+	if err := u.validatePreparedRoot(pending); err != nil {
 		restoreErr := atomicSwapDirectories(u.root, rollbackRoot)
 		if restoreErr != nil {
 			return 1, fmt.Errorf("rollback validation failed: %v; restoring the newer root also failed: %w", err, restoreErr)
@@ -260,6 +260,32 @@ func (u *updater) transactionLocation(tx pendingTransaction) (string, error) {
 		return "", errors.New("unexpected portable transaction location")
 	}
 	return expected, nil
+}
+
+// Only normal installs and rollbacks have just finished copying all user data.
+// Link this exact transaction for the lifetime of the validation probe. Older
+// candidates ignore the link. If unavailable, the legacy migration still runs.
+func (u *updater) validatePreparedRoot(tx pendingTransaction) error {
+	if strings.HasPrefix(tx.Old.Version, "v1.") {
+		marker := preparedMigrationPath(u.stateDir, os.Getpid())
+		if err := os.Link(u.pending, marker); err == nil {
+			defer os.Remove(marker)
+		}
+	}
+	return u.validateRuntime(u.root, tx.New, false)
+}
+
+func preparedMigrationPath(state string, pid int) string {
+	return filepath.Join(state, fmt.Sprintf("validation-prepared-%d.json", pid))
+}
+
+func preparedMigration(state string, pid int) bool {
+	marker, err := os.Lstat(preparedMigrationPath(state, pid))
+	if err != nil || !marker.Mode().IsRegular() {
+		return false
+	}
+	pending, err := os.Lstat(filepath.Join(state, "pending.json"))
+	return err == nil && os.SameFile(marker, pending)
 }
 
 func (u *updater) recover() (int, error) {
