@@ -1,15 +1,16 @@
 name: Prepare Formal Release
+run-name: Prepare ${{ inputs.version || 'next version' }} from ${{ github.ref_name }}
 
 on:
   workflow_dispatch:
     inputs:
       confirm_release:
-        description: "确认推进 master 并创建正式发布标签"
+        description: "确认将所选分支合入 master 并创建正式发布标签（dev 为 v1，v2 为 v2）"
         type: boolean
         required: true
         default: false
       version:
-        description: "版本号。留空时将最新 vX.Y.Z 的修订号加一，也可填写未使用的 vX.Y.Z。"
+        description: "填写所选分支对应的 vX.Y.Z。留空时递增该主版本的修订号，首个 v2 版本为 v2.0.0。"
         required: false
         type: string
 
@@ -22,7 +23,7 @@ permissions:
 
 jobs:
   prepare-release:
-    if: github.ref == 'refs/heads/dev' && inputs.confirm_release
+    if: inputs.confirm_release && (github.ref == 'refs/heads/dev' || github.ref == 'refs/heads/v2')
     runs-on: ubuntu-latest
     steps:
       - name: Checkout master
@@ -32,7 +33,7 @@ jobs:
           token: ${{ secrets.PAT_TOKEN }}
           fetch-depth: 0
 
-      - name: Resolve dev and release request
+      - name: Resolve selected branch and release version
         id: request
         shell: bash
         env:
@@ -40,8 +41,15 @@ jobs:
         run: |
           set -euo pipefail
 
-          git fetch --no-tags origin "refs/heads/dev:refs/remotes/origin/dev"
-          DEV_SHA="$(git rev-parse origin/dev)"
+          case "$GITHUB_REF" in
+            refs/heads/dev) major=1 ;;
+            refs/heads/v2)  major=2 ;;
+            *) exit 1 ;;
+          esac
+          # The dispatch identifies a commit. Do not silently substitute
+          # another branch or a later push while this run waits in the queue.
+          git fetch --no-tags origin "$GITHUB_SHA"
+          SOURCE_SHA="$(git rev-parse --verify "FETCH_HEAD^{commit}")"
           VERSION="${REQUESTED_VERSION:-}"
           VERSION="${VERSION#"${VERSION%%[![:space:]]*}"}"
           VERSION="${VERSION%"${VERSION##*[![:space:]]}"}"
@@ -49,24 +57,22 @@ jobs:
           git fetch --tags origin
           if [ -z "$VERSION" ]; then
             while IFS= read -r candidate; do
-              if [[ "$candidate" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
-                major="${BASH_REMATCH[1]}"
-                minor="${BASH_REMATCH[2]}"
-                patch="${BASH_REMATCH[3]}"
+              if [[ "$candidate" =~ ^v${major}\.([0-9]+)\.([0-9]+)$ ]]; then
+                minor="${BASH_REMATCH[1]}"
+                patch="${BASH_REMATCH[2]}"
                 VERSION="v${major}.${minor}.$((10#$patch + 1))"
                 echo "未填写版本号：基于 $candidate 自动使用 $VERSION。"
                 break
               fi
-            done < <(git tag --list 'v*' --sort=-version:refname)
+            done < <(git tag --list "v$major.*" --sort=-version:refname)
 
-            if [ -z "$VERSION" ]; then
-              echo "::error::未找到可用于递增的 vX.Y.Z 标签，请手动填写版本号。"
-              exit 1
+            if [ -z "$VERSION" ] && [ "$major" = 2 ]; then
+              VERSION="v2.0.0"
             fi
           fi
 
-          if [[ ! "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "::error::请填写未使用的 vX.Y.Z 版本号。"
+          if [[ ! "$VERSION" =~ ^v${major}\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::$GITHUB_REF_NAME 分支只能发布未使用的 v$major.Y.Z 版本。"
             exit 1
           fi
           if git rev-parse -q --verify "refs/tags/$VERSION" >/dev/null || \
@@ -75,21 +81,21 @@ jobs:
             exit 1
           fi
 
-          echo "dev_sha=$DEV_SHA" >> "$GITHUB_OUTPUT"
+          echo "source_sha=$SOURCE_SHA" >> "$GITHUB_OUTPUT"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
-      - name: Merge dev and push the version tag
+      - name: Merge the dispatched commit and push the version tag
         shell: bash
         env:
           VERSION: ${{ steps.request.outputs.version }}
-          DEV_SHA: ${{ steps.request.outputs.dev_sha }}
+          SOURCE_SHA: ${{ steps.request.outputs.source_sha }}
         run: |
           set -euo pipefail
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
 
-          if ! git merge-base --is-ancestor "$DEV_SHA" HEAD; then
-            if ! git merge "$DEV_SHA" --no-commit --no-ff; then
+          if ! git merge-base --is-ancestor "$SOURCE_SHA" HEAD; then
+            if ! git merge "$SOURCE_SHA" --no-commit --no-ff; then
               git rev-parse --verify MERGE_HEAD >/dev/null
               description_workflow=.github/workflows/sync-dockerhub-description.yml
               if [ -n "$(git diff --name-only --diff-filter=U -- "$description_workflow")" ]; then
@@ -106,11 +112,11 @@ jobs:
               exit 1
             fi
 
-            git commit -m "chore: sync dev to master"
+            git commit -m "chore: sync $GITHUB_REF_NAME to master"
           fi
 
           MASTER_SHA="$(git rev-parse HEAD)"
           git tag -a "$VERSION" "$MASTER_SHA" -m "Release $VERSION"
           git push --atomic origin "HEAD:refs/heads/master" "refs/tags/$VERSION"
 
-          echo "Prepared $VERSION from dev $DEV_SHA at master $MASTER_SHA."
+          echo "Prepared $VERSION from $GITHUB_REF_NAME $SOURCE_SHA at master $MASTER_SHA."

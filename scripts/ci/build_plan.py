@@ -40,14 +40,14 @@ ARMV7 = {
     "extract_mode": "root",
     "extract_generated": "false",
 }
-MODES = {"dev", "pr", "master", "release"}
+MODES = {"dev", "pr", "master", "release", "package"}
 
 
 def linux_matrix(mode: str) -> dict[str, list[dict[str, str]]]:
     if mode not in MODES:
         raise ValueError(f"unsupported build mode: {mode}")
     include = [AMD64]
-    if mode in {"master", "release"}:
+    if mode in {"master", "release", "package"}:
         include.extend((ARM64, ARMV7))
     return {"include": include}
 

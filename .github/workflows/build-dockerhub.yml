@@ -1,5 +1,5 @@
 name: Build and Push Docker image
-run-name: ${{ inputs.refresh_dependencies && 'Refresh upstream dependencies on dev' || format('Build {0}', github.ref_name) }}
+run-name: ${{ inputs.package_version && format('Package {0} from {1} without publishing', inputs.package_version, github.ref_name) || inputs.refresh_dependencies && 'Refresh upstream dependencies on dev' || format('Build {0}', github.ref_name) }}
 
 on:
   push:
@@ -12,6 +12,10 @@ on:
       - 'docker-compose.yml'
   workflow_dispatch:
     inputs:
+      package_version:
+        description: "Optional vX.Y.Z to build all packages and image archives without publishing. Leave empty for a normal build."
+        type: string
+        default: ""
       refresh_dependencies:
         description: Refresh all upstream dependencies on dev before building
         type: boolean
@@ -92,6 +96,7 @@ jobs:
       version: ${{ steps.metadata.outputs.version }}
       mode: ${{ steps.metadata.outputs.mode }}
       is_release: ${{ steps.metadata.outputs.is_release }}
+      build_packages: ${{ steps.metadata.outputs.is_release == 'true' || steps.metadata.outputs.mode == 'package' }}
       tags: ${{ steps.meta.outputs.tags }}
       build_date: ${{ steps.metadata.outputs.build_date }}
       linux_matrix: ${{ steps.linux_matrix.outputs.matrix }}
@@ -108,13 +113,15 @@ jobs:
         shell: bash
         env:
           REFRESH_DEPENDENCIES: ${{ inputs.refresh_dependencies }}
+          PACKAGE_VERSION: ${{ inputs.package_version }}
         run: |
           set -euo pipefail
-          if [[ "$REFRESH_DEPENDENCIES" == true && "$GITHUB_REF" != refs/heads/dev ]]; then
+          if [[ "$REFRESH_DEPENDENCIES" == true && ( "$GITHUB_REF" != refs/heads/dev || -n "$PACKAGE_VERSION" ) ]]; then
             echo "::error::Refresh dependencies on dev and merge the resulting snapshot into the target branch."
             exit 1
           fi
           python3 scripts/ci/build_metadata.py \
+            --package-version="$PACKAGE_VERSION" \
             --github-output "$GITHUB_OUTPUT"
 
       - name: Verify formal release preconditions
@@ -312,7 +319,7 @@ jobs:
         run: bash scripts/ci/extract-builder-output.sh build/ci-export "${{ matrix.extract_mode }}"
 
       - name: Package Release Artifacts (Linux ${{ matrix.arch }})
-        if: needs.prepare.outputs.is_release == 'true'
+        if: needs.prepare.outputs.build_packages == 'true'
         shell: bash
         env:
           SHA: ${{ needs.prepare.outputs.sha }}
@@ -320,7 +327,7 @@ jobs:
         run: bash scripts/package-linux-portable.sh "${{ needs.prepare.outputs.version }}" "${{ matrix.arch }}"
 
       - name: Upload Artifact (Linux ${{ matrix.arch }})
-        if: needs.prepare.outputs.is_release == 'true'
+        if: needs.prepare.outputs.build_packages == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: linux-${{ matrix.arch }}
@@ -329,7 +336,7 @@ jobs:
           retention-days: 1
 
       - name: Clean release packaging files
-        if: needs.prepare.outputs.is_release == 'true'
+        if: needs.prepare.outputs.build_packages == 'true'
         shell: bash
         run: rm -rf SubConverter-Extended SubConverter-Extended-*.tar.gz subconverter subconverter-update runtime-libs runtime-root libmihomo.so
 
@@ -343,7 +350,7 @@ jobs:
           fi
 
       - name: Verify frozen generated inputs outside dev
-        if: steps.check_changes.outputs.changed == 'true' && github.ref != 'refs/heads/dev'
+        if: steps.check_changes.outputs.changed == 'true' && (github.ref != 'refs/heads/dev' || needs.prepare.outputs.mode == 'package')
         shell: bash
         run: |
           git status --short -- scripts/ci/dependencies.lock.json bridge/go.mod bridge/go.sum bridge/libmihomo.h bridge/mihomo_capabilities.json bridge/proxy_validation_generated.go src/parser/mihomo_schemes.h src/parser/param_compat.h include/nlohmann/json.hpp include/inja.hpp include/jpcre2.hpp include/quickjspp.hpp include/libcron include/date include/toml.hpp include/toml11
@@ -375,7 +382,7 @@ jobs:
           retention-days: 1
 
       - name: Commit and push generated development files
-        if: steps.check_changes.outputs.changed == 'true' && github.event_name != 'pull_request' && github.ref == 'refs/heads/dev'
+        if: steps.check_changes.outputs.changed == 'true' && needs.prepare.outputs.mode == 'dev' && github.ref == 'refs/heads/dev'
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.PAT_TOKEN || github.token }}
@@ -405,7 +412,7 @@ jobs:
     runs-on: ubuntu-latest
     needs: prepare
     timeout-minutes: 90
-    if: needs.prepare.outputs.is_release == 'true'
+    if: needs.prepare.outputs.build_packages == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -469,7 +476,7 @@ jobs:
     permissions:
       contents: read
     needs: prepare
-    if: needs.prepare.outputs.is_release == 'true'
+    if: needs.prepare.outputs.build_packages == 'true'
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6
@@ -526,7 +533,7 @@ jobs:
         run: ./scripts/package-windows-portable.ps1 -Version "${{ needs.prepare.outputs.version }}" -Revision "${{ needs.prepare.outputs.sha }}" -BuildDate "${{ needs.prepare.outputs.build_date }}"
 
       - name: Upload Artifact (Windows amd64)
-        if: needs.prepare.outputs.is_release == 'true'
+        if: needs.prepare.outputs.build_packages == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: windows-amd64
@@ -545,7 +552,7 @@ jobs:
     if: >-
       always() &&
       github.event_name != 'pull_request' &&
-      needs.prepare.outputs.mode != 'master' &&
+      (needs.prepare.outputs.mode == 'dev' || needs.prepare.outputs.mode == 'release') &&
       needs.prepare.result == 'success' &&
       needs.build-linux.result == 'success' &&
       (needs.build-windows-amd64.result == 'success' || needs.prepare.outputs.mode == 'dev')
