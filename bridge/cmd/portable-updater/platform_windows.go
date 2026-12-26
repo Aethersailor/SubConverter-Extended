@@ -76,15 +76,7 @@ func validationCommand(root, pref string) (*exec.Cmd, error) {
 		pref = filepath.Join(root, pref)
 	}
 	if _, err := os.Stat(pref); errors.Is(err, os.ErrNotExist) {
-		extension := strings.ToLower(filepath.Ext(pref))
-		switch extension {
-		case ".yaml", ".yml":
-			extension = ".yml"
-		case ".ini":
-		default:
-			extension = ".toml"
-		}
-		content, err := os.ReadFile(filepath.Join(root, "base", "pref.example"+extension))
+		content, err := os.ReadFile(filepath.Join(root, preferenceExample(pref)))
 		if err != nil {
 			return nil, err
 		}

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
@@ -40,6 +41,7 @@ func (u *updater) preservePortableData(from string, old buildInfo, to string, ne
 		}
 	}
 	addWorkingFiles("base")
+	var localPreference string
 	if configured := os.Getenv("PREF_PATH"); configured != "" {
 		// PREF_PATH refers to the installed tree, even if a v1 updater has
 		// already moved that tree to staging or rollback.
@@ -59,6 +61,7 @@ func (u *updater) preservePortableData(from string, old buildInfo, to string, ne
 			// The service resolves relative resources beside the preference.
 			// Only a dedicated in-package configuration directory may be
 			// mirrored. Never copy the program root or bundled runtime trees.
+			localPreference = name
 			dir := filepath.Dir(name)
 			first, _, _ := strings.Cut(filepath.ToSlash(dir), "/")
 			if runtime.GOOS == "windows" {
@@ -99,7 +102,32 @@ func (u *updater) preservePortableData(from string, old buildInfo, to string, ne
 		}
 	}
 
+	// v1 on Windows creates a missing preference in the new installation
+	// before starting the validation process. Only retain its exact sample.
+	if runtime.GOOS == "windows" && to == u.root {
+		if os.Getenv("PREF_PATH") == "" {
+			localPreference = filepath.Join("base", "pref.toml")
+			for _, name := range portablePreferenceNames {
+				if _, err := source.Lstat(filepath.Join("base", name)); !errors.Is(err, os.ErrNotExist) {
+					localPreference = ""
+					break
+				}
+			}
+		}
+		if localPreference != "" {
+			if _, err := source.Lstat(localPreference); errors.Is(err, os.ErrNotExist) {
+				pref, err := readResource(target, localPreference)
+				example, sampleErr := readResource(target, preferenceExample(localPreference))
+				if err == nil && sampleErr == nil && bytes.Equal(pref, example) {
+					data.generated = localPreference
+				}
+			}
+		}
+	}
 	managed := make(map[string]bool)
+	if relative, ok := strings.CutPrefix(strings.ToLower(filepath.ToSlash(data.generated)), "base/"); ok {
+		managed[relative] = true
+	}
 	for _, path := range paths {
 		key := filepath.ToSlash(path)
 		if runtime.GOOS == "windows" {
@@ -121,6 +149,9 @@ func (u *updater) preservePortableData(from string, old buildInfo, to string, ne
 				for _, part := range strings.Split(parent, string(filepath.Separator)) {
 					dir = filepath.Join(dir, part)
 					info, err := tree.Lstat(dir)
+					if tree == source && errors.Is(err, os.ErrNotExist) && data.generated != "" && pathWithin(dir, data.generated) {
+						break
+					}
 					if tree == target && errors.Is(err, os.ErrNotExist) {
 						err = tree.Mkdir(dir, 0o700)
 						if err == nil {
@@ -137,28 +168,25 @@ func (u *updater) preservePortableData(from string, old buildInfo, to string, ne
 			return fmt.Errorf("preserve mutable data %q: %w", path, err)
 		}
 	}
-	// The v1 Windows updater writes the default before running the validation
-	// process. On an unused installation the old tree has no preferences yet.
-	if runtime.GOOS == "windows" && to == u.root && os.Getenv("PREF_PATH") == "" {
-		for _, name := range portablePreferenceNames {
-			_, err := target.Lstat(filepath.Join("base", name))
-			if !errors.Is(err, os.ErrNotExist) {
-				return err
-			}
-		}
-		example, err := readResource(target, filepath.Join("base", "pref.example.toml"))
-		if err != nil {
-			return err
-		}
-		return putResource(target, filepath.Join("base", "pref.toml"), example)
-	}
 	return nil
 }
 
+func preferenceExample(name string) string {
+	extension := strings.ToLower(filepath.Ext(name))
+	switch extension {
+	case ".yaml", ".yml":
+		extension = ".yml"
+	case ".ini":
+	default:
+		extension = ".toml"
+	}
+	return filepath.Join("base", "pref.example"+extension)
+}
+
 type mutableTree struct {
-	updater           *updater
-	source, target    *os.Root
-	privateDir, saved string
+	updater                      *updater
+	source, target               *os.Root
+	privateDir, saved, generated string
 }
 
 func (data *mutableTree) mirror(name string) error {
@@ -176,7 +204,7 @@ func (data *mutableTree) mirror(name string) error {
 			return fmt.Errorf("refusing link in private preference directory: %q", name)
 		}
 	}
-	if src == nil && dst == nil {
+	if src == nil && (dst == nil || strings.EqualFold(name, data.generated)) {
 		return nil
 	}
 	if src != nil && dst != nil && src.Mode().Type() != dst.Mode().Type() {
@@ -217,7 +245,7 @@ func (data *mutableTree) mirror(name string) error {
 				return err
 			}
 		}
-		if src == nil {
+		if src == nil && (data.generated == "" || !pathWithin(name, data.generated)) {
 			return target.Remove(name) // empty directory only
 		}
 		return nil
