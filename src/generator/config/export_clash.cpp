@@ -1060,8 +1060,9 @@ static bool addPolicyProviders(YAML::Node &group, const GroupSelectors &selector
   Filter filter(selectors);
   // A structured group is ordered by member declaration. Within a single
   // selector keep source order, and emit each selected provider just once.
-  std::vector<std::pair<size_t, size_t>> selected;
-  reserveBoundedOutputBytes(providers.size() * sizeof(selected.front()));
+  using RankedProvider = std::pair<size_t, size_t>;
+  std::vector<RankedProvider> selected;
+  reserveBoundedOutputBytes(providers.size() * sizeof(RankedProvider));
   selected.reserve(providers.size());
   for (size_t i = 0; i < providers.size(); ++i) {
     const auto &provider = providers[i];
