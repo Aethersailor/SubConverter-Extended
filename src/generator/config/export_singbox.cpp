@@ -848,6 +848,8 @@ static void buildSingBoxOutbounds(std::vector<Proxy> &nodes,
   }
 
   group_plan.validateNodeNames(used_remarks);
+  if (group_plan.structured() && add_clash_modes && used_remarks.contains("GLOBAL"))
+    throw subscription::PolicyNameConflict{};
   for (const auto &entry : group_plan.entries()) {
     const auto &x = entry.config;
     const auto &projection = entry.projection;

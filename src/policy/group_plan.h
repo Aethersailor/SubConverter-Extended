@@ -61,6 +61,7 @@ private:
 enum class GroupPlanError {
   None,
   GlobalConflict,
+  ReservedName,
   UnsupportedType,
   MappingDisallowed,
   ProbeLoss,

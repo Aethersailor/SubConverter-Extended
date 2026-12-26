@@ -424,7 +424,7 @@
             'id', 'name', 'type', 'group', 'builtin', 'match', 'source-id', 'source-tag', 'strategy',
             'url', 'interval', 'timeout', 'tolerance', 'domain', 'policy', 'source', 'no-resolve', 'format',
             'final', 'prefer-providers', 'prefer-policy-path', 'minimum-version', 'base', 'unsupported-group',
-            'unsupported-node', 'approximate-mapping', 'server-side-subscription'
+            'unsupported-node', 'empty-group', 'approximate-mapping', 'server-side-subscription'
         ]);
         function readYaml(source) {
             if (bytes(source) > limit) throw new Error(tooLarge());
@@ -949,13 +949,16 @@
             const options = [
                 ['unsupported-group', t('不支持的组', 'Unsupported groups'), 'error', 'skip'],
                 ['unsupported-node', t('不支持的节点', 'Unsupported nodes'), 'skip', 'error'],
+                ['empty-group', t('空策略组', 'Empty groups'), 'fallback', 'error'],
                 ['approximate-mapping', t('近似映射', 'Approximate mapping'), 'warn', 'error'],
                 ['server-side-subscription', t('服务端下载订阅', 'Server-side subscription downloads'), 'allow', 'deny']
             ];
-            const names = {error: '报错', skip: '跳过', warn: '警告', allow: '允许', deny: '禁止'};
+            const names = {error: '报错', skip: '跳过', warn: '警告', allow: '允许', deny: '禁止', fallback: '沿用客户端回退'};
             const option = key => [key, t(names[key] + ' · ' + key, key)];
             form.append(title(t('兼容策略', 'Compatibility policy')), box('fields', ...options.map(([key, name, normal, alt]) =>
                 choice(opts, key, name, [['', t('默认', 'Default') + ' · ' + normal], option(normal), option(alt)], attach))),
+                note(t('空组回退可能导致直连。选择报错后，无成员且没有远程引用的组会阻止生成。',
+                    'An empty group may fall back to a direct connection. Choose error to stop if a group has no members or remote references.'), 'hint'),
                 note(t('禁止下载订阅时，服务端仍可读取策略、基础模板和规则集。客户端仍可更新原生订阅。',
                     'Denying subscription downloads still allows policies, base templates, rule sets and client-side updates.'), 'hint'));
         }
@@ -1126,7 +1129,7 @@
                 'minimum-version': ['未达到最低版本', 'Below minimum version'],
                 'list-unsupported': ['不支持仅节点模式', 'Node list mode not supported'],
                 'global-conflict': ['组名与 GLOBAL 冲突', 'Name conflicts with GLOBAL'],
-                'reserved-group-name': ['组名与 Stash 内置策略名冲突', 'Group name conflicts with a built-in Stash policy'],
+                'reserved-group-name': ['组名与客户端内置策略名冲突', 'Group name conflicts with a built-in client policy'],
                 'unsupported-group': ['不支持此组类型', 'Unsupported group type'],
                 'mapping-disallowed': ['兼容策略禁止近似映射', 'Approximate mapping is disabled'],
                 'probe-loss': ['无法保留探测设置', 'Probe settings would be lost'],
@@ -1137,6 +1140,7 @@
                 'subscription-fetch-denied': ['策略禁止服务端下载订阅', 'Server subscription download denied'],
                 'local-rule-requires-expand': ['请启用规则集展开', 'Enable rule set expansion'],
                 'no-provider-match': ['没有匹配的 Provider', 'No matching provider'],
+                'no-source-match': ['组内选择器未匹配任何模拟来源', 'Group selectors match no simulated source'],
                 'incompatible-provider-filters': ['Provider 筛选条件不兼容', 'Incompatible provider filters'],
                 'source-transform': ['来源转换受限', 'Source transformation restricted'],
                 'version': ['客户端版本受限', 'Client version restricted'],

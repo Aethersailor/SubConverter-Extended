@@ -717,7 +717,12 @@ std::string generateSurgeConfig(
     if (local_count == 0 && !has_remote_selector)
       filtered_nodelist.emplace_back("DIRECT");
 
-    if (filtered_nodelist.size() == 1 && !has_remote_selector) {
+    // In a structured document only the exact builtin tokens (including
+    // the empty-group default) can denote actions. A group or a node named
+    // "Direct" must remain a reference, even as the sole member.
+    if (filtered_nodelist.size() == 1 && !has_remote_selector &&
+        (!group_plan.structured() || filtered_nodelist.front() == "DIRECT" ||
+         filtered_nodelist.front() == "REJECT")) {
       group = toLower(filtered_nodelist[0]);
       switch (hash_(group)) {
       case "direct"_hash:

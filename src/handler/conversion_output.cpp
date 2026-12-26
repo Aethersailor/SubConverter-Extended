@@ -556,8 +556,10 @@ SubStageResponse dispatchTargetGenerator(
   std::string &output = generation.output;
   const bool structured = parsed.dialect == ConfigDialect::Policy;
   const bool verify_rules = structured && settings.generatorMode && !ruleset_content.empty();
+  const bool verify_groups = policy.groups->structured() &&
+                             policy.document->requirements.reject_empty_groups;
   auto &outcomes = parsed.explain.policy_outcomes;
-  if (verify_rules && !outcomes)
+  if ((verify_rules || verify_groups) && !outcomes)
     outcomes = std::make_unique<PolicyOutcomes>();
   if (outcomes) {
     const size_t groups = policy.groups->structured() ? policy.document->groups.size() : 0;
@@ -864,6 +866,20 @@ SubStageResponse dispatchTargetGenerator(
     }
   }
 
+  // Compare the actual members before fallback. A client-managed resource
+  // counts even when its nodes will only be available on the client.
+  if (verify_groups) {
+    for (const auto &entry : groups.entries()) {
+      const auto &group = outcomes->groups.at(entry.input_index);
+      if (!group.emitted || (!group.local_members && !group.remote_references)) {
+        response.status_code = 400;
+        response.headers["Cache-Control"] = "private, no-store";
+        return {true, "Empty policy group / 策略组为空 (group_index=" +
+                          std::to_string(entry.input_index) + ").\n"};
+      }
+    }
+  }
+
   // A partial result must not replace a working local artifact. Count
   // actual output paths, including client-managed rules with no local data.
   if (verify_rules &&
@@ -905,8 +921,8 @@ SubStageResponse dispatchTargetGenerator(
   response.status_code = 400;
   response.content_type = "text/plain; charset=utf-8";
   response.headers["Cache-Control"] = "private, no-store";
-  return {true, "A policy override conflicts with an emitted node name.\n"
-                "个人策略指定的组名与生成的节点名冲突。"};
+  return {true, "An emitted node name conflicts with a policy group or built-in action.\n"
+                "生成的节点名与策略组或内置动作冲突。"};
 } catch (const RulesetConversionError &error) {
   response.status_code = 400;
   response.content_type = "text/plain; charset=utf-8";

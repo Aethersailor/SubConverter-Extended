@@ -446,12 +446,14 @@ void readTargets(const Node &targets, PolicyDocument &result) {
 }
 
 void readCompatibility(const Node &node, PolicyRequirements &options) {
-  fields(node, {"unsupported-group", "unsupported-node", "approximate-mapping",
+  fields(node, {"unsupported-group", "unsupported-node", "empty-group", "approximate-mapping",
                 "server-side-subscription"});
   if (const auto value = node["unsupported-group"])
     options.reject_unsupported_groups = choice(value, "error", "skip");
   if (const auto value = node["unsupported-node"])
     options.reject_unsupported_nodes = choice(value, "error", "skip");
+  if (const auto value = node["empty-group"])
+    options.reject_empty_groups = choice(value, "error", "fallback");
   if (const auto value = node["approximate-mapping"])
     options.reject_approximate = choice(value, "error", "warn");
   if (const auto value = node["server-side-subscription"])

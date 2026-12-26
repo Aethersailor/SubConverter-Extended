@@ -1134,6 +1134,9 @@ void populateClashConfig(std::vector<Proxy> &nodes, YAML::Node &yamlnode,
   GroupNodes nodelist;
   group_plan.validateNodeNames(forEachClashProxy(
       nodes, clashR, ext, options, [&](const Proxy &proxy, const YAML::Node &item) {
+        if (group_plan.structured() &&
+            (proxy.Remark == "GLOBAL" || subscription::mihomoReservedName(proxy.Remark)))
+          throw subscription::PolicyNameConflict{};
         ++output.emitted_nodes;
         proxies.push_back(item);
         if (!extra_proxy_group.empty())

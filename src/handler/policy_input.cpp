@@ -58,6 +58,10 @@ static PolicyIssue groupPlanError(GroupPlanError error) {
     return {"global-conflict",
             "The generated sing-box GLOBAL group already uses this name.\n"
             "组名与自动生成的 sing-box GLOBAL 组冲突。"};
+  case GroupPlanError::ReservedName:
+    return {"reserved-group-name",
+            "The group name is reserved by the target client.\n"
+            "组名与客户端内置策略名冲突。"};
   case GroupPlanError::UnsupportedType:
     return {"unsupported-group",
             "An unsupported policy group cannot be exported to this target.\n"

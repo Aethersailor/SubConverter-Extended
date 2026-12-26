@@ -28,6 +28,7 @@
 #include "utils/defer.h"
 #include "utils/force_max_memory.h"
 #include "utils/network.h"
+#include "utils/string.h"
 
 namespace subscription {
 namespace {
@@ -164,7 +165,41 @@ SourceCatalog sampleCatalog(const AnalysisInput &input) {
   return sources;
 }
 
-PolicyIssue providerIssue(const GroupPlan &groups, const SourceDeliveryPlan &plan) {
+// A missing tag may be supplied by a parsed subscription. A client-managed
+// subscription, however, is selected solely by the tag in the source list.
+enum class SourceMatch { None, NeedsParsedTag, Possible };
+
+std::vector<SourceMatch> matchGroupSources(const PolicyDocument &document,
+                                           const std::vector<SourceSample> &sources) {
+  std::vector<SourceMatch> matches;
+  matches.reserve(document.groups.size());
+  for (const auto &group : document.groups) {
+    bool needs_tag = false;
+    const auto may_match = [&](const ParsedSelector &selector) {
+      if (!selector.isSource())
+        return true;
+      // Structured source-id is a single validated ordinal, never a range.
+      if (selector.kind == SelectorKind::GroupId)
+        return to_number<size_t>(selector.target, sources.size()) < sources.size();
+      for (size_t i = 0; i < sources.size(); ++i) {
+        if (sources[i].tag.empty()) {
+          if (!sources[i].remote)
+            return true;
+          needs_tag = true;
+        } else if (matchesRemoteSource(selector, static_cast<int>(i), sources[i].tag))
+          return true;
+      }
+      return false;
+    };
+    const bool possible = std::any_of(group.members.begin(), group.members.end(), may_match);
+    matches.push_back(possible ? SourceMatch::Possible :
+                      needs_tag ? SourceMatch::NeedsParsedTag : SourceMatch::None);
+  }
+  return matches;
+}
+
+PolicyIssue providerIssue(const GroupPlan &groups, const SourceDeliveryPlan &plan,
+                          const std::vector<SourceMatch> &matches) {
   if (plan.remotes.empty())
     return {};
   const bool mihomo = plan.mode == RemoteSubscriptionMode::ClashProxyProvider;
@@ -183,26 +218,8 @@ PolicyIssue providerIssue(const GroupPlan &groups, const SourceDeliveryPlan &pla
     }
     if (mihomo && !filter.empty() && !filter.pattern())
       return {"incompatible-provider-filters", "", entry.input_index};
-    if (mihomo && filter.empty()) {
-      // Remarks are unknown, but source positions are exact even in a
-      // mixture of nodes and subscriptions. Never count an impossible ID.
-      const auto may_match = [&](const auto &selector) {
-        if (selector.kind == SelectorKind::Literal)
-          return true;
-        for (size_t i = 0; i < plan.sources.size(); ++i) {
-          const auto &source = plan.sources[i];
-          if (source.kind != SourceKind::Node)
-            continue;
-          if (selector.kind == SelectorKind::Group && !source.options().has_tag)
-            return true;
-          if (matchesRemoteSource(selector, static_cast<int>(i), source.options().tag))
-            return true;
-        }
-        return false;
-      };
-      if (std::none_of(entry.selectors.begin(), entry.selectors.end(), may_match))
-        return {"no-provider-match", "", entry.input_index};
-    }
+    if (mihomo && filter.empty() && matches[entry.input_index] != SourceMatch::Possible)
+      return {"no-provider-match", "", entry.input_index};
   }
   if (!mihomo && std::any_of(plan.remotes.begin(), plan.remotes.end(),
                              [&](const auto &r) { return !used[r.index]; }))
@@ -212,6 +229,7 @@ PolicyIssue providerIssue(const GroupPlan &groups, const SourceDeliveryPlan &pla
 
 Json analyzeTarget(const AnalysisInput &input,
                    const std::shared_ptr<const PolicyDocument> &document,
+                   const std::vector<SourceMatch> &matches,
                    const TargetDescriptor &client, const Settings &settings) {
   ParsedSubRequest request;
   request.dialect = ConfigDialect::Policy;
@@ -232,17 +250,6 @@ Json analyzeTarget(const AnalysisInput &input,
   Json details = Json::array();
   if (policy.groups && target.fullConfig()) {
     const auto &entries = policy.groups->entries();
-    // The conversion path checks this alongside the actual base document.
-    // We can reject reserved names here without opening that document.
-    if (client.kind == TargetKind::Stash) {
-      for (const auto &entry : entries) {
-        if (stashReservedName(entry.config.Name)) {
-          issue.code = "reserved-group-name";
-          issue.group_index = entry.input_index;
-          break;
-        }
-      }
-    }
     const auto &changes = policy.groups->adjustments();
     mapped = changes.mapped;
     native = entries.size() - mapped;
@@ -297,11 +304,25 @@ Json analyzeTarget(const AnalysisInput &input,
     if (remote_inputs > remote && policy.deny_subscription_fetch)
       issue.code = "subscription-fetch-denied";
     else
-      issue = providerIssue(*policy.groups, plan);
+      issue = providerIssue(*policy.groups, plan, matches);
   }
 
-  const char *status = issue.code ? "blocked" : !target.fullConfig() ? "nodes-only" :
-      (mapped || skipped || adjusted || !reason.empty()) ? "warning" : "ready";
+  bool empty_warning = false;
+  if (!issue.code && target.fullConfig()) {
+    for (const auto &entry : policy.groups->entries()) {
+      const auto match = matches[entry.input_index];
+      if (match == SourceMatch::None ||
+          (match == SourceMatch::NeedsParsedTag && remote_inputs == remote)) {
+        issue.code = "no-source-match";
+        issue.group_index = entry.input_index;
+        empty_warning = !document->requirements.reject_empty_groups;
+        break;
+      }
+    }
+  }
+  const char *status = issue.code && !empty_warning ? "blocked" :
+      !target.fullConfig() ? "nodes-only" :
+      (empty_warning || mapped || skipped || adjusted || !reason.empty()) ? "warning" : "ready";
   Json row{{"name", client.name}, {"label", client.label},
           {"status", status}, {"reason", issue.code ? issue.code : ""},
           {"parser", nodeParserModeName(client.parserMode())},
@@ -330,11 +351,12 @@ std::string analyze(const std::string &body, bool envelope, const Settings &sett
                     int &status, const RequestContext *context = nullptr) try {
   const auto input = readInput(body, envelope);
   const auto document = compileDocuments(input, settings);
+  const auto matches = matchGroupSources(*document, input.sources);
   Json targets = Json::array();
   for (const auto &client : targetDescriptors()) {
     if (context && context->cancellationToken().isCancellationRequested())
       throw AnalysisError{"busy", 503};
-    targets.push_back(analyzeTarget(input, document, client, settings));
+    targets.push_back(analyzeTarget(input, document, matches, client, settings));
   }
   status = 200;
   return Json{{"ok", true}, {"schema", "sce/v1"}, {"static_only", true},

@@ -10,6 +10,16 @@
 
 namespace subscription {
 
+// Mihomo registers these before reading proxies and groups. GLOBAL can
+// be supplied as a group, but replaces a node of that name at load time.
+inline constexpr std::array<std::string_view, 6> mihomoBuiltinPolicies = {
+    "DIRECT", "REJECT", "REJECT-DROP", "COMPATIBLE", "PASS", "PASS-RULE"};
+
+inline bool mihomoReservedName(std::string_view name) {
+  return std::find(mihomoBuiltinPolicies.begin(), mihomoBuiltinPolicies.end(), name) !=
+         mihomoBuiltinPolicies.end();
+}
+
 inline constexpr std::array<std::string_view, 4> stashBuiltinPolicies = {
     "DIRECT", "REJECT", "REJECT-DROP", "PASS"};
 

@@ -7,12 +7,15 @@
 namespace subscription {
 
 void GroupPlan::validateNodeNames(const std::unordered_set<std::string_view> &names) const {
-  if (!document_ || !document_->override_layers || names.empty())
+  if (!structured() || names.empty())
     return;
   // Only the exporter knows the names after protocol filtering, prefixes
-  // and deduplication. A renamed group must not become its own member.
+  // and deduplication. Node names must remain distinct from both builtins
+  // and group references, including groups inherited without a rename.
+  if (names.contains("DIRECT") || names.contains("REJECT"))
+    throw PolicyNameConflict{};
   for (const auto &entry : entries_)
-    if (entry.projection.name_overridden && names.contains(entry.config.Name))
+    if (names.contains(entry.config.Name))
       throw PolicyNameConflict{};
 }
 
@@ -66,6 +69,10 @@ GroupPlanResult planDocumentGroups(const std::shared_ptr<const PolicyDocument> &
       ++changes.skipped;
       continue;
     }
+    if (((kind == TargetKind::Clash || kind == TargetKind::ClashR) &&
+         mihomoReservedName(group.Name)) ||
+        (kind == TargetKind::Stash && stashReservedName(group.Name)))
+      return {Error::ReservedName, nullptr, index};
     if (projection.action == GroupAction::Mapped) {
       if (limits.reject_approximate)
         return {Error::MappingDisallowed, nullptr, index};

@@ -21,6 +21,7 @@ inline constexpr size_t kMaxPolicyLayers = 8;
 struct PolicyRequirements {
   bool reject_unsupported_groups = true;
   bool reject_unsupported_nodes = false;
+  bool reject_empty_groups = false;
   bool reject_approximate = false;
   bool deny_subscription_fetch = false;
 };

@@ -1069,6 +1069,10 @@ static std::string proxyToStashImpl(
     generated.SetStyle(YAML::EmitterStyle::Block);
     if (!buildStashNode(node, generated, udp, tfo, insecure, tls13))
       continue;
+    // used_remarks includes reserved group names. Check only the final
+    // emitted node against group names to preserve Stash's normal suffixes.
+    if (group_plan.structured() && planned_custom_group_names.contains(node.Remark))
+      throw subscription::PolicyNameConflict{};
     generated_nodes.push_back(generated);
     emitted_nodes.push_back(std::move(node));
     if (!planned_groups.empty())
@@ -1076,7 +1080,6 @@ static std::string proxyToStashImpl(
     used_remarks.emplace(emitted_nodes.back().Remark);
     tracker.markEmitted();
   }
-  group_plan.validateNodeNames(used_remarks);
   root["proxies"] = generated_nodes;
 
   YAML::Node providers = root["proxy-providers"].IsMap()
