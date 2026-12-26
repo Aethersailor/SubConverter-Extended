@@ -32,7 +32,7 @@ Source: https://github.com/Aethersailor/SubConverter-Extended
 Description: SubConverter-Extended portable package with LuCI
 EOF
 printf '/etc/config/%s\n' "${PACKAGE_NAME}" > "${WORK_DIR}/control/conffiles"
-python3 - "$SCRIPT_DIR/.." > "${WORK_DIR}/control/preinst" <<'PY'
+python3 - "$SCRIPT_DIR/.." > "${WORK_DIR}/preserve-resources.sh" <<'PY'
 import json
 from pathlib import Path
 import sys
@@ -44,8 +44,17 @@ lines = [f"{digest} {path}" for path, digest in inventory.items()
 template = (root / "openwrt/preserve-resources.sh").read_text()
 sys.stdout.write(template.replace("@FACTORY_HASHES@", "\n".join(lines)))
 PY
-cp "${SCRIPT_DIR}/../openwrt/apk-scripts/post-install" "${WORK_DIR}/control/postinst"
-cp "${SCRIPT_DIR}/../openwrt/apk-scripts/pre-deinstall" "${WORK_DIR}/control/prerm"
+write_hook() {
+  {
+    printf '#!/bin/sh\nset -e\nipk_hook=%s\n' "$1"
+    cat "${SCRIPT_DIR}/../openwrt/ipk-upgrade.sh"
+    printf '\n'
+    cat "$2"
+  } > "${WORK_DIR}/control/$1"
+}
+write_hook preinst "${WORK_DIR}/preserve-resources.sh"
+write_hook postinst "${SCRIPT_DIR}/../openwrt/apk-scripts/post-install"
+write_hook prerm "${SCRIPT_DIR}/../openwrt/apk-scripts/pre-deinstall"
 cp "${SCRIPT_DIR}/../openwrt/apk-scripts/post-deinstall" "${WORK_DIR}/control/postrm"
 chmod 0644 "${WORK_DIR}/control/control" "${WORK_DIR}/control/conffiles"
 chmod 0755 "${WORK_DIR}/control/preinst" "${WORK_DIR}/control/postinst" "${WORK_DIR}/control/prerm" "${WORK_DIR}/control/postrm"

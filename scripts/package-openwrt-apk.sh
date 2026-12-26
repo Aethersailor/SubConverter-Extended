@@ -95,6 +95,10 @@ Install or upgrade on opkg-based OpenWrt:
   opkg install ./<package>.ipk
 
 IPK updates are installed manually. The automatic updater is APK-only.
+When upgrading from v1, opkg stops the old service before v2 can check
+whether it was running. A disabled service stays stopped. If you had
+started it manually, start it again after upgrading. Subsequent v2 IPK
+upgrades preserve the running state independently of boot enablement.
 
 Install on apk-based OpenWrt:
   if [ ! -e /etc/apk/cache ] && [ ! -L /etc/apk/cache ]; then
@@ -301,7 +305,7 @@ package_arch() (
   # early exits; invoking either as an if/|| condition would disable that.
   {
     printf '%s\n' '#!/bin/sh' 'set +e' '('
-    cat "${PKG_DIR}/ipk/control/preinst"
+    cat "${PKG_DIR}/ipk/preserve-resources.sh"
     printf '\n%s\n' ')' 'migration_result=$?' '('
     cat "${APK_SCRIPTS_DIR}/pre-upgrade"
     printf '\n%s\n' ')' 'upgrade_result=$?' \

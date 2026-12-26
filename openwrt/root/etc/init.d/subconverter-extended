@@ -12,6 +12,9 @@ ACTIVE_CONFIG=/tmp/subconverter-extended/service.uci
 start_service() {
 	local config_file config_version
 
+	# opkg's default_postinst calls start even for disabled services.
+	[ "${SUBCONVERTER_IPK_SKIP_START:-0}" != 1 ] || return 0
+
 	config_load 'subconverter-extended'
 	config_get config_file service config_file '/etc/subconverter/pref.toml'
 	config_get config_version service config_version 1
