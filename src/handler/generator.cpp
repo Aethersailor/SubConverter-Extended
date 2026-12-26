@@ -14,6 +14,7 @@
 #include "utils/file.h"
 #include "utils/ini_reader/ini_reader.h"
 #include "utils/logger.h"
+#include "utils/network.h"
 #include "utils/redact.h"
 #include "utils/stl_extra.h"
 #include "utils/string.h"
@@ -206,8 +207,14 @@ int generateArtifacts(bool policy) {
         } catch (...) {
           // Parser exceptions can include untrusted input.
           writeLog(LOG_LEVEL_ERROR, "生成项 '" + x + "' 转换异常，保留原文件。");
+          if (offline_generation::blocked())
+            return -1;
           failed = true;
           continue;
+        }
+        if (offline_generation::blocked()) {
+          writeLog(LOG_LEVEL_ERROR, "离线生成不允许网络请求、域名解析或执行脚本，已停止生成并保留当前项原文件。");
+          return -1;
         }
       } else {
         content = subconverter(request, response);

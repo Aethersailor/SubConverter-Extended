@@ -17,6 +17,7 @@
 #include "utils/bounded_executor.h"
 #include "utils/cooperative_cpu.h"
 #include "utils/logger.h"
+#include "utils/network.h"
 #include "utils/redact.h"
 
 bool outboundResolverMayUseThreads() noexcept
@@ -315,6 +316,10 @@ CURLcode waitForPublicDns(std::string host, std::chrono::steady_clock::time_poin
 
 bool inspectFetchUrl(const std::string &url, FetchContext context, std::string &dns_host)
 {
+    // Both sync and async fetches pass here before DNS, cache and proxy
+    // selection. Inline data is decoded locally by the caller.
+    if(!startsWith(url, "data:") && offline_generation::blockExternalAccess())
+        return false;
     if(!isPublicFetchRestricted(context))
         return true;
     if(url.empty() || url.front() == ' ' || url.back() == ' ' || hasUrlControlCharacter(url))

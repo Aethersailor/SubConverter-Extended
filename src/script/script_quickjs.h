@@ -11,6 +11,7 @@
 #include <quickjspp.hpp>
 #include <stdexcept>
 #include "runtime/quickjs_allocator.h"
+#include "utils/network.h"
 
 struct ScriptNestedRuntimeBudget {
     size_t heap_bytes = 0;
@@ -299,6 +300,10 @@ namespace qjs
 template <typename Fn>
 void script_safe_runner(qjs::Runtime *runtime, qjs::Context *context, Fn runnable, bool clean_context = false)
 {
+    // Operator scripts can use QuickJS's os and std modules independently
+    // of SCE's HTTP client. Offline generation cannot run them safely.
+    if(offline_generation::blockExternalAccess())
+        return;
     qjs::Runtime *internal_runtime = runtime;
     qjs::Context *internal_context = context;
     std::unique_ptr<qjs::Runtime> owned_runtime;

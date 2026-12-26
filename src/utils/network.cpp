@@ -1,12 +1,44 @@
+#include <atomic>
 #include <string>
 #include <vector>
 
 #include "server/socket.h"
+#include "network.h"
 #include "string.h"
 #include "regexp.h"
 
+namespace offline_generation
+{
+namespace {
+enum class Mode { Online, Offline, Blocked };
+std::atomic<Mode> mode{Mode::Online};
+}
+
+void enable() noexcept
+{
+    mode.store(Mode::Offline);
+}
+
+bool blockExternalAccess() noexcept
+{
+    if(mode.load() == Mode::Online)
+        return false;
+    // Even a best-effort lookup or an ignored template callback must
+    // prevent a partially generated file from replacing the old one.
+    mode.store(Mode::Blocked);
+    return true;
+}
+
+bool blocked() noexcept
+{
+    return mode.load() == Mode::Blocked;
+}
+}
+
 std::string hostnameToIPAddr(const std::string &host)
 {
+    if(offline_generation::blockExternalAccess())
+        return {};
     int retVal;
     std::string retAddr;
     char cAddr[128] = {};

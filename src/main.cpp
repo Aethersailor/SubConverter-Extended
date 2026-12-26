@@ -37,6 +37,7 @@
 #include "utils/defer.h"
 #include "utils/file.h"
 #include "utils/logger.h"
+#include "utils/network.h"
 #include "utils/rapidjson_extra.h"
 #include "utils/resource_control.h"
 #include "utils/system.h"
@@ -121,11 +122,15 @@ LogRedirectResult redirectStderrToAppendFile(const char *path) {
 // Legacy invocation accepts unknown switches. For policy generation, reject
 // ambiguous selections before creating preferences, opening logs or writing files.
 static bool validPolicyArguments(int argc, char *argv[]) {
-  bool mode = false, file = false, log = false, artifact = false;
+  bool mode = false, file = false, log = false, artifact = false, offline = false;
   for (int i = 1; i < argc; ++i) {
     const std::string_view key(argv[i]);
     if (key == "--gen-policy" && !mode) {
       mode = true;
+      continue;
+    }
+    if (key == "--offline" && !offline) {
+      offline = true;
       continue;
     }
     if ((key == "-f" || key == "--file") && !file)
@@ -164,6 +169,8 @@ void chkArg(int argc, char *argv[]) {
     } else if (strcmp(argv[i], "-g") == 0 || strcmp(argv[i], "--gen") == 0 ||
                strcmp(argv[i], "--gen-policy") == 0) {
       global.generatorMode = true;
+    } else if (strcmp(argv[i], "--offline") == 0) {
+      offline_generation::enable();
     } else if (strcmp(argv[i], "--artifact") == 0) {
       if (i < argc - 1)
         global.generateProfiles.assign(argv[++i]);
@@ -293,7 +300,8 @@ int main(int argc, char *argv[]) {
   bool policy_generator = false;
   for (int i = 1; i < argc; ++i) {
     const std::string_view arg(argv[i]);
-    if (arg == "--gen-policy" || arg.starts_with("--gen-policy="))
+    if (arg == "--gen-policy" || arg.starts_with("--gen-policy=") ||
+        arg == "--offline" || arg.starts_with("--offline="))
       policy_generator = true;
     if ((arg == "--analyze-policy" && i != 1) || arg.starts_with("--analyze-policy=")) {
       std::cerr << "Usage: subconverter --analyze-policy [--json] < input\n";
@@ -301,7 +309,7 @@ int main(int argc, char *argv[]) {
     }
   }
   if (policy_generator && !validPolicyArguments(argc, argv)) {
-    std::cerr << "Usage: subconverter --gen-policy [-f PREF] [--artifact NAME[,NAME]] [-l LOG]\n";
+    std::cerr << "Usage: subconverter --gen-policy [--offline] [-f PREF] [--artifact NAME[,NAME]] [-l LOG]\n";
     return 2;
   }
   // Analyze stdin without changing directories, writing preferences,
@@ -374,6 +382,10 @@ int main(int argc, char *argv[]) {
   SetConsoleTitle("SubConverter-Extended " VERSION);
   if (!readConf())
     return 1;
+  if (offline_generation::blocked()) {
+    writeLog(LOG_LEVEL_ERROR, "离线生成不允许偏好配置请求网络资源。");
+    return 1;
+  }
   writeLog(LOG_LEVEL_INFO,
       "并发运行参数：HTTP handler threads=" +
           std::to_string(global.maxConcurThreads) +
