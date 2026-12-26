@@ -14,6 +14,18 @@ if [ "$CONFIG_DIR" = "__ROOT_BASE__" ]; then
 fi
 
 if [ "$CONFIG_MODE" = "portable" ]; then
+  # The released v1 updater calls this script for both validation probes.
+  # The dispatcher supplies a private data directory before launching C++.
+  if [ "${SUBCONVERTER_UPDATE_VALIDATION:-0}" = "1" ]; then
+    exec "$ROOT/subconverter" -f "${PREF_PATH:-}"
+  fi
+
+  for arg in "$@"; do
+    case "$arg" in
+      -f|--file|--analyze-policy|--analyze-policy=*) exec "$ROOT/subconverter" "$@" ;;
+    esac
+  done
+
   UPDATE_STATE_DIR="${ROOT}.update"
   umask 077
   mkdir -p "$UPDATE_STATE_DIR"
@@ -22,14 +34,7 @@ if [ "$CONFIG_MODE" = "portable" ]; then
     export SUBCONVERTER_RUNTIME_STATE_FILE
   fi
 
-  # A v1 updater validates the exchanged package using this launcher before
-  # deciding whether to keep it. Restore local inputs before reading pref.
-  if [ "${SUBCONVERTER_UPDATE_VALIDATION:-0}" = "1" ] && [ -f "$UPDATE_STATE_DIR/pending.json" ]; then
-    "$ROOT/subconverter-update" migrate-resources
-  fi
-
-  if [ "${SUBCONVERTER_UPDATE_VALIDATION:-0}" != "1" ] && \
-     [ -x "$ROOT/subconverter-update" ]; then
+  if [ "$#" -eq 0 ] && [ -x "$ROOT/subconverter-update" ]; then
     recover_update() {
       if "$ROOT/subconverter-update" recover; then
         return 0
@@ -120,25 +125,6 @@ ensure_openwrt_resource_links() {
   fi
 }
 
-resolve_portable_config() {
-  if [ -n "${PREF_PATH:-}" ]; then
-    conf="$(join_config_path "$PREF_PATH")"
-    if [ ! -f "$conf" ]; then
-      create_config "$conf"
-      return
-    fi
-    printf '%s\n' "$conf"
-    return
-  fi
-
-  conf="$ROOT/base/pref.toml"
-  if [ ! -f "$conf" ]; then
-    create_config "$conf"
-    return
-  fi
-  printf '%s\n' "$conf"
-}
-
 resolve_openwrt_config() {
   if [ -n "${PREF_PATH:-}" ]; then
     conf="$(join_config_path "$PREF_PATH")"
@@ -193,37 +179,4 @@ if [ "$CONFIG_MODE" = "openwrt" ]; then
   exec "$ROOT/subconverter" -f "$CONF"
 fi
 
-if [ -x "$ROOT/lib64/ld-linux-x86-64.so.2" ]; then
-  LOADER="$ROOT/lib64/ld-linux-x86-64.so.2"
-  LIB_PATH="$ROOT/lib/x86_64-linux-gnu:$ROOT/usr/lib/x86_64-linux-gnu:$ROOT/lib64:$ROOT/lib:$ROOT/usr/lib"
-elif [ -x "$ROOT/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2" ]; then
-  LOADER="$ROOT/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2"
-  LIB_PATH="$ROOT/lib/x86_64-linux-gnu:$ROOT/usr/lib/x86_64-linux-gnu:$ROOT/lib:$ROOT/usr/lib"
-elif [ -x "$ROOT/lib/ld-linux-aarch64.so.1" ]; then
-  LOADER="$ROOT/lib/ld-linux-aarch64.so.1"
-  LIB_PATH="$ROOT/lib/aarch64-linux-gnu:$ROOT/usr/lib/aarch64-linux-gnu:$ROOT/lib:$ROOT/usr/lib"
-elif [ -x "$ROOT/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1" ]; then
-  LOADER="$ROOT/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1"
-  LIB_PATH="$ROOT/lib/aarch64-linux-gnu:$ROOT/usr/lib/aarch64-linux-gnu:$ROOT/lib:$ROOT/usr/lib"
-elif [ -x "$ROOT/lib/ld-linux.so.3" ]; then
-  LOADER="$ROOT/lib/ld-linux.so.3"
-  LIB_PATH="$ROOT/lib/arm-linux-gnueabi:$ROOT/usr/lib/arm-linux-gnueabi:$ROOT/usr/arm-linux-gnueabi/lib:$ROOT/lib:$ROOT/usr/lib"
-elif [ -x "$ROOT/usr/lib/arm-linux-gnueabi/ld-linux.so.3" ]; then
-  LOADER="$ROOT/usr/lib/arm-linux-gnueabi/ld-linux.so.3"
-  LIB_PATH="$ROOT/lib/arm-linux-gnueabi:$ROOT/usr/lib/arm-linux-gnueabi:$ROOT/usr/arm-linux-gnueabi/lib:$ROOT/lib:$ROOT/usr/lib"
-elif [ -x "$ROOT/lib/ld-linux-armhf.so.3" ]; then
-  LOADER="$ROOT/lib/ld-linux-armhf.so.3"
-  LIB_PATH="$ROOT/lib/arm-linux-gnueabihf:$ROOT/usr/lib/arm-linux-gnueabihf:$ROOT/usr/arm-linux-gnueabihf/lib:$ROOT/lib:$ROOT/usr/lib"
-elif [ -x "$ROOT/lib/arm-linux-gnueabihf/ld-linux-armhf.so.3" ]; then
-  LOADER="$ROOT/lib/arm-linux-gnueabihf/ld-linux-armhf.so.3"
-  LIB_PATH="$ROOT/lib/arm-linux-gnueabihf:$ROOT/usr/lib/arm-linux-gnueabihf:$ROOT/usr/arm-linux-gnueabihf/lib:$ROOT/lib:$ROOT/usr/lib"
-elif [ -x "$ROOT/usr/lib/arm-linux-gnueabihf/ld-linux-armhf.so.3" ]; then
-  LOADER="$ROOT/usr/lib/arm-linux-gnueabihf/ld-linux-armhf.so.3"
-  LIB_PATH="$ROOT/lib/arm-linux-gnueabihf:$ROOT/usr/lib/arm-linux-gnueabihf:$ROOT/usr/arm-linux-gnueabihf/lib:$ROOT/lib:$ROOT/usr/lib"
-else
-  echo "glibc loader not found in package." >&2
-  exit 1
-fi
-
-CONF="$(resolve_portable_config)"
-exec "$LOADER" --library-path "$LIB_PATH" "$ROOT/subconverter" -f "$CONF"
+exec "$ROOT/subconverter" --portable-start "$@"

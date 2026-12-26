@@ -3,29 +3,21 @@
 package main
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"math"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strconv"
-	"strings"
 	"time"
 
 	"golang.org/x/sys/windows"
 )
 
-func firstHopCommand(ctx context.Context, root string) (*exec.Cmd, error) {
-	return exec.CommandContext(ctx, filepath.Join(root, "subconverter.exe")), nil
-}
-
 // These build-time-only hooks are empty in every production artifact. Local
 // fault injection binaries use them to prove post-swap rollback and recovery.
 var testWindowsSwapDelayMillis string
-var testWindowsFailInstalled string
 
 const windowsStillActive = 259
 
@@ -55,50 +47,7 @@ func portableTarget() (portableTargetInfo, error) {
 	}, nil
 }
 
-func validationCommand(root, pref string) (*exec.Cmd, error) {
-	if testWindowsFailInstalled == "1" && !strings.Contains(strings.ToLower(root), ".update\\staging\\") {
-		command := exec.Command("cmd.exe", "/d", "/c", "exit", "88")
-		command.Dir = filepath.Dir(root)
-		return command, nil
-	}
-	if pref == "" {
-		for _, name := range portablePreferenceNames {
-			candidate := filepath.Join(root, "base", name)
-			if info, err := os.Stat(candidate); err == nil && info.Mode().IsRegular() {
-				pref = candidate
-				break
-			}
-		}
-		if pref == "" {
-			pref = filepath.Join(root, "base", "pref.toml")
-		}
-	} else if !filepath.IsAbs(pref) {
-		pref = filepath.Join(root, pref)
-	}
-	if _, err := os.Stat(pref); errors.Is(err, os.ErrNotExist) {
-		content, err := os.ReadFile(filepath.Join(root, preferenceExample(pref)))
-		if err != nil {
-			return nil, err
-		}
-		if err := os.MkdirAll(filepath.Dir(pref), 0o700); err != nil {
-			return nil, err
-		}
-		if err := os.WriteFile(pref, content, 0o600); err != nil {
-			return nil, err
-		}
-	} else if err != nil {
-		return nil, err
-	}
-	command := exec.Command(filepath.Join(root, "subconverter.exe"), "-f", pref)
-	command.Dir = root
-	return command, nil
-}
-
 func requiresCleanRuntimeShutdown() bool {
-	return false
-}
-
-func ownedScript(*os.File, os.FileInfo) bool {
 	return false
 }
 

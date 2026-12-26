@@ -155,7 +155,8 @@ so keep clients on the legacy entry points during the rollback window.
 
    Expect `ok` and the intended release version with its build ID. The
    `Origin` header requests the plain-text probe. Verify the full revision
-   against the running image ID and OCI label or the installed `BUILD-INFO.json`.
+   against the running image ID and OCI label or the selected portable
+   runtime’s `BUILD-INFO.json`. The installation root identifies the original package.
 
 3. A single Compose listener on port 25500 needs a restart window. For a
    proxy-based handoff, route new requests to the healthy replacement and
@@ -176,7 +177,17 @@ For portable upgrades, follow the
 [Linux](../scripts/templates/portable-update-readme.txt) or
 [Windows](../scripts/templates/portable-update-readme-windows.txt) instructions
 for the installed updater, including how to disable automatic installation
-before rollback. On OpenWrt, retain the matching package type and architecture,
+before rollback. Keep the installation and its sibling `.update` directory
+together. Version selection lives in `active.json`. A rollback switches
+the runtime and leaves all current user changes and statistics in place.
+
+After a manual upgrade using v1.16.1's updater, run the installed update
+command with `status` before editing the new installation. The first command
+finishes restoring the original data directory. If v1 cannot copy a managed
+file over 32 MiB, use the verified new updater from a separate directory
+with `apply --root <installation>` once the new stable release is available.
+
+On OpenWrt, retain the matching package type and architecture,
 UCI configuration, persistent resources and the previous installer. Check the
 installation result, service state and actual LuCI and subscription behavior.
 IPK updates are manual. A failed APK hook can leave new files installed.

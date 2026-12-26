@@ -16,6 +16,7 @@ $ErrorActionPreference = "Stop"
 $Root = (Resolve-Path ".").Path
 $BuildRootPath = Join-Path $Root $BuildRoot
 $PackageDir = Join-Path $Root "SubConverter-Extended"
+$ProgramDir = Join-Path $PackageDir "SCE-RUNTIME"
 $ZipPath = Join-Path $Root "SubConverter-Extended-$Version-windows-amd64.zip"
 $ExePath = Join-Path $BuildRootPath "build/subconverter.exe"
 $UpdaterPath = Join-Path $BuildRootPath "subconverter-update.exe"
@@ -32,8 +33,11 @@ Remove-Item -LiteralPath $PackageDir -Recurse -Force -ErrorAction SilentlyContin
 Remove-Item -LiteralPath $ZipPath -Force -ErrorAction SilentlyContinue
 
 New-Item -ItemType Directory -Path $PackageDir | Out-Null
-Copy-Item -LiteralPath $ExePath -Destination (Join-Path $PackageDir "subconverter.exe")
+New-Item -ItemType Directory -Path $ProgramDir | Out-Null
+# Keep the stable launchers independent of the active executable and DLLs.
+Copy-Item -LiteralPath $UpdaterPath -Destination (Join-Path $PackageDir "subconverter.exe")
 Copy-Item -LiteralPath $UpdaterPath -Destination (Join-Path $PackageDir "subconverter-update.exe")
+Copy-Item -LiteralPath $ExePath, $UpdaterPath -Destination $ProgramDir
 function Invoke-PackagePython {
   & python @args
   if ($LASTEXITCODE -ne 0 -and (Get-Command py -ErrorAction SilentlyContinue)) {
@@ -42,6 +46,10 @@ function Invoke-PackagePython {
   if ($LASTEXITCODE -ne 0) { throw "Package preparation failed: $($args[0])" }
 }
 Invoke-PackagePython "scripts/ci/stage_base.py" (Join-Path $PackageDir "base") "--portable"
+Copy-Item -LiteralPath (Join-Path $PackageDir "base") -Destination $ProgramDir -Recurse
+Copy-Item -LiteralPath (Join-Path $PackageDir "BASE-RESOURCES.json") -Destination $ProgramDir
+Copy-Item -LiteralPath (Join-Path $Root "bridge/cmd/portable-updater/base-v1.16.1.json") `
+  -Destination (Join-Path $ProgramDir "BASE-V1.16.1.json")
 
 $IdentityArgs = @(
   "scripts/ci/write_build_info.py",
@@ -55,10 +63,11 @@ if ($Version -eq "dev") {
   $IdentityArgs += "--allow-dev"
 }
 Invoke-PackagePython @IdentityArgs
+Copy-Item -LiteralPath (Join-Path $PackageDir "BUILD-INFO.json") -Destination $ProgramDir
 
 Get-Content -LiteralPath $DllListPath | ForEach-Object {
   if ($_ -and (Test-Path -LiteralPath $_ -PathType Leaf)) {
-    Copy-Item -LiteralPath $_ -Destination $PackageDir -Force
+    Copy-Item -LiteralPath $_ -Destination $ProgramDir -Force
   }
 }
 

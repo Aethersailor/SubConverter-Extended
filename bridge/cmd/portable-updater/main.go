@@ -175,6 +175,11 @@ func existingPortableRoot(path string) (string, error) {
 	root = filepath.Join(parent, filepath.Base(root))
 	u := updater{root: root, stateDir: root + ".update"}
 	info, err := os.Lstat(root)
+	if present, err := u.adoptionPending(); err != nil {
+		return "", err
+	} else if present {
+		return root, nil
+	}
 	if errors.Is(err, os.ErrNotExist) {
 		if dir, err := os.Lstat(u.stateDir); err != nil || !dir.IsDir() {
 			return "", errors.New("portable installation and recovery state are missing")
@@ -193,13 +198,13 @@ func existingPortableRoot(path string) (string, error) {
 	if err != nil || !info.IsDir() {
 		return "", fmt.Errorf("expected an existing portable installation at %s", root)
 	}
-	if base, err := os.Lstat(filepath.Join(root, "base")); err != nil || !base.IsDir() {
-		return "", errors.New("portable installation has no real base directory")
+	for _, name := range []string{platformFile("subconverter"), platformFile("subconverter-update")} {
+		file, err := os.Lstat(filepath.Join(root, name))
+		if err != nil || !file.Mode().IsRegular() {
+			return "", fmt.Errorf("missing portable program %q", name)
+		}
 	}
-	if err := validateCandidateLayout(root); err != nil {
-		return "", err
-	}
-	_, err = u.currentBuildInfo(root)
+	_, err = readBuildInfo(root)
 	return root, err
 }
 
@@ -231,19 +236,24 @@ func (u *updater) saveConfig() error {
 	return writeJSONAtomic(u.configPath, u.config, 0o600)
 }
 
-func (u *updater) currentBuildInfo(root string) (buildInfo, error) {
+func readBuildInfo(root string) (buildInfo, error) {
+	return readIdentity(root, false)
+}
+
+func readIdentity(root string, embedded bool) (buildInfo, error) {
 	var info buildInfo
 	if err := readJSONFile(filepath.Join(root, "BUILD-INFO.json"), maxStateFileSize, &info); err != nil {
 		return info, err
 	}
-	if err := validateBuildInfo(info); err != nil {
-		return info, err
-	}
-	return info, nil
+	return info, validateIdentity(info, embedded)
 }
 
 func validateBuildInfo(info buildInfo) error {
-	if !validVersion(info.Version) {
+	return validateIdentity(info, false)
+}
+
+func validateIdentity(info buildInfo, embedded bool) error {
+	if !validVersion(info.Version) && !(embedded && info.Version == "dev") {
 		return fmt.Errorf("invalid build version: %q", info.Version)
 	}
 	if !validRevision(info.Revision) {
@@ -262,9 +272,11 @@ func (u *updater) baseState() updateState {
 	}
 	rollbackVersion := ""
 	rollbackAvailable := false
-	if info, err := u.currentBuildInfo(u.rollbackRoot()); err == nil {
-		rollbackVersion = info.Version
-		rollbackAvailable = true
+	if s, err := u.loadPrograms(); err == nil && validRef(s.Previous) {
+		if _, err := u.programPath(s.Previous); err == nil {
+			rollbackVersion = s.Previous.Build.Version
+			rollbackAvailable = true
+		}
 	}
 	return updateState{
 		Schema:            stateSchema,
@@ -346,11 +358,6 @@ func (u *updater) withLock(operation func() (int, error)) (int, error) {
 		pid, parseErr := strconv.Atoi(strings.TrimSpace(string(data)))
 		if readErr == nil && parseErr == nil && processAlive(pid) {
 			return 1, fmt.Errorf("another updater process is active with pid %d", pid)
-		}
-		if readErr == nil && parseErr == nil && pid > 0 && preparedMigration(u.stateDir, pid) {
-			if err := os.Remove(preparedMigrationPath(u.stateDir, pid)); err != nil {
-				return 1, fmt.Errorf("remove interrupted migration marker: %w", err)
-			}
 		}
 		if removeErr := os.Remove(u.lockPath); removeErr != nil {
 			return 1, fmt.Errorf("remove stale updater lock: %w", removeErr)
@@ -436,14 +443,20 @@ func usage() {
 }
 
 func main() {
-	// Only the validation child of a running updater uses this operation.
-	// The parent owns the update lock and will undo the swap on failure.
-	if len(os.Args) == 2 && os.Args[1] == "migrate-resources" {
-		if err := migrateExchangedResources(); err != nil {
+	executable, err := os.Executable()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	if strings.EqualFold(filepath.Base(executable), platformFile("subconverter")) {
+		code, err := runPortable(filepath.Dir(executable), os.Args[1:])
+		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
-			os.Exit(1)
+			if code == 0 {
+				code = 1
+			}
 		}
-		return
+		os.Exit(code)
 	}
 	command := "status"
 	if len(os.Args) > 1 {
@@ -466,6 +479,21 @@ func main() {
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
+	}
+	if err := u.completeHandoff(command == "recover"); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	if root == "" {
+		if code, delegated, err := u.forwardUpdate(executable, os.Args[1:]); delegated || err != nil {
+			if err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				if code == 0 {
+					code = 1
+				}
+			}
+			os.Exit(code)
+		}
 	}
 	exitCode := 0
 

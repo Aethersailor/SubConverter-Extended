@@ -24,11 +24,43 @@ Linux 命令：
   ./update.sh set-proxy yylx
   ./update.sh set-proxy direct
 
-默认不自动检查或安装。执行 enable-auto 后，start.sh 会按更新配置检查稳定 Release；有新版时，更新器先在独立端口验证候选程序，再切换程序目录。支持 RENAME_EXCHANGE 的文件系统使用原子交换；不支持时使用可恢复的分步重命名。升级会继承 pref.toml、pref.yml、pref.yaml、pref.ini、generate.ini、gistconf.ini、profiles、cache，以及默认的 stats 或 base/stats 目录。
+程序与用户数据
 
-如果旧版更新器已因不支持 RENAME_EXCHANGE 而失败，需要先手动完成一次便携包升级。反复执行旧更新器无法获得此修复。手动升级时保留用户配置、统计目录及持久更新目录。
+继续使用原安装路径和 start.sh。默认关闭自动更新。启用后，启动器会先检查稳定版。请用平时运行服务的账号安装和更新。更新前请备份安装目录和同级的 SubConverter-Extended.update。程序运行时切换版本不会改变当前进程，下次启动才会使用选中的版本。
 
-自定义本地配置、规则和模板可以放在程序目录之外，避免升级时被新便携包替换；必须先在主配置中明确指定受信任目录。以 /volume1/subconverter-custom 为例，在 base/pref.toml 中设置：
+安装根目录始终是用户目录。base、profiles、规则、模板、脚本、静态资源、缓存和统计都留在原处。PREF_PATH 继续支持相对安装根目录的路径和绝对路径。配置中的相对文件路径按偏好文件所在目录解析。程序切换不会清空统计，也不会用旧快照恢复已经删除的文件。
+
+全新安装随附 SCE-RUNTIME。后续版本保存在同级更新目录的 versions 子目录，active.json 一次记录当前和上一个程序。更新器在隔离目录内用临时配置检查版本、健康和转换结果，验证通过才切换。它不检查用户的远端订阅和脚本。请在实际启动后核对 /version 和常用订阅。安装根的 BUILD-INFO.json 标识最初的安装包，当前选中的版本请用 ./update.sh status 查看。
+
+仅把自定义文件放在自己的目录或原有 base 下。保留程序入口、原始出厂清单、SCE-RUNTIME、原有运行库及持久更新目录，不要将业务数据放入版本目录。从 v1 接管后，sce-origin 是回退用的原程序。应用读取模板时优先保留手动改过的文件，未修改的出厂资源和新增资源可从当前版本读取。
+
+从 v1.16.1 首次升级
+
+现有自动升级入口继续可用。旧更新器会先复制部分受管文件并交换目录。第一次运行新版启动器或更新命令时，会把原始安装目录本身放回原路径，安装固定引导程序，并登记新旧版本。若手动运行了旧更新器，请在修改任何文件前先运行 ./update.sh status 完成这一步。旧更新器产生的临时目录保留在同级更新目录内，不作为用户数据源。不要在首次切换中途移动目录。
+
+如果旧更新器因单个受管文件超过 32 MiB 等原因拒绝升级，它尚未执行新程序。保留原文件和统计。等 v2 成为最新稳定版后，校验同平台和架构的便携包，在原程序目录旁单独解压到 v2-tools。停服后从原程序目录的父目录执行以下命令，按实际安装名称替换路径。
+
+  ./v2-tools/SubConverter-Extended/subconverter-update apply --root './SubConverter-Extended'
+
+外置更新器会按原更新设置下载并校验最新稳定版，在原目录安装引导程序。已接管的目录即使回退到 v1，也可继续使用原来的 ./update.sh apply 升级，无需再使用外置工具。
+
+回退和中断恢复
+
+  ./update.sh disable-auto
+  ./update.sh rollback
+  ./update.sh recover
+
+apply 或 rollback 返回退出码 10 表示已完成切换。自动启动流程会重新进入选中的版本。连续执行 rollback 会在最近两个版本间来回切换，始终使用同一份当前数据。若切换后自行修改了偏好或模板，请确保目标版本也支持这些设置。
+
+首次接管被断电中断时，请保留同级更新目录。若原入口暂时不可见，可从原程序目录的父目录执行以下命令。
+
+  ./v2-tools/SubConverter-Extended/subconverter-update recover --root './SubConverter-Extended'
+
+恢复失败时保留现场，勿覆盖安装目录或删除更新状态。若需迁移到其他位置，应先完成恢复，再一同移动安装目录和持久更新目录。自定义的绝对路径需另行核对。
+
+外部规则与模板
+
+自定义本地配置、规则和模板可以放在程序目录之外。请先在主配置中明确指定受信任目录。以 /volume1/subconverter-custom 为例，在 base/pref.toml 中设置：
 
   [common]
   base_path = "/volume1/subconverter-custom"
@@ -46,54 +78,8 @@ base_path 是本地资源的信任根，不是路径前缀，不会自动改变 
   ruleset=DIRECT,/volume1/subconverter-custom/rules/custom.list
   clash_rule_base=/volume1/subconverter-custom/templates/custom.yaml
 
-config= 参数也可指向该受信任目录中的配置文件；作为 URL 查询参数时，需要对文件路径进行 URL 编码。本地相对路径相对于主配置文件所在目录解析，不相对于外部 INI 所在目录解析。默认 Linux 启动器使用程序目录下的 base/pref.toml。
+config= 参数也可指向该受信任目录中的配置文件。作为 URL 查询参数时，需要对文件路径进行 URL 编码。本地相对路径相对于主配置文件所在目录解析，不相对于外部 INI 所在目录解析。默认 Linux 启动器使用程序目录下的 base/pref.toml。
 
-template_path 单独限制模板 include 的读取范围；设置后，相对 include 名称从该目录解析。未设置时，include 仍受主配置工作目录限制；public/strict 的公开请求还必须通过已有的受信任目录检查。路径校验使用真实路径，符号链接和 .. 不能绕过配置的边界。仅信任专用资源目录，不要把 / 或整个卷设为信任根。
+template_path 单独限制模板 include 的读取范围。设置后，相对 include 名称从该目录解析。未设置时，include 仍受主配置工作目录限制。public/strict 的公开请求还必须通过已有的受信任目录检查。路径校验使用真实路径，符号链接和 .. 不能绕过配置的边界。仅信任专用资源目录，不要把 / 或整个卷设为信任根。
 
 明确指定的本地规则集不存在、不可读或越界时，转换会返回错误，并在日志中记录 RULESET_LOCAL_SOURCE_UNAVAILABLE，不再成功返回缺少这些规则的配置。远程规则下载失败沿用原有处理方式。
-
-从 v1.16.1 使用随包更新器升级到 v2 时，base/ 下新增和修改过的常规文件会随原目录迁移，包括自定义模板、规则、脚本、静态站点和相对路径统计数据。无需改动现有相对路径。未修改的出厂资源采用新版本。请保留包内的 BASE-RESOURCES.json，后续更新需要这份出厂清单。
-
-使用 PREF_PATH 指向程序包内的专用目录时，例如 tenant/pref.ini，更新时也要使用相同设置。更新器会保留该目录中的常规文件，包括相对路径的模板和统计数据。请将它作为私有配置目录，不要与程序、系统文件或其他应用共用。程序包外的偏好文件仍在原处使用，不会复制进程序目录。
-
-程序根目录中散放的自定义模板、规则、脚本、隐藏文件及用户目录会保留在原相对路径，无需调整 PREF_PATH 或手动搬移数据。这些常规文件可超过 32 MiB，更新器采用流式复制。程序、启动器、更新器、构建元数据、共享库及 bin、sbin、lib、lib64、usr、etc 目录由新包提供。仅当用户脚本以 #! 开头、由运行更新器的账号拥有且原来已允许所有者执行时，才会保留所有者的执行权限。不会继承组、其他用户、setuid 或 setgid 权限。请使用独立的便携版目录，不要与其他应用共用。
-
-切换前请停止服务并确认备份完成。切换时以当前版本的用户文件、profiles、generate.ini、gistconf.ini、统计目录和缓存为准。已删除的文件不会从回退目录恢复，缓存保留原修改时间。自定义资源遇到链接、特殊文件或无法安全处理的冲突时会停止切换。
-
-v1.16.1 更新器复制旧版受管文件时，单个文件超过 32 MiB 就会停止。此时尚未启动新版程序，安装目录和原始统计仍在。新版更新器支持 stats、base/stats 及专用配置目录下 stats 中的 statistics-v2-a.bin 和 statistics-v2-b.bin，会校验大检查点的文件头、长度和校验和，最大有效载荷为 128 MiB。base 中的一般资源和其他受管统计文件仍限单文件 32 MiB。
-
-若已有大统计检查点，可直接使用新版更新器完成首次升级。在 v2 已发布为最新稳定版后，下载同平台和架构的 v2 便携包，核对发布摘要，解压到原程序目录旁的 v2-tools 目录。保留原有 PREF_PATH，从原程序目录的父目录执行以下命令，按实际名称替换路径。
-
-  ./v2-tools/SubConverter-Extended/subconverter-update apply --root './SubConverter-Extended'
-
-命令沿用原更新设置下载并校验最新稳定版，退出码 10 表示切换完成。无需清空统计或覆盖原安装目录。回退至 v1.16.1 后若仍有大检查点，再次升级时沿用这条命令。
-
-如需回退，使用同一份外置更新器。
-
-  ./v2-tools/SubConverter-Extended/subconverter-update rollback --root './SubConverter-Extended'
-
-如果切换时断电，即使原程序目录暂时不存在，也请保留外置更新器和持久更新目录，从同一个父目录执行恢复命令。
-
-  ./v2-tools/SubConverter-Extended/subconverter-update recover --root './SubConverter-Extended'
-
-v1.16.1 更新器安装后的启动校验限时 45 秒，其中首次资源迁移最多 30 秒，超时会停止迁移并回退。
-
-由新版更新器回退至官方 v1.16.1 时，旧程序先读取实际偏好并验证启动条件，不会执行生成项、启动定时任务或累计启动统计。读取偏好仍可能按原设置访问远程导入或规则。HTTP 健康、版本和转换检查使用临时配置。若实际偏好无法加载，自动恢复新版目录。发生中断时，若已由旧版恢复程序接管，则仍沿用该旧版本的验证行为。
-
-回退会保留当前自建资源的修改、删除和恢复默认的操作。如果回退目标的同名文件也是不同的自定义版本，更新器会先将该旧副本另存到持久更新目录的 previous-resources-* 子目录，并在更新日志中记录位置。更新前仍应保留程序目录、持久更新目录和外部资源的独立备份。
-
-持久更新数据保存在 SubConverter-Extended.update 目录。该目录与 SubConverter-Extended 程序目录位于同一父目录。移动便携版时，需要同时移动这两个目录。删除 SubConverter-Extended.update 会删除更新配置、状态和可回滚版本，但不会删除当前程序目录中的用户配置。
-
-apply 和 rollback 返回退出码 10 时，表示程序目录已经切换。start.sh 会自动重新进入新版本；从终端手动执行 update.sh 时，可以重新启动主程序。
-
-如果 status 显示 error，不要删除 SubConverter-Extended.update/pending.json。先执行：
-
-  ./update.sh recover
-
-如果分步切换被断电或进程终止打断，程序目录可能暂时不存在。此时从程序目录的父目录执行：
-
-  ./SubConverter-Extended.update/recover.sh
-
-如果程序目录使用其他名称，替换命令中的 SubConverter-Extended。恢复入口和独立更新器在分步切换前写入持久更新目录。不要手动删除 pending.json、staging、rollback 或 .exchange-old 目录。
-
-recover 验证事务两侧的 BUILD-INFO.json 和运行行为，只接受能够确认身份的程序目录。恢复失败时，停止更新并保留 SubConverter-Extended.update 以便排查。

@@ -6,6 +6,13 @@ $SourceUpdater = Join-Path $Root "subconverter-update.exe"
 $Worker = Join-Path $StateRoot "subconverter-update-worker.exe"
 $WorkerTemporary = Join-Path $StateRoot (".subconverter-update-worker-{0}.exe" -f $PID)
 
+# An external updater already runs outside the old installation. Resolve
+# --root from the caller's directory and leave the tool's own state untouched.
+if ($args.Count -eq 3 -and $args[1] -ceq "--root") {
+  & $SourceUpdater @args
+  exit $LASTEXITCODE
+}
+
 if (Test-Path -LiteralPath $StateRoot) {
   $StateItem = Get-Item -LiteralPath $StateRoot -Force
   if (-not $StateItem.PSIsContainer -or

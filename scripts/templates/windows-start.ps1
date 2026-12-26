@@ -3,6 +3,18 @@ $Root = Split-Path -Parent $MyInvocation.MyCommand.Path
 $StateRoot = "$Root.update"
 $OriginalLocation = Get-Location
 
+if ($env:SUBCONVERTER_UPDATE_VALIDATION -eq "1" -or
+    $args -ccontains "-f" -or $args -ccontains "--file" -or
+    $args -clike "--analyze-policy*") {
+  try {
+    Set-Location -LiteralPath (Split-Path -Parent $Root)
+    & (Join-Path $Root "subconverter.exe") @args
+    exit $LASTEXITCODE
+  } finally {
+    Set-Location -LiteralPath $OriginalLocation.Path
+  }
+}
+
 if (-not (Test-Path -LiteralPath $StateRoot)) {
   New-Item -ItemType Directory -Path $StateRoot | Out-Null
 }
@@ -34,7 +46,7 @@ function Invoke-UpdateRecovery {
   }
 }
 
-if ($env:SUBCONVERTER_UPDATE_VALIDATION -ne "1") {
+if ($args.Count -eq 0) {
   Invoke-UpdateRecovery
   if ($env:SUBCONVERTER_SKIP_AUTO_UPDATE -ne "1") {
     $AutomaticResult = Invoke-UpdateCommand "auto"
@@ -50,73 +62,9 @@ if ($env:SUBCONVERTER_UPDATE_VALIDATION -ne "1") {
   }
 }
 
-function Join-RootPath([string]$Path) {
-  if ([System.IO.Path]::IsPathRooted($Path)) {
-    return $Path
-  }
-  return Join-Path $Root $Path
-}
-
-function New-ConfigFromExample([string]$Target) {
-  $TargetPath = Join-RootPath $Target
-  $PrefDir = Split-Path -Parent $TargetPath
-  if ($PrefDir) {
-    New-Item -ItemType Directory -Path $PrefDir -Force | Out-Null
-  }
-
-  $Extension = [System.IO.Path]::GetExtension($TargetPath).ToLowerInvariant()
-  $ExampleName = switch ($Extension) {
-    ".yml" { "pref.example.yml"; break }
-    ".yaml" { "pref.example.yml"; break }
-    ".ini" { "pref.example.ini"; break }
-    default { "pref.example.toml"; break }
-  }
-
-  $Example = Join-Path $Root "base\$ExampleName"
-  if (Test-Path -LiteralPath $Example) {
-    Copy-Item -LiteralPath $Example -Destination $TargetPath
-    return $TargetPath
-  }
-
-  throw "Cannot create configuration file '$TargetPath'. Missing '$Example'."
-}
-
-function Resolve-PrefPath {
-  if ($env:PREF_PATH) {
-    $Target = Join-RootPath $env:PREF_PATH
-    if (-not (Test-Path -LiteralPath $Target)) {
-      return New-ConfigFromExample $Target
-    }
-    return $Target
-  }
-
-  foreach ($Name in @("pref.toml", "pref.yml", "pref.ini")) {
-    $Candidate = Join-Path $Root "base\$Name"
-    if (Test-Path -LiteralPath $Candidate) {
-      return $Candidate
-    }
-  }
-
-  foreach ($Pair in @(
-    @{ Example = "pref.example.toml"; Target = "pref.toml" },
-    @{ Example = "pref.example.yml"; Target = "pref.yml" },
-    @{ Example = "pref.example.ini"; Target = "pref.ini" }
-  )) {
-    $Example = Join-Path $Root ("base\" + $Pair.Example)
-    if (Test-Path -LiteralPath $Example) {
-      $Target = Join-Path $Root ("base\" + $Pair.Target)
-      Copy-Item -LiteralPath $Example -Destination $Target
-      return $Target
-    }
-  }
-
-  throw "No configuration file found. Expected base\pref.toml, base\pref.yml, or base\pref.ini."
-}
-
 try {
-  Set-Location -LiteralPath $Root
-  $PrefPath = Resolve-PrefPath
-  & (Join-Path $Root "subconverter.exe") -f $PrefPath
+  Set-Location -LiteralPath (Split-Path -Parent $Root)
+  & (Join-Path $Root "subconverter.exe") --portable-start @args
   exit $LASTEXITCODE
 } finally {
   if (Test-Path -LiteralPath $OriginalLocation.Path) {

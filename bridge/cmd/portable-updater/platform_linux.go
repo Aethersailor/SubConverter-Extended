@@ -3,67 +3,19 @@
 package main
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
-	"strings"
 	"syscall"
 
 	"golang.org/x/sys/unix"
 )
 
-// v1 start.sh does not forward arguments. Use its bundled loader and search
-// paths directly so the preference probe also works on a non-glibc host.
-func firstHopCommand(ctx context.Context, root string) (*exec.Cmd, error) {
-	for _, spec := range []struct{ arch, abi, loader string }{
-		{"amd64", "x86_64-linux-gnu", "ld-linux-x86-64.so.2"},
-		{"arm64", "aarch64-linux-gnu", "ld-linux-aarch64.so.1"},
-		{"arm", "arm-linux-gnueabi", "ld-linux.so.3"},
-		{"arm", "arm-linux-gnueabihf", "ld-linux-armhf.so.3"},
-	} {
-		if spec.arch != runtime.GOARCH {
-			continue
-		}
-		dirs := []string{filepath.Join(root, "lib", spec.abi), filepath.Join(root, "usr/lib", spec.abi)}
-		if runtime.GOARCH == "arm" {
-			dirs = append(dirs, filepath.Join(root, "usr", spec.abi, "lib"))
-		} else {
-			dirs = append(dirs, filepath.Join(root, "lib64"))
-		}
-		dirs = append(dirs, filepath.Join(root, "lib"), filepath.Join(root, "usr/lib"))
-		for _, dir := range dirs {
-			loader := filepath.Join(dir, spec.loader)
-			if info, err := os.Lstat(loader); err == nil && info.Mode().IsRegular() {
-				return exec.CommandContext(ctx, loader, "--library-path", strings.Join(dirs, ":"), filepath.Join(root, "subconverter")), nil
-			}
-		}
-	}
-	return nil, errors.New("v1.16.1 bundled glibc loader not found")
-}
-
-func validationCommand(root, _ string) (*exec.Cmd, error) {
-	command := exec.Command(filepath.Join(root, "start.sh"))
-	command.Dir = root
-	return command, nil
-}
-
 func requiresCleanRuntimeShutdown() bool {
 	return true
-}
-
-func ownedScript(file *os.File, info os.FileInfo) bool {
-	stat, ok := info.Sys().(*syscall.Stat_t)
-	if !ok || stat.Uid != uint32(os.Geteuid()) {
-		return false
-	}
-	var prefix [2]byte
-	_, err := file.ReadAt(prefix[:], 0)
-	return err == nil && string(prefix[:]) == "#!"
 }
 
 func canUpdateWhileRunning() bool {
