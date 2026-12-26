@@ -982,6 +982,11 @@
                 <summary></summary>
                 <div class="table-wrap"><table></table></div>
             </details>
+            <details id="policy-nodes">
+                <summary></summary>
+                <p id="policy-node-order"></p>
+                <div class="table-wrap"><table></table></div>
+            </details>
             <details id="policy-node-options">
                 <summary></summary>
                 <p>
@@ -1502,6 +1507,11 @@
                     client: text("Client fetch", "客户端获取"),
                     parse: text("Server parsing", "服务端解析"),
                     native: text("Native", "原生支持"),
+                    "server-side": text("Server-side", "服务端处理"),
+                    equivalent: text("Equivalent", "等效转换"),
+                    approximate: text("Approximate", "近似映射"),
+                    unsupported: text("Unsupported", "不支持"),
+                    emitted: text("Emitted", "已输出"),
                     mapped: text("Mapped", "类型映射"),
                     skipped: text("Skipped", "已跳过"),
                     inactive: text("Inactive", "未启用"),
@@ -1524,6 +1534,72 @@
                 function label(value) {
                     return typeof value === "string" && Object.prototype.hasOwnProperty.call(labels, value) ? labels[value] : "-";
                 }
+                var reasons = {
+                    "unsupported-protocol": text("Unsupported protocol", "不支持该协议"),
+                    "unsupported-version": text("Unsupported version", "版本不支持"),
+                    "missing-external-proxy": text("External proxy not configured", "未配置外部代理"),
+                    "missing-parameter": text("Missing parameter", "缺少参数"),
+                    "invalid-endpoint": text("Invalid endpoint", "端点无效"),
+                    "invalid-node-name": text("Invalid node name", "节点名称无效"),
+                    "invalid-scalar": text("Invalid scalar", "标量无效"),
+                    "unsupported-transport": text("Unsupported transport", "传输方式不支持"),
+                    "unsupported-plugin": text("Unsupported plugin", "不支持该插件"),
+                    "unsupported-cipher": text("Unsupported cipher", "加密方式不支持"),
+                    "incompatible-options": text("Incompatible options", "选项不兼容"),
+                    "incompatible-auth": text("Incompatible authentication", "认证方式不兼容"),
+                    "unsupported-flow": text("Unsupported flow", "不支持此 flow"),
+                    "unsupported-packet-encoding": text("Unsupported packet encoding", "数据包编码不支持"),
+                    "incompatible-tls": text("Incompatible TLS settings", "TLS 设置不兼容"),
+                    "incompatible-alpn": text("Incompatible ALPN", "ALPN 不兼容"),
+                    "unsupported-udp": text("Unsupported UDP setting", "UDP 设置不支持"),
+                    "incompatible-wireguard": text("Incompatible WireGuard settings", "WireGuard 设置不兼容"),
+                    "different-peer-keepalive": text("Peer keepalive values differ", "Peer 保活间隔不同"),
+                    "deprecated-option": text("Deprecated option", "选项已弃用"),
+                    "disabled-by-config": text("Disabled by settings", "配置已禁用"),
+                    "invalid-canonical-mapping": text("Invalid native mapping", "原生映射无效"),
+                    "snell-version-normalized": text("Snell version normalized", "Snell 版本已调整"),
+                    "ss-to-ssr": "SS → SSR",
+                    "ssr-to-ss": "SSR → SS",
+                    "wireguard-peer-profiles": text("Per-peer profiles", "按 Peer 拆分配置"),
+                    "combined-port-bindings": text("Port bindings combined", "已合并端口绑定"),
+                    "external-proxy": text("External proxy", "外部代理"),
+                    "first-alpn-only": text("First ALPN only", "仅保留首个 ALPN"),
+                    "transport-omitted": text("Transport omitted", "未写出传输设置"),
+                    "unsupported-tls13": text("Unsupported TLS 1.3 setting", "TLS 1.3 设置不支持"),
+                    "plugin-omitted": text("Plugin omitted", "未写出插件"),
+                    "unsupported-proxy-chain": text("Unsupported proxy chain", "代理链不支持"),
+                    applied: text("Applied", "已应用"),
+                    overridden: text("Overridden", "已覆盖"),
+                    fixed: text("Fixed by protocol", "协议固定"),
+                    "unsupported-option": text("Unsupported option", "选项不支持"),
+                    "http-specific": text("HTTP-specific", "HTTP 专用写入"),
+                    "version-normalized": text("Version normalized", "版本已调整"),
+                    omitted: text("Omitted", "未写出"),
+                    translated: text("Translated", "已转换"),
+                    inactive: text("Inactive", "未启用"),
+                    "inline-rule": text("Inline rule", "内联规则"),
+                    "client-reference": text("Client reference", "客户端引用"),
+                    "managed-conversion": text("Managed conversion", "托管转换"),
+                    "server-expansion": text("Server expansion", "服务端展开"),
+                    "mixed-delivery": text("Mixed delivery", "混合交付"),
+                    "not-emitted": text("No output", "未输出"),
+                    "empty-source": text("Empty rule source", "规则来源为空"),
+                    "option-omitted": text("Option omitted", "未写出选项"),
+                    "rule-limit": text("Rule limit reached", "达到规则数量上限"),
+                    "unsupported-format": text("Unsupported format", "格式不支持"),
+                    "filtered-rules": text("Rules filtered", "规则已过滤")
+                };
+                function reason(value) {
+                    if (typeof value !== "string" || !/^[a-z0-9-]{1,64}$/.test(value)) return "";
+                    return Object.prototype.hasOwnProperty.call(reasons, value) ? reasons[value] : value;
+                }
+                function decision(item) {
+                    return [item.decision && label(item.decision), reason(item.reason)].filter(Boolean).join(" · ");
+                }
+                function appendDecision(value, item) {
+                    var detail = decision(item);
+                    return detail ? value + "\n" + detail : value;
+                }
                 var groupTypes = ["select", "url-test", "fallback", "load-balance", "relay", "ssid", "smart",
                     "static", "builtin", "wifi", "auto", "balance, round-robin", "url-latency-benchmark",
                     "available", "round-robin", "latency", "selector", "urltest"];
@@ -1545,7 +1621,32 @@
                 setText("policy-order", order);
                 renderPlanTable("policy-sources", text("Sources", "输入源"), plan.sources,
                     ["#", text("Type", "类型"), text("Delivery", "处理方式")], function (item) {
-                        return [planCount(item.index), label(item.kind), label(item.delivery)];
+                        return [planCount(item.index), label(item.kind), appendDecision(label(item.delivery), item)];
+                    });
+                var nodes = Array.isArray(plan.nodes) ? plan.nodes.slice(0, 256) : [];
+                var nodeOrder = text("Indexes follow exporter input order. Client-fetched nodes are not inspected.",
+                    "按导出器收到的节点顺序从 0 开始编号。客户端自行下载的节点不在此列。");
+                if (Number.isSafeInteger(plan.node_count) && plan.node_count > nodes.length)
+                    nodeOrder += text(" Showing the first ", " 仅显示前 ") + nodes.length + text(" of ", " 项，共 ") + plan.node_count + text(".", " 项。");
+                if (nodes.some(function (item) { return item && Number.isSafeInteger(item.minimum_version) && item.minimum_version > 0; }))
+                    nodeOrder += text(" The minimum ver applies to this converter’s protocol check. Individual options can require a newer client.",
+                        " 最低 ver 仅代表转换器允许该协议的版本门槛。具体选项可能要求更新的客户端。");
+                setText("policy-node-order", nodeOrder);
+                var protocols = ["anytls", "direct", "dns", "easytier", "gost-relay", "http", "https",
+                    "hysteria", "hysteria2", "masque", "mieru", "naive", "openvpn", "reject", "rematch",
+                    "shadowquic", "snell", "socks5", "ss", "ssh", "ssr", "sudoku", "tailscale", "trojan",
+                    "trusttunnel", "tuic", "vless", "vmess", "wireguard", "zerotier", "unknown"];
+                renderPlanTable("policy-nodes", text("Node handling", "节点处理"), nodes,
+                    ["#", text("Protocol", "协议"), text("Action", "处理方式"), text("Decision and reason", "能力与原因"),
+                        text("Field handling", "字段处理")], function (item) {
+                        var fields = Array.isArray(item.fields) ? item.fields.filter(function (field) {
+                            return field && ["udp", "scv", "tfo", "xudp", "alpn", "version", "transport", "plugin"].includes(field.name);
+                        }).map(function (field) { return field.name + " · " + decision(field); }) : [];
+                        var protocol = typeof item.protocol === "string" && protocols.includes(item.protocol.toLowerCase()) ? item.protocol : "-";
+                        if (Number.isSafeInteger(item.minimum_version) && item.minimum_version > 0)
+                            protocol += "\nver ≥ " + item.minimum_version;
+                        return [planCount(item.index), protocol,
+                            label(item.action), decision(item), fields.join("\n")];
                     });
                 renderPlanTable("policy-node-options", text("Node options", "节点参数"), options,
                     [text("Option", "参数"), text("Setting", "开关值"), text("Local handling", "本地处理"),
@@ -1562,7 +1663,7 @@
                     ["#", text("Input → plan → output", "输入 → 计划 → 输出"), text("Action", "处理方式"),
                         text("Selectors", "选择器数"), text("Members", "成员构成"), text("Fallback", "兜底")], function (item) {
                         var types = [item.input_type, item.planned_type, item.emitted_type].map(groupType);
-                        var action = label(item.action);
+                        var action = item.action === item.decision ? label(item.action) : appendDecision(label(item.action), item);
                         if (item.probe_adjusted === true) {
                             action += text("\nProbe adjusted", "\n探测参数已调整");
                         }
@@ -1574,7 +1675,13 @@
                 renderPlanTable("policy-rules", text("Rules", "规则"), plan.rules,
                     ["#", text("Type", "类型"), text("Acquisition", "获取方式"), text("Output", "输出")], function (item) {
                         var emitted = Array.isArray(item.emitted) ? item.emitted.map(label) : [];
-                        return [planCount(item.index), label(item.kind), label(item.acquisition), emitted.join(" · ") || text("No output", "未输出")];
+                        var output = appendDecision(emitted.join(" · ") || text("No output", "未输出"), item);
+                        if (Number.isSafeInteger(item.filtered_count) && item.filtered_count > 0)
+                            output += text("\nFiltered ", "\n过滤条数 ") + item.filtered_count;
+                        if (item.limited === true && item.reason !== "rule-limit")
+                            output += "\n" + reason("rule-limit");
+                        return [planCount(item.index), label(item.kind), label(item.acquisition),
+                            output];
                     });
                 policySection.hidden = !policySection.querySelector("details:not([hidden])");
             }

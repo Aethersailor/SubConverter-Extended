@@ -160,6 +160,22 @@
         .code-foot { padding: 14px 18px; border-top: 1px solid var(--line); }
         .hint { padding: 12px 14px; border-radius: 10px; background: var(--soft); }
         .preview { max-height: 220px; overflow: auto; font: 13px/1.6 var(--mono); padding: 10px; background: var(--soft); }
+        .builder,.relations { padding: 10px 12px; border-radius: 9px; background: var(--soft); }
+        .builder summary,.relations summary { font-size: 13px; font-weight: 550; }
+        .builder .stack,.relations .stack { gap: 9px; }
+        .builder .pattern { font: 13px/1.6 var(--mono); overflow-wrap: anywhere; }
+        .source-picks { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(135px,100%),1fr)); gap: 6px; }
+        .source-picks label { display: flex; align-items: center; padding: 6px 8px; cursor: pointer;
+            gap: 6px; background: var(--panel); border: 1px solid var(--line); border-radius: 7px; }
+        .source-picks label:has(:checked) { color: var(--accent); border-color: var(--accent); }
+        .source-picks input { width: 16px; height: 16px; flex: none; accent-color: var(--accent); }
+        .relations > .stack + h3 { margin: 12px 0 6px; }
+        .relations button { padding: 5px 8px; font-size: 13px; overflow-wrap: anywhere; }
+        .relations .issue { color: var(--bad); text-align: left; justify-content: start; }
+        #references:empty { display: none; }
+        .plans { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(158px,100%),1fr)); gap: 8px; }
+        .plans .card { padding: 8px 10px; overflow-wrap: anywhere; }
+        .plans .bar { gap: 3px; font-size: 13px; }
         .jump { display: none; }
         table { width: 100%; border-collapse: collapse; font-size: 13px; text-align: left; }
         td,th { padding: 12px 10px; vertical-align: top; border-bottom: 1px solid var(--line); }
@@ -217,7 +233,7 @@
             .tabs .primary { margin-left: 0; }
             .fields { grid-template-columns: 1fr; }
             .item { grid-template-columns: 1fr auto; }
-            .item .fields { grid-column: 1/-1; grid-row: 2; }
+            .item > .fields { grid-column: 1/-1; grid-row: 2; }
             .item .number { padding-left: 4px; }
             .body,.card-body { padding: 12px; }
             .stack { gap: 12px; }
@@ -503,6 +519,7 @@
             report = null;
             if (request) request.abort();
             request = null;
+            $('group-plan')?.remove();
             $('result')?.replaceChildren();
             if ($('send')) $('send').disabled = !online;
         }
@@ -631,6 +648,12 @@
             ];
             if (!personal()) sections.push(['targets', t('客户端', 'Targets'), renderTargets],
                 ['compat', t('兼容性', 'Compatibility'), renderCompatibility]);
+            if (!personal() && ['groups', 'rules'].includes(section)) {
+                const panel = box('');
+                panel.id = 'references';
+                form.append(panel);
+                renderReferences();
+            }
             for (const [key, name, draw] of sections) {
                 const b = button(name, () => { section = key; collapsed = false; selected = memberPage = 0; renderForm(); },
                     section === key ? 'active' : 'quiet');
@@ -658,6 +681,7 @@
                 else obj[key] = numeric && /^\d+$/.test(value) && Number.isSafeInteger(+value) ? +value : value;
                 if (onedit) onedit(value);
                 sync();
+                if (['id', 'name', 'group', 'policy', 'final'].includes(key)) renderReferences();
             }, placeholder);
             if (numeric) node.inputMode = 'numeric';
             return label(name, node, wide ? 'wide' : '');
@@ -770,6 +794,94 @@
             }
             return refs;
         }
+
+        // Local checks need only IDs. Override references are resolved against
+        // the supplied parent chain by preflight, never against the rename list.
+        function renderReferences() {
+            const panel = $('references');
+            if (!panel || !doc || personal()) return;
+            const list = groups(), ids = new Map(), names = new Set();
+            const edges = list.map(() => []), issues = [], links = [];
+            const here = Math.min(selected, list.length - 1);
+            const name = i => '#' + i + ' ' + text(list[i].id).slice(0, 48);
+            const issue = (index, message, member = null) => issues.push({index, message, member});
+            list.forEach((group, i) => {
+                const id = text(group.id);
+                if (!/^[a-zA-Z0-9_.-]+$/.test(id) || builtin.includes(id))
+                    issue(i, t('组 ID 无效', 'Invalid group ID'));
+                else if (ids.has(id)) issue(i, explain('duplicate-id') + ' · ' + name(ids.get(id)));
+                else ids.set(id, i);
+                if (names.has(text(group.name))) issue(i, explain('duplicate-name'));
+                names.add(text(group.name));
+            });
+            list.forEach((group, i) => (group.members || []).forEach((member, j) => {
+                if (!owns(member, 'group')) return;
+                const to = ids.get(text(member.group));
+                if (to == null) {
+                    issue(i, explain('unknown-group') + ' · ' + text(member.group).slice(0, 48), j);
+                    return;
+                }
+                edges[i].push({to, member: j});
+                if (section === 'groups' && (i === here || to === here))
+                    links.push({index: i === here ? to : i, message: name(i) + ' → ' + name(to)});
+            }));
+            rules().forEach((rule, i) => {
+                const id = text(rule.final ?? rule.policy);
+                if (builtin.includes(id)) return;
+                if (!ids.has(id)) issues.push({rule: true, index: i, message: explain('unknown-group') + ' · ' + id.slice(0, 48)});
+                else if (section === 'groups' && ids.get(id) === here)
+                    links.push({rule: true, index: i, message: t('规则 #', 'Rule #') + i + ' → ' + name(here)});
+            });
+            // Flag the member closing a cycle. Walk iteratively to support long chains.
+            const visited = new Uint8Array(list.length);
+            for (let i = 0; i < list.length; ++i) {
+                if (visited[i]) continue;
+                const path = [{index: i, next: 0}];
+                while (path.length) {
+                    const frame = path[path.length - 1], from = frame.index;
+                    visited[from] = 1;
+                    const edge = edges[from][frame.next++];
+                    if (!edge) {
+                        visited[from] = 2;
+                        path.pop();
+                    } else if (visited[edge.to] === 1) {
+                        issue(from, explain('group-cycle') + ' → ' + name(edge.to), edge.member);
+                    } else if (!visited[edge.to]) path.push({index: edge.to, next: 0});
+                }
+            }
+            if (!issues.length && !links.length) return panel.replaceChildren();
+            const details = el('details', 'relations', el('summary', issues.length ? 'bad' : '',
+                issues.length ? t('检查引用与组名', 'Reference and name issues') + ' · ' + issues.length :
+                    t('当前组引用关系', 'Group references') + ' · ' + links.length));
+            details.open = issues.length > 0 || !!panel.querySelector('details[open]');
+            const jump = item => {
+                section = item.rule ? 'rules' : 'groups';
+                selected = item.index;
+                memberPage = Math.floor((item.member ?? 0) / pageSize);
+                collapsed = false;
+                renderForm();
+                const target = $('member-' + item.member) || $('active');
+                target?.scrollIntoView({block: 'nearest'});
+                target?.querySelector('select, input')?.focus({preventScroll: true});
+            };
+            const show = (entries, problem) => {
+                const list = box('stack');
+                const render = start => list.replaceChildren(page(entries, start, render, item => {
+                    const source = item.rule ? t('规则 #', 'Rule #') + item.index : name(item.index);
+                    const member = item.member == null ? '' : t(' 成员 #', ' member #') + (item.member + 1);
+                    return button((problem ? source + member + ' · ' : '') + item.message, () => jump(item),
+                        problem ? 'issue' : 'link');
+                }));
+                render(0);
+                details.append(list);
+            };
+            if (issues.length) show(issues, true);
+            if (links.length) {
+                if (issues.length) details.append(sub(t('当前组引用关系', 'Group references')));
+                show(links, false);
+            }
+            panel.replaceChildren(details);
+        }
         function destination(obj, key, name, current, onedit) {
             const actions = current ? [] : builtin;
             if (personal() || groups().length > 256)
@@ -805,6 +917,7 @@
                 field(group, 'name', t('显示名称', 'Display name'), {onedit: refresh}));
             body.append(fields);
             if (personal()) return;
+            renderGroupPlan(fields);
             fields.append(choice(group, 'type', t('组类型', 'Group type'), types, value => {
                 if (value !== 'load-balance') delete group.strategy;
                 if (['select', 'relay'].includes(value)) delete group['health-check'];
@@ -845,7 +958,9 @@
             if (kind === 'builtin') fields.append(choice(member, kind, t('内置动作', 'Action'), builtin));
             if (kind === 'match') {
                 const filter = ['source-id', 'source-tag'].find(key => owns(member, key));
-                fields.append(field(member, 'match', t('节点名称正则', 'Name regex')),
+                const builder = matchBuilder(group, member, i);
+                const close = () => { builder.open = false; };
+                fields.append(field(member, 'match', t('节点名称正则', 'Name regex'), {onedit: close}),
                     label(t('筛选来源', 'Source filter'), select(filter,
                         [['', t('全部来源', 'All sources')], 'source-id', 'source-tag'], key => {
                             delete member['source-id'];
@@ -855,14 +970,130 @@
                         })));
                 if (filter) fields.append(field(member, filter, filter === 'source-id'
                     ? t('来源编号（从 0 开始）', 'Source index (from 0)') : t('标签正则', 'Tag regex'),
-                    {numeric: filter === 'source-id'}));
+                    {numeric: filter === 'source-id', onedit: close}));
+                fields.append(builder);
             }
             const list = group.members;
-            return box('item', el('span', 'number', '#' + (i + 1)), fields, controls(i, list.length, next => {
+            const row = box('item', el('span', 'number', '#' + (i + 1)), fields, controls(i, list.length, next => {
                 reorder(list, i, next);
                 memberPage = Math.floor(next / pageSize);
                 sync(true);
             }, () => { list.splice(i, 1); sync(true); }));
+            row.id = 'member-' + i;
+            return row;
+        }
+
+        // Author plain sce/v1 members. Never interpret a hand-written regex as
+        // a preset, compile it in the browser, or rewrite adjacent selectors.
+        function matchBuilder(group, member, index) {
+            const details = el('details', 'builder wide',
+                el('summary', '', t('按来源和地区筛选', 'Choose sources and region')));
+            details.name = 'match-builder';
+            details.ontoggle = () => {
+                if (!details.open) return;
+                const presets = [
+                    ['', t('保留当前正则', 'Keep current regex')],
+                    ['.*', t('不限地区', 'Any region')],
+                    ['香港|Hong[ -]?Kong|🇭🇰', t('香港', 'Hong Kong'), 'HK'],
+                    ['台湾|台灣|臺灣|Taiwan|🇹🇼', t('台湾', 'Taiwan'), 'TW'],
+                    ['新加坡|狮城|Singapore|🇸🇬', t('新加坡', 'Singapore'), 'SG'],
+                    ['日本|东京|東京|Japan|Tokyo|🇯🇵', t('日本', 'Japan'), 'JP'],
+                    ['韩国|韓國|首尔|Korea|Seoul|🇰🇷', t('韩国', 'South Korea'), 'KR'],
+                    ['美国|美國|United States|🇺🇸', t('美国', 'United States'), 'USA?'],
+                    ['英国|英國|United Kingdom|🇬🇧', t('英国', 'United Kingdom'), 'UK|GB'],
+                    ['德国|德國|Germany|🇩🇪', t('德国', 'Germany'), 'DE']
+                ];
+                const region = select('', presets.map(([pattern, name, code]) =>
+                    [code ? pattern + '|(?:^|[^A-Za-z])(?:' + code + ')(?:[^A-Za-z]|$)' : pattern, name]), preview);
+                const exclude = input('', preview, t('试用，剩余流量', 'Trial, traffic left'));
+                exclude.maxLength = 512;
+                const chosen = new Set(), candidates = sources.slice();
+                if (Number.isInteger(member['source-id']) && candidates[member['source-id']])
+                    chosen.add(member['source-id']);
+                const picks = box('source-picks');
+                const all = label(t('来源范围', 'Source scope'), select('', [
+                    ['', t('保留当前来源', 'Keep current source')],
+                    ['some', t('选择模拟来源', 'Pick simulated sources')],
+                    ['all', t('全部来源', 'All sources')]], preview));
+                const scope = all.querySelector('select');
+                const picker = box('stack', picks);
+                const add = button(t('添加模拟订阅', 'Add simulated subscription'), () => {
+                    chosen.add(candidates.length);
+                    candidates.push({type: 'remote'});
+                    showSources();
+                    preview();
+                }, 'link', 'add');
+                picker.append(box('bar', add, note(t('编号对应预检中的来源顺序。多选会将当前成员拆成多条，替换原有的来源条件。',
+                    'Indexes follow preflight order. Multiple picks replace the source condition with one member per index.'))));
+                function showSources() {
+                    picks.replaceChildren();
+                    candidates.forEach(({tag, type}, n) => {
+                        const cb = el('input', '');
+                        cb.type = 'checkbox';
+                        cb.checked = chosen.has(n);
+                        cb.onchange = () => {
+                            if (cb.checked) chosen.add(n);
+                            else chosen.delete(n);
+                            preview();
+                        };
+                        const name = tag || (type === 'remote' ? t('订阅', 'Subscription') : t('直链', 'Node'));
+                        picks.append(el('label', '', cb, el('span', 'cut', '#' + n + ' ' + name)));
+                    });
+                    add.disabled = candidates.length >= 32;
+                }
+                const info = note('', 'pattern');
+                const warning = note(t('排除使用负向前瞻，部分客户端的远程过滤器可能不支持。请在客户端验证。',
+                    'Exclusions use negative lookahead. Check support in your client’s remote filter.'), 'warn');
+                const apply = button(t('替换当前成员', 'Replace this member'), () => {
+                    const match = preview();
+                    if (apply.disabled) return;
+                    const ids = scope.value === 'some' ? [...chosen].sort((a, b) => a - b) : [null];
+                    if (bytes(dump({...member, match})) * ids.length > limit) return notify(tooLarge());
+                    const next = ids.map(id => {
+                        const updated = {...member, match};
+                        if (scope.value) {
+                            delete updated['source-tag'];
+                            delete updated['source-id'];
+                        }
+                        if (id !== null) updated['source-id'] = id;
+                        return updated;
+                    });
+                    group.members.splice(index, 1, ...next);
+                    if (bytes(dump(doc)) > limit) {
+                        group.members.splice(index, next.length, member);
+                        return notify(tooLarge());
+                    }
+                    if (scope.value === 'some') sources = candidates;
+                    sync(true);
+                }, 'primary');
+                function preview() {
+                    picker.hidden = scope.value !== 'some';
+                    const words = exclude.value.split(/[,，]/).map(s => s.trim()).filter(Boolean);
+                    const keep = !region.value;
+                    let match = keep ? member.match : region.value === '.*' ? '.*' : '(?i)(?:' + region.value + ')';
+                    warning.hidden = !words.length;
+                    const error = !picker.hidden && !chosen.size ? t('请选择来源。', 'Select a source.') :
+                        /:\/\/|[\x00-\x1f\x60\x7f]/.test(exclude.value)
+                        ? t('排除关键词不能含网址、反引号或控制字符。', 'Do not use URLs, backticks or control characters.') :
+                        words.length && keep && text(member.match) !== '.*'
+                        ? t('要替换手写正则，请先明确选择地区或“不限地区”。', 'Choose a region or Any region to replace your custom regex.') : '';
+                    if (words.length && !error) {
+                        const skip = words.map(s => s.replace(/[.*+?^$(){}|[\]\\]/g, '\\$&')).join('|');
+                        match = '(?i)^(?!.*(?:' + skip + ')).*' + (keep || region.value === '.*' ? '' : '(?:' + region.value + ')');
+                    }
+                    apply.disabled = !!error || (!scope.value && keep && !words.length);
+                    info.textContent = error || text(match);
+                    info.classList.toggle('bad', !!error);
+                    return match;
+                }
+                showSources();
+                preview();
+                details.replaceChildren(details.firstChild, box('stack',
+                    box('fields', all, label(t('地区', 'Region'), region)), picker,
+                    label(t('排除关键词（用逗号分隔）', 'Exclude keywords (comma separated)'), exclude),
+                    info, warning, box('row', apply, button(t('取消', 'Cancel'), () => { details.open = false; }, 'quiet'))));
+            };
+            return details;
         }
 
         function renderRules(form) {
@@ -1086,6 +1317,7 @@
                     throw new Error();
                 report = data;
                 if (checking) renderResult();
+                else if (!personal() && section === 'groups') renderGroupPlan($('active')?.querySelector('.fields'));
             } catch {
                 if (request !== current) return;
                 report = null;
@@ -1164,6 +1396,43 @@
             return owns(messages, code) ? t(...messages[code]) : text(code);
         }
         function counts(...values) { return values.join(' / '); }
+        function decision(value) {
+            const labels = {
+                native: t('原生', 'Native'), 'server-side': t('服务端', 'Server-side'),
+                equivalent: t('等效', 'Equivalent'), approximate: t('近似映射', 'Approximate'),
+                unsupported: t('不支持', 'Unsupported'), mapped: t('映射', 'Mapped'), skipped: t('跳过', 'Skipped')
+            };
+            return owns(labels, value) ? labels[value] : text(value);
+        }
+        function statuses() {
+            return {
+                ready: [t('静态通过', 'Static pass'), 'good'], warning: [t('有调整', 'Warning'), 'warn'],
+                blocked: [t('受阻', 'Blocked'), 'bad'], 'nodes-only': [t('仅节点', 'Nodes only'), 'muted']
+            };
+        }
+        function renderGroupPlan(fields) {
+            if (!fields || !report?.ok) return;
+            const area = box('plans');
+            const labels = statuses();
+            for (const target of report.targets) {
+                if (target.status === 'nodes-only') continue;
+                const item = target.group_details?.find(group => group.index === selected);
+                const [state, cls] = owns(labels, target.status) ? labels[target.status] : [text(target.status), ''];
+                const plan = item ? [item.planned_type, decision(item.decision || item.action),
+                    item.probe_adjusted ? t('探测已调整', 'Probe adjusted') : ''].filter(Boolean).join(' · ') : '';
+                const problem = target.group_index === selected ? explain(target.reason) : '';
+                area.append(box('card', box('bar', target.label, el('span', cls, state)),
+                    note(plan || problem || t('无此组明细', 'Group details unavailable')),
+                    plan && problem ? note(problem) : null));
+            }
+            if (!area.childElementCount) return;
+            const panel = el('details', 'relations', el('summary', '',
+                t('当前组的客户端预检结果', 'Preflight for this group') + ' · #' + selected),
+                box('stack', note(t('状态反映整份策略。下方列出本组的计划类型和映射方式。修改后请重新预检。',
+                    'Status applies to the entire policy. Each card shows this group’s planned type and mapping. Recheck after edits.')), area));
+            panel.id = 'group-plan';
+            fields.after(panel);
+        }
         function renderResult() {
             const result = $('result');
             result.replaceChildren();
@@ -1173,12 +1442,9 @@
                 result.append(note(prefix + ' · ' + explain(report.error) + ' (' + report.error + ')', 'bad'));
                 return;
             }
-            const statuses = {
-                ready: [t('静态通过', 'Static pass'), 'good'], warning: [t('有调整', 'Warning'), 'warn'],
-                blocked: [t('受阻', 'Blocked'), 'bad'], 'nodes-only': [t('仅节点', 'Nodes only'), 'muted']
-            };
+            const labels = statuses();
             const summary = box('row');
-            for (const [status, [name, cls]] of Object.entries(statuses)) {
+            for (const [status, [name, cls]] of Object.entries(labels)) {
                 const count = report.targets.filter(target => target.status === status).length;
                 summary.append(el('span', 'pill ' + cls, name + ' ' + count));
             }
@@ -1192,7 +1458,7 @@
                 t('规则获取 · 内联 / 客户端 / 服务端', 'Rule inputs · inline / client / server'), t('原因', 'Reason')];
             const rows = el('tbody', '');
             for (const target of report.targets) {
-                const [name, cls] = owns(statuses, target.status) ? statuses[target.status] : [text(target.status), ''];
+                const [name, cls] = owns(labels, target.status) ? labels[target.status] : [text(target.status), ''];
                 const g = target.groups, r = target.rules;
                 const details = el('tr', 'detail');
                 details.hidden = true;
@@ -1233,10 +1499,24 @@
             if (target.group_details?.length) {
                 panel.append(sub(t('组明细（按输入编号）', 'Groups by input index')));
                 for (const item of target.group_details)
-                    panel.append(box('row', pill('#' + item.index), item.input_type, '→', item.planned_type || '—', pill(item.action),
+                    panel.append(box('row', pill('#' + item.index), item.input_type, '→', item.planned_type || '—', pill(decision(item.action)),
+                        item.decision && item.action !== item.decision ? pill(decision(item.decision)) : null,
                         item.probe_adjusted ? note(t('调整探测', 'Probe adjusted'), 'warn') : null));
                 if (target.group_details.length < report.group_count)
                     panel.append(note(t('仅显示前 ', 'Showing first ') + target.group_details.length + t(' 组', ' groups')));
+            }
+            if (target.rule_details?.length) {
+                const acquisition = {inline: t('内联', 'Inline'), client: t('客户端获取', 'Client fetch'),
+                    server: t('服务端读取', 'Server fetch')};
+                panel.append(sub(t('规则获取计划', 'Rule acquisition plan')),
+                    note(t('按合并后的规则顺序编号。实际输出形式请在转换诊断中查看。',
+                        'Indexes follow merged rule order. Inspect an actual conversion to check the output.')));
+                for (const item of target.rule_details)
+                    panel.append(box('row', pill('#' + item.index), item.kind, '→',
+                        owns(acquisition, item.acquisition) ? acquisition[item.acquisition] : '—',
+                        item.decision ? pill(decision(item.decision)) : null));
+                if (target.rule_details.length < report.rule_count)
+                    panel.append(note(t('仅显示前 ', 'Showing first ') + target.rule_details.length + t(' 条规则', ' rules')));
             }
             return panel;
         }
