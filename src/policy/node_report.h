@@ -53,7 +53,7 @@ template <typename Writer>
 void writeNodeOutcomes(Writer &writer, const std::vector<NodeOutcome> &nodes,
                        TargetKind target) {
   static constexpr std::array<const char *, static_cast<size_t>(NodeField::Count)> names{
-      "udp", "scv", "tfo", "xudp", "alpn", "version", "transport", "plugin"};
+      "udp", "scv", "tfo", "xudp", "alpn", "version", "transport", "plugin", "tls13"};
   writer.Key("nodes");
   writer.StartArray();
   for (size_t index = 0; index < nodes.size(); ++index) {

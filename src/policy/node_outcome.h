@@ -49,7 +49,7 @@ enum class NodeReason : uint8_t {
   PluginOmitted,
   ProxyChain,
 };
-enum class NodeField : uint8_t { Udp, Scv, Tfo, Xudp, Alpn, Version, Transport, Plugin, Count };
+enum class NodeField : uint8_t { Udp, Scv, Tfo, Xudp, Alpn, Version, Transport, Plugin, Tls13, Count };
 enum class NodeFieldAction : uint8_t {
   Absent, Applied, Overridden, Fixed, Unsupported, Http, Limited, Normalized, Omitted, Translated
 };

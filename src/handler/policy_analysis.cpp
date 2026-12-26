@@ -170,13 +170,26 @@ SourceCatalog sampleCatalog(const AnalysisInput &input) {
 // subscription, however, is selected solely by the tag in the source list.
 enum class SourceMatch { None, NeedsParsedTag, Possible };
 
-std::vector<SourceMatch> matchGroupSources(const PolicyDocument &document,
-                                           const std::vector<SourceSample> &sources) {
-  std::vector<SourceMatch> matches;
+struct GroupMatch {
+  SourceMatch sources = SourceMatch::None;
+  size_t literals = 0;
+  bool has_builtin = false;
+};
+
+std::vector<GroupMatch> matchGroupSources(const PolicyDocument &document,
+                                          const std::vector<SourceSample> &sources) {
+  std::vector<GroupMatch> matches;
   matches.reserve(document.groups.size());
   for (const auto &group : document.groups) {
     bool needs_tag = false;
+    auto &match = matches.emplace_back();
     const auto may_match = [&](const ParsedSelector &selector) {
+      if (selector.kind == SelectorKind::Literal) {
+        ++match.literals;
+        match.has_builtin |= selector.literalValue() == "DIRECT" ||
+                             selector.literalValue() == "REJECT";
+        return false;
+      }
       if (!selector.isSource())
         return true;
       // Structured source-id is a single validated ordinal, never a range.
@@ -193,14 +206,15 @@ std::vector<SourceMatch> matchGroupSources(const PolicyDocument &document,
       return false;
     };
     const bool possible = std::any_of(group.members.begin(), group.members.end(), may_match);
-    matches.push_back(possible ? SourceMatch::Possible :
-                      needs_tag ? SourceMatch::NeedsParsedTag : SourceMatch::None);
+    // Literal counts are needed only when no dynamic selector can match.
+    match.sources = possible ? SourceMatch::Possible :
+                    needs_tag ? SourceMatch::NeedsParsedTag : SourceMatch::None;
   }
   return matches;
 }
 
 PolicyIssue providerIssue(const GroupPlan &groups, const SourceDeliveryPlan &plan,
-                          const std::vector<SourceMatch> &matches) {
+                          const std::vector<GroupMatch> &matches) {
   if (plan.remotes.empty())
     return {};
   const bool mihomo = plan.mode == RemoteSubscriptionMode::ClashProxyProvider;
@@ -219,7 +233,8 @@ PolicyIssue providerIssue(const GroupPlan &groups, const SourceDeliveryPlan &pla
     }
     if (mihomo && !filter.empty() && !filter.pattern())
       return {"incompatible-provider-filters", "", entry.input_index};
-    if (mihomo && filter.empty() && matches[entry.input_index] != SourceMatch::Possible)
+    const auto &match = matches[entry.input_index];
+    if (mihomo && filter.empty() && !match.literals && match.sources != SourceMatch::Possible)
       return {"no-provider-match", "", entry.input_index};
   }
   if (!mihomo && std::any_of(plan.remotes.begin(), plan.remotes.end(),
@@ -230,7 +245,7 @@ PolicyIssue providerIssue(const GroupPlan &groups, const SourceDeliveryPlan &pla
 
 Json analyzeTarget(const AnalysisInput &input,
                    const std::shared_ptr<const PolicyDocument> &document,
-                   const std::vector<SourceMatch> &matches,
+                   const std::vector<GroupMatch> &matches,
                    const TargetDescriptor &client, const Settings &settings) {
   ParsedSubRequest request;
   request.dialect = ConfigDialect::Policy;
@@ -239,6 +254,9 @@ Json analyzeTarget(const AnalysisInput &input,
   request.surge_version = input.surge_version;
   request.generate_node_list = input.list;
   request.expand_rulesets = input.expand;
+  // Match the default of a conversion without an explicit insert query.
+  // Inspect the configured marker only, never read or expand its contents.
+  request.enable_insert.define(settings.enableInsert);
   EffectiveSubPolicy policy;
   LegacyPolicyAdapter adapter{settings, request, policy};
   adapter.initialize();
@@ -276,14 +294,20 @@ Json analyzeTarget(const AnalysisInput &input,
   }
 
   Json rule_details = Json::array();
-  size_t literal = 0, server = 0, client_rules = 0;
+  size_t literal = 0, server = 0, client_rules = 0, omitted_no_resolve = 0;
   if (target && target->rules) {
     for (size_t i = 0; i < target->rules->entries.size(); ++i) {
       const auto &rule = target->rules->entries[i];
-      if (i < kDetailLimit)
+      const bool omitted = omitsNoResolve(client.kind, rule);
+      if (omitted)
+        ++omitted_no_resolve;
+      if (i < kDetailLimit) {
         rule_details.push_back({{"index", i}, {"kind", ruleKind(rule)},
                                 {"acquisition", ruleAcquisition(rule)},
                                 {"decision", decisionName(ruleDecision(rule).decision)}});
+        if (omitted)
+          rule_details.back()["omitted_options"] = Json::array({"no-resolve"});
+      }
       if (rule.isInline())
         ++literal;
       else if (rule.delivery != RulesetDelivery::ServerFetched)
@@ -320,14 +344,27 @@ Json analyzeTarget(const AnalysisInput &input,
   bool empty_warning = false;
   if (!issue.code && target->fullConfig()) {
     for (const auto &entry : target->groups.entries()) {
-      const auto match = matches[entry.input_index];
-      if (match == SourceMatch::None ||
-          (match == SourceMatch::NeedsParsedTag && remote_inputs == remote)) {
-        issue.code = "no-source-match";
+      const auto &match = matches[entry.input_index];
+      if (match.sources == SourceMatch::Possible ||
+          (match.sources == SourceMatch::NeedsParsedTag && remote_inputs > remote))
+        continue;
+      // Without a dynamic match, a single builtin or the empty fallback
+      // becomes a proxy on Surge/Surfboard. A later rejection takes priority
+      // over an earlier group that only needs a warning.
+      const bool empty = !match.literals;
+      const bool loses_probe = collapsesBuiltinProbe(client.kind, entry.projection) &&
+                               (empty || (match.literals == 1 && match.has_builtin));
+      if (!empty && !loses_probe)
+        continue;
+      const bool blocked = (empty && target->compatibility.reject_empty_groups) ||
+                           (loses_probe && target->compatibility.reject_approximate);
+      if (!issue.code || blocked) {
+        issue.code = empty ? "no-source-match" : "probe-loss";
         issue.group_index = entry.input_index;
-        empty_warning = !target->compatibility.reject_empty_groups;
-        break;
+        empty_warning = !blocked;
       }
+      if (blocked)
+        break;
     }
   }
   if (issue.code && issue.group_index && *issue.group_index < details.size()) {
@@ -338,7 +375,8 @@ Json analyzeTarget(const AnalysisInput &input,
   }
   const char *status = issue.code && !empty_warning ? "blocked" :
       !context.fullConfig() ? "nodes-only" :
-      (empty_warning || mapped || skipped || adjusted || !reason.empty()) ? "warning" : "ready";
+      (empty_warning || mapped || skipped || adjusted || omitted_no_resolve ||
+       !reason.empty()) ? "warning" : "ready";
   Json row{{"name", client.name}, {"label", client.label},
           {"status", status}, {"reason", issue.code ? issue.code : ""},
           {"parser", nodeParserModeName(client.parserMode())},
@@ -348,7 +386,8 @@ Json analyzeTarget(const AnalysisInput &input,
                       {"adjusted_probes", adjusted}}},
           {"group_details", std::move(details)},
           {"rule_details", std::move(rule_details)},
-          {"rules", {{"inline", literal}, {"client", client_rules}, {"server", server}}}};
+          {"rules", {{"inline", literal}, {"client", client_rules}, {"server", server},
+                     {"omitted_no_resolve", omitted_no_resolve}}}};
   if (issue.group_index)
     row.emplace("group_index", issue.group_index.value());
   if (issue.rule_index)

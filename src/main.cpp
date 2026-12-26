@@ -300,6 +300,15 @@ int main(int argc, char *argv[]) {
   bool policy_generator = false;
   for (int i = 1; i < argc; ++i) {
     const std::string_view arg(argv[i]);
+    // Match chkArg's arity. A v1 profile name or filename can itself be
+    // "--offline" or another new switch. Policy mode still validates the
+    // original argument sequence, including missing and ambiguous values.
+    if (arg == "-f" || arg == "--file" || arg == "-l" || arg == "--log" ||
+        arg == "--artifact") {
+      if (i + 1 < argc)
+        ++i;
+      continue;
+    }
     if (arg == "--gen-policy" || arg.starts_with("--gen-policy=") ||
         arg == "--offline" || arg.starts_with("--offline="))
       policy_generator = true;

@@ -78,7 +78,14 @@ GroupPlanResult planDocumentGroups(const std::shared_ptr<const PolicyDocument> &
         return {Error::MappingDisallowed, nullptr, index};
       ++changes.mapped;
     }
-    projection.adjusted_probe = losesProbeOptions(kind, group);
+    // A single explicit builtin cannot acquire any local or remote
+    // members. Surge and Surfboard emit it as a proxy, without a probe.
+    const bool builtin_only =
+        collapsesBuiltinProbe(kind, projection) && members.size() == 1 &&
+        members.front().kind == SelectorKind::Literal &&
+        (members.front().literalValue() == "DIRECT" ||
+         members.front().literalValue() == "REJECT");
+    projection.adjusted_probe = builtin_only || losesProbeOptions(kind, group);
     if (projection.adjusted_probe) {
       if (limits.reject_approximate)
         return {Error::ProbeLoss, nullptr, index};

@@ -75,6 +75,7 @@ inline constexpr size_t kNodeDetailLimit = 256;
 
 struct PolicyOutcomes {
   size_t node_count = 0;
+  size_t tls13_written = 0;
   std::vector<SourceOutcome> sources;
   std::vector<GroupOutcome> groups;
   RuleOutcomes rules;

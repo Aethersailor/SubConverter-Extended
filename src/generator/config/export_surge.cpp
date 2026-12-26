@@ -691,6 +691,8 @@ std::string generateSurgeConfig(
     }
     used_remarks.emplace(x.Remark);
     generation_stats.emitted_nodes++;
+    if (x.Type == ProxyType::VMess && tlssecure)
+      group_plan.recordTls13(trace, ext.tls13, x.TLS13);
     if (trace) {
       trace.option(NodeField::Tfo, ext.tfo, x.TCPFastOpen);
       trace.option(NodeField::Udp, ext.udp, x.UDP, x.Type != ProxyType::AnyTLS);

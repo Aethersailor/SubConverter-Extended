@@ -1195,6 +1195,7 @@
             function localizeStatus(value) {
                 return localize(value, {
                     applied: "已生效",
+                    partial: "部分生效",
                     defaulted: "使用默认",
                     overridden: "已覆盖",
                     suppressed: "已抑制",
@@ -1680,6 +1681,8 @@
                             output += text("\nFiltered ", "\n过滤条数 ") + item.filtered_count;
                         if (item.limited === true && item.reason !== "rule-limit")
                             output += "\n" + reason("rule-limit");
+                        if (Array.isArray(item.omitted_options) && item.omitted_options.includes("no-resolve"))
+                            output += text("\nIgnored: no-resolve", "\n已忽略 no-resolve");
                         return [planCount(item.index), label(item.kind), label(item.acquisition),
                             output];
                     });
@@ -1782,7 +1785,7 @@
                 var unrecognized = Array.isArray(parameters.unrecognized) ? parameters.unrecognized : [];
                 var sections = Array.isArray(effectiveConfig.sections) ? effectiveConfig.sections : [];
                 var changedParameters = recognized.filter(function (item) {
-                    return item.status === "overridden" || item.status === "suppressed" || item.status === "ignored" || item.status === "invalid";
+                    return item.status === "overridden" || item.status === "suppressed" || item.status === "ignored" || item.status === "partial" || item.status === "invalid";
                 }).length;
 
                 setText("metric-target", report.target || "-");

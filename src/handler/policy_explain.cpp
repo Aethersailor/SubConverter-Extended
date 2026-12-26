@@ -102,9 +102,7 @@ void writeGroup(Writer &writer, size_t index, const PolicyGroup &input,
   else
     writer.String(planned->projection.type);
   writer.Key("probe_adjusted");
-  writer.Bool(planned && !input.config.Url.empty() &&
-              (result.form != GroupForm::Planned ||
-               planned->projection.adjusted_probe));
+  writer.Bool(planned && probeSettingsLost(planned->projection, result));
   writer.Key("selectors");
   writer.Uint64(input.members.size());
   writer.Key("local_members");
@@ -138,6 +136,12 @@ void writeRule(Writer &writer, size_t index, const PolicyRule &input,
   writer.Bool(result.limited);
   writer.Key("filtered_count");
   writer.Uint64(result.filtered_count);
+  if (result.option_omitted) {
+    writer.Key("omitted_options");
+    writer.StartArray();
+    writer.String("no-resolve");
+    writer.EndArray();
+  }
   writer.Key("emitted");
   writer.StartArray();
   if (result.inline_rule)

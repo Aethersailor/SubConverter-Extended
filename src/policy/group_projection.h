@@ -42,6 +42,10 @@ struct GroupProjection {
   bool name_overridden = false;
 };
 
+constexpr bool collapsesBuiltinProbe(TargetKind target, const GroupProjection &projection) {
+  return projection.probe && (target == TargetKind::Surge || target == TargetKind::Surfboard);
+}
+
 // Decide before evaluating selectors. Member-count fallbacks, SSID syntax and
 // target-specific option formatting still depend on the individual exporter.
 constexpr GroupProjection projectGroup(TargetKind target, ProxyGroupType type,

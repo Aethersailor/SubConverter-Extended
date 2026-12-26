@@ -14,6 +14,7 @@
 #include "handler/policy_explain.h"
 #include "handler/upload.h"
 #include "handler/webget.h"
+#include "policy/compatibility.h"
 #include "policy/document.h"
 #include "utils/base64/base64.h"
 #include "utils/bounded_output.h"
@@ -547,7 +548,6 @@ SubStageResponse dispatchTargetGenerator(
   const auto &client = compiled.client;
   auto &group_name = parsed.group_name;
   auto &ext = fetch_plan.exporter;
-  ExportBinding binding(policy.output, ext);
   auto &template_arguments = policy.template_arguments;
   auto &proxy = policy.subscription_proxy;
   auto &nodes = subscription.nodes;
@@ -558,7 +558,8 @@ SubStageResponse dispatchTargetGenerator(
   std::string &output = generation.output;
   const bool structured = parsed.dialect == ConfigDialect::Policy;
   const bool verify_rules = structured && settings.generatorMode && !ruleset_content.empty();
-  const bool verify_groups = compiled.fullConfig() && compiled.compatibility.reject_empty_groups;
+  const bool verify_groups = compiled.fullConfig() &&
+      (compiled.compatibility.reject_empty_groups || compiled.compatibility.reject_approximate);
   auto &outcomes = parsed.explain.policy_outcomes;
   if ((verify_rules || verify_groups) && !outcomes)
     outcomes = std::make_unique<PolicyOutcomes>();
@@ -574,6 +575,11 @@ SubStageResponse dispatchTargetGenerator(
     }
     outcomes->groups.resize(groups);
     outcomes->rules.resize(ruleset_content.size());
+    if (structured && compiled.rules) {
+      for (size_t i = 0; i < outcomes->rules.size(); ++i)
+        outcomes->rules[i].option_omitted =
+            omitsNoResolve(client.kind, compiled.rules->entries.at(i));
+    }
   }
   const ExportPlan groups(compiled.groups, outcomes.get());
   static const GroupPlan list_groups;
@@ -646,7 +652,11 @@ SubStageResponse dispatchTargetGenerator(
   };
 
   proxy = parseProxy(settings.proxyConfig, settings.proxyBypass);
-  prepareTargetTemplateArguments(parsed, policy);
+  // The asynchronous flow already rendered its base. Synchronous requests
+  // must bind template variables before lending input storage to the exporter.
+  if (!resolved_base_content)
+    prepareTargetTemplateArguments(parsed, policy);
+  ExportBinding binding(policy.output, ext);
   ClashExport clash_output{policy.provider_health_interval};
   std::string log_target = std::string("生成目标：") + client.label;
   if (client.kind == TargetKind::Surge)
@@ -873,15 +883,38 @@ SubStageResponse dispatchTargetGenerator(
     }
   }
 
+  if (structured && parsed.explain_mode && !parsed.tls13.is_undef()) {
+    // An accepted request switch does not imply every exporter serialized
+    // it. Only actual writes above count toward the whole-request status.
+    for (auto &node : outcomes->nodes) {
+      auto &field = node.fields[static_cast<size_t>(NodeField::Tls13)];
+      if (node.decision != Decision::Unsupported && field == NodeFieldAction::Absent) {
+        field = NodeFieldAction::Unsupported;
+        if (node.decision == Decision::Native) {
+          node.decision = Decision::Approximate;
+          node.reason = NodeReason::Tls13;
+        }
+      }
+    }
+  }
+
   // Compare the actual members before fallback. A client-managed resource
   // counts even when its nodes will only be available on the client.
   if (verify_groups) {
     for (const auto &entry : groups.entries()) {
       const auto &group = outcomes->groups.at(entry.input_index);
-      if (!group.emitted || (!group.local_members && !group.remote_references)) {
+      if (compiled.compatibility.reject_empty_groups &&
+          (!group.emitted || (!group.local_members && !group.remote_references))) {
         response.status_code = 400;
         response.headers["Cache-Control"] = "private, no-store";
         return {true, "Empty policy group / 策略组为空 (group_index=" +
+                          std::to_string(entry.input_index) + ").\n"};
+      }
+      if (compiled.compatibility.reject_approximate &&
+          probeSettingsLost(entry.projection, group)) {
+        response.status_code = 400;
+        response.headers["Cache-Control"] = "private, no-store";
+        return {true, "Policy forbids losing probe settings / 策略不允许丢失探测设置 (group_index=" +
                           std::to_string(entry.input_index) + ").\n"};
       }
     }
@@ -1226,7 +1259,16 @@ std::string assembleSubResponse(
                        argPrependInsert);
     addSwitchParameter("classic", ext.clash_classical_ruleset,
                        argGenClassicalRuleProvider);
-    addSwitchParameter("tls13", ext.nodes.tls13.get(false), ext.nodes.tls13);
+    if (explain.policy_outcomes && !parsed.tls13.is_undef()) {
+      const auto written = explain.policy_outcomes->tls13_written;
+      const char *status = !written ? "ignored" :
+          written < explain.generated_node_count ? "partial" : "applied";
+      addParameter("tls13", boolString(ext.nodes.tls13.get(false)), status,
+                   "Exported tls13 on " + std::to_string(written) + " of " +
+                       std::to_string(explain.generated_node_count) + " emitted nodes.");
+    } else {
+      addSwitchParameter("tls13", ext.nodes.tls13.get(false), ext.nodes.tls13);
+    }
     addSwitchParameter("provider_proxy_direct", ext.provider_proxy_direct,
                        argProviderProxyDirect);
     std::string profile_effective = "not used";

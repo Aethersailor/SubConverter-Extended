@@ -39,6 +39,13 @@ public:
     groups_.validateNodeNames(names);
   }
   bool tracing() const { return outcomes_ != nullptr; }
+  // Count all emitted nodes, including those outside the detail window.
+  void recordTls13(NodeTrace trace, const tribool &requested, const tribool &source) const {
+    if (outcomes_ && !requested.is_undef()) {
+      ++outcomes_->tls13_written;
+      trace.option(NodeField::Tls13, requested, source);
+    }
+  }
   MihomoOptionOutcomes *mihomoOptions() const {
     return outcomes_ ? &outcomes_->mihomo : nullptr;
   }

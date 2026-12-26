@@ -1477,6 +1477,7 @@
                 if (Number.isInteger(target.group_index)) notes.unshift(t('组 #', 'Group #') + target.group_index);
                 if (Number.isInteger(target.rule_index)) notes.unshift(t('规则 #', 'Rule #') + target.rule_index);
                 if (g.adjusted_probes) notes.push(t('调整探测 ', 'Adjusted probes ') + g.adjusted_probes);
+                if (r.omitted_no_resolve) notes.push(t('忽略 no-resolve 的来源数 ', 'Sources ignoring no-resolve ') + r.omitted_no_resolve);
                 const reasons = notes.join(' · ');
                 rows.append(el('tr', '', el('td', '', toggle), el('td', 'status ' + cls, name),
                     el('td', 'extra', target.delivery), el('td', 'extra', counts(g.native, g.mapped, g.skipped)),
@@ -1514,7 +1515,8 @@
                 for (const item of target.rule_details)
                     panel.append(box('row', pill('#' + item.index), item.kind, '→',
                         owns(acquisition, item.acquisition) ? acquisition[item.acquisition] : '—',
-                        item.decision ? pill(decision(item.decision)) : null));
+                        item.decision ? pill(decision(item.decision)) : null,
+                        item.omitted_options?.includes('no-resolve') ? note(t('忽略 no-resolve', 'Ignores no-resolve'), 'warn') : null));
                 if (target.rule_details.length < report.rule_count)
                     panel.append(note(t('仅显示前 ', 'Showing first ') + target.rule_details.length + t(' 条规则', ' rules')));
             }

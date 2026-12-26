@@ -643,7 +643,7 @@ static bool quanxSupportsVmessOrVlessTls(const Proxy &x, bool reality) {
   return x.ShortId.empty() || reality;
 }
 
-static void appendQuanXV2rayPlugin(Proxy &x, tribool tls13,
+static bool appendQuanXV2rayPlugin(Proxy &x, tribool tls13,
                                     std::string &proxyStr) {
   std::string &plugin = x.Plugin, &pluginopts = x.PluginOption,
               &host = x.Host, &path = x.Path;
@@ -662,6 +662,7 @@ static void appendQuanXV2rayPlugin(Proxy &x, tribool tls13,
     proxyStr += ", obfs-host=" + host;
   if (!path.empty())
     proxyStr += ", obfs-uri=" + path;
+  return plugin == "wss" && !tls13.is_undef();
 }
 
 static bool appendQuanXTrojanTransport(const Proxy &x, bool reality,
@@ -743,6 +744,7 @@ static void populateQuanXConfig(
     const std::string endpoint = shareLinkHost(hostname) + ":" + port;
     bool &tlssecure = x.TLSSecure;
     bool emit_tls_verification = false;
+    bool wrote_tls13 = false;
     bool force_disable_tfo = false;
 
     const auto udp = resolveNodeOption(ext.udp, x.UDP);
@@ -853,7 +855,7 @@ static void populateQuanXConfig(
             proxyStr += ", " + replaceAllDistinct(pluginopts, ";", ", ");
           break;
         case "v2ray-plugin"_hash:
-          appendQuanXV2rayPlugin(x, tls13, proxyStr);
+          wrote_tls13 = appendQuanXV2rayPlugin(x, tls13, proxyStr);
           break;
         default:
           trace.reject(NodeReason::Plugin);
@@ -880,8 +882,10 @@ static void populateQuanXConfig(
       if (tlssecure) {
         proxyStr += ", over-tls=true";
         emit_tls_verification = true;
-        if (!tls13.is_undef())
+        if (!tls13.is_undef()) {
           proxyStr += ", tls13=" + std::string(tls13 ? "true" : "false");
+          wrote_tls13 = true;
+        }
       } else {
         proxyStr += ", over-tls=false";
       }
@@ -954,8 +958,10 @@ static void populateQuanXConfig(
         if (tlssecure) {
           proxyStr += ", over-tls=true, tls-host=" + host;
           emit_tls_verification = true;
-          if (!tls13.is_undef())
+          if (!tls13.is_undef()) {
             proxyStr += ", tls13=" + std::string(tls13 ? "true" : "false");
+            wrote_tls13 = true;
+          }
         } else {
           proxyStr += ", over-tls=false";
         }
@@ -978,6 +984,8 @@ static void populateQuanXConfig(
     used_remarks.emplace(x.Remark);
     if (!ext.nodelist && !group_plan.entries().empty())
       nodelist.emplace_back(x);
+    if (wrote_tls13)
+      group_plan.recordTls13(trace, ext.tls13, x.TLS13);
     if (trace) {
       if (force_disable_tfo)
         trace.field(NodeField::Tfo, NodeFieldAction::Fixed);

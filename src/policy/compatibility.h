@@ -13,14 +13,18 @@ struct CapabilityDecision {
   const char *reason;
 };
 
+inline bool probeSettingsLost(const GroupProjection &projection, const GroupOutcome &result) {
+  return projection.adjusted_probe ||
+         (projection.probe && result.form != GroupForm::Planned);
+}
+
 inline CapabilityDecision groupDecision(const GroupProjection *projection,
                                         const GroupOutcome *result = nullptr) {
   if (!projection || (result && !result->emitted))
     return {Decision::Unsupported, "unsupported-group"};
   if (result && !result->remote_references && result->fallback != GroupFallback::None)
     return {Decision::Approximate, "empty-group-fallback"};
-  if (projection->adjusted_probe ||
-      (result && projection->probe && result->form != GroupForm::Planned))
+  if (result ? probeSettingsLost(*projection, *result) : projection->adjusted_probe)
     return {Decision::Approximate, "probe-loss"};
   if (projection->action == GroupAction::Mapped)
     return {Decision::Approximate, "mapped-group"};
@@ -39,6 +43,17 @@ inline const char *ruleAcquisition(const PlannedRule &rule) {
   if (rule.isInline())
     return "inline";
   return rule.delivery == RulesetDelivery::ServerFetched ? "server" : "client";
+}
+
+// This describes the option on the ruleset itself, not flags already
+// present on individual lines. Stash can also apply it during expansion.
+inline bool omitsNoResolve(TargetKind kind, const PlannedRule &rule) {
+  if (!rule.options.no_resolve || rule.isInline())
+    return false;
+  if (kind == TargetKind::Stash && rule.delivery == RulesetDelivery::ServerFetched)
+    return false;
+  return (kind != TargetKind::Clash && kind != TargetKind::ClashR &&
+          kind != TargetKind::Stash) || rule.type() != RULESET_CLASH_IPCIDR;
 }
 
 // Planning knows who obtains the input. Only the exporter can confirm the
