@@ -74,13 +74,11 @@ cutover does not control these consumers.
 
 ## State machine
 
-1. Dispatch `Prepare Formal Release` with `confirm_release` checked. Select
-   `dev` for the v1 line or `v2` for the v2 line. Select `v2` explicitly even
-   if the default branch still displays the older form. Entering a v2 version
-   in the old `dev` workflow would tag the wrong code. The selected workflow
-   uses the commit recorded by the dispatch. Supply an unused version for
-   that major or leave it empty to increment the latest patch of that major.
-   The first automatic v2 version is `v2.0.0`.
+1. To release v2, dispatch `Prepare Formal Release` with `confirm_release`
+   checked. Select `v2` explicitly even if the default branch displays the
+   older form. The workflow on `v2` uses the commit recorded by the dispatch.
+   Supply an unused v2 version or leave it empty to increment the latest
+   v2 patch. The first automatic v2 version is `v2.0.0`.
 2. The workflow merges the selected revision into `master` and removes the repository README
    and its illustrations from the release tree. It pushes `master` together
    with one annotated version tag in a single atomic operation.
