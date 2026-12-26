@@ -23,12 +23,9 @@ RulesetDelivery rulesetDelivery(RulesetRefreshMode mode, ruleset_type type,
   if (mode == RulesetRefreshMode::PreferClashClassicalProviders ||
       (mode == RulesetRefreshMode::PreferClashProviders && clash_type))
     return RulesetDelivery::ClashProvider;
-  if (mode == RulesetRefreshMode::PreferNativeStashProviders && clash_type) {
-    const auto name = toLower(path.substr(0, path.find_first_of("?#")));
-    if (!options.stash_format.empty() || endsWith(name, ".mrs") ||
-        endsWith(name, ".yaml") || endsWith(name, ".yml"))
-      return RulesetDelivery::NativeStashProvider;
-  }
+  if (mode == RulesetRefreshMode::PreferNativeStashProviders && clash_type &&
+      subscription::stashProviderFormat(type, path, options) != subscription::StashFormat::None)
+    return RulesetDelivery::NativeStashProvider;
   return RulesetDelivery::ServerFetched;
 }
 

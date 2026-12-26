@@ -71,6 +71,7 @@ struct parse_settings
 #endif // NO_JS_RUNTIME
 };
 
+bool insertRequiresSubscriptionFetch(const std::string &urls, NodeParserMode mode);
 int addNodes(std::string link, std::vector<Proxy> &allNodes, int groupID, parse_settings &parse_set);
 int addPolicyNodes(std::string link, std::vector<Proxy> &allNodes, int groupID,
                    parse_settings &parse_set, SubscriptionFetch access);

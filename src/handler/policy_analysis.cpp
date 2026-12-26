@@ -255,7 +255,7 @@ Json analyzeTarget(const AnalysisInput &input,
   request.generate_node_list = input.list;
   request.expand_rulesets = input.expand;
   // Match the default of a conversion without an explicit insert query.
-  // Inspect the configured marker only, never read or expand its contents.
+  // Inspect literal inserts and import markers without resolving their contents.
   request.enable_insert.define(settings.enableInsert);
   EffectiveSubPolicy policy;
   LegacyPolicyAdapter adapter{settings, request, policy};

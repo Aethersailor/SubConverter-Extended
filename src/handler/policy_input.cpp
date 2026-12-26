@@ -2,11 +2,13 @@
 
 #include <utility>
 
+#include "generator/config/nodemanip.h"
 #include "handler/import_lines.h"
 #include "handler/legacy_policy.h"
 #include "handler/multithread.h"
 #include "policy/group_plan.h"
 #include "policy/rule_plan.h"
+#include "policy/rule_projection.h"
 #include "utils/bounded_output.h"
 #include "utils/file.h"
 #include "utils/network.h"
@@ -121,6 +123,12 @@ PolicyIssue applyPolicyDocument(const PolicyDocument &document,
             "Subscription imports are disabled by this policy.\n"
             "此策略禁止后端导入订阅来源。"};
 
+  if (limits.deny_subscription_fetch && request.enable_insert.get(false) &&
+      insertRequiresSubscriptionFetch(settings.insertUrls, target.client.parserMode()))
+    return {"subscription-fetch-denied",
+            "This policy disallows server-side subscription downloads.\n"
+            "此策略禁止由后端下载订阅。"};
+
   if (limits.deny_subscription_fetch || settings.generatorMode) {
     // A base can use Inja's fetch callback. Keep private subscription inputs
     // out of both its request variables and the derived request._args.
@@ -164,6 +172,17 @@ PolicyIssue applyPolicyDocument(const PolicyDocument &document,
   if (!policy.rules && target.generateRules()) {
     const auto mode = ruleRefreshMode(kind, target.policy.target);
     policy.rules = std::make_shared<const RulePlan>(planRules(document, mode));
+  }
+  if (kind == TargetKind::Stash && policy.rules) {
+    const auto &rules = policy.rules->entries;
+    for (size_t i = 0; i < rules.size(); ++i) {
+      const auto &rule = rules[i];
+      if (rule.delivery == RulesetDelivery::NativeStashProvider &&
+          stashProviderFormat(rule.type(), rule.source, rule.options) == StashFormat::Unsupported)
+        return {"unsupported-rule-format",
+                "Stash does not support this rule type and file format combination.\n"
+                "Stash 不支持此规则类型和文件格式的组合。", std::nullopt, i};
+    }
   }
   resources.ruleset_context = FetchContext::PublicRequest;
   return {};

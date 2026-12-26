@@ -587,42 +587,24 @@ bool inferStashNativeRulesetContract(const RulesetContent &ruleset,
         return false;
     contract.behavior = behavior;
 
-    std::string path = ruleset.rule_path;
-    const size_t query = path.find_first_of("?#");
-    if(query != std::string::npos)
-        path.erase(query);
-    const std::string explicit_format = ruleset.options.stash_format;
-    const size_t slash = path.find_last_of('/');
-    const size_t dot = path.find_last_of('.');
-    const std::string extension =
-        dot == std::string::npos ||
-                (slash != std::string::npos && dot < slash + 1)
-            ? ""
-            : toLower(path.substr(dot));
-    if(explicit_format.empty() && extension.empty())
-        return false;
-    if(explicit_format == "mrs" ||
-       (explicit_format.empty() && extension == ".mrs"))
+    using subscription::StashFormat;
+    switch(subscription::stashProviderFormat(ruleset.rule_type, ruleset.rule_path, ruleset.options))
     {
-        if(contract.behavior == "classical")
-            return false;
+    case StashFormat::Mrs:
         contract.format = "mrs";
         contract.extension = ".mrs";
-    }
-    else if(explicit_format == "yaml" ||
-            (explicit_format.empty() &&
-             (extension == ".yaml" || extension == ".yml")))
-    {
+        break;
+    case StashFormat::Yaml:
         contract.format = "yaml";
         contract.extension = ".yaml";
-    }
-    else if(explicit_format == "text")
-    {
+        break;
+    case StashFormat::Text:
         contract.format = "text";
         contract.extension = ".txt";
-    }
-    else
+        break;
+    default:
         return false;
+    }
     return true;
 }
 

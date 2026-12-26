@@ -8,10 +8,14 @@ namespace subscription {
 ProviderFilter::Match ProviderFilter::add(int group_id, const std::string &tag) {
   selected_.clear();
   seen_.clear();
-  for (const auto &selector : selectors_) {
+  for (size_t i = 0; i < selectors_.size(); ++i) {
+    const auto &selector = selectors_[i];
     if (matchesRemoteSource(selector, group_id, tag) &&
-        seen_.insert(selector.remarkPattern()).second)
+        seen_.insert(selector.remarkPattern()).second) {
+      if (selected_.empty())
+        first_selector_ = i;
       selected_.emplace_back(selector.remarkPattern());
+    }
   }
   if (selected_.empty())
     return Match::None;

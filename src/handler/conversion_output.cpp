@@ -924,6 +924,13 @@ SubStageResponse dispatchTargetGenerator(
   // actual output paths, including client-managed rules with no local data.
   if (verify_rules &&
       std::any_of(outcomes->rules.begin(), outcomes->rules.end(), [](const auto &rule) {
+        return rule.limited;
+      })) {
+    response.status_code = 400;
+    return {true, "Policy generation would truncate rules.\n规则数量上限会截断生成结果。"};
+  }
+  if (verify_rules &&
+      std::any_of(outcomes->rules.begin(), outcomes->rules.end(), [](const auto &rule) {
         return !rule.emitted();
       })) {
     response.status_code = 400;

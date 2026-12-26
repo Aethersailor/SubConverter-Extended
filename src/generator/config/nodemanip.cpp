@@ -62,6 +62,40 @@ static void filterNodes(std::vector<Proxy> &nodes, const string_array &excluded,
                         const string_array &included, int groupID,
                         const std::string &custom_group);
 
+static bool isDirectNodeLink(const std::string &link, bool mihomo_parser) {
+  return (!mihomo_parser && isLegacyHttpProxyUri(link)) ||
+         startsWith(link, "https://t.me/socks") || startsWith(link, "tg://socks") ||
+         startsWith(link, "https://t.me/http") || startsWith(link, "tg://http") ||
+         startsWith(link, "Netch://");
+}
+
+static bool isHttpSubscription(const std::string &link) {
+  return mihomo::isHttpSchemeLink(link) && mihomo::httpHasSubscriptionPath(link);
+}
+
+bool insertRequiresSubscriptionFetch(const std::string &urls, NodeParserMode mode) {
+  const bool mihomo_parser = mode == NodeParserMode::MihomoOnly;
+  for (const auto &item : split(urls, "|")) {
+    std::string link = regTrim(item);
+    std::erase(link, '"');
+    if (startsWith(link, "tag:")) {
+      const auto comma = link.find(',');
+      if (comma != std::string::npos)
+        link.erase(0, comma + 1);
+    }
+    // Only inspect literal sources. Never run a script or open a local file
+    // during analysis. Execution also checks the resolved URL before fetching.
+    if (startsWith(link, "surge:///install-config")) {
+      if (!startsWith(urlDecode(getUrlArg(link, "url")), "data:"))
+        return true;
+    } else if ((isLink(link) || (mihomo_parser && mihomo::isSupportedSchemeLink(link))) &&
+               isHttpSubscription(link) && !isDirectNodeLink(link, mihomo_parser)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 static int addSubscriptionNodes(std::string &link, std::vector<Proxy> &allNodes,
                                 int groupID, parse_settings &parse_set,
                                 const std::string &custom_group,
@@ -85,7 +119,7 @@ static int addSubscriptionNodes(std::string &link, std::vector<Proxy> &allNodes,
     fetched = fileGet(link);
   } else if (startsWith(link, "data:") ||
              startsWith(link, "surge:///install-config") ||
-             (mihomo::isHttpSchemeLink(link) && mihomo::httpHasSubscriptionPath(link))) {
+             isHttpSubscription(link)) {
     if (startsWith(link, "surge:///install-config"))
       link = urlDecode(getUrlArg(link, "url"));
     // Check the final URL before cache lookup or asynchronous fan-out.
@@ -261,12 +295,8 @@ int addPolicyNodes(std::string link, std::vector<Proxy> &allNodes, int groupID,
   const bool isMihomoScheme =
       use_mihomo_parser && mihomo::isSupportedSchemeLink(link);
 
-  const bool direct =
-      parse_set.force_direct_link || explicit_http_node ||
-      (!use_mihomo_parser && isLegacyHttpProxyUri(link)) ||
-      startsWith(link, "https://t.me/socks") || startsWith(link, "tg://socks") ||
-      startsWith(link, "https://t.me/http") || startsWith(link, "tg://http") ||
-      startsWith(link, "Netch://");
+  const bool direct = parse_set.force_direct_link || explicit_http_node ||
+                      isDirectNodeLink(link, use_mihomo_parser);
   const bool subscription = isLink(link) || isMihomoScheme;
   const bool install = startsWith(link, "surge:///install-config");
   const bool local = !direct && !subscription && !install && fileExist(link);

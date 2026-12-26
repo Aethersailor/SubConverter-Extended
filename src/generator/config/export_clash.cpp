@@ -1058,20 +1058,31 @@ static bool addPolicyProviders(YAML::Node &group, const GroupSelectors &selector
                                bool has_local_members) {
   using Filter = subscription::ProviderFilter;
   Filter filter(selectors);
-  for (const auto &provider : providers) {
+  // A structured group is ordered by member declaration. Within a single
+  // selector keep source order, and emit each selected provider just once.
+  std::vector<std::pair<size_t, size_t>> selected;
+  reserveBoundedOutputBytes(providers.size() * sizeof(selected.front()));
+  selected.reserve(providers.size());
+  for (size_t i = 0; i < providers.size(); ++i) {
+    const auto &provider = providers[i];
     const auto match = filter.add(provider.groupId, provider.tag);
     if (match == Filter::Match::None)
       continue;
     if (match == Filter::Match::Incompatible)
       return false;
-    reserveBoundedOutputBytes(512 + 4 * provider.name.size());
-    group["use"].push_back(buildYamlString(provider.name));
+    selected.emplace_back(filter.firstSelector(), i);
   }
   if (filter.empty())
     return has_local_members;
   const auto pattern = filter.pattern();
   if (!pattern)
     return false;
+  std::sort(selected.begin(), selected.end());
+  for (const auto &item : selected) {
+    const auto &name = providers[item.second].name;
+    reserveBoundedOutputBytes(512 + 4 * name.size());
+    group["use"].push_back(buildYamlString(name));
+  }
   group["filter"] = buildYamlString(*pattern);
   return true;
 }
