@@ -3,6 +3,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"math"
@@ -16,6 +17,10 @@ import (
 
 	"golang.org/x/sys/windows"
 )
+
+func firstHopCommand(ctx context.Context, root string) (*exec.Cmd, error) {
+	return exec.CommandContext(ctx, filepath.Join(root, "subconverter.exe")), nil
+}
 
 // These build-time-only hooks are empty in every production artifact. Local
 // fault injection binaries use them to prove post-swap rollback and recovery.

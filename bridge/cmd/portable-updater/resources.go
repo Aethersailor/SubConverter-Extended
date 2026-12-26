@@ -24,9 +24,13 @@ import (
 //go:embed base-v1.16.1.json
 var firstHopResources []byte
 
+func isFirstHopBuild(build buildInfo) bool {
+	return build.Version == "v1.16.1" && build.Revision == "cc86ec5413c78220c5fc42ed395f056519cb66cf"
+}
+
 func factoryResources(root string, build buildInfo) (map[string]string, error) {
 	var resources map[string]string
-	if build.Revision == "cc86ec5413c78220c5fc42ed395f056519cb66cf" && build.Version == "v1.16.1" {
+	if isFirstHopBuild(build) {
 		if err := json.Unmarshal(firstHopResources, &resources); err != nil {
 			return nil, err
 		}

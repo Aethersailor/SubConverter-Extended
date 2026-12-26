@@ -622,6 +622,16 @@ func (u *updater) applicationRunning() bool {
 }
 
 func (u *updater) validateRuntime(root string, expected buildInfo, checkConversion bool) error {
+	pref := os.Getenv("PREF_PATH")
+	// v1.16.1 ignores SUBCONVERTER_UPDATE_VALIDATION. Validate the user's
+	// preferences with its own parser, but only start HTTP with the isolated
+	// probe configuration. This also covers recovery after an exchange.
+	if !checkConversion && isFirstHopBuild(expected) {
+		if err := validateFirstHopPreferences(root, pref); err != nil {
+			return err
+		}
+		checkConversion = true
+	}
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		return err
@@ -631,7 +641,6 @@ func (u *updater) validateRuntime(root string, expected buildInfo, checkConversi
 	runtimeState := filepath.Join(u.stateDir, fmt.Sprintf("validation-runtime-%d.json", os.Getpid()))
 	_ = os.Remove(runtimeState)
 
-	pref := os.Getenv("PREF_PATH")
 	if checkConversion {
 		probeDir, err := os.MkdirTemp(u.stateDir, "validation-")
 		if err != nil {
@@ -658,6 +667,9 @@ func (u *updater) validateRuntime(root string, expected buildInfo, checkConversi
 		"SUBCONVERTER_RUNTIME_STATE_FILE="+runtimeState,
 		"SUBCONVERTER_UPDATE_VALIDATION=1",
 	)
+	if isFirstHopBuild(expected) {
+		command.Env = append(command.Env, "SUBCONVERTER_STATISTICS_ENABLED=false")
+	}
 	var stdout bytes.Buffer
 	var stderr bytes.Buffer
 	command.Stdout = &stdout
