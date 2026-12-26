@@ -23,9 +23,6 @@ func launchProgram(dataRoot, programRoot string, args []string) (int, error) {
 	}
 	command.Dir = dataRoot
 	command.Stdin, command.Stdout, command.Stderr = os.Stdin, os.Stdout, os.Stderr
-	command.Env = append(command.Environ(),
-		"SUBCONVERTER_PORTABLE_DATA_ROOT="+dataRoot,
-		"SUBCONVERTER_PORTABLE_PROGRAM_ROOT="+programRoot,
-	)
+	command.Env = append(command.Environ(), "SUBCONVERTER_PORTABLE_RUNTIME=1")
 	return runProgram(command)
 }

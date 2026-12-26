@@ -471,8 +471,7 @@ func (u *updater) validateRuntime(root string, expected buildInfo, origin bool) 
 	}
 	command.Dir = probeDir
 	command.Env = append(os.Environ(),
-		"SUBCONVERTER_PORTABLE_DATA_ROOT="+probeDir,
-		"SUBCONVERTER_PORTABLE_PROGRAM_ROOT="+root,
+		"SUBCONVERTER_PORTABLE_RUNTIME=1",
 		"SUBCONVERTER_SKIP_AUTO_UPDATE=1",
 		"SUBCONVERTER_STATISTICS_ENABLED=false",
 		"PREF_PATH="+pref,

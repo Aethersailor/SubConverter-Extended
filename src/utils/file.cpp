@@ -41,7 +41,10 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <nlohmann/json.hpp>
-#include "libmihomo.h"
+#include "parser/mihomo_bridge.h"
+#ifdef __linux__
+#include <sys/auxv.h>
+#endif
 #endif
 
 namespace {
@@ -510,8 +513,7 @@ std::FILE *openFactoryResource(const fs::path &path, FactoryResource &resource,
             if(std::fread(content.data(), 1, content.size(), local.get()) != content.size() ||
                std::fseek(local.get(), 0, SEEK_SET) != 0)
                 return nullptr;
-            matched = PortableResourceMatches(content.data(), content.size(),
-                                              resource.original_digest.data(), resource.legacy);
+            matched = mihomo::matchesFactoryCopy(content, resource.original_digest, resource.legacy);
         }
         if(!targetUnchanged(path, identity))
             return local.release();
@@ -902,20 +904,32 @@ bool loadFactoryResources(const fs::path &data, const fs::path &program, bool va
 
 PortableRuntime preparePortableRuntime(bool validation) {
 #ifdef USE_MIHOMO_PARSER
-#ifdef _WIN32
-    const auto *data = _wgetenv(L"SUBCONVERTER_PORTABLE_DATA_ROOT");
-    const auto *program = _wgetenv(L"SUBCONVERTER_PORTABLE_PROGRAM_ROOT");
-#else
-    const auto *data = std::getenv("SUBCONVERTER_PORTABLE_DATA_ROOT");
-    const auto *program = std::getenv("SUBCONVERTER_PORTABLE_PROGRAM_ROOT");
-#endif
-    if(!data && !program)
+    // The launcher selects a mode, never an inventory path. In particular,
+    // a custom glibc loader makes /proc/self/exe point at ld-linux. AT_EXECFN
+    // identifies the program the loader actually opened.
+    if(!std::getenv("SUBCONVERTER_PORTABLE_RUNTIME") &&
+       !(std::getenv("SUBCONVERTER_PORTABLE_DATA_ROOT") &&
+         std::getenv("SUBCONVERTER_PORTABLE_PROGRAM_ROOT")))
         return PortableRuntime::Disabled;
-    if(!data || !program || !fs::path(data).is_absolute() || !fs::path(program).is_absolute())
+    fs::path executable;
+#ifdef _WIN32
+    std::wstring module(32768, L'\0');
+    const auto count = GetModuleFileNameW(nullptr, module.data(), static_cast<DWORD>(module.size()));
+    if(!count || count >= module.size())
         return PortableRuntime::Invalid;
+    module.resize(count);
+    executable = module;
+#elif defined(__linux__)
+    const auto *name = reinterpret_cast<const char *>(getauxval(AT_EXECFN));
+    if(name)
+        executable = name;
+#else
+    return PortableRuntime::Disabled;
+#endif
     std::error_code error;
-    fs::current_path(data, error);
-    if(error || !loadFactoryResources(data, program, validation))
+    const auto data = fs::current_path(error);
+    if(error || !executable.is_absolute() ||
+       !loadFactoryResources(data, executable.parent_path(), validation))
         return PortableRuntime::Invalid;
     return PortableRuntime::Ready;
 #else

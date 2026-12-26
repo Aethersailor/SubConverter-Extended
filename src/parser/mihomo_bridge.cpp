@@ -180,6 +180,12 @@ void projectProxyOptions(const Value &canonical, Proxy &node) {
 
 namespace mihomo {
 
+#ifdef USE_MIHOMO_PARSER
+bool matchesFactoryCopy(std::string &content, std::string &digest, bool legacy) {
+  return PortableResourceMatches(content.data(), content.size(), digest.data(), legacy) != 0;
+}
+#endif
+
 void waitForRuntime() noexcept {
 #ifdef USE_MIHOMO_PARSER
   // Every cgo entry waits for package initialization. FreeString delegates
