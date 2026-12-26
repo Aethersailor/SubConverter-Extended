@@ -165,26 +165,27 @@ struct ParsedSubRequest {
 };
 
 struct EffectiveSubPolicy : PolicySpec {
-  extra_settings generator;
+  GeneratorOptions output;
   template_args template_arguments;
   ProxyPolicy subscription_proxy;
 
-  const TargetOptions options = bindTargetOptions(generator);
-  ExecutionState execution_state{generator};
+  const TargetOptions options = bindTargetOptions(output);
+  EffectiveSubPolicy() = default;
+  EffectiveSubPolicy(const EffectiveSubPolicy &) = delete;
+  EffectiveSubPolicy &operator=(const EffectiveSubPolicy &) = delete;
 
   PolicyView view() const & { return {*this, options}; }
   PolicyView view() const && = delete;
-  ExecutionState &execution() { return execution_state; }
 
-  TargetPlan planFor(const ParsedSubRequest &request, const Settings &settings) const & {
+  TargetContext contextFor(const ParsedSubRequest &request, const Settings &settings) const & {
     return {view(), *request.target_descriptor, request.surge_version, request.url,
             {options.nodes, node_overrides, include_remarks, exclude_remarks,
              request.group_name, settings.filterScript},
             request.provider_proxy_direct.get(false)};
   }
-  TargetPlan planFor(const ParsedSubRequest &&, const Settings &) const & = delete;
-  TargetPlan planFor(const ParsedSubRequest &, const Settings &&) const & = delete;
-  TargetPlan planFor(const ParsedSubRequest &, const Settings &) const && = delete;
+  TargetContext contextFor(const ParsedSubRequest &&, const Settings &) const & = delete;
+  TargetContext contextFor(const ParsedSubRequest &, const Settings &&) const & = delete;
+  TargetContext contextFor(const ParsedSubRequest &, const Settings &) const && = delete;
 };
 
 inline std::string boolString(bool value) { return value ? "true" : "false"; }
@@ -200,7 +201,6 @@ bool isTruthyRequestValue(const std::string &value);
 
 std::string prepareConversionRequest(Request &request, Response &response,
                                      const Settings &settings,
-                                     RuleConversionStats *rule_stats,
                                      ParsedSubRequest &parsed,
                                      EffectiveSubPolicy &policy);
 

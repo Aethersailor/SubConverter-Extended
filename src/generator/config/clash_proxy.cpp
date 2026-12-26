@@ -274,6 +274,12 @@ YAML::Node buildCanonicalClashProxy(const Proxy &proxy,
 
 YAML::Node buildPlannedClashProxy(const Proxy &proxy, const ClashProxyOverlay &overlay,
                                   subscription::MihomoOptionOutcomes *outcomes) {
+  return buildTracedClashProxy(proxy, overlay, outcomes, {});
+}
+
+YAML::Node buildTracedClashProxy(const Proxy &proxy, const ClashProxyOverlay &overlay,
+                                 subscription::MihomoOptionOutcomes *outcomes,
+                                 subscription::NodeTrace trace) {
   const auto &canonical = proxy.Canonical->mapping;
   YAML::Node result(YAML::NodeType::Map);
   result["name"] = stringToYaml(proxy.Remark);
@@ -282,6 +288,11 @@ YAML::Node buildPlannedClashProxy(const Proxy &proxy, const ClashProxyOverlay &o
     result["port"] = proxy.Port;
 
   const std::string protocol(CanonicalProxy::text(canonical["type"]));
+  if (trace && proxy.Type == ProxyType::Unknown) {
+    const auto schema = mihomo::PARAM_COMPAT.find(protocol);
+    if (schema != mihomo::PARAM_COMPAT.end())
+      trace.schemaProtocol(schema->first.c_str());
+  }
   // Explicit node:http links carry a request override even though the
   // compatibility table treats HTTP certificate verification as hardcoded.
   const tribool http_flag = protocol == "http" ? proxy.AllowInsecure : tribool{};
@@ -306,7 +317,31 @@ YAML::Node buildPlannedClashProxy(const Proxy &proxy, const ClashProxyOverlay &o
   const auto scv = applyBooleanOverlay(result, protocol, "skip-cert-verify",
                                        overlay.skip_cert_verify);
   const auto tfo = applyBooleanOverlay(result, protocol, "tfo", overlay.tfo);
-  applyBooleanOverlay(result, protocol, "xudp", overlay.xudp);
+  const auto xudp = applyBooleanOverlay(result, protocol, "xudp", overlay.xudp);
+  if (trace) {
+    using namespace subscription;
+    const auto record = [&](NodeField key, const char *parameter,
+                            OverlayAction action, const tribool &requested) {
+      if (action == OverlayAction::Write) {
+        // The compatibility projection omits some native booleans. Compare
+        // against the input mapping, not the reduced fields on Proxy.
+        const auto original = canonical.FindMember(parameter);
+        const bool changed = original != canonical.MemberEnd() &&
+                             original->value.IsBool() &&
+                             original->value.GetBool() != requested.get();
+        trace.field(key, changed ? NodeFieldAction::Overridden : NodeFieldAction::Applied);
+      } else if (action != OverlayAction::Inherit)
+        trace.field(key, action == OverlayAction::Fixed ? NodeFieldAction::Fixed
+                                                       : NodeFieldAction::Unsupported);
+    };
+    record(NodeField::Udp, "udp", udp, overlay.udp);
+    record(NodeField::Tfo, "tfo", tfo, overlay.tfo);
+    record(NodeField::Xudp, "xudp", xudp, overlay.xudp);
+    if (!http_flag.is_undef() && scv != OverlayAction::Write)
+      trace.field(NodeField::Scv, NodeFieldAction::Http);
+    else
+      record(NodeField::Scv, "skip-cert-verify", scv, overlay.skip_cert_verify);
+  }
   if (outcomes) {
     recordOverlay(outcomes->udp, udp, canonical, "udp", overlay.udp);
     recordOverlay(outcomes->skip_cert_verify, scv, canonical, "skip-cert-verify",

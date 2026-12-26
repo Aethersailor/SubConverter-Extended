@@ -121,73 +121,73 @@ void LegacyPolicyAdapter::initialize() const {
   policy.node_overrides.options =
       !parsed.tfo.is_undef() || !parsed.udp.is_undef() ||
       !parsed.skip_cert_verify.is_undef() || !parsed.tls13.is_undef();
-  policy.generator.append_proxy_type =
+  policy.output.append_proxy_type =
       parsed.append_type.get(settings.appendType);
   // 上游项目默认在 clash 目标下自动把 expand 设为 true
   // 本项目默认 expand=false（使用 rule-provider 模式不展开规则集）
   // 若用户主动传入 expand=true，则按照用户意愿内联展开规则集
   parsed.expand_rulesets.define(false);
 
-  policy.generator.clash_proxies_style = settings.clashProxiesStyle;
-  policy.generator.clash_proxy_groups_style = settings.clashProxyGroupsStyle;
-  policy.generator.stash_request_tfo = parsed.tfo;
-  policy.generator.stash_request_udp = parsed.udp;
-  policy.generator.stash_request_tls13 = parsed.tls13;
-  policy.generator.tfo.define(parsed.tfo).define(settings.TFOFlag);
-  policy.generator.udp.define(parsed.udp).define(settings.UDPFlag);
-  policy.generator.skip_cert_verify
+  policy.output.clash_proxies_style = settings.clashProxiesStyle;
+  policy.output.clash_proxy_groups_style = settings.clashProxyGroupsStyle;
+  policy.output.stash_request_tfo = parsed.tfo;
+  policy.output.stash_request_udp = parsed.udp;
+  policy.output.stash_request_tls13 = parsed.tls13;
+  policy.output.tfo.define(parsed.tfo).define(settings.TFOFlag);
+  policy.output.udp.define(parsed.udp).define(settings.UDPFlag);
+  policy.output.skip_cert_verify
       .define(parsed.skip_cert_verify)
       .define(settings.skipCertVerify);
-  policy.generator.tls13.define(parsed.tls13).define(settings.TLS13Flag);
+  policy.output.tls13.define(parsed.tls13).define(settings.TLS13Flag);
 
-  policy.generator.sort_flag = parsed.sort.get(settings.enableSort);
+  policy.output.sort_flag = parsed.sort.get(settings.enableSort);
   parsed.use_sort_script.define(!settings.sortScript.empty());
-  if (policy.generator.sort_flag && parsed.use_sort_script)
-    policy.generator.sort_script = settings.sortScript;
-  policy.generator.filter_deprecated =
+  if (policy.output.sort_flag && parsed.use_sort_script)
+    policy.output.sort_script = settings.sortScript;
+  policy.output.filter_deprecated =
       parsed.filter_deprecated.get(settings.filterDeprecated);
-  policy.generator.clash_script = parsed.generate_clash_script.get();
-  policy.generator.clash_classical_ruleset =
+  policy.output.clash_script = parsed.generate_clash_script.get();
+  policy.output.clash_classical_ruleset =
       parsed.generate_classical_rule_provider.get();
-  policy.generator.provider_proxy_direct =
+  policy.output.provider_proxy_direct =
       parsed.provider_proxy_direct.get(settings.proxyProviderDirect);
-  policy.generator.provider_health_check_url =
+  policy.output.provider_health_check_url =
       settings.proxyProviderHealthCheckUrl;
   // 无论 expand 取何值，均强制使用 Mihomo 新字段名（proxy-groups / rules）
   // 避免因全局配置为旧字段名而导致 Mihomo 无法识别
-  policy.generator.clash_new_field_name = true;
+  policy.output.clash_new_field_name = true;
   if (parsed.expand_rulesets)
-    policy.generator.clash_script = false;
+    policy.output.clash_script = false;
   parsed.explain.expand_rulesets = parsed.expand_rulesets.get(false);
 
   // Clash defaults to proxy-provider mode, while an explicit list=true keeps
   // the traditional expanded-node behavior.
-  policy.generator.nodelist = parsed.generate_node_list.get(false);
-  parsed.explain.nodelist = policy.generator.nodelist;
-  policy.generator.surge_ssr_path = settings.surgeSSRPath;
-  policy.generator.quanx_dev_id = !parsed.device_id.empty()
+  policy.output.nodelist = parsed.generate_node_list.get(false);
+  parsed.explain.nodelist = policy.output.nodelist;
+  policy.output.surge_ssr_path = settings.surgeSSRPath;
+  policy.output.quanx_dev_id = !parsed.device_id.empty()
                                         ? parsed.device_id
                                         : settings.quanXDevID;
-  policy.generator.enable_rule_generator = settings.enableRuleGen;
-  policy.generator.overwrite_original_rules = settings.overwriteOriginalRules;
+  policy.output.enable_rule_generator = settings.enableRuleGen;
+  policy.output.overwrite_original_rules = settings.overwriteOriginalRules;
   if (!parsed.expand_rulesets)
-    policy.generator.managed_config_prefix = settings.managedConfigPrefix;
+    policy.output.managed_config_prefix = settings.managedConfigPrefix;
   parsed.explain.rule_generator_enabled =
-      policy.generator.enable_rule_generator;
+      policy.output.enable_rule_generator;
   parsed.explain.managed_config =
-      !policy.generator.managed_config_prefix.empty();
+      !policy.output.managed_config_prefix.empty();
 }
 
 const ProxyGroupConfigs &LegacyPolicyAdapter::selectedGroups(
     const ExternalConfig &config) const {
-  if (policy.planFor(parsed, settings).fullConfig() && !config.custom_proxy_group.empty())
+  if (policy.contextFor(parsed, settings).fullConfig() && !config.custom_proxy_group.empty())
     return config.custom_proxy_group;
   return settings.customProxyGroups;
 }
 
 const RulesetConfigs &LegacyPolicyAdapter::selectedRules(
     const ExternalConfig &config) const {
-  if (policy.planFor(parsed, settings).fullConfig() && !config.surge_ruleset.empty())
+  if (policy.contextFor(parsed, settings).fullConfig() && !config.surge_ruleset.empty())
     return config.surge_ruleset;
   return settings.customRulesets;
 }
@@ -201,7 +201,7 @@ PolicyResources LegacyPolicyAdapter::apply(const ExternalConfig &extconf,
   resources.prepend_sources = extconf.rule_prepend_sources;
   resources.append_sources = extconf.rule_append_sources;
   resources.external_rule_context = extconf.rule_sources_context;
-  if (!policy.generator.nodelist) {
+  if (!policy.output.nodelist) {
     for (const auto &base : bases) {
       if (target.simpleSubscription() && base.kind != TargetKind::SSSub)
         continue;
@@ -217,15 +217,15 @@ PolicyResources LegacyPolicyAdapter::apply(const ExternalConfig &extconf,
     if (!target.simpleSubscription()) {
       if (!extconf.surge_ruleset.empty())
         resources.ruleset_context = context;
-      policy.generator.enable_rule_generator =
+      policy.output.enable_rule_generator =
           extconf.enable_rule_generator;
-      policy.generator.overwrite_original_rules =
+      policy.output.overwrite_original_rules =
           extconf.overwrite_original_rules;
     }
   }
   // The cost classifier also counts configured rules for list-only output.
   policy.configured_rule_count = rules.size();
-  if (!policy.rules && policy.planFor(parsed, settings).generateRules()) {
+  if (!policy.rules && policy.contextFor(parsed, settings).generateRules()) {
     const auto mode = ruleRefreshMode(target.kind, policy.options);
     // Preload slots are positional. Preserve the legacy exact-list check,
     // including an explicit template identical to the user's preferences.
@@ -243,13 +243,13 @@ PolicyResources LegacyPolicyAdapter::apply(const ExternalConfig &extconf,
   }
 
   if (!extconf.rename.empty()) {
-    policy.generator.rename_array = extconf.rename;
-    policy.generator.rename_for_providers = true;
+    policy.output.rename_array = extconf.rename;
+    policy.output.rename_for_providers = true;
     if (requested_config)
       policy.node_overrides.rename = true;
   }
   if (settings.emojiEnabled && !extconf.emoji.empty())
-    policy.generator.emoji_array = extconf.emoji;
+    policy.output.emoji_array = extconf.emoji;
   if (!extconf.include.empty()) {
     policy.include_remarks = extconf.include;
     if (requested_config)
@@ -273,24 +273,24 @@ void LegacyPolicyAdapter::finish() const {
   if (settings.emojiEnabled) {
     // Provider rewrites are opt-in per request. Server-side nodes can
     // still inherit the configured default when emoji is omitted.
-    policy.generator.provider_emoji_enabled = parsed.emoji.get(false);
+    policy.output.provider_emoji_enabled = parsed.emoji.get(false);
     if (!parsed.emoji.is_undef()) {
       parsed.add_emoji.set(parsed.emoji);
       parsed.remove_emoji.set(true);
     }
-    policy.generator.add_emoji = parsed.add_emoji.get(settings.addEmoji);
-    policy.generator.remove_emoji =
+    policy.output.add_emoji = parsed.add_emoji.get(settings.addEmoji);
+    policy.output.remove_emoji =
         parsed.remove_emoji.get(settings.removeEmoji);
-    if (policy.generator.add_emoji && policy.generator.emoji_array.empty())
-      policy.generator.emoji_array = settings.emojis;
+    if (policy.output.add_emoji && policy.output.emoji_array.empty())
+      policy.output.emoji_array = settings.emojis;
   }
   if (!parsed.renames.empty()) {
-    policy.generator.rename_array =
+    policy.output.rename_array =
         INIBinding::from<RegexMatchConfig>::from_ini(
             split(parsed.renames, "`"), "@");
-    policy.generator.rename_for_providers = true;
-  } else if (policy.generator.rename_array.empty())
-    policy.generator.rename_array = settings.renames;
+    policy.output.rename_for_providers = true;
+  } else if (policy.output.rename_array.empty())
+    policy.output.rename_array = settings.renames;
 
   if (!parsed.include_remark.empty() && regValid(parsed.include_remark))
     policy.include_remarks = string_array{parsed.include_remark};

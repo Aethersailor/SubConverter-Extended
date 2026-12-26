@@ -1,4 +1,5 @@
 #include "subexport_internal.h"
+#include "planned_export.h"
 
 #include <algorithm>
 #include <cctype>
@@ -294,11 +295,13 @@ void writeV2RayHysteria2Options(V2RayProfileWriter &writer,
 bool writeV2RayProfilePayload(const Proxy &proxy, V2RayClientTarget target,
                               const extra_settings &ext,
                               const WireGuardPeer *wireguard_peer,
-                              std::string &scheme, std::string &payload) {
+                              std::string &scheme, std::string &payload,
+                              NodeTrace trace) {
   // WireGuard takes its address and port from each peer. Validate those
   // endpoints in the protocol branch, since the parent may have neither.
   if (!v2rayProfileCommonIsSafe(proxy) && !wireguard_peer)
-    return false;
+    return trace.reject(proxy.UnderlyingProxy.empty() ? NodeReason::Endpoint
+                                                     : NodeReason::ProxyChain);
 
   int config_type = 0;
   std::string address = proxy.Hostname;
@@ -313,20 +316,24 @@ bool writeV2RayProfilePayload(const Proxy &proxy, V2RayClientTarget target,
   case ProxyType::VMess:
     if (!isV2RayProfileUuid(proxy.UserId) ||
         (target == V2RayClientTarget::V2RayNG && proxy.AlterId != 0) ||
-        !v2rayProfileVmessSecurityIsSupported(proxy) ||
-        !v2rayProfileTransport(proxy, target, network) ||
-        !v2rayProfileSecurity(proxy, security))
-      return false;
+        !v2rayProfileVmessSecurityIsSupported(proxy))
+      return trace.reject(NodeReason::Authentication);
+    if (!v2rayProfileTransport(proxy, target, network))
+      return trace.reject(NodeReason::Transport);
+    if (!v2rayProfileSecurity(proxy, security))
+      return trace.reject(NodeReason::Tls);
     config_type = 1;
     scheme = "vmess";
     password = proxy.UserId;
     xray_transport = true;
     break;
   case ProxyType::Shadowsocks:
-    if (proxy.Password.empty() || proxy.EncryptMethod.empty() ||
-        !proxy.Plugin.empty() || !proxy.PluginOption.empty() ||
-        !v2rayProfileShadowsocksIsSupported(proxy, target))
-      return false;
+    if (proxy.Password.empty() || proxy.EncryptMethod.empty())
+      return trace.reject(NodeReason::Missing);
+    if (!proxy.Plugin.empty() || !proxy.PluginOption.empty())
+      return trace.reject(NodeReason::Plugin);
+    if (!v2rayProfileShadowsocksIsSupported(proxy, target))
+      return trace.reject(NodeReason::Cipher);
     config_type = 3;
     scheme = "shadowsocks";
     break;
@@ -335,34 +342,42 @@ bool writeV2RayProfilePayload(const Proxy &proxy, V2RayClientTarget target,
     scheme = "socks";
     break;
   case ProxyType::VLESS:
-    if (proxy.UserId.empty() ||
-        (!proxy.Encryption.empty() &&
-         toLower(trim(proxy.Encryption)) != "none") ||
-        (!proxy.PacketEncoding.empty() && proxy.PacketEncoding != "none") ||
-        proxy.XUDP.get(false) ||
-        !v2rayProfileTransport(proxy, target, network) ||
-        !v2rayProfileSecurity(proxy, security) ||
-        !v2rayProfileFlowIsSupported(proxy, network, security))
-      return false;
+    if (proxy.UserId.empty())
+      return trace.reject(NodeReason::Missing);
+    if (!proxy.Encryption.empty() && toLower(trim(proxy.Encryption)) != "none")
+      return trace.reject(NodeReason::Cipher);
+    if ((!proxy.PacketEncoding.empty() && proxy.PacketEncoding != "none") ||
+        proxy.XUDP.get(false))
+      return trace.reject(NodeReason::Packet);
+    if (!v2rayProfileTransport(proxy, target, network))
+      return trace.reject(NodeReason::Transport);
+    if (!v2rayProfileSecurity(proxy, security))
+      return trace.reject(NodeReason::Tls);
+    if (!v2rayProfileFlowIsSupported(proxy, network, security))
+      return trace.reject(NodeReason::Flow);
     config_type = 5;
     scheme = "vless";
     password = proxy.UserId;
     xray_transport = true;
     break;
   case ProxyType::Trojan:
-    if (proxy.Password.empty() ||
-        (target == V2RayClientTarget::V2RayN && !proxy.Flow.empty()) ||
-        !v2rayProfileTransport(proxy, target, network) ||
-        !v2rayProfileSecurity(proxy, security) ||
-        !v2rayProfileFlowIsSupported(proxy, network, security))
-      return false;
+    if (proxy.Password.empty())
+      return trace.reject(NodeReason::Missing);
+    if (target == V2RayClientTarget::V2RayN && !proxy.Flow.empty())
+      return trace.reject(NodeReason::Flow);
+    if (!v2rayProfileTransport(proxy, target, network))
+      return trace.reject(NodeReason::Transport);
+    if (!v2rayProfileSecurity(proxy, security))
+      return trace.reject(NodeReason::Tls);
+    if (!v2rayProfileFlowIsSupported(proxy, network, security))
+      return trace.reject(NodeReason::Flow);
     config_type = 6;
     scheme = "trojan";
     xray_transport = true;
     break;
   case ProxyType::Hysteria2:
     if (!v2rayProfileHysteria2IsSupported(proxy, target))
-      return false;
+      return trace.reject(NodeReason::Options);
     config_type = 7;
     scheme = "hysteria2";
     security = "tls";
@@ -385,7 +400,8 @@ bool writeV2RayProfilePayload(const Proxy &proxy, V2RayClientTarget target,
                      congestion) == congestion_controls.end()) ||
           proxy.RequestTimeout != 15000 ||
           !v2rayProfileSecurity(proxy, security))
-        return false;
+        return trace.reject(target != V2RayClientTarget::V2RayN
+                                ? NodeReason::Protocol : NodeReason::Options);
   }
     config_type = 8;
     scheme = "tuic";
@@ -403,7 +419,7 @@ bool writeV2RayProfilePayload(const Proxy &proxy, V2RayClientTarget target,
         !proxy.WireGuardInterfaceName.empty() ||
         !proxy.WireGuardSystem.is_undef() || proxy.WireGuardListenPort != 0 ||
         proxy.WireGuardWorkers != 0)
-      return false;
+      return trace.reject(NodeReason::WireGuard);
     config_type = 9;
     scheme = "wireguard";
     address = wireguard_peer->Hostname;
@@ -419,7 +435,8 @@ bool writeV2RayProfilePayload(const Proxy &proxy, V2RayClientTarget target,
         proxy.IdleSessionCheckInterval != 30 ||
         proxy.IdleSessionTimeout != 30 || proxy.MinIdleSession != 0 ||
         !v2rayProfileSecurity(proxy, security))
-      return false;
+      return trace.reject(target != V2RayClientTarget::V2RayN
+                              ? NodeReason::Protocol : NodeReason::Options);
     config_type = 11;
     scheme = "anytls";
     break;
@@ -437,7 +454,8 @@ bool writeV2RayProfilePayload(const Proxy &proxy, V2RayClientTarget target,
            std::find(congestion_controls.begin(), congestion_controls.end(),
                      congestion) == congestion_controls.end()) ||
           !v2rayProfileSecurity(proxy, security))
-        return false;
+        return trace.reject(target != V2RayClientTarget::V2RayN
+                                ? NodeReason::Protocol : NodeReason::Options);
   }
     config_type = 12;
     scheme = "naive";
@@ -447,7 +465,7 @@ bool writeV2RayProfilePayload(const Proxy &proxy, V2RayClientTarget target,
   }
 
   if (address.empty() || port == 0)
-    return false;
+    return trace.reject(NodeReason::Endpoint);
 
   rapidjson::StringBuffer buffer;
   V2RayProfileWriter writer(buffer);
@@ -547,7 +565,7 @@ bool writeV2RayProfilePayload(const Proxy &proxy, V2RayClientTarget target,
          !parseMbpsValue(proxy.DownMbps, down_mbps))) {
       writer.EndObject();
       writer.EndObject();
-      return false;
+      return trace.reject(NodeReason::Options);
     }
     if (up_mbps > 0) {
       writer.Key("UpMbps");
@@ -615,6 +633,13 @@ std::string proxyToV2RayClient(std::vector<Proxy> &nodes,
                                V2RayClientTarget target,
                                extra_settings &ext,
                                size_t max_output_bytes) {
+  return generateV2RayClient(nodes, target, ext, max_output_bytes,
+                             subscription::ExportPlan::unplanned());
+}
+
+std::string generateV2RayClient(std::vector<Proxy> &nodes, V2RayClientTarget target,
+                                extra_settings &ext, size_t max_output_bytes,
+                                const subscription::ExportPlan &plan) {
   TargetGenerationStats &generation_stats = ext.target_generation_stats;
   generation_stats = TargetGenerationStats{};
   generation_stats.input_nodes = nodes.size();
@@ -632,8 +657,8 @@ std::string proxyToV2RayClient(std::vector<Proxy> &nodes,
   };
 
   for (const Proxy &proxy : nodes) {
-    TargetNodeGenerationTracker generation_tracker(generation_stats,
-                                                   proxy.Type);
+    const auto trace = plan.node(nodes, proxy);
+    TargetNodeGenerationTracker generation_tracker(generation_stats, proxy.Type, trace);
     bool emitted = false;
     const size_t plain_checkpoint = plain_links ? plain_links->size() : 0;
     std::optional<Base64OutputSink::Checkpoint> encoded_checkpoint;
@@ -644,6 +669,8 @@ std::string proxyToV2RayClient(std::vector<Proxy> &nodes,
                                            : std::vector<WireGuardPeer>{};
     const size_t profile_count =
         proxy.Type == ProxyType::WireGuard ? peers.size() : 1;
+    if (!profile_count)
+      trace.reject(NodeReason::WireGuard);
     for (size_t index = 0; index < profile_count; ++index) {
       const WireGuardPeer *peer =
           proxy.Type == ProxyType::WireGuard ? &peers[index] : nullptr;
@@ -653,7 +680,7 @@ std::string proxyToV2RayClient(std::vector<Proxy> &nodes,
       std::string scheme;
       std::string payload;
       if (!writeV2RayProfilePayload(profile_proxy, target, ext, peer, scheme,
-                                    payload)) {
+                                    payload, trace)) {
         emitted = false;
         break;
       }
@@ -665,7 +692,17 @@ std::string proxyToV2RayClient(std::vector<Proxy> &nodes,
       emitted = true;
     }
     if (emitted) {
-      generation_tracker.markEmitted();
+      if (trace) {
+        const bool has_verify = proxy.Type == ProxyType::VMess ||
+            proxy.Type == ProxyType::VLESS || proxy.Type == ProxyType::Trojan ||
+            proxy.Type == ProxyType::Hysteria2 || proxy.Type == ProxyType::TUIC ||
+            proxy.Type == ProxyType::AnyTLS || proxy.Type == ProxyType::Naive;
+        trace.option(NodeField::Scv, ext.skip_cert_verify, proxy.AllowInsecure, has_verify);
+      }
+      if (profile_count > 1)
+        generation_tracker.markEmitted(NodeDecision::ServerSide, NodeReason::PeerProfiles);
+      else
+        generation_tracker.markEmitted();
     } else {
       if (plain_links)
         plain_links->truncate(plain_checkpoint);

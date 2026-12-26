@@ -11,7 +11,7 @@
 namespace subscription {
 
 class GroupPlan;
-struct TargetPlan;
+struct TargetContext;
 
 struct SourcePlanOptions {
   bool surge_policy_path;
@@ -42,9 +42,9 @@ struct SourceDeliveryPlan {
   uint64_t retainedBytes() const noexcept;
 };
 
-SourceDeliveryPlan planSources(const TargetPlan &target, const GroupPlan &groups,
+SourceDeliveryPlan planSources(const TargetContext &target, const GroupPlan &groups,
                                SourcePlanOptions options);
-SourceDeliveryPlan planSources(const TargetPlan &target, const GroupPlan &groups,
+SourceDeliveryPlan planSources(const TargetContext &target, const GroupPlan &groups,
                                SourcePlanOptions options, SourceCatalog sources);
 
 enum class SourceError {

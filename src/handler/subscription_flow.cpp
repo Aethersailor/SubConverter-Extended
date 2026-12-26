@@ -488,7 +488,7 @@ private:
     if (generation_structure_charge_bytes_ != 0)
       return true;
     const std::string *base =
-        fetch_plan_ && !fetch_plan_->base_path.empty()
+        fetch_plan_ && fetch_plan_->target->base.required
             ? &resolved_base_content_
             : nullptr;
     const uint64_t estimate = forceMaxGenerationWorkingEstimate(
@@ -541,8 +541,8 @@ private:
     // transient estimates with the retained graph and generation allowance.
     if (!working_admission_.resize(persistent)) return false;
     working_source_charge_bytes_ = working_reservation_bytes_ = persistent;
-    policy_->execution().force_max_group_script_limited = group_script;
-    policy_->execution().force_max_group_script_remaining_bytes =
+    fetch_plan_->exporter.force_max_group_script_limited = group_script;
+    fetch_plan_->exporter.force_max_group_script_remaining_bytes =
         static_cast<size_t>(std::min<uint64_t>(
             script_native_limit, std::numeric_limits<size_t>::max()));
     generation_structure_charge_bytes_ = total_estimate;
@@ -601,7 +601,7 @@ private:
   SubStageResponse processSources(const Settings &settings,
                                   const SubscriptionResolutionView &resolution) {
     auto result = processSubscriptionNodes(request_, response_, settings, *parsed_,
-                                           *policy_, *subscription_, &resolution);
+                                           *policy_, *fetch_plan_, *subscription_, &resolution);
     // A plan is retained only across a real wait. Return its reservation
     // before measuring the space available to the generator.
     if (subscription_->pending_sources) {
@@ -625,7 +625,7 @@ private:
 #else
     if (!parsed_ || !policy_)
       return false;
-    const auto target = policy_->planFor(*parsed_, *settings_);
+    const auto &target = *fetch_plan_->target;
     if (target.transforms.requiresScriptLane())
       return true;
     if (target.transforms.nodes.authorized && policy_->groups) {
@@ -656,7 +656,7 @@ private:
     SettingsSnapshot lane_snapshot =
         std::make_shared<const Settings>(std::move(lane_settings));
     ScopedSettingsView lane_view(lane_snapshot);
-    ExecutionState &generator = policy_->execution();
+    auto &generator = fetch_plan_->exporter;
     generator.js_runtime = nullptr;
     generator.js_context = &context;
     defer(generator.js_context = nullptr;)
@@ -685,7 +685,7 @@ private:
       quickjs_stage_ = dispatchTargetGenerator(
           request_, response_, *lane_snapshot, *parsed_, *policy_,
           *fetch_plan_, *subscription_, *generation_,
-          fetch_plan_->base_path.empty() ? nullptr : &resolved_base_content_,
+          !fetch_plan_->target->base.required ? nullptr : &resolved_base_content_,
           &pending_uploads_, remainingOutputBytes());
       if (!quickjs_stage_.complete) {
         quickjs_body_ = assembleSubResponse(
@@ -770,16 +770,15 @@ private:
     try {
       parsed_ = std::make_unique<ParsedSubRequest>();
       policy_ = std::make_unique<EffectiveSubPolicy>();
-      fetch_plan_ = std::make_unique<ExternalConfigFetchPlan>();
+      fetch_plan_ = std::make_unique<ExecutionState>();
+      fetch_plan_->exporter.rule_stats = track_statistics_ ? &rule_stats_ : nullptr;
       subscription_ = std::make_unique<SubscriptionNodeState>();
       generation_ = std::make_unique<TargetGenerationState>();
       response_ = {};
       {
         RequestStageTimer timer(request_.context, RequestStage::Parse);
         std::string error = prepareConversionRequest(
-            request_, response_, *settings_,
-            track_statistics_ ? &rule_stats_ : nullptr,
-            *parsed_, *policy_);
+            request_, response_, *settings_, *parsed_, *policy_);
         if (!error.empty()) {
           finishRawBody(flow, std::move(error));
           return;
@@ -907,7 +906,7 @@ private:
       // expand one long display name into a much larger rule plan. Admit
       // those copies and the entry arrays before building either plan.
       const auto &config = selected_config_->config;
-      const auto target = policy_->planFor(*parsed_, *settings_);
+      const auto target = policy_->contextFor(*parsed_, *settings_);
       uint64_t reservation = sizeof(GroupPlan);
       if (config.document) {
         if (target.fullConfig()) {
@@ -995,13 +994,13 @@ private:
       }
       if (!rebuildPolicy(flow))
         return;
-      if (!fetch_plan_->base_path.empty()) {
+      if (fetch_plan_->target->base.required) {
         prepareTargetTemplateArguments(*parsed_, *policy_);
         auto self = shared_from_this();
         if (!renderTemplateOnFlow(
                 flow, std::move(fetch_plan_->resolved_base_content),
                 policy_->template_arguments, settings_->templatePath,
-                fetch_plan_->base_fetch_context, settings_,
+                fetch_plan_->target->base.context, settings_,
                 request_.context,
                 [self](ConversionFlow &resumed,
                        AsyncTemplateResult rendered) mutable {
@@ -1023,7 +1022,7 @@ private:
       if (fetch_plan_->structured &&
           (rendered.status == AsyncTemplateStatus::RenderFailed ||
            rendered.status == AsyncTemplateStatus::FetchFailed ||
-           (fetch_plan_->base_fetch_context == FetchContext::PublicRequest &&
+           (fetch_plan_->target->base.context == FetchContext::PublicRequest &&
             rendered.output.empty()))) {
         response_.status_code = 400;
         finishRawBody(flow, "Invalid policy base template.\n策略基础模板无效。");
@@ -1149,15 +1148,14 @@ private:
     parsed_ = std::make_unique<ParsedSubRequest>();
     parsed_->explain.policy_outcomes = std::move(outcomes);
     policy_ = std::make_unique<EffectiveSubPolicy>();
-    fetch_plan_ = std::make_unique<ExternalConfigFetchPlan>();
+    fetch_plan_ = std::make_unique<ExecutionState>();
+    fetch_plan_->exporter.rule_stats = track_statistics_ ? &rule_stats_ : nullptr;
     auto pending = std::move(subscription_->pending_sources);
     subscription_ = std::make_unique<SubscriptionNodeState>();
     subscription_->pending_sources = std::move(pending);
     generation_ = std::make_unique<TargetGenerationState>();
     std::string error = prepareConversionRequest(
-        request_, response_, *settings_,
-        track_statistics_ ? &rule_stats_ : nullptr,
-        *parsed_, *policy_);
+        request_, response_, *settings_, *parsed_, *policy_);
     if (error.empty()) {
       ConversionDependencyResolution resolved;
       resolved.resolved = &resolved_dependencies_;
@@ -1265,7 +1263,7 @@ private:
       const SubStageResponse generated = dispatchTargetGenerator(
           request_, response_, *settings_, *parsed_, *policy_,
           *fetch_plan_, *subscription_, *generation_,
-          fetch_plan_->base_path.empty() ? nullptr
+          !fetch_plan_->target->base.required ? nullptr
                                          : &resolved_base_content_,
           &pending_uploads_, remainingOutputBytes());
       if (generated.complete) {
@@ -1538,7 +1536,7 @@ private:
   std::shared_ptr<ConversionFlow> flow_;
   std::unique_ptr<ParsedSubRequest> parsed_;
   std::unique_ptr<EffectiveSubPolicy> policy_;
-  std::unique_ptr<ExternalConfigFetchPlan> fetch_plan_;
+  std::unique_ptr<ExecutionState> fetch_plan_;
   std::unique_ptr<SubscriptionNodeState> subscription_;
   std::unique_ptr<TargetGenerationState> generation_;
   Response response_;

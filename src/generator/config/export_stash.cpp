@@ -491,17 +491,22 @@ bool addStashWireGuard(YAML::Node &out, const Proxy &node) {
 }
 
 bool buildStashNode(const Proxy &node, YAML::Node &out, tribool udp,
-                    tribool tfo, tribool insecure, tribool tls13) {
+                    tribool tfo, tribool insecure, tribool tls13, NodeTrace trace) {
   // Mieru allows a port range in place of the scalar port. Keep the field
   // absent for that case and validate the range in the Mieru branch.
   const bool mieru_port_range =
       node.Type == ProxyType::Mieru && node.Port == 0 && !node.Ports.empty();
-  if (node.Hostname.empty() || (node.Port == 0 && !mieru_port_range) ||
-      node.Remark.empty() || tls13.get(false) ||
-      std::any_of(node.AlpnList.begin(), node.AlpnList.end(),
-                  [](const std::string &alpn) { return alpn.empty(); }) ||
-      stashNodeHasUnsupportedSharedFields(node))
-    return false;
+  if (node.Hostname.empty() || (node.Port == 0 && !mieru_port_range))
+    return trace.reject(NodeReason::Endpoint);
+  if (node.Remark.empty())
+    return trace.reject(NodeReason::Name);
+  if (tls13.get(false))
+    return trace.reject(NodeReason::Tls13);
+  if (std::any_of(node.AlpnList.begin(), node.AlpnList.end(),
+                  [](const std::string &alpn) { return alpn.empty(); }))
+    return trace.reject(NodeReason::Alpn);
+  if (stashNodeHasUnsupportedSharedFields(node))
+    return trace.reject(NodeReason::Options);
 
   out["name"] = node.Remark;
   out["server"] = node.Hostname;
@@ -513,17 +518,20 @@ bool buildStashNode(const Proxy &node, YAML::Node &out, tribool udp,
     std::string cipher = toLower(trim(node.EncryptMethod));
     if (cipher == "aead_chacha20_poly1305")
       cipher = "chacha20-ietf-poly1305";
-    if (node.Password.empty() || !stashShadowsocksCipherIsSupported(cipher) ||
-        (!node.Plugin.empty() && node.PluginOption.empty()))
-      return false;
+    if (node.Password.empty())
+      return trace.reject(NodeReason::Missing);
+    if (!stashShadowsocksCipherIsSupported(cipher))
+      return trace.reject(NodeReason::Cipher);
+    if (!node.Plugin.empty() && node.PluginOption.empty())
+      return trace.reject(NodeReason::Plugin);
     out["type"] = "ss";
     out["cipher"] = cipher;
     out["password"] = node.Password;
     if (!node.Plugin.empty()) {
       if (!addStashShadowsocksPlugin(out, node, insecure))
-        return false;
+        return trace.reject(NodeReason::Plugin);
     } else if (!node.PluginOption.empty() || insecure.get(false))
-      return false;
+      return trace.reject(NodeReason::Options);
     break;
   }
   case ProxyType::ShadowsocksR: {
@@ -542,7 +550,7 @@ bool buildStashNode(const Proxy &node, YAML::Node &out, tribool udp,
         (!protocol.empty() && !stashStringIn(protocol, protocols)) ||
         (!obfs.empty() && !stashStringIn(obfs, obfs_values)) ||
         insecure.get(false))
-      return false;
+      return trace.reject(NodeReason::Options);
     out["type"] = "ssr";
     out["cipher"] = cipher;
     out["password"] = node.Password;
@@ -564,7 +572,7 @@ bool buildStashNode(const Proxy &node, YAML::Node &out, tribool udp,
     if (node.Type == ProxyType::HTTPS || node.TLSSecure)
       out["tls"] = true;
     if (!stashTlsStateIsValid(node, false))
-      return false;
+      return trace.reject(NodeReason::Tls);
     addStashTlsFields(out, node, insecure, true,
                       node.Type == ProxyType::HTTPS);
     break;
@@ -575,7 +583,7 @@ bool buildStashNode(const Proxy &node, YAML::Node &out, tribool udp,
     if (!node.Password.empty())
       out["password"] = node.Password;
     if (!stashTlsStateIsValid(node, false))
-      return false;
+      return trace.reject(NodeReason::Tls);
     addStashTlsFields(out, node, insecure, true);
     break;
   case ProxyType::VMess: {
@@ -590,7 +598,7 @@ bool buildStashNode(const Proxy &node, YAML::Node &out, tribool udp,
         !stashTlsStateIsValid(node, false) ||
         (!node.PacketEncoding.empty() && node.PacketEncoding != "none") ||
         !addStashV2RayTransport(out, node, true, true, true))
-      return false;
+      return trace.reject(NodeReason::Options);
     out["type"] = "vmess";
     out["uuid"] = node.UserId;
     out["alterId"] = node.AlterId;
@@ -605,14 +613,14 @@ bool buildStashNode(const Proxy &node, YAML::Node &out, tribool udp,
         !stashTlsStateIsValid(node, false) ||
         toLower(trim(node.TLSStr)) == "none" ||
         !addStashV2RayTransport(out, node, false, false, true))
-      return false;
+      return trace.reject(NodeReason::Options);
     out["type"] = "trojan";
     out["password"] = node.Password;
     addStashTlsFields(out, node, insecure, false, true);
     break;
   case ProxyType::VLESS:
     if (!addStashVless(out, node, insecure))
-      return false;
+      return trace.reject(NodeReason::Options);
     break;
   case ProxyType::Snell:
     if (node.Password.empty() || node.SnellVersion == 0 ||
@@ -620,19 +628,19 @@ bool buildStashNode(const Proxy &node, YAML::Node &out, tribool udp,
         !node.SnellReuse.is_undef() || !node.SnellUserKey.empty() ||
         !node.SnellNetwork.empty() || !node.SnellMode.empty() ||
         node.SnellUDPPort != 0 || !node.Path.empty())
-      return false;
+      return trace.reject(NodeReason::Options);
     out["type"] = "snell";
     out["psk"] = node.Password;
     out["version"] = node.SnellVersion;
     if (!node.OBFS.empty() && node.OBFS != "none") {
       if (node.OBFS != "http" && node.OBFS != "tls")
-        return false;
+        return trace.reject(NodeReason::Options);
       out["obfs-opts"]["mode"] = node.OBFS;
       if (!node.Host.empty())
         out["obfs-opts"]["host"] = node.Host;
     }
     if (udp.get(false) && node.SnellVersion < 3)
-      return false;
+      return trace.reject(NodeReason::Udp);
     break;
   case ProxyType::AnyTLS:
     if (node.Password.empty() || !node.PublicKey.empty() ||
@@ -646,7 +654,7 @@ bool buildStashNode(const Proxy &node, YAML::Node &out, tribool udp,
         node.IdleSessionCheckInterval != 30 ||
         node.IdleSessionTimeout != 30 || node.MinIdleSession != 0 ||
         (!node.TLSStr.empty() && node.TLSStr != "tls"))
-      return false;
+      return trace.reject(NodeReason::Options);
     out["type"] = "anytls";
     out["password"] = node.Password;
     addStashTlsFields(out, node, insecure, false, true);
@@ -659,17 +667,17 @@ bool buildStashNode(const Proxy &node, YAML::Node &out, tribool udp,
         (!node.FakeType.empty() && node.FakeType != "udp" &&
          node.FakeType != "wechat-video") || !node.Fingerprint.empty() ||
         (!node.OBFS.empty() && node.OBFS != "xplus"))
-      return false;
+      return trace.reject(NodeReason::Options);
     out["type"] = "hysteria";
     out["up-speed"] = up;
     out["down-speed"] = down;
     if (!node.AuthStr.empty() && !node.Auth.empty())
-      return false;
+      return trace.reject(NodeReason::Authentication);
     if (!node.AuthStr.empty())
       out["auth-str"] = node.AuthStr;
     else if (!node.Auth.empty()) {
       if (!stashBase64ValueIsValid(node.Auth))
-        return false;
+        return trace.reject(NodeReason::Authentication);
       out["auth"] = node.Auth;
     }
     if (!node.FakeType.empty())
@@ -677,7 +685,7 @@ bool buildStashNode(const Proxy &node, YAML::Node &out, tribool udp,
     if (!node.OBFSParam.empty())
       out["obfs"] = node.OBFSParam;
     if (!addStashQuicOptions(out, node, insecure))
-      return false;
+      return trace.reject(NodeReason::Options);
     break;
   }
   case ProxyType::Hysteria2: {
@@ -689,7 +697,7 @@ bool buildStashNode(const Proxy &node, YAML::Node &out, tribool udp,
         (!node.OBFSParam.empty() && node.OBFSParam != "salamander" &&
          node.OBFSParam != "gecko") ||
         (node.OBFSParam.empty() != node.OBFSPassword.empty()))
-      return false;
+      return trace.reject(NodeReason::Options);
     out["type"] = "hysteria2";
     out["auth"] = node.Password;
     if (!node.OBFSParam.empty()) {
@@ -698,9 +706,9 @@ bool buildStashNode(const Proxy &node, YAML::Node &out, tribool udp,
     }
     if (!addStashHysteria2Speed(out, "up-speed", node.UpMbps) ||
         !addStashHysteria2Speed(out, "down-speed", node.DownMbps))
-      return false;
+      return trace.reject(NodeReason::Options);
     if (!addStashQuicOptions(out, node, insecure))
-      return false;
+      return trace.reject(NodeReason::Options);
     break;
   }
   case ProxyType::TUIC: {
@@ -711,7 +719,7 @@ bool buildStashNode(const Proxy &node, YAML::Node &out, tribool udp,
     const bool v5 = node.token.empty() && !node.UserId.empty() &&
                     !node.Password.empty();
     if (!v4 && !v5)
-      return false;
+      return trace.reject(NodeReason::Authentication);
     if ((!node.CongestionControl.empty() &&
          node.CongestionControl != "cubic") ||
         (!node.UdpRelayMode.empty() && node.UdpRelayMode != "native") ||
@@ -720,7 +728,7 @@ bool buildStashNode(const Proxy &node, YAML::Node &out, tribool udp,
         !node.Fingerprint.empty() ||
         node.RequestTimeout != 15000 ||
         (!node.TLSStr.empty() && node.TLSStr != "tls"))
-      return false;
+      return trace.reject(NodeReason::Options);
     out["type"] = "tuic";
     out["version"] = v4 ? 4 : 5;
     if (v4)
@@ -730,24 +738,25 @@ bool buildStashNode(const Proxy &node, YAML::Node &out, tribool udp,
       out["password"] = node.Password;
     }
     if (!addStashQuicOptions(out, node, insecure))
-      return false;
+      return trace.reject(NodeReason::Options);
     break;
   }
   case ProxyType::Mieru: {
     const std::string transport = toLower(trim(node.TransferProtocol));
-    if (node.Username.empty() || node.Password.empty() ||
-        (transport != "tcp" && transport != "udp"))
-      return false;
+    if (node.Username.empty() || node.Password.empty())
+      return trace.reject(NodeReason::Missing);
+    if (transport != "tcp" && transport != "udp")
+      return trace.reject(NodeReason::Transport);
     if ((!node.MieruProfile.empty() && node.MieruProfile != "default") ||
         node.Mtu != 0 ||
         (!node.Multiplexing.empty() &&
          node.Multiplexing != "MULTIPLEXING_LOW") ||
         !node.MieruHandshakeMode.empty() || !node.MieruTrafficPattern.empty() ||
         node.MieruHasUnknownParameters)
-      return false;
+      return trace.reject(NodeReason::Options);
     if ((node.Port == 0 && !stashSinglePortRangeIsValid(node.Ports)) ||
         (node.Port != 0 && !node.Ports.empty()))
-      return false;
+      return trace.reject(NodeReason::Endpoint);
     out["type"] = "mieru";
     out["username"] = node.Username;
     out["password"] = node.Password;
@@ -758,7 +767,7 @@ bool buildStashNode(const Proxy &node, YAML::Node &out, tribool udp,
   }
   case ProxyType::WireGuard:
     if (!addStashWireGuard(out, node))
-      return false;
+      return trace.reject(NodeReason::WireGuard);
     break;
   case ProxyType::Naive:
   case ProxyType::Unknown:
@@ -774,27 +783,27 @@ bool buildStashNode(const Proxy &node, YAML::Node &out, tribool udp,
     } else if (node.Type == ProxyType::HTTP || node.Type == ProxyType::HTTPS ||
                node.Type == ProxyType::AnyTLS) {
       if (udp.get())
-        return false;
+        return trace.reject(NodeReason::Udp);
     } else if (node.Type == ProxyType::Mieru) {
       // Mieru's transport selects its carrier and is not an UDP-relay toggle.
       // Stash has no separate Mieru UDP override, so the generic preference is
       // intentionally not projected onto this protocol. A node-local false
       // value is nevertheless semantic and cannot be preserved.
       if (!udp.get())
-        return false;
+        return trace.reject(NodeReason::Udp);
     } else if (!udp.get())
-      return false;
+      return trace.reject(NodeReason::Udp);
   }
   if (!tfo.is_undef()) {
     if (node.Type == ProxyType::Hysteria2)
       out["fast-open"] = tfo.get();
     else if (tfo.get())
-      return false;
+      return trace.reject(NodeReason::Options);
   }
   if (insecure.get(false) &&
       (node.Type == ProxyType::Snell || node.Type == ProxyType::Mieru ||
        node.Type == ProxyType::WireGuard))
-    return false;
+    return trace.reject(NodeReason::Tls);
   if (!node.TestUrl.empty())
     out["benchmark-url"] = node.TestUrl;
   return true;
@@ -1037,7 +1046,8 @@ static std::string proxyToStashImpl(
   }
 
   for (const Proxy &original : nodes) {
-    TargetNodeGenerationTracker tracker(stats, original.Type);
+    const auto trace = group_plan.node(nodes, original);
+    TargetNodeGenerationTracker tracker(stats, original.Type, trace);
     Proxy node = original;
     prepareRemark(node, used_remarks, ext.append_proxy_type, false);
     // Some protocols lack UDP or fast-open switches. For those, only an
@@ -1047,8 +1057,10 @@ static std::string proxyToStashImpl(
         node.Type == ProxyType::Shadowsocks ||
         node.Type == ProxyType::SOCKS5 || node.Type == ProxyType::Snell ||
         node.Type == ProxyType::Trojan;
-    if (node.Type == ProxyType::Mieru && !ext.stash_request_udp.is_undef())
+    if (node.Type == ProxyType::Mieru && !ext.stash_request_udp.is_undef()) {
+      trace.reject(NodeReason::Udp);
       continue;
+    }
     const auto udp = resolveNodeOption(
         stash_udp_field ? ext.udp : ext.stash_request_udp, node.UDP);
     const auto tfo = resolveNodeOption(
@@ -1067,12 +1079,26 @@ static std::string proxyToStashImpl(
     const auto tls13 = resolveNodeOption(ext.stash_request_tls13, node.TLS13);
     YAML::Node generated;
     generated.SetStyle(YAML::EmitterStyle::Block);
-    if (!buildStashNode(node, generated, udp, tfo, insecure, tls13))
+    if (!buildStashNode(node, generated, udp, tfo, insecure, tls13, trace))
       continue;
     // used_remarks includes reserved group names. Check only the final
     // emitted node against group names to preserve Stash's normal suffixes.
     if (group_plan.structured() && planned_custom_group_names.contains(node.Remark))
       throw subscription::PolicyNameConflict{};
+    if (trace) {
+      trace.option(NodeField::Udp, ext.udp, node.UDP, stash_udp_field);
+      trace.option(NodeField::Tfo, ext.tfo, node.TCPFastOpen,
+                   node.Type == ProxyType::Hysteria2);
+      // Inspect the final map without creating missing YAML entries.
+      if (!ext.skip_cert_verify.is_undef()) {
+        const YAML::Node &result = generated;
+        const auto plugin = result["plugin-opts"];
+        trace.option(NodeField::Scv, ext.skip_cert_verify, node.AllowInsecure,
+                     result["skip-cert-verify"].IsDefined() ||
+                     (plugin.IsDefined() && plugin.IsMap() &&
+                      plugin["skip-cert-verify"].IsDefined()));
+      }
+    }
     generated_nodes.push_back(generated);
     emitted_nodes.push_back(std::move(node));
     if (!planned_groups.empty())

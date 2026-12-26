@@ -1,7 +1,9 @@
 #include "policy_explain.h"
 
+#include "policy/compatibility.h"
 #include "policy/document.h"
 #include "policy/group_plan.h"
+#include "policy/node_report.h"
 #include "policy/outcome.h"
 #include "policy/rule_plan.h"
 #include "policy/target_plan.h"
@@ -61,6 +63,13 @@ void writeNodeOption(Writer &writer, const char *name, const tribool &value,
   writer.EndObject();
 }
 
+void writeDecision(Writer &writer, CapabilityDecision outcome) {
+  writer.Key("decision");
+  writer.String(decisionName(outcome.decision));
+  writer.Key("reason");
+  writer.String(outcome.reason);
+}
+
 void writeGroup(Writer &writer, size_t index, const PolicyGroup &input,
                 const PlannedGroup *planned, const GroupOutcome &result,
                 const TargetPlan &target) {
@@ -76,6 +85,8 @@ void writeGroup(Writer &writer, size_t index, const PolicyGroup &input,
     writer.String("skipped");
   else
     writer.String(planned->projection.action == GroupAction::Mapped ? "mapped" : "native");
+  if (target.fullConfig())
+    writeDecision(writer, groupDecision(planned ? &planned->projection : nullptr, &result));
   writer.Key("planned_type");
   if (planned)
     writer.String(planned->projection.type);
@@ -118,17 +129,15 @@ void writeRule(Writer &writer, size_t index, const PolicyRule &input,
   writer.Key("index");
   writer.Uint64(index);
   writer.Key("kind");
-  if (input.kind == RuleSourceKind::Domain)
-    writer.String("domain");
-  else
-    writer.String(input.kind == RuleSourceKind::Final ? "final" : "ruleset");
+  writer.String(ruleKind(input));
   writer.Key("acquisition");
-  if (!planned)
-    writer.String("inactive");
-  else if (planned->isInline())
-    writer.String("inline");
-  else
-    writer.String(planned->delivery == RulesetDelivery::ServerFetched ? "server" : "client");
+  writer.String(planned ? ruleAcquisition(*planned) : "inactive");
+  if (planned)
+    writeDecision(writer, ruleDecision(*planned, &result));
+  writer.Key("limited");
+  writer.Bool(result.limited);
+  writer.Key("filtered_count");
+  writer.Uint64(result.filtered_count);
   writer.Key("emitted");
   writer.StartArray();
   if (result.inline_rule)
@@ -167,6 +176,9 @@ void writePolicyPlan(Writer &writer, const TargetPlan &target,
     writer.Uint64(index);
     writer.Key("kind");
     writer.String(sourceKind(source.kind));
+    writer.Key("decision");
+    writer.String(decisionName(source.action == SourceAction::Client
+                                   ? Decision::Native : Decision::ServerSide));
     writer.Key("delivery");
     switch (source.action) {
     case SourceAction::Parse: writer.String("parse"); break;
@@ -177,6 +189,11 @@ void writePolicyPlan(Writer &writer, const TargetPlan &target,
   }
   writer.EndArray();
 
+  writer.Key("node_count");
+  writer.Uint64(outcomes.node_count);
+  writer.Key("node_detail_limit");
+  writer.Uint64(kNodeDetailLimit);
+  writeNodeOutcomes(writer, outcomes.nodes, target.client.kind);
   const auto &nodes = target.transforms.nodes;
   if (target.client.mihomo() &&
       (!nodes.udp.is_undef() || !nodes.skip_cert_verify.is_undef() || !nodes.tfo.is_undef())) {
@@ -192,7 +209,7 @@ void writePolicyPlan(Writer &writer, const TargetPlan &target,
   // Preserve the original positions even when a target skips a group.
   writer.Key("groups");
   writer.StartArray();
-  const auto &entries = policy.groups->entries();
+  const auto &entries = target.groups.entries();
   size_t next = 0;
   for (size_t index = 0; index < document.groups.size(); ++index) {
     const auto &input = document.groups[index];
@@ -209,8 +226,8 @@ void writePolicyPlan(Writer &writer, const TargetPlan &target,
   writer.StartArray();
   for (size_t index = 0; index < document.rules.size(); ++index) {
     const auto &input = document.rules[index];
-    if (policy.rules)
-      writeRule(writer, index, input, &policy.rules->entries.at(index),
+    if (target.rules)
+      writeRule(writer, index, input, &target.rules->entries.at(index),
                 outcomes.rules.at(index));
     else
       writeRule(writer, index, input, nullptr, {});

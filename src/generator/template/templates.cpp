@@ -681,7 +681,10 @@ std::string renderClashScriptPlanned(
         const auto &x = ruleset_content_array[index];
         checkpoint.complete();
         if(!script && limitReached())
+        {
+            subscription::markRuleLimit(outcomes, index);
             break;
+        }
         const auto &rule_group = x.rule_group;
         const auto &rule_path = x.rule_path;
         std::string strLine;
@@ -693,7 +696,11 @@ std::string renderClashScriptPlanned(
                 if(x.delivery == RulesetDelivery::StructuredInline && strLine.starts_with("DOMAIN,"))
                 {
                     if(limitReached())
+                    {
+                        if(outcomes)
+                            outcomes->at(index).limited = true;
                         continue;
+                    }
                     const auto domain = toLower(strLine.substr(std::string_view("DOMAIN,").size()));
                     data["rules"].push_back({{"exact_domain", python_string_escape(domain)},
                                              {"group", python_string_escape(rule_group)}});
@@ -726,7 +733,11 @@ std::string renderClashScriptPlanned(
 
         // After provider groups or typed domains use the quota, still read inline GEOIP and MATCH.
         if(script && limitReached())
+        {
+            if(outcomes)
+                outcomes->at(index).limited = true;
             continue;
+        }
         const bool native = subscription::isClashRuleset(x.rule_type);
         if(!native && remote_path_prefix.empty())
             return "Clash script mode requires a managed_config_prefix for converted rulesets.\n"
@@ -744,10 +755,14 @@ std::string renderClashScriptPlanned(
         if(native || clash_classical_ruleset)
         {
             if(script && ipcidr && x.options.no_resolve)
+            {
+                if(outcomes)
+                    outcomes->at(index).option_omitted = true;
                 writeLog(LOG_LEVEL_WARNING,
                          "Clash Script 模式不支持规则集选项 "
                          "no-resolve，已对策略组 '" +
                              rule_group + "' 安全忽略。");
+            }
             if(!script)
             {
                 rules.emplace_back(buildClashRuleSetReference(
@@ -760,6 +775,8 @@ std::string renderClashScriptPlanned(
             std::string content = materializeRulesetContent(x);
             if(content.empty())
             {
+                if(outcomes)
+                    outcomes->at(index).empty_source = true;
                 writeLog(LOG_LEVEL_WARNING, "获取规则集失败或规则集为空：" +
                                 summarizeUrlForLog(x.rule_path) + "。");
                 continue;
@@ -815,15 +832,24 @@ std::string renderClashScriptPlanned(
                 }
             }
             if(limitReached())
+            {
+                if(outcomes && (domain || ipcidr || hasRemainingRule(stream, delimiter, checkpoint)))
+                    outcomes->at(index).limited = true;
+                subscription::markRuleLimit(outcomes, index + 1);
                 break;
+            }
             if(domain && !script)
             {
                 rules.emplace_back("RULE-SET," + rule_name + " (Domain)," + rule_group);
                 local_stats.add();
                 // Domain and IP references count separately. If the domain
                 // rule used the last slot, omit the IP provider as well.
-                if(limitReached())
+                if(ipcidr && limitReached())
+                {
+                    if(outcomes)
+                        outcomes->at(index).limited = true;
                     ipcidr = false;
+                }
             }
             if(ipcidr && !script)
             {

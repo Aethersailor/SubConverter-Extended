@@ -21,6 +21,7 @@
 #include "handler/policy_input.h"
 #include "handler/settings_view.h"
 #include "handler/subscription_route.h"
+#include "policy/compatibility.h"
 #include "policy/provider_filter.h"
 #include "policy/rule_plan.h"
 #include "policy/rule_projection.h"
@@ -245,12 +246,15 @@ Json analyzeTarget(const AnalysisInput &input,
   PolicyResources resources;
   auto issue = applyPolicyDocument(*document, settings, request, policy, resources);
   adapter.finish();
-  const auto target = policy.planFor(request, settings);
+  const auto context = policy.contextFor(request, settings);
+  std::optional<TargetPlan> target;
+  if (!issue.code)
+    target.emplace(compileTargetPlan(context, settings, resources));
   size_t native = 0, mapped = 0, skipped = 0, adjusted = 0;
   Json details = Json::array();
-  if (policy.groups && target.fullConfig()) {
-    const auto &entries = policy.groups->entries();
-    const auto &changes = policy.groups->adjustments();
+  if (target && target->fullConfig()) {
+    const auto &entries = target->groups.entries();
+    const auto &changes = target->groups.adjustments();
     mapped = changes.mapped;
     native = entries.size() - mapped;
     skipped = changes.skipped;
@@ -260,18 +264,26 @@ Json analyzeTarget(const AnalysisInput &input,
       const auto &group = document->groups[i];
       const auto *projection = next < entries.size() && entries[next].input_index == i
                                    ? &entries[next++].projection : nullptr;
+      const auto capability = groupDecision(projection);
       details.push_back({{"index", i}, {"input_type", proxyGroupTypeName(group.config.Type)},
                          {"action", !projection ? "skipped" :
                             projection->action == GroupAction::Mapped ? "mapped" : "native"},
+                         {"decision", decisionName(capability.decision)},
+                         {"reason", capability.reason},
                          {"planned_type", projection ? Json(projection->type) : Json(nullptr)},
                          {"probe_adjusted", projection && projection->adjusted_probe}});
     }
   }
 
+  Json rule_details = Json::array();
   size_t literal = 0, server = 0, client_rules = 0;
-  if (policy.rules) {
-    for (size_t i = 0; i < policy.rules->entries.size(); ++i) {
-      const auto &rule = policy.rules->entries[i];
+  if (target && target->rules) {
+    for (size_t i = 0; i < target->rules->entries.size(); ++i) {
+      const auto &rule = target->rules->entries[i];
+      if (i < kDetailLimit)
+        rule_details.push_back({{"index", i}, {"kind", ruleKind(rule)},
+                                {"acquisition", ruleAcquisition(rule)},
+                                {"decision", decisionName(ruleDecision(rule).decision)}});
       if (rule.isInline())
         ++literal;
       else if (rule.delivery != RulesetDelivery::ServerFetched)
@@ -279,7 +291,7 @@ Json analyzeTarget(const AnalysisInput &input,
       else
         ++server;
       if (!issue.code && !rule.isInline() && !isLink(rule.source) &&
-          requiresLocalExpansion(rule.type(), policy.rules->mode)) {
+          requiresLocalExpansion(rule.type(), target->rules->mode)) {
         issue.code = "local-rule-requires-expand";
         issue.rule_index = i;
       }
@@ -292,36 +304,40 @@ Json analyzeTarget(const AnalysisInput &input,
   const char *delivery = "not-planned";
   std::string reason;
   if (!issue.code) {
-    const auto plan = planSources(target, *policy.groups,
-                                 {settings.surgePolicyPath, settings.surfboardPolicyPath,
-                                  settings.loonRemoteProxy}, sampleCatalog(input));
+    const auto plan = target->compileSources(sampleCatalog(input));
     remote = plan.remotes.size();
     local = plan.sources.size() - remote;
     delivery = remoteSubscriptionModeName(remote ? plan.mode :
                                          RemoteSubscriptionMode::ServerSideParse);
     if (remote_inputs > remote)
       reason = plan.reason;
-    if (remote_inputs > remote && policy.deny_subscription_fetch)
+    if (remote_inputs > remote && target->compatibility.deny_subscription_fetch)
       issue.code = "subscription-fetch-denied";
     else
-      issue = providerIssue(*policy.groups, plan, matches);
+      issue = providerIssue(target->groups, plan, matches);
   }
 
   bool empty_warning = false;
-  if (!issue.code && target.fullConfig()) {
-    for (const auto &entry : policy.groups->entries()) {
+  if (!issue.code && target->fullConfig()) {
+    for (const auto &entry : target->groups.entries()) {
       const auto match = matches[entry.input_index];
       if (match == SourceMatch::None ||
           (match == SourceMatch::NeedsParsedTag && remote_inputs == remote)) {
         issue.code = "no-source-match";
         issue.group_index = entry.input_index;
-        empty_warning = !document->requirements.reject_empty_groups;
+        empty_warning = !target->compatibility.reject_empty_groups;
         break;
       }
     }
   }
+  if (issue.code && issue.group_index && *issue.group_index < details.size()) {
+    auto &detail = details[*issue.group_index];
+    detail["reason"] = issue.code;
+    detail["decision"] = decisionName(empty_warning ? Decision::Approximate
+                                                    : Decision::Unsupported);
+  }
   const char *status = issue.code && !empty_warning ? "blocked" :
-      !target.fullConfig() ? "nodes-only" :
+      !context.fullConfig() ? "nodes-only" :
       (empty_warning || mapped || skipped || adjusted || !reason.empty()) ? "warning" : "ready";
   Json row{{"name", client.name}, {"label", client.label},
           {"status", status}, {"reason", issue.code ? issue.code : ""},
@@ -331,6 +347,7 @@ Json analyzeTarget(const AnalysisInput &input,
           {"groups", {{"native", native}, {"mapped", mapped}, {"skipped", skipped},
                       {"adjusted_probes", adjusted}}},
           {"group_details", std::move(details)},
+          {"rule_details", std::move(rule_details)},
           {"rules", {{"inline", literal}, {"client", client_rules}, {"server", server}}}};
   if (issue.group_index)
     row.emplace("group_index", issue.group_index.value());

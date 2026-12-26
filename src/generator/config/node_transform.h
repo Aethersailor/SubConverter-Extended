@@ -6,7 +6,8 @@
 
 namespace subscription {
 
-inline NodeOptions bindNodeOptions(const extra_settings &settings) {
+template <class Options>
+inline NodeOptions bindNodeOptions(const Options &settings) {
   return {
       .rename_array = settings.rename_array,
       .emoji_array = settings.emoji_array,
@@ -23,7 +24,8 @@ inline NodeOptions bindNodeOptions(const extra_settings &settings) {
       .authorized = settings.authorized,
   };
 }
-NodeOptions bindNodeOptions(extra_settings &&) = delete;
+template <class Options>
+NodeOptions bindNodeOptions(const Options &&) = delete;
 
 #ifndef NO_JS_RUNTIME
 // Borrow the active lane only during execution. No script state is retained

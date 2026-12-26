@@ -9,8 +9,8 @@
 
 namespace subscription {
 
-// Reference only fields needed to plan a target. The legacy exporter still
-// owns its options, so pref, template and request overrides stay visible.
+// Borrow only resolved input values. Execution handles and mutable resources
+// are private to the conversion, never part of a policy view.
 struct TargetOptions {
   NodeOptions nodes;
   const bool &enable_rule_generator;
@@ -44,8 +44,6 @@ struct PolicySpec {
   // Optional structured policy constraints. Legacy requests keep the existing
   // delivery choice, filtering behavior and provider probe interval.
   bool prefer_native = true;
-  bool deny_subscription_fetch = false;
-  bool reject_unsupported_nodes = false;
   int provider_health_interval = 300;
   std::map<std::string, std::string> provider_headers;
 

@@ -2,18 +2,21 @@
 #define SUBCONVERTER_CONVERSION_STAGES_H
 
 #include <limits>
+#include <optional>
 #include "conversion_pipeline.h"
 #include "conversion_request.h"
 #include "policy/source_plan.h"
 
 namespace subscription {
 
-struct ExternalConfigFetchPlan {
+// Execution storage for one attempt. No script handle, live provider or
+// downloaded rule belongs to the immutable policy or survives a replay.
+struct ExecutionState {
+  extra_settings exporter;
+  std::optional<TargetPlan> target;
   bool user_provided_external_config = false;
   bool structured = false;
-  FetchContext base_fetch_context = FetchContext::TrustedConfig;
   std::vector<RulesetContent> ruleset_content;
-  std::string base_path;
   std::string resolved_base_content;
 };
 
@@ -31,7 +34,7 @@ std::string fetchContextName(FetchContext context);
 std::string resolveRuleResources(
     const Settings &settings, const RulePlan &rules,
     FetchContext context,
-    ExternalConfigFetchPlan &plan, Response &response,
+    ExecutionState &plan, Response &response,
     ConversionDependencyResolution *resolution);
 
 std::string resolveExternalRules(
@@ -101,14 +104,14 @@ void prepareTargetTemplateArguments(
 
 std::string buildExternalConfigFetchPlan(
     Response &response, const Settings &settings, ParsedSubRequest &parsed,
-    EffectiveSubPolicy &policy, ExternalConfigFetchPlan &plan,
+    EffectiveSubPolicy &policy, ExecutionState &plan,
     const ResolvedExternalConfigSelection *resolved_config = nullptr,
     ConversionDependencyResolution *dependency_resolution = nullptr);
 
 SubStageResponse processSubscriptionNodes(
     Request &request, Response &response, const Settings &settings,
     ParsedSubRequest &parsed, EffectiveSubPolicy &policy,
-    SubscriptionNodeState &state,
+    ExecutionState &execution, SubscriptionNodeState &state,
     const SubscriptionResolutionView *resolution = nullptr);
 
 uint64_t forceMaxGenerationWorkingEstimate(
@@ -120,7 +123,7 @@ uint64_t forceMaxGenerationWorkingEstimate(
 SubStageResponse dispatchTargetGenerator(
     Request &request, Response &response, const Settings &settings,
     ParsedSubRequest &parsed, EffectiveSubPolicy &policy,
-    ExternalConfigFetchPlan &fetch_plan,
+    ExecutionState &fetch_plan,
     SubscriptionNodeState &subscription, TargetGenerationState &generation,
     const std::string *resolved_base_content = nullptr,
     std::vector<PendingUpload> *deferred_uploads = nullptr,
@@ -129,7 +132,7 @@ SubStageResponse dispatchTargetGenerator(
 std::string assembleSubResponse(
     Request &request, Response &response, const Settings &settings,
     ParsedSubRequest &parsed, EffectiveSubPolicy &policy,
-    ExternalConfigFetchPlan &fetch_plan, TargetGenerationState &generation,
+    ExecutionState &fetch_plan, TargetGenerationState &generation,
     size_t max_output_bytes = std::numeric_limits<size_t>::max());
 
 } // namespace subscription

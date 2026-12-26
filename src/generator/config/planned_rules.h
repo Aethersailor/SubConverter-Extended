@@ -3,6 +3,11 @@
 
 #include "generator/config/ruleconvert.h"
 #include "policy/outcome.h"
+#include <iosfwd>
+
+class ForceMaxCooperativeBatch;
+bool hasRemainingRule(std::istream &stream, char delimiter,
+                      ForceMaxCooperativeBatch &checkpoint);
 
 // Optional diagnostics for the ordered input sources. The caller supplies
 // one empty outcome per source. Legacy entry points pass nullptr.

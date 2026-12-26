@@ -278,7 +278,8 @@ std::string runPipeline(Request &request, Response &response,
   };
   ParsedSubRequest parsed_request;
   EffectiveSubPolicy effective_policy;
-  ExternalConfigFetchPlan fetch_plan;
+  ExecutionState fetch_plan;
+  fetch_plan.exporter.rule_stats = rule_stats;
   SubscriptionNodeState subscription_state;
   TargetGenerationState generation_state;
   std::optional<RequestStageTimer> serialize_timer;
@@ -288,7 +289,7 @@ std::string runPipeline(Request &request, Response &response,
       .parse_and_policy = [&]() -> ConversionPipelineStepResult {
         RequestStageTimer parse_timer(request.context, RequestStage::Parse);
         std::string error = prepareConversionRequest(
-            request, response, settings, rule_stats, parsed_request,
+            request, response, settings, parsed_request,
             effective_policy);
         if (!error.empty())
           return {true, std::move(error)};
@@ -306,7 +307,7 @@ std::string runPipeline(Request &request, Response &response,
         RequestStageTimer parse_timer(request.context, RequestStage::Parse);
         SubStageResponse result = processSubscriptionNodes(
             request, response, settings, parsed_request, effective_policy,
-            subscription_state);
+            fetch_plan, subscription_state);
         if (request.context) {
           const bool high_cost =
               parsed_request.explain.subscription_url_count > 1 ||

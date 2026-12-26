@@ -8,8 +8,15 @@
 
 #include "node_matcher.h"
 #include "subexport.h"
+#include "policy/node_outcome.h"
 
 namespace subexport {
+
+using subscription::NodeDecision;
+using subscription::NodeField;
+using subscription::NodeFieldAction;
+using subscription::NodeReason;
+using subscription::NodeTrace;
 
 std::vector<WireGuardPeer> wireGuardPeers(const Proxy &node);
 std::vector<std::string> wireGuardLocalAddresses(const Proxy &node);
@@ -33,19 +40,25 @@ inline const std::string &trojanServerName(const Proxy &node) {
 
 class TargetNodeGenerationTracker {
 public:
-  TargetNodeGenerationTracker(TargetGenerationStats &stats, ProxyType type)
-      : stats_(stats), type_(type) {}
+  TargetNodeGenerationTracker(TargetGenerationStats &stats, ProxyType type,
+                              NodeTrace trace)
+      : stats_(stats), type_(type), trace_(trace) {}
   ~TargetNodeGenerationTracker() {
     if (emitted_)
       stats_.emitted_nodes++;
     else
       stats_.unsupported_by_type[type_]++;
   }
-  void markEmitted() { emitted_ = true; }
+  void markEmitted(NodeDecision decision = NodeDecision::Native,
+                   NodeReason reason = NodeReason::None) {
+    trace_.emit(decision, reason);
+    emitted_ = true;
+  }
 
 private:
   TargetGenerationStats &stats_;
   ProxyType type_;
+  NodeTrace trace_;
   bool emitted_ = false;
 };
 

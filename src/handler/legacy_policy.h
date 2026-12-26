@@ -16,6 +16,10 @@ struct PolicyResources {
   string_array append_sources;
 };
 
+// Both dialects supply the same target and resource bindings.
+TargetPlan compileTargetPlan(TargetContext context, const Settings &settings,
+                             const PolicyResources &resources);
+
 struct LegacyPolicyAdapter {
   const Settings &settings;
   ParsedSubRequest &parsed;

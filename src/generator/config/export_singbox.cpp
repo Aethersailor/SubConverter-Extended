@@ -585,7 +585,8 @@ static void buildSingBoxOutbounds(std::vector<Proxy> &nodes,
   };
 
   for (Proxy &x : nodes) {
-    TargetNodeGenerationTracker generation_tracker(generation_stats, x.Type);
+    const auto trace = group_plan.node(nodes, x);
+    TargetNodeGenerationTracker generation_tracker(generation_stats, x.Type, trace);
     prepareRemark(x, used_remarks, ext.append_proxy_type, false);
 
     const auto udp = resolveNodeOption(ext.udp, x.UDP);
@@ -605,6 +606,7 @@ static void buildSingBoxOutbounds(std::vector<Proxy> &nodes,
         if (x.Plugin == "simple-obfs")
           x.Plugin = "obfs-local";
         if (x.Plugin != "obfs-local" && x.Plugin != "v2ray-plugin") {
+          trace.reject(NodeReason::Plugin);
           continue;
         }
         proxy.AddMember("plugin", rapidjson::StringRef(x.Plugin.c_str()),
@@ -617,10 +619,15 @@ static void buildSingBoxOutbounds(std::vector<Proxy> &nodes,
     }
     // ShadowsocksR 不在当前 sing-box 出站生成范围内。
     case ProxyType::VMess: {
-      if (!singBoxTransportSupported(x) ||
-          (!x.PacketEncoding.empty() && x.PacketEncoding != "none" &&
-           x.PacketEncoding != "xudp"))
+      if (!singBoxTransportSupported(x)) {
+        trace.reject(NodeReason::Transport);
         continue;
+      }
+      if (!x.PacketEncoding.empty() && x.PacketEncoding != "none" &&
+          x.PacketEncoding != "xudp") {
+        trace.reject(NodeReason::Packet);
+        continue;
+      }
       addSingBoxCommonMembers(proxy, x, "vmess", allocator);
       proxy.AddMember("uuid", rapidjson::StringRef(x.UserId.c_str()),
                       allocator);
@@ -638,10 +645,15 @@ static void buildSingBoxOutbounds(std::vector<Proxy> &nodes,
       break;
     }
     case ProxyType::VLESS: {
-      if (!singBoxTransportSupported(x) ||
-          (!x.PacketEncoding.empty() && x.PacketEncoding != "none" &&
-           x.PacketEncoding != "xudp"))
+      if (!singBoxTransportSupported(x)) {
+        trace.reject(NodeReason::Transport);
         continue;
+      }
+      if (!x.PacketEncoding.empty() && x.PacketEncoding != "none" &&
+          x.PacketEncoding != "xudp") {
+        trace.reject(NodeReason::Packet);
+        continue;
+      }
       addSingBoxCommonMembers(proxy, x, "vless", allocator);
       tfo.define(x.SingBoxVlessTCPFastOpen);
       proxy.AddMember("uuid", rapidjson::StringRef(x.UserId.c_str()),
@@ -660,8 +672,10 @@ static void buildSingBoxOutbounds(std::vector<Proxy> &nodes,
       break;
     }
     case ProxyType::Trojan: {
-      if (!singBoxTransportSupported(x))
+      if (!singBoxTransportSupported(x)) {
+        trace.reject(NodeReason::Transport);
         continue;
+      }
       addSingBoxCommonMembers(proxy, x, "trojan", allocator);
       proxy.AddMember("password", rapidjson::StringRef(x.Password.c_str()),
                       allocator);
@@ -672,8 +686,10 @@ static void buildSingBoxOutbounds(std::vector<Proxy> &nodes,
       break;
     }
     case ProxyType::WireGuard: {
-      if (!wireGuardStructuredConfigIsSafe(x))
+      if (!wireGuardStructuredConfigIsSafe(x)) {
+        trace.reject(NodeReason::WireGuard);
         continue;
+      }
       const auto structured_peers = wireGuardPeers(x);
       wireguard_nodes_emitted++;
       wireguard_peers_emitted += structured_peers.size();
@@ -684,6 +700,7 @@ static void buildSingBoxOutbounds(std::vector<Proxy> &nodes,
         // here and skip the outbound-only TLS and network defaults below.
         endpoints.PushBack(proxy, allocator);
         record_node(x);
+        trace.option(NodeField::Scv, ext.skip_cert_verify, x.AllowInsecure, false);
         generation_tracker.markEmitted();
         continue;
       }
@@ -708,15 +725,19 @@ static void buildSingBoxOutbounds(std::vector<Proxy> &nodes,
       break;
     }
     case ProxyType::Hysteria: {
-      if (!addSingBoxHysteria(proxy, x, scv, allocator))
+      if (!addSingBoxHysteria(proxy, x, scv, allocator)) {
+        trace.reject(NodeReason::Options);
         continue;
+      }
       break;
     }
     case ProxyType::Hysteria2: {
       if (!x.Hysteria2RealmUrl.empty() ||
           !x.Hysteria2GeckoMinPacketSize.empty() ||
-          !x.Hysteria2GeckoMaxPacketSize.empty())
+          !x.Hysteria2GeckoMaxPacketSize.empty()) {
+        trace.reject(NodeReason::Options);
         continue;
+      }
       addSingBoxHysteria2(proxy, x, scv, allocator);
       break;
     }
@@ -724,8 +745,10 @@ static void buildSingBoxOutbounds(std::vector<Proxy> &nodes,
       // sing-box implements TUIC v5, whose share links carry UUID/password.
       // TUIC v4 token links remain available to clients such as Surge but
       // cannot be represented by this outbound schema.
-      if (x.UserId.empty() || x.Password.empty())
+      if (x.UserId.empty() || x.Password.empty()) {
+        trace.reject(NodeReason::Missing);
         continue;
+      }
       addSingBoxTuic(proxy, x, scv, allocator);
       break;
     }
@@ -750,8 +773,10 @@ static void buildSingBoxOutbounds(std::vector<Proxy> &nodes,
     }
     case ProxyType::Snell: {
       snell_nodes_input++;
-      if (!snell_outbound || !addSingBoxSnell(proxy, x, ext.udp, allocator))
+      if (!snell_outbound || !addSingBoxSnell(proxy, x, ext.udp, allocator)) {
+        trace.reject(snell_outbound ? NodeReason::Options : NodeReason::Disabled);
         continue;
+      }
       if (x.SnellVersion == 5)
         snell_v5_normalized++;
       snell_nodes_emitted++;
@@ -804,6 +829,14 @@ static void buildSingBoxOutbounds(std::vector<Proxy> &nodes,
       }
       proxy.AddMember("tls", tls, allocator);
     }
+    if (trace && !ext.skip_cert_verify.is_undef()) {
+      // Hysteria and TUIC can build their own TLS object even without a
+      // source TLS flag. Inspect the actual outbound after both paths.
+      const auto tls = proxy.FindMember("tls");
+      trace.option(NodeField::Scv, ext.skip_cert_verify, x.AllowInsecure,
+                   tls != proxy.MemberEnd() && tls->value.IsObject() &&
+                       tls->value.HasMember("insecure"));
+    }
     // AnyTLS is TCP-only and its sing-box outbound schema has no `network`
     // field. Other supported outbounds use this field to apply a TCP-only
     // override when UDP is disabled globally.
@@ -812,13 +845,25 @@ static void buildSingBoxOutbounds(std::vector<Proxy> &nodes,
         !(x.Type == ProxyType::Hysteria &&
           !x.TransferProtocol.empty())) {
       proxy.AddMember("network", "tcp", allocator);
+      trace.option(NodeField::Udp, ext.udp, x.UDP);
     }
     if (!tfo.is_undef() && x.Type != ProxyType::AnyTLS) {
       proxy.AddMember("tcp_fast_open", buildBooleanValue(tfo), allocator);
+      trace.option(NodeField::Tfo, ext.tfo, x.TCPFastOpen);
+    } else if (anytls) {
+      trace.option(NodeField::Tfo, ext.tfo, x.TCPFastOpen, false);
     }
     record_node(x);
     outbounds.PushBack(proxy, allocator);
-    generation_tracker.markEmitted();
+    if (x.Type == ProxyType::Snell && x.SnellVersion == 5) {
+      trace.field(NodeField::Version, NodeFieldAction::Normalized);
+      generation_tracker.markEmitted(NodeDecision::Approximate, NodeReason::Snell5);
+    } else if (x.Type == ProxyType::Shadowsocks && !x.Plugin.empty() && x.PluginOption.empty()) {
+      trace.field(NodeField::Plugin, NodeFieldAction::Omitted);
+      generation_tracker.markEmitted(NodeDecision::Approximate, NodeReason::PluginOmitted);
+    } else {
+      generation_tracker.markEmitted();
+    }
   }
 
   if (wireguard_nodes_emitted > 0) {

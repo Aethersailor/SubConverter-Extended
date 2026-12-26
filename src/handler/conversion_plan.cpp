@@ -42,7 +42,7 @@ void prepareTargetTemplateArguments(
     const ParsedSubRequest &parsed, EffectiveSubPolicy &policy) {
   if (parsed.target_descriptor->mihomo()) {
     policy.template_arguments.local_vars["clash.new_field_name"] =
-        policy.generator.clash_new_field_name ? "true" : "false";
+        policy.output.clash_new_field_name ? "true" : "false";
   }
 }
 
@@ -76,9 +76,24 @@ std::vector<ExternalConfigCandidate> externalConfigCandidates(
   return candidates;
 }
 
+TargetPlan compileTargetPlan(TargetContext context, const Settings &settings,
+                             const PolicyResources &resources) {
+  const auto &policy = context.policy.spec;
+  // The legacy adapter already preserves target-specific omissions. Never
+  // impose the structured document's strict defaults on a v1 request.
+  const auto requirements = policy.document ? policy.document->requirements
+      : PolicyRequirements{.reject_unsupported_groups = false};
+  return {context, *policy.groups, context.generateRules() ? policy.rules.get() : nullptr,
+          {policy.base_template, resources.base_context,
+           context.resolveBase() && !policy.base_template.empty()},
+          resources.ruleset_context,
+          {settings.surgePolicyPath, settings.surfboardPolicyPath, settings.loonRemoteProxy},
+          requirements};
+}
+
 std::string buildExternalConfigFetchPlan(
     Response &response, const Settings &settings, ParsedSubRequest &parsed,
-    EffectiveSubPolicy &policy, ExternalConfigFetchPlan &plan,
+    EffectiveSubPolicy &policy, ExecutionState &plan,
     const ResolvedExternalConfigSelection *resolved_config,
     ConversionDependencyResolution *dependency_resolution) {
   plan.user_provided_external_config = !parsed.external_config.empty();
@@ -163,7 +178,7 @@ std::string buildExternalConfigFetchPlan(
       bool selected_base_valid =
           effective && validateSelectedExternalBase(
                            extconf, *parsed.target_descriptor,
-                           policy.generator.nodelist,
+                           policy.output.nodelist,
                            candidate.context);
       if (loaded.ok() && effective && selected_base_valid) {
         auto error = apply(extconf, candidate.context);
@@ -200,7 +215,8 @@ std::string buildExternalConfigFetchPlan(
 
   parsed.explain.external_config_loaded = true;
   const auto &resources = *selected;
-  plan.base_fetch_context = resources.base_context;
+  const auto &target = plan.target.emplace(
+      compileTargetPlan(policy.contextFor(parsed, settings), settings, resources));
   const size_t externalRuleSourceCount =
       resources.prepend_sources.size() + resources.append_sources.size();
   if (externalRuleSourceCount) {
@@ -237,12 +253,12 @@ std::string buildExternalConfigFetchPlan(
 
     std::string error = resolveExternalRules(
         settings, resources.external_rule_context, resources.prepend_sources,
-        ConversionResourceKind::RulePrepend, policy.execution().rule_prepend,
+        ConversionResourceKind::RulePrepend, plan.exporter.rule_prepend,
         dependency_resolution);
     if (error.empty())
       error = resolveExternalRules(
           settings, resources.external_rule_context, resources.append_sources,
-          ConversionResourceKind::RuleAppend, policy.execution().rule_append,
+          ConversionResourceKind::RuleAppend, plan.exporter.rule_append,
           dependency_resolution);
     if (!error.empty()) {
       response.status_code = 400;
@@ -250,10 +266,9 @@ std::string buildExternalConfigFetchPlan(
     }
   }
 
-  const auto target = policy.planFor(parsed, settings);
   if (target.generateRules()) {
     std::string error = resolveRuleResources(
-        settings, *policy.rules, resources.ruleset_context,
+        settings, *target.rules, target.ruleset_context,
         plan, response, dependency_resolution);
     if (!error.empty())
       return error;
@@ -262,24 +277,23 @@ std::string buildExternalConfigFetchPlan(
   // Only the selected target needs a base. Record unresolved work here
   // so a resumed generation can consume it without another fetch.
   if (dependency_resolution) {
-    plan.base_path = target.resolveBase() ? policy.base_template : std::string();
     plan.resolved_base_content.clear();
-    if (!plan.base_path.empty()) {
+    if (target.base.required) {
       AsyncConversionResourceRequest request;
       request.kind = ConversionResourceKind::Base;
       request.source_index = 0;
-      request.url = plan.base_path;
+      request.url = target.base.path;
       request.proxy = parseProxy(settings.proxyConfig, settings.proxyBypass);
       request.cache_ttl =
           static_cast<unsigned int>(std::max(0, settings.cacheConfig));
-      request.context = plan.base_fetch_context;
+      request.context = target.base.context;
       const ResolvedConversionResource *resource =
           resolveOrPlanDependency(dependency_resolution,
                                   std::move(request));
       if (resource && resource->payload &&
           resource->failure == AsyncFetchFailure::None)
         plan.resolved_base_content = resource->payload->content;
-      if (plan.structured && plan.base_fetch_context == FetchContext::PublicRequest &&
+      if (plan.structured && target.base.context == FetchContext::PublicRequest &&
           dependency_resolution->resolved &&
           (!resource || !resource->payload || resource->payload->status_code != 200 ||
            plan.resolved_base_content.empty())) {
@@ -289,14 +303,14 @@ std::string buildExternalConfigFetchPlan(
     }
   }
   parsed.explain.rule_generator_enabled =
-      policy.generator.enable_rule_generator;
+      policy.output.enable_rule_generator;
   parsed.explain.base_fetch_context =
-      fetchContextName(plan.base_fetch_context);
+      fetchContextName(target.base.context);
   parsed.explain.ruleset_fetch_context =
-      fetchContextName(resources.ruleset_context);
+      fetchContextName(target.ruleset_context);
   parsed.explain.ruleset_count = plan.ruleset_content.size();
-  parsed.explain.custom_group_count = policy.groups->configs().size();
-  const auto &changes = policy.groups->adjustments();
+  parsed.explain.custom_group_count = target.groups.configs().size();
+  const auto &changes = target.groups.adjustments();
   parsed.explain.mapped_groups = changes.mapped;
   parsed.explain.skipped_groups = changes.skipped;
   parsed.explain.adjusted_probes = changes.adjusted_probes;

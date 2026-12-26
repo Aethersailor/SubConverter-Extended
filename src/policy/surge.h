@@ -5,27 +5,35 @@
 
 namespace subscription {
 
-// The shared exporter uses -3 for Surfboard. Version eligibility does not
-// guarantee that a particular node's transport and fields can be serialized.
-constexpr bool surgeVersionSupports(int version, ProxyType type) {
+// The converter's protocol gate. Zero means no version check here,
+// not a guarantee that all fields or transports can be represented.
+constexpr int minimumSurgeVersion(ProxyType type) {
   switch (type) {
   case ProxyType::ShadowsocksR:
-    return version >= 2;
+    return 2;
   case ProxyType::Snell:
-    return version >= 3;
+    return 3;
   case ProxyType::VMess:
   case ProxyType::Trojan:
   case ProxyType::WireGuard:
-    return version >= 4 || version == -3;
   case ProxyType::Hysteria2:
   case ProxyType::TUIC:
   case ProxyType::AnyTLS:
-    return version >= 4;
+    return 4;
   case ProxyType::VLESS:
-    return version >= 6;
+    return 6;
   default:
-    return true;
+    return 0;
   }
+}
+
+constexpr bool surgeVersionSupports(int version, ProxyType type) {
+  // The shared exporter uses -3 for Surfboard.
+  if (version == -3 && (type == ProxyType::VMess || type == ProxyType::Trojan ||
+                        type == ProxyType::WireGuard))
+    return true;
+  const int minimum = minimumSurgeVersion(type);
+  return !minimum || version >= minimum;
 }
 
 } // namespace subscription

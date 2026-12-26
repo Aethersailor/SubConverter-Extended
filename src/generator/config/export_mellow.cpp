@@ -100,7 +100,8 @@ static void populateMellowConfig(
   ini.set_current_section("Endpoint");
 
   for (Proxy &x : nodes) {
-    TargetNodeGenerationTracker generation_tracker(generation_stats, x.Type);
+    const auto trace = group_plan.node(nodes, x);
+    TargetNodeGenerationTracker generation_tracker(generation_stats, x.Type, trace);
     prepareRemark(x, used_remarks, ext.append_proxy_type);
 
     std::string &hostname = x.Hostname, &username = x.Username,
@@ -114,10 +115,14 @@ static void populateMellowConfig(
 
     switch (x.Type) {
     case ProxyType::Shadowsocks:
-      if (!x.Plugin.empty())
+      if (!x.Plugin.empty()) {
+        trace.reject(NodeReason::Plugin);
         continue;
-      if (!surgeProxyScalarIsSafe(x.Remark))
+      }
+      if (!surgeProxyScalarIsSafe(x.Remark)) {
+        trace.reject(NodeReason::Name);
         continue;
+      }
       // The endpoint already carries the remark, so omit the URI fragment.
       proxy = x.Remark + ", ss, " + shadowsocksShareLink(x, false, false);
       break;
@@ -141,8 +146,10 @@ static void populateMellowConfig(
       if (!surgeProxyScalarIsSafe(x.Remark) ||
           !surgeProxyScalarIsSafe(hostname) ||
           !surgeProxyScalarIsSafe(username) ||
-          !surgeProxyScalarIsSafe(password))
+          !surgeProxyScalarIsSafe(password)) {
+        trace.reject(NodeReason::Scalar);
         continue;
+      }
       proxy = x.Remark + ", builtin, socks, address=" + hostname +
               ", port=" + port + ", user=" + username + ", pass=" + password;
       break;
@@ -150,8 +157,10 @@ static void populateMellowConfig(
       if (!surgeProxyScalarIsSafe(x.Remark) ||
           !surgeProxyScalarIsSafe(hostname) ||
           !surgeProxyScalarIsSafe(username) ||
-          !surgeProxyScalarIsSafe(password))
+          !surgeProxyScalarIsSafe(password)) {
+        trace.reject(NodeReason::Scalar);
         continue;
+      }
       proxy = x.Remark + ", builtin, http, address=" + hostname +
               ", port=" + port + ", user=" + username + ", pass=" + password;
       break;
@@ -165,6 +174,11 @@ static void populateMellowConfig(
     used_remarks.emplace(x.Remark);
     if (!group_plan.entries().empty())
       nodelist.emplace_back(x);
+    if (trace) {
+      trace.option(NodeField::Tfo, ext.tfo, x.TCPFastOpen, x.Type == ProxyType::VMess);
+      trace.option(NodeField::Scv, ext.skip_cert_verify, x.AllowInsecure, x.Type == ProxyType::VMess);
+      trace.option(NodeField::Udp, ext.udp, x.UDP, false);
+    }
     generation_tracker.markEmitted();
   }
 

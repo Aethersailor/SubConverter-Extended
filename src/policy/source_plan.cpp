@@ -198,7 +198,7 @@ static const char *remoteSelectorError(const ParsedSelector &selector,
 }
 
 static const char *quanxFallbackReason(
-    const TargetPlan &target, const GroupPlan &groups,
+    const TargetContext &target, const GroupPlan &groups,
     const SourceCatalog &sources) {
   for (const auto &source : sources)
     if (source.kind == SourceKind::Import)
@@ -230,7 +230,7 @@ static const char *quanxFallbackReason(
 }
 
 static const char *policyPathFallbackReason(
-    const TargetPlan &target, const GroupPlan &groups,
+    const TargetContext &target, const GroupPlan &groups,
     SourcePlanOptions options, SourceDeliveryPlan &plan) {
   const bool surfboard = plan.mode == RemoteSubscriptionMode::SurfboardPolicyPath;
   if (surfboard ? !options.surfboard_policy_path : !options.surge_policy_path)
@@ -302,7 +302,7 @@ static const char *policyPathFallbackReason(
 }
 
 static const char *namedRemoteFallbackReason(
-    const TargetPlan &target, const GroupPlan &groups,
+    const TargetContext &target, const GroupPlan &groups,
     SourcePlanOptions options, SourceDeliveryPlan &plan) {
   const bool stash = plan.mode == RemoteSubscriptionMode::StashProxyProvider;
   if (!stash && !options.loon_remote_proxy)
@@ -389,13 +389,13 @@ static const char *namedRemoteFallbackReason(
 
 // Plan with the original group indexes. A native fallback still needs the
 // original spellings for imports and the legacy provider-prefix rules.
-SourceDeliveryPlan planSources(const TargetPlan &target, const GroupPlan &groups,
+SourceDeliveryPlan planSources(const TargetContext &target, const GroupPlan &groups,
                                SourcePlanOptions options) {
   return planSources(target, groups, options,
                      classifySources(target.sources, target.client.remote_subscription_mode));
 }
 
-SourceDeliveryPlan planSources(const TargetPlan &target, const GroupPlan &groups,
+SourceDeliveryPlan planSources(const TargetContext &target, const GroupPlan &groups,
                                SourcePlanOptions options, SourceCatalog sources) {
   SourceDeliveryPlan plan;
   const auto mode = target.client.remote_subscription_mode;

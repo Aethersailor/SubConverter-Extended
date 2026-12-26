@@ -535,7 +535,7 @@ static PendingUpload planUpload(const ParsedSubRequest &parsed, bool list) {
 SubStageResponse dispatchTargetGenerator(
     Request &request, Response &response, const Settings &settings,
     ParsedSubRequest &parsed, EffectiveSubPolicy &policy,
-    ExternalConfigFetchPlan &fetch_plan,
+    ExecutionState &fetch_plan,
     SubscriptionNodeState &subscription, TargetGenerationState &generation,
     const std::string *resolved_base_content,
     std::vector<PendingUpload> *deferred_uploads,
@@ -543,21 +543,22 @@ SubStageResponse dispatchTargetGenerator(
   auto &argument = request.argument;
   int *status_code = &response.status_code;
   auto &target = parsed.target;
-  const auto &client = *parsed.target_descriptor;
+  const auto &compiled = *fetch_plan.target;
+  const auto &client = compiled.client;
   auto &group_name = parsed.group_name;
-  auto &ext = policy.generator;
+  auto &ext = fetch_plan.exporter;
+  ExportBinding binding(policy.output, ext);
   auto &template_arguments = policy.template_arguments;
   auto &proxy = policy.subscription_proxy;
   auto &nodes = subscription.nodes;
   auto &subscription_info = subscription.subscription_info;
   auto &ruleset_content = fetch_plan.ruleset_content;
-  const FetchContext base_context = fetch_plan.base_fetch_context;
+  const FetchContext base_context = compiled.base.context;
   std::string base_content;
   std::string &output = generation.output;
   const bool structured = parsed.dialect == ConfigDialect::Policy;
   const bool verify_rules = structured && settings.generatorMode && !ruleset_content.empty();
-  const bool verify_groups = policy.groups->structured() &&
-                             policy.document->requirements.reject_empty_groups;
+  const bool verify_groups = compiled.fullConfig() && compiled.compatibility.reject_empty_groups;
   auto &outcomes = parsed.explain.policy_outcomes;
   if ((verify_rules || verify_groups) && !outcomes)
     outcomes = std::make_unique<PolicyOutcomes>();
@@ -565,10 +566,16 @@ SubStageResponse dispatchTargetGenerator(
     const size_t groups = policy.groups->structured() ? policy.document->groups.size() : 0;
     reserveBoundedOutputBytes(groups * sizeof(GroupOutcome) +
                               ruleset_content.size() * sizeof(RuleOutcome));
+    if (structured && parsed.explain_mode) {
+      outcomes->node_count = nodes.size();
+      const size_t count = std::min(nodes.size(), kNodeDetailLimit);
+      reserveBoundedOutputBytes(count * sizeof(NodeOutcome));
+      outcomes->nodes.resize(count);
+    }
     outcomes->groups.resize(groups);
     outcomes->rules.resize(ruleset_content.size());
   }
-  const ExportPlan groups(*policy.groups, outcomes.get());
+  const ExportPlan groups(compiled.groups, outcomes.get());
   static const GroupPlan list_groups;
   std::vector<RulesetContent> dummy_ruleset;
   // The async flow supplies an already rendered base. Rendering it twice
@@ -582,7 +589,7 @@ SubStageResponse dispatchTargetGenerator(
     if (resolved_base_content) {
       base_content = *resolved_base_content;
     } else {
-      auto source = fetchFile(policy.base_template, proxy, settings.cacheConfig,
+      auto source = fetchFile(compiled.base.path, proxy, settings.cacheConfig,
                               true, base_context);
       if (explicit_base && source.empty())
         failed = true;
@@ -681,7 +688,7 @@ SubStageResponse dispatchTargetGenerator(
     }
     output = generateSurgeConfig(nodes, base_content,
                           ext.nodelist ? dummy_ruleset : ruleset_content,
-                          ext.nodelist ? ExportPlan(list_groups) : groups,
+                          ext.nodelist ? ExportPlan(list_groups, outcomes.get()) : groups,
                           parsed.surge_version, ext, max_output_bytes);
     recordGenerationStats(parsed.explain, ext.surge_generation_stats,
                           "SURGE_NODE_GENERATION");
@@ -760,24 +767,24 @@ SubStageResponse dispatchTargetGenerator(
       *status_code = 400;
       return {true, base_content};
     }
-    output = proxyToSSSub(base_content, nodes, ext, max_output_bytes);
+    output = generateSSSub(base_content, nodes, ext, max_output_bytes, groups);
     break;
 
   case TargetKind::SingleLink:
-    output = proxyToSingle(nodes, client.single_link_types, ext, max_output_bytes);
+    output = generateSingle(nodes, client.single_link_types, ext, max_output_bytes, groups);
     break;
 
   case TargetKind::V2RayN:
   case TargetKind::V2RayNG:
-    output = proxyToV2RayClient(nodes,
+    output = generateV2RayClient(nodes,
                                 client.kind == TargetKind::V2RayN
                                     ? V2RayClientTarget::V2RayN
                                     : V2RayClientTarget::V2RayNG,
-                                ext, max_output_bytes);
+                                ext, max_output_bytes, groups);
     break;
 
   case TargetKind::Shadowrocket:
-    output = proxyToShadowrocket(nodes, ext, max_output_bytes);
+    output = generateShadowrocket(nodes, ext, max_output_bytes, groups);
     break;
 
   case TargetKind::Quan:
@@ -824,8 +831,8 @@ SubStageResponse dispatchTargetGenerator(
     break;
 
   case TargetKind::SSD:
-    output = proxyToSSD(nodes, group_name, subscription_info, ext,
-                        max_output_bytes);
+    output = generateSSD(nodes, group_name, subscription_info, ext,
+                        max_output_bytes, groups);
     break;
 
   case TargetKind::SingBox:
@@ -884,7 +891,7 @@ SubStageResponse dispatchTargetGenerator(
   // actual output paths, including client-managed rules with no local data.
   if (verify_rules &&
       std::any_of(outcomes->rules.begin(), outcomes->rules.end(), [](const auto &rule) {
-        return !(rule.inline_rule || rule.expanded || rule.direct || rule.managed);
+        return !rule.emitted();
       })) {
     response.status_code = 400;
     return {true, "A policy rule source produced no output.\n策略规则来源未产生输出。"};
@@ -893,7 +900,7 @@ SubStageResponse dispatchTargetGenerator(
     response.status_code = 400;
     return {true, "Policy generation produced no configuration.\n策略生成结果为空。"};
   }
-  if (policy.reject_unsupported_nodes &&
+  if (compiled.compatibility.reject_unsupported_nodes &&
       (client.mihomo()
            ? clash_output.emitted_nodes != nodes.size()
            : ext.target_generation_stats.unsupported_nodes() != 0)) {
@@ -933,7 +940,7 @@ SubStageResponse dispatchTargetGenerator(
 std::string assembleSubResponse(
     Request &request, Response &response, const Settings &settings,
     ParsedSubRequest &parsed, EffectiveSubPolicy &policy,
-    ExternalConfigFetchPlan &fetch_plan, TargetGenerationState &generation,
+    ExecutionState &fetch_plan, TargetGenerationState &generation,
     size_t max_output_bytes) {
   auto &argument = request.argument;
   std::string &argTarget = parsed.target;
@@ -972,7 +979,7 @@ std::string assembleSubResponse(
   string_array &lIncludeRemarks = policy.include_remarks;
   string_array &lExcludeRemarks = policy.exclude_remarks;
   const TargetOptions &ext = policy.view().target;
-  const ExecutionState &execution = policy.execution();
+  const auto &execution = fetch_plan.exporter;
   int interval = policy.update_interval;
   bool strict = policy.update_strict;
   std::map<std::string, std::string> &provider_headers =
@@ -1372,7 +1379,7 @@ std::string assembleSubResponse(
     // staging/result pair so the force_max owner envelope is not triple-held.
     std::string().swap(output_content);
     response.content_type = "application/json; charset=utf-8";
-    return serializeSubExplainReport(explain, response, policy.planFor(parsed, settings),
+    return serializeSubExplainReport(explain, response, *fetch_plan.target,
                                      max_output_bytes);
   }
   if (!argFilename.empty())

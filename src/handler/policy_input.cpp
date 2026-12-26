@@ -98,7 +98,7 @@ PolicyIssue applyPolicyDocument(const PolicyDocument &document,
                                 const Settings &settings, ParsedSubRequest &request,
                                 EffectiveSubPolicy &policy, PolicyResources &resources) {
   const auto &limits = document.requirements;
-  const auto target = policy.planFor(request, settings);
+  const auto target = policy.contextFor(request, settings);
   const auto *options = document.targetFor(target.client.kind);
   if (options) {
     if (options->minimum_version && target.version < options->minimum_version)
@@ -107,13 +107,11 @@ PolicyIssue applyPolicyDocument(const PolicyDocument &document,
             "客户端版本低于策略要求的最低版本。"};
     policy.prefer_native = options->prefer_native;
     if (!options->health_url.empty()) {
-      policy.generator.provider_health_check_url = options->health_url;
+      policy.output.provider_health_check_url = options->health_url;
       policy.provider_health_interval = options->health_interval;
     }
   }
 
-  policy.deny_subscription_fetch = limits.deny_subscription_fetch;
-  policy.reject_unsupported_nodes = limits.reject_unsupported_nodes;
   // Import discovery runs before subscription execution in force_max. Reject
   // those sources here, before the flow can enqueue a single import request.
   if (limits.deny_subscription_fetch &&
@@ -139,7 +137,7 @@ PolicyIssue applyPolicyDocument(const PolicyDocument &document,
   if (target.client.simpleSubscription() || target.policy.target.nodelist) {
     if (!policy.groups)
       policy.groups = std::make_shared<const GroupPlan>(ProxyGroupConfigs{}, kind);
-    policy.generator.enable_rule_generator = false;
+    policy.output.enable_rule_generator = false;
     return {};
   }
 
@@ -161,8 +159,8 @@ PolicyIssue applyPolicyDocument(const PolicyDocument &document,
     policy.groups = std::move(result.groups);
   }
 
-  policy.generator.enable_rule_generator = !document.rules.empty();
-  policy.generator.overwrite_original_rules = false;
+  policy.output.enable_rule_generator = !document.rules.empty();
+  policy.output.overwrite_original_rules = false;
   if (!policy.rules && target.generateRules()) {
     const auto mode = ruleRefreshMode(kind, target.policy.target);
     policy.rules = std::make_shared<const RulePlan>(planRules(document, mode));

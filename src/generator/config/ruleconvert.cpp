@@ -454,6 +454,21 @@ static bool prepareRuleLine(std::string &line)
     return !line.empty() && !line.starts_with(';') && !line.starts_with('#') && !line.starts_with("//");
 }
 
+// A trailing comment or blank line after the last slot is not rule loss.
+// Only examine an already materialized stream when recording diagnostics.
+bool hasRemainingRule(std::istream &stream, char delimiter,
+                      ForceMaxCooperativeBatch &checkpoint)
+{
+    std::string line;
+    while(getline(stream, line, delimiter))
+    {
+        checkpoint.complete();
+        if(prepareRuleLine(line))
+            return true;
+    }
+    return false;
+}
+
 size_t rulesetConversionCacheMaxBytes()
 {
     return ruleset_conversion_cache.maxBytes();
@@ -944,10 +959,15 @@ static RuleConversionStats forEachClashRule(const std::vector<RulesetContent> &s
         const auto &source = sources[index];
         checkpoint.complete();
         if(max_allowed_rules && stats.rules >= max_allowed_rules)
+        {
+            subscription::markRuleLimit(outcomes, index);
             break;
+        }
         std::string content = materializeInlineRuleset(source, max_output_bytes);
         if(content.empty())
         {
+            if(outcomes)
+                outcomes->at(index).empty_source = true;
             writeLog(LOG_LEVEL_WARNING, "获取规则集失败或规则集为空：" + summarizeUrlForLog(source.rule_path) + "。");
             continue;
         }
@@ -970,7 +990,11 @@ static RuleConversionStats forEachClashRule(const std::vector<RulesetContent> &s
                 continue;
             if(std::none_of(ClashRuleTypes.begin(), ClashRuleTypes.end(),
                             [&](const std::string &type) { return line.starts_with(type); }))
+            {
+                if(outcomes)
+                    ++outcomes->at(index).filtered_count;
                 continue;
+            }
             stripRulesetComment(line);
             auto rule = appendClashRuleTarget(line, source.rule_group);
             if(source.options.no_resolve)
@@ -978,6 +1002,9 @@ static RuleConversionStats forEachClashRule(const std::vector<RulesetContent> &s
             emit(std::move(rule));
             stats.add();
         }
+        if(outcomes && max_allowed_rules && stats.rules >= max_allowed_rules &&
+           hasRemainingRule(stream, delimiter, checkpoint))
+            outcomes->at(index).limited = true;
         if(stats.rules != before)
             recordMaterializedRule(outcomes, index, source);
     }
@@ -1099,7 +1126,10 @@ void rulesetToSurgePlanned(
         const auto &x = ruleset_content_array[index];
         checkpoint.complete();
         if(max_allowed_rules && local_stats.rules >= max_allowed_rules)
+        {
+            subscription::markRuleLimit(outcomes, index);
             break;
+        }
         const auto &rule_group = x.rule_group;
         const auto &rule_path = x.rule_path;
         const auto &rule_path_typed = x.rule_path_typed;
@@ -1119,7 +1149,11 @@ void rulesetToSurgePlanned(
         const auto action = target.project(x.rule_type, resolveIniRulePath(target, x),
                                            !remote_path_prefix.empty());
         if(action == Action::Skip)
+        {
+            if(outcomes)
+                outcomes->at(index).unsupported_format = true;
             continue;
+        }
         if(action == Action::Direct || action == Action::Managed)
         {
             if(target.kind == subscription::TargetKind::QuanX)
@@ -1160,6 +1194,8 @@ void rulesetToSurgePlanned(
             {.domain_regex = false, .ipv6 = target.ipv6()});
         if(content.empty())
         {
+            if(outcomes)
+                outcomes->at(index).empty_source = true;
             writeLog(LOG_LEVEL_WARNING, "获取规则集失败或规则集为空：" + summarizeUrlForLog(x.rule_path) + "。");
             continue;
         }
@@ -1173,7 +1209,11 @@ void rulesetToSurgePlanned(
             if(!prepareRuleLine(strLine))
                 continue;
             if(!target.ipv6() && strLine.starts_with("IP-CIDR6"))
+            {
+                if(outcomes)
+                    ++outcomes->at(index).filtered_count;
                 continue;
+            }
             stripRulesetComment(strLine);
             if(target.surge_rule_sets && x.rule_type == RULESET_CLASH_CLASSICAL)
             {
@@ -1181,7 +1221,11 @@ void rulesetToSurgePlanned(
                 // DOMAIN-REGEX cannot pass as DOMAIN and lose embedded commas.
                 const auto type = std::string_view(strLine).substr(0, strLine.find(','));
                 if(std::find(rule_types.begin(), rule_types.end(), type) == rule_types.end())
+                {
+                    if(outcomes)
+                        ++outcomes->at(index).filtered_count;
                     continue;
+                }
                 if(type == "AND" || type == "OR" || type == "NOT" || type == "URL-REGEX")
                 {
                     allRules.emplace_back(strLine + "," + rule_group);
@@ -1191,13 +1235,20 @@ void rulesetToSurgePlanned(
             }
             else if(std::none_of(rule_types.begin(), rule_types.end(),
                                  [&](const std::string &type) { return strLine.starts_with(type); }))
+            {
+                if(outcomes)
+                    ++outcomes->at(index).filtered_count;
                 continue;
+            }
 
             if(quantumult && strLine.starts_with("IP-CIDR6"))
                 strLine.replace(0, 8, "IP6-CIDR");
             allRules.emplace_back(transformRuleToCommon(temp, strLine, rule_group, quantumult));
             local_stats.add();
         }
+        if(outcomes && max_allowed_rules && local_stats.rules >= max_allowed_rules &&
+           hasRemainingRule(stream, delimiter, checkpoint))
+            outcomes->at(index).limited = true;
         if(local_stats.rules != before)
             recordMaterializedRule(outcomes, index, x);
     }
@@ -1536,10 +1587,15 @@ void rulesetToSingBoxPlanned(
         const auto &source = ruleset_content_array[index];
         checkpoint.complete();
         if(settings.maxAllowedRules && generated >= settings.maxAllowedRules)
+        {
+            subscription::markRuleLimit(outcomes, index);
             break;
+        }
         std::string content = materializeInlineRuleset(source, max_output_bytes);
         if(content.empty())
         {
+            if(outcomes)
+                outcomes->at(index).empty_source = true;
             writeLog(LOG_LEVEL_WARNING, "获取规则集失败或规则集为空：" + summarizeUrlForLog(source.rule_path) + "。");
             continue;
         }
@@ -1549,6 +1605,8 @@ void rulesetToSingBoxPlanned(
             if(appendSingBoxRule(temp, buckets, geosite_codes, geoip_codes,
                                  rule, final, source.rule_group, generated, index, final_source))
                 local_stats.add();
+            else if(outcomes)
+                ++outcomes->at(index).filtered_count;
         };
         if(content.starts_with("[]"))
             append(content.substr(2));
@@ -1566,6 +1624,9 @@ void rulesetToSingBoxPlanned(
                 stripRulesetComment(line);
                 append(line);
             }
+            if(outcomes && settings.maxAllowedRules && generated >= settings.maxAllowedRules &&
+               hasRemainingRule(stream, delimiter, checkpoint))
+                outcomes->at(index).limited = true;
         }
         emitSingBoxRuleBuckets(buckets, source.rule_group, rules, allocator, checkpoint);
         if(!buckets.empty())

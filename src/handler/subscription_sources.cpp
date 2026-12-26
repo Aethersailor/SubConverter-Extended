@@ -131,7 +131,7 @@ struct RemoteNodeLinkItem {
 static void appendClashProviders(
     const SourceDeliveryPlan &plan, const std::string &selected_user_agent,
     const Settings &settings,
-    ParsedSubRequest &parsed, PolicyView view, ExecutionState &ext) {
+    ParsedSubRequest &parsed, PolicyView view, extra_settings &ext) {
   const auto &policy = view.spec;
   if (plan.remotes.empty()) {
     writeLog(LOG_LEVEL_INFO, "未检测到订阅 URL，禁用 proxy-provider 模式。");
@@ -221,7 +221,7 @@ static void appendClashProviders(
 
 static void appendNativeRemotes(const SourceDeliveryPlan &plan,
                                 ParsedSubRequest &parsed,
-                                const PolicySpec &policy, ExecutionState &ext) {
+                                const PolicySpec &policy, extra_settings &ext) {
   const auto mode = plan.mode;
   for (const auto &[index, selection] : plan.remotes) {
     const auto &source = plan.sources[index];
@@ -316,7 +316,7 @@ static void appendNativeRemotes(const SourceDeliveryPlan &plan,
   }
 }
 
-static size_t nativeRemoteCount(const ExecutionState &ext) {
+static size_t nativeRemoteCount(const extra_settings &ext) {
   return ext.quanx_server_remotes.size() + ext.surge_policy_paths.size() +
          ext.surfboard_policy_paths.size() + ext.loon_remote_proxies.size() +
          ext.stash_proxy_providers.size();
@@ -325,7 +325,7 @@ static size_t nativeRemoteCount(const ExecutionState &ext) {
 SubStageResponse processSubscriptionNodes(
     Request &request, Response &response, const Settings &settings,
     ParsedSubRequest &parsed, EffectiveSubPolicy &policy,
-    SubscriptionNodeState &state,
+    ExecutionState &execution, SubscriptionNodeState &state,
     const SubscriptionResolutionView *resolution) {
   std::optional<ScopedResolvedImportView> import_resolution;
   if (resolution)
@@ -343,9 +343,9 @@ SubStageResponse processSubscriptionNodes(
   std::map<std::string, std::string> &provider_headers =
       policy.provider_headers;
   ProxyPolicy &proxy = policy.subscription_proxy;
-  const TargetPlan target = policy.planFor(parsed, settings);
+  const auto &target = *execution.target;
   const auto &view = target.policy;
-  ExecutionState &ext = policy.execution();
+  auto &ext = execution.exporter;
 
   string_array urls;
   std::vector<Proxy> &nodes = state.nodes;
@@ -361,10 +361,7 @@ SubStageResponse processSubscriptionNodes(
   auto resumed = std::move(state.pending_sources);
   SourceDeliveryPlan fresh;
   if (!resumed)
-    fresh = planSources(target, *policy.groups,
-                        {.surge_policy_path = settings.surgePolicyPath,
-                         .surfboard_policy_path = settings.surfboardPolicyPath,
-                         .loon_remote_proxy = settings.loonRemoteProxy});
+    fresh = target.compileSources();
   const auto &plan = resumed ? *resumed : fresh;
   const bool native_remote_target = plan.native_target;
   auto remote_mode = plan.mode;
@@ -434,7 +431,7 @@ SubStageResponse processSubscriptionNodes(
         resolution->require_resolved;
   }
 
-  const auto access = policy.deny_subscription_fetch
+  const auto access = target.compatibility.deny_subscription_fetch
                           ? SubscriptionFetch::InlineOnly : SubscriptionFetch::Allow;
   bool denied_fetch = false;
   auto loadSource = [&](const std::string &url, std::vector<Proxy> &destination,
@@ -527,7 +524,7 @@ SubStageResponse processSubscriptionNodes(
     const auto &source = plan.sources[index];
     // Decoding a tagged prefix can reveal an import marker that was not
     // present in the raw request during asynchronous import discovery.
-    if (policy.deny_subscription_fetch &&
+    if (target.compatibility.deny_subscription_fetch &&
         (import_lines::hasMarker(source.link()) ||
          import_lines::hasMarker(source.options().tag))) {
       denied_fetch = true;
@@ -750,7 +747,7 @@ SubStageResponse processSubscriptionNodes(
   explain.insert_node_count = insert_nodes.size();
   explain.direct_node_count = nodes.size();
   logRouteSelection();
-  if ((!settings.skipFailedLinks || policy.reject_unsupported_nodes) &&
+  if ((!settings.skipFailedLinks || target.compatibility.reject_unsupported_nodes) &&
       source_failures != 0)
     return failedSourceResponse();
   if (!argProviderHeaders.empty() && !view.target.nodelist && ext.providers.empty() &&

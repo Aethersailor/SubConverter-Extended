@@ -619,13 +619,14 @@ void addClashHysteriaTls(YAML::Node &singleproxy, const Proxy &x, tribool scv) {
 
 RemarkSet forEachClashProxy(
     std::vector<Proxy> &nodes, bool clashR, const extra_settings &ext,
-    subscription::MihomoOptionOutcomes *outcomes,
+    const subscription::ExportPlan &plan,
     const std::function<void(const Proxy &, const YAML::Node &)> &emit) {
   RemarkSet used_remarks;
   used_remarks.reserve(nodes.size());
   const bool proxy_block = ext.clash_proxies_style == "block";
 
   for (Proxy &x : nodes) {
+    const auto trace = plan.node(nodes, x);
     YAML::Node singleproxy;
 
     // A filtered node must not force a suffix on the next accepted name.
@@ -642,11 +643,12 @@ RemarkSet forEachClashProxy(
     // continue to use the compatibility projection in Proxy.
     if (x.Canonical) {
       try {
-        singleproxy = buildPlannedClashProxy(
-            x, ClashProxyOverlay{udp, scv, tfo, xudp}, outcomes);
+        singleproxy = buildTracedClashProxy(
+            x, ClashProxyOverlay{udp, scv, tfo, xudp}, plan.mihomoOptions(), trace);
       } catch (const std::exception &e) {
         writeLog(LOG_LEVEL_ERROR, "MIHOMO_CANONICAL_PROXY_INVALID detail=" +
                         summarizeSensitiveTextForLog(e.what()));
+        trace.reject(NodeReason::Canonical);
         continue;
       }
 
@@ -654,6 +656,7 @@ RemarkSet forEachClashProxy(
       // projection below is configured to use block style.
       singleproxy.SetStyle(YAML::EmitterStyle::Flow);
       emit(x, singleproxy);
+      trace.emit();
       used_remarks.emplace(x.Remark);
       continue;
     }
@@ -664,8 +667,10 @@ RemarkSet forEachClashProxy(
     switch (x.Type) {
     case ProxyType::Shadowsocks: {
       // latest clash core removed support for chacha20 encryption
-      if (ext.filter_deprecated && x.EncryptMethod == "chacha20")
+      if (ext.filter_deprecated && x.EncryptMethod == "chacha20") {
+        trace.reject(NodeReason::Deprecated);
         continue;
+      }
       singleproxy["type"] = "ss";
       singleproxy["cipher"] = x.EncryptMethod;
       singleproxy["password"] = buildYamlString(x.Password);
@@ -688,22 +693,30 @@ RemarkSet forEachClashProxy(
         singleproxy["skip-cert-verify"] = scv.get();
       if (!x.ServerName.empty())
         singleproxy["servername"] = x.ServerName;
-      if (!addClashV2RayTransport(singleproxy, x, ext.clash_new_field_name))
+      if (!addClashV2RayTransport(singleproxy, x, ext.clash_new_field_name)) {
+        trace.reject(NodeReason::Transport);
         continue;
+      }
       break;
     case ProxyType::ShadowsocksR:
       // ignoring all nodes with unsupported obfs, protocols and encryption
       if (ext.filter_deprecated) {
         if (!clashR &&
             std::find(clash_ssr_ciphers.cbegin(), clash_ssr_ciphers.cend(),
-                      x.EncryptMethod) == clash_ssr_ciphers.cend())
+                      x.EncryptMethod) == clash_ssr_ciphers.cend()) {
+          trace.reject(NodeReason::Cipher);
           continue;
+        }
         if (std::find(clashr_protocols.cbegin(), clashr_protocols.cend(),
-                      x.Protocol) == clashr_protocols.cend())
+                      x.Protocol) == clashr_protocols.cend()) {
+          trace.reject(NodeReason::Deprecated);
           continue;
+        }
         if (std::find(clashr_obfs.cbegin(), clashr_obfs.cend(), x.OBFS) ==
-            clashr_obfs.cend())
+            clashr_obfs.cend()) {
+          trace.reject(NodeReason::Deprecated);
           continue;
+        }
       }
 
       singleproxy["type"] = "ssr";
@@ -774,8 +787,10 @@ RemarkSet forEachClashProxy(
           !x.Path.empty() || !x.SnellMode.empty() || x.SnellUDPPort != 0 ||
           !x.SnellUserKey.empty() || !x.SnellNetwork.empty() ||
           (!x.SnellReuse.is_undef() && x.SnellVersion != 4 &&
-           x.SnellVersion != 5))
+           x.SnellVersion != 5)) {
+        trace.reject(NodeReason::Options);
         continue;
+      }
       singleproxy["type"] = "snell";
       singleproxy["psk"] = buildYamlString(x.Password);
       if (x.SnellVersion != 0)
@@ -789,8 +804,10 @@ RemarkSet forEachClashProxy(
         singleproxy["client-fingerprint"] = x.Fingerprint;
       break;
     case ProxyType::WireGuard:
-      if (!wireGuardStructuredConfigIsSafe(x))
+      if (!wireGuardStructuredConfigIsSafe(x)) {
+        trace.reject(NodeReason::WireGuard);
         continue;
+      }
       singleproxy["type"] = "wireguard";
       singleproxy["private-key"] = x.PrivateKey;
       {
@@ -812,11 +829,15 @@ RemarkSet forEachClashProxy(
         singleproxy["mtu"] = x.Mtu;
       break;
     case ProxyType::Hysteria:
-      if (x.AuthStr.empty() && !x.Auth.empty())
+      if (x.AuthStr.empty() && !x.Auth.empty()) {
+        trace.reject(NodeReason::Authentication);
         continue;
+      }
       if (x.UpMbps.empty() || x.DownMbps.empty() ||
-          !x.TransferProtocol.empty() || !x.HysteriaHopInterval.empty())
+          !x.TransferProtocol.empty() || !x.HysteriaHopInterval.empty()) {
+        trace.reject(NodeReason::Options);
         continue;
+      }
       singleproxy["type"] = "hysteria";
       if (!x.AuthStr.empty())
         singleproxy["auth-str"] = x.AuthStr;
@@ -837,8 +858,10 @@ RemarkSet forEachClashProxy(
     case ProxyType::Hysteria2:
       if (!x.Hysteria2RealmUrl.empty() ||
           !x.Hysteria2GeckoMinPacketSize.empty() ||
-          !x.Hysteria2GeckoMaxPacketSize.empty())
+          !x.Hysteria2GeckoMaxPacketSize.empty()) {
+        trace.reject(NodeReason::Options);
         continue;
+      }
       singleproxy["type"] = "hysteria2";
       singleproxy["password"] = buildYamlString(x.Password);
       singleproxy["auth"] = x.Password;
@@ -927,8 +950,10 @@ RemarkSet forEachClashProxy(
     case ProxyType::Mieru:
       // Mihomo has no per-proxy Mieru MTU field. Do not silently emit a node
       // whose explicit simple-link MTU would be lost.
-      if (x.Mtu > 0)
+      if (x.Mtu > 0) {
+        trace.reject(NodeReason::Options);
         continue;
+      }
       singleproxy["type"] = "mieru";
       if (!x.Password.empty()) {
         singleproxy["password"] = buildYamlString(x.Password);
@@ -972,8 +997,10 @@ RemarkSet forEachClashProxy(
       if (!x.Flow.empty())
         singleproxy["flow"] = x.Flow;
       addClashVlessTlsOptions(singleproxy, x, scv);
-      if (!addClashV2RayTransport(singleproxy, x, ext.clash_new_field_name))
+      if (!addClashV2RayTransport(singleproxy, x, ext.clash_new_field_name)) {
+        trace.reject(NodeReason::Transport);
         continue;
+      }
       break;
     default:
       continue;
@@ -987,6 +1014,14 @@ RemarkSet forEachClashProxy(
     singleproxy.SetStyle(proxy_block ? YAML::EmitterStyle::Block
                                      : YAML::EmitterStyle::Flow);
     emit(x, singleproxy);
+    if (x.Type == ProxyType::Trojan && !x.TransferProtocol.empty() &&
+        x.TransferProtocol != "tcp" && x.TransferProtocol != "grpc" &&
+        x.TransferProtocol != "ws") {
+      trace.field(NodeField::Transport, NodeFieldAction::Omitted);
+      trace.emit(NodeDecision::Approximate, NodeReason::TransportOmitted);
+    } else {
+      trace.emit();
+    }
     used_remarks.emplace(x.Remark);
   }
   return used_remarks;
@@ -994,13 +1029,13 @@ RemarkSet forEachClashProxy(
 
 std::string dumpClashList(std::vector<Proxy> &nodes, bool clashR,
                           const extra_settings &ext, size_t limit,
-                          ClashExport &output, subscription::MihomoOptionOutcomes *options) {
+                          ClashExport &output, const subscription::ExportPlan &plan) {
   // List entries are built independently, so aliases never cross entries.
   // A full template still needs a single traversal for its shared anchors.
   return writeClashYaml(limit, [&](YAML::Emitter &out) {
     out << YAML::BeginMap << YAML::Key << "proxies" << YAML::Value;
     bool started = false;
-    forEachClashProxy(nodes, clashR, ext, options, [&](const Proxy &, const YAML::Node &item) {
+    forEachClashProxy(nodes, clashR, ext, plan, [&](const Proxy &, const YAML::Node &item) {
       ++output.emitted_nodes;
       if (!started) {
         if (ext.clash_proxies_style == "compact")
@@ -1133,7 +1168,7 @@ void populateClashConfig(std::vector<Proxy> &nodes, YAML::Node &yamlnode,
   YAML::Node proxies, original_groups;
   GroupNodes nodelist;
   group_plan.validateNodeNames(forEachClashProxy(
-      nodes, clashR, ext, options, [&](const Proxy &proxy, const YAML::Node &item) {
+      nodes, clashR, ext, group_plan, [&](const Proxy &proxy, const YAML::Node &item) {
         if (group_plan.structured() &&
             (proxy.Remark == "GLOBAL" || subscription::mihomoReservedName(proxy.Remark)))
           throw subscription::PolicyNameConflict{};
@@ -1490,8 +1525,7 @@ std::string generateClashConfig(std::vector<Proxy> &nodes,
                                 size_t max_output_bytes, ClashExport &output) {
   output.emitted_nodes = 0;
   if (ext.nodelist)
-    return dumpClashList(nodes, clashR, ext, max_output_bytes, output,
-                         group_plan.mihomoOptions());
+    return dumpClashList(nodes, clashR, ext, max_output_bytes, output, group_plan);
 
   const size_t max_allowed_rules = effectiveSettings().maxAllowedRules;
   YAML::Node yamlnode;

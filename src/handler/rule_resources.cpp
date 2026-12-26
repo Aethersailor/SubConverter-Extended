@@ -138,7 +138,7 @@ void bindRules(const RulePlan &plan, const Settings &settings, FetchContext cont
 
 std::string resolveRuleResources(
     const Settings &settings, const RulePlan &ruleset_plan,
-    FetchContext context, ExternalConfigFetchPlan &plan, Response &response,
+    FetchContext context, ExecutionState &plan, Response &response,
     ConversionDependencyResolution *resolution) {
   const auto &rules = ruleset_plan.entries;
   const auto mode = ruleset_plan.mode;

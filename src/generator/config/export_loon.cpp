@@ -268,8 +268,10 @@ std::string generateLoonConfig(
   ini.erase_section();
 
   for (Proxy &x : nodes) {
+    const auto trace = group_plan.node(nodes, x);
     // Check the raw name before prepareRemark quotes names containing commas.
     if (!loonQuotedScalarIsSafe(x.Remark)) {
+      trace.reject(NodeReason::Name);
       generation_stats.unsupported_by_type[x.Type]++;
       continue;
     }
@@ -301,12 +303,14 @@ std::string generateLoonConfig(
                              replaceAllDistinct(pluginopts, ";obfs-host=", ","),
                              "obfs=", "");
       } else if (!plugin.empty()) {
+        trace.reject(NodeReason::Plugin);
         generation_stats.unsupported_by_type[x.Type]++;
         continue;
       }
       break;
     case ProxyType::VMess:
       if (!loonSupportsVmess(x)) {
+        trace.reject(NodeReason::Options);
         generation_stats.unsupported_by_type[x.Type]++;
         continue;
       }
@@ -326,6 +330,7 @@ std::string generateLoonConfig(
     case ProxyType::VLESS: {
       const bool reality = x.TLSStr == "reality";
       if (!loonSupportsVless(x, reality)) {
+        trace.reject(NodeReason::Options);
         generation_stats.unsupported_by_type[x.Type]++;
         continue;
       }
@@ -372,6 +377,7 @@ std::string generateLoonConfig(
       break;
     case ProxyType::Trojan:
       if (!loonSupportsTrojan(x)) {
+        trace.reject(NodeReason::Options);
         generation_stats.unsupported_by_type[x.Type]++;
         continue;
       }
@@ -397,6 +403,7 @@ std::string generateLoonConfig(
           (!x.SNI.empty() && x.SNI != sni) ||
           (!sni.empty() && !loonProxyScalarIsSafe(sni)) ||
           (!x.Fingerprint.empty() && !loonProxyScalarIsSafe(x.Fingerprint))) {
+        trace.reject(password.empty() ? NodeReason::Missing : NodeReason::Options);
         generation_stats.unsupported_by_type[x.Type]++;
         continue;
       }
@@ -425,6 +432,7 @@ std::string generateLoonConfig(
       break;
     case ProxyType::WireGuard:
       if (!wireGuardStructuredConfigIsSafe(x)) {
+        trace.reject(NodeReason::WireGuard);
         generation_stats.unsupported_by_type[x.Type]++;
         continue;
       }
@@ -446,6 +454,7 @@ std::string generateLoonConfig(
       if (x.Mtu > 0)
         proxy += ", mtu=" + std::to_string(x.Mtu);
       if (!appendLoonWireGuardPeers(x, proxy)) {
+        trace.reject(NodeReason::Keepalive);
         generation_stats.unsupported_by_type[x.Type]++;
         continue;
       }
@@ -457,6 +466,7 @@ std::string generateLoonConfig(
           (!x.DownMbps.empty() &&
            (!parseMbpsValue(x.DownMbps, download_bandwidth) ||
             download_bandwidth <= 0))) {
+        trace.reject(NodeReason::Options);
         generation_stats.unsupported_by_type[x.Type]++;
         continue;
       }
@@ -497,6 +507,16 @@ std::string generateLoonConfig(
       used_remarks.emplace(x.Remark);
     }
     generation_stats.emitted_nodes++;
+    if (trace) {
+      trace.option(NodeField::Tfo, ext.tfo, x.TCPFastOpen);
+      trace.option(NodeField::Udp, ext.udp, x.UDP);
+      trace.option(NodeField::Scv, ext.skip_cert_verify, x.AllowInsecure,
+                   x.Type == ProxyType::VMess || x.Type == ProxyType::VLESS ||
+                   x.Type == ProxyType::HTTPS || x.Type == ProxyType::Trojan ||
+                   x.Type == ProxyType::AnyTLS || x.Type == ProxyType::Hysteria2 ||
+                   (x.Type == ProxyType::SOCKS5 && tlssecure));
+      trace.emit();
+    }
   }
 
   if (ext.nodelist)

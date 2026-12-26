@@ -1,4 +1,5 @@
 #include "subexport_internal.h"
+#include "planned_export.h"
 
 #include <algorithm>
 #include <cmath>
@@ -476,7 +477,8 @@ static void appendTrojanTransportQuery(const Proxy &x,
 static std::string proxyToSingleProfile(const std::vector<Proxy> &nodes,
                                         const SingleLinkProfile &profile,
                                         extra_settings &ext,
-                                        size_t max_output_bytes) {
+                                        size_t max_output_bytes,
+                                        const subscription::ExportPlan &plan) {
   TargetGenerationStats &generation_stats = ext.target_generation_stats;
   generation_stats = TargetGenerationStats{};
   generation_stats.input_nodes = nodes.size();
@@ -513,7 +515,9 @@ static std::string proxyToSingleProfile(const std::vector<Proxy> &nodes,
   }
 
   for (const Proxy &x : nodes) {
-    TargetNodeGenerationTracker generation_tracker(generation_stats, x.Type);
+    const auto trace = plan.node(nodes, x);
+    TargetNodeGenerationTracker generation_tracker(generation_stats, x.Type, trace);
+    NodeReason mapping = NodeReason::None;
     proxyStr.clear();
     const std::string &remark = x.Remark, &hostname = x.Hostname,
                       &sni = x.ServerName, &password = x.Password,
@@ -538,7 +542,9 @@ static std::string proxyToSingleProfile(const std::vector<Proxy> &nodes,
           converted.Protocol = "origin";
           converted.OBFS = "plain";
           proxyStr = shadowsocksRShareLink(converted);
+          mapping = NodeReason::SsToSsr;
         } else {
+          trace.reject(plugin.empty() ? NodeReason::Cipher : NodeReason::Plugin);
           continue;
         }
       } else
@@ -555,7 +561,10 @@ static std::string proxyToSingleProfile(const std::vector<Proxy> &nodes,
           converted.Plugin.clear();
           converted.PluginOption.clear();
           proxyStr = shadowsocksShareLink(converted, false);
+          mapping = NodeReason::SsrToSs;
         } else {
+          trace.reject(protocol != "origin" || obfs != "plain"
+                           ? NodeReason::Options : NodeReason::Cipher);
           continue;
         }
       } else
@@ -580,8 +589,10 @@ static std::string proxyToSingleProfile(const std::vector<Proxy> &nodes,
         bool allow_insecure = false;
         if (!hysteriaShareLinkFields(x, hysteria_protocol, hysteria_alpn,
                                      hysteria_obfs, hysteria_up,
-                                     hysteria_down, allow_insecure))
+                                     hysteria_down, allow_insecure)) {
+          trace.reject(NodeReason::Options);
           continue;
+        }
         std::vector<std::string> query;
         appendShareQuery(query, "protocol", hysteria_protocol);
         appendShareQuery(query, "auth", x.AuthStr);
@@ -603,8 +614,10 @@ static std::string proxyToSingleProfile(const std::vector<Proxy> &nodes,
       {
         std::string anytls_sni;
         bool allow_insecure = false;
-        if (!anyTlsShareLinkFields(x, anytls_sni, allow_insecure))
+        if (!anyTlsShareLinkFields(x, anytls_sni, allow_insecure)) {
+          trace.reject(NodeReason::Options);
           continue;
+        }
         std::vector<std::string> query;
         appendShareQuery(query, "sni", anytls_sni);
         if (allow_insecure)
@@ -615,8 +628,12 @@ static std::string proxyToSingleProfile(const std::vector<Proxy> &nodes,
       }
       break;
     case ProxyType::Mieru:
-      if (!shadowrocket || x.MieruSourceId.empty())
+      if (!shadowrocket)
         continue;
+      if (x.MieruSourceId.empty()) {
+        trace.reject(NodeReason::Missing);
+        continue;
+      }
       {
         auto group_it = mieru_groups.find(x.MieruSourceId);
         if (group_it == mieru_groups.end())
@@ -627,12 +644,17 @@ static std::string proxyToSingleProfile(const std::vector<Proxy> &nodes,
           group.valid =
               buildShadowrocketMieruGroup(group.members, group.link);
         }
-        if (!group.valid)
+        if (!group.valid) {
+          trace.reject(NodeReason::Options);
           continue;
+        }
         // Count every represented binding even though the URI is written once.
-        generation_tracker.markEmitted();
-        if (group.written)
+        if (group.members.size() > 1)
+          mapping = NodeReason::MieruGroup;
+        if (group.written) {
+          generation_tracker.markEmitted(NodeDecision::ServerSide, mapping);
           continue;
+        }
         group.written = true;
         proxyStr = group.link;
       }
@@ -696,7 +718,12 @@ static std::string proxyToSingleProfile(const std::vector<Proxy> &nodes,
     }
     append_link(proxyStr);
     append_link("\n");
-    generation_tracker.markEmitted();
+    if (mapping == NodeReason::None)
+      generation_tracker.markEmitted();
+    else
+      generation_tracker.markEmitted(mapping == NodeReason::MieruGroup
+                                         ? NodeDecision::ServerSide : NodeDecision::Equivalent,
+                                     mapping);
   }
 
   if (ext.nodelist)
@@ -709,19 +736,38 @@ static std::string proxyToSingleProfile(const std::vector<Proxy> &nodes,
 std::string proxyToSingle(const std::vector<Proxy> &nodes,
                           SingleLinkTypes types,
                           extra_settings &ext, size_t max_output_bytes) {
+  return generateSingle(nodes, types, ext, max_output_bytes, subscription::ExportPlan::unplanned());
+}
+
+std::string generateSingle(const std::vector<Proxy> &nodes, SingleLinkTypes types,
+                           extra_settings &ext, size_t max_output_bytes,
+                           const subscription::ExportPlan &plan) {
   return proxyToSingleProfile(nodes, legacySingleLinkProfile(types), ext,
-                              max_output_bytes);
+                              max_output_bytes, plan);
 }
 
 std::string proxyToShadowrocket(const std::vector<Proxy> &nodes,
                                 extra_settings &ext,
                                 size_t max_output_bytes) {
+  return generateShadowrocket(nodes, ext, max_output_bytes, subscription::ExportPlan::unplanned());
+}
+
+std::string generateShadowrocket(const std::vector<Proxy> &nodes,
+                                 extra_settings &ext, size_t max_output_bytes,
+                                 const subscription::ExportPlan &plan) {
   return proxyToSingleProfile(nodes, kShadowrocketSingleLinkProfile, ext,
-                              max_output_bytes);
+                              max_output_bytes, plan);
 }
 
 std::string proxyToSSSub(std::string base_conf, std::vector<Proxy> &nodes,
                          extra_settings &ext, size_t max_output_bytes) {
+  return generateSSSub(std::move(base_conf), nodes, ext, max_output_bytes,
+                       subscription::ExportPlan::unplanned());
+}
+
+std::string generateSSSub(std::string base_conf, std::vector<Proxy> &nodes,
+                          extra_settings &ext, size_t max_output_bytes,
+                          const subscription::ExportPlan &plan) {
   TargetGenerationStats &generation_stats = ext.target_generation_stats;
   generation_stats = TargetGenerationStats{};
   generation_stats.input_nodes = nodes.size();
@@ -745,7 +791,8 @@ std::string proxyToSSSub(std::string base_conf, std::vector<Proxy> &nodes,
 
   rapidjson::Value proxies(rapidjson::kArrayType);
   for (Proxy &x : nodes) {
-    TargetNodeGenerationTracker generation_tracker(generation_stats, x.Type);
+    const auto trace = plan.node(nodes, x);
+    TargetNodeGenerationTracker generation_tracker(generation_stats, x.Type, trace);
     std::string &remark = x.Remark;
     std::string &hostname = x.Hostname;
     std::string &password = x.Password;
@@ -763,8 +810,11 @@ std::string proxyToSSSub(std::string base_conf, std::vector<Proxy> &nodes,
     case ProxyType::ShadowsocksR:
       if (std::find(ss_ciphers.begin(), ss_ciphers.end(), method) ==
               ss_ciphers.end() ||
-          protocol != "origin" || obfs != "plain")
+          protocol != "origin" || obfs != "plain") {
+        trace.reject(protocol != "origin" || obfs != "plain"
+                         ? NodeReason::Options : NodeReason::Cipher);
         continue;
+      }
       break;
     default:
       continue;
@@ -788,7 +838,10 @@ std::string proxyToSSSub(std::string base_conf, std::vector<Proxy> &nodes,
             "plugin_opts",
             rapidjson::Value(pluginopts.c_str(), pluginopts.size()), alloc);
     proxies.PushBack(proxy, alloc);
-    generation_tracker.markEmitted();
+    if (x.Type == ProxyType::ShadowsocksR)
+      generation_tracker.markEmitted(NodeDecision::Equivalent, NodeReason::SsrToSs);
+    else
+      generation_tracker.markEmitted();
   }
   return proxies | SerializeObject(max_output_bytes);
 }
@@ -796,6 +849,13 @@ std::string proxyToSSSub(std::string base_conf, std::vector<Proxy> &nodes,
 std::string proxyToSSD(std::vector<Proxy> &nodes, std::string &group,
                        std::string &userinfo, extra_settings &ext,
                        size_t max_output_bytes) {
+  return generateSSD(nodes, group, userinfo, ext, max_output_bytes,
+                     subscription::ExportPlan::unplanned());
+}
+
+std::string generateSSD(std::vector<Proxy> &nodes, std::string &group,
+                        std::string &userinfo, extra_settings &ext,
+                        size_t max_output_bytes, const subscription::ExportPlan &plan) {
   TargetGenerationStats &generation_stats = ext.target_generation_stats;
   generation_stats = TargetGenerationStats{};
   generation_stats.input_nodes = nodes.size();
@@ -841,7 +901,8 @@ std::string proxyToSSD(std::vector<Proxy> &nodes, std::string &group,
   writer.StartArray();
 
   for (Proxy &x : nodes) {
-    TargetNodeGenerationTracker generation_tracker(generation_stats, x.Type);
+    const auto trace = plan.node(nodes, x);
+    TargetNodeGenerationTracker generation_tracker(generation_stats, x.Type, trace);
     std::string &hostname = x.Hostname, &password = x.Password,
                 &method = x.EncryptMethod, &plugin = x.Plugin,
                 &pluginopts = x.PluginOption, &protocol = x.Protocol,
@@ -889,14 +950,20 @@ std::string proxyToSSD(std::vector<Proxy> &nodes, std::string &group,
         writer.Int(index);
         writer.EndObject();
         break;
-      } else
+      } else {
+        trace.reject(protocol != "origin" || obfs != "plain"
+                         ? NodeReason::Options : NodeReason::Cipher);
         continue;
+      }
     default:
       continue;
     }
     // Keep IDs contiguous when unsupported entries are skipped.
     index++;
-    generation_tracker.markEmitted();
+    if (x.Type == ProxyType::ShadowsocksR)
+      generation_tracker.markEmitted(NodeDecision::Equivalent, NodeReason::SsrToSs);
+    else
+      generation_tracker.markEmitted();
   }
   writer.EndArray();
   writer.EndObject();

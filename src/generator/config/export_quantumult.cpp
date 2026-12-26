@@ -216,7 +216,8 @@ static void populateQuanConfig(
   ini.set_current_section("SERVER");
   ini.erase_section();
   for (Proxy &x : nodes) {
-    TargetNodeGenerationTracker generation_tracker(generation_stats, x.Type);
+    const auto trace = group_plan.node(nodes, x);
+    TargetNodeGenerationTracker generation_tracker(generation_stats, x.Type, trace);
     prepareRemark(x, used_remarks, ext.append_proxy_type);
 
     std::string &hostname = x.Hostname, &method = x.EncryptMethod,
@@ -328,7 +329,24 @@ static void populateQuanConfig(
     used_remarks.emplace(x.Remark);
     if (!ext.nodelist && !group_plan.entries().empty())
       nodelist.emplace_back(x);
-    generation_tracker.markEmitted();
+    if (trace && !ext.skip_cert_verify.is_undef()) {
+      const bool has_certificate = tlssecure &&
+          (x.Type == ProxyType::VMess || x.Type == ProxyType::HTTP ||
+           x.Type == ProxyType::HTTPS || x.Type == ProxyType::SOCKS5);
+      trace.field(NodeField::Scv, has_certificate ? NodeFieldAction::Translated
+                                                 : NodeFieldAction::Unsupported);
+    }
+    if (x.Type == ProxyType::VMess && !transproto.empty() &&
+        transproto != "ws" && transproto != "tcp") {
+      trace.field(NodeField::Transport, NodeFieldAction::Omitted);
+      generation_tracker.markEmitted(NodeDecision::Approximate, NodeReason::TransportOmitted);
+    } else if (!ext.nodelist && x.Type == ProxyType::Shadowsocks &&
+               !plugin.empty() && (plugin != "obfs-local" || pluginopts.empty())) {
+      trace.field(NodeField::Plugin, NodeFieldAction::Omitted);
+      generation_tracker.markEmitted(NodeDecision::Approximate, NodeReason::PluginOmitted);
+    } else {
+      generation_tracker.markEmitted();
+    }
   }
 
   if (ext.nodelist)
@@ -701,15 +719,18 @@ static void populateQuanXConfig(
   ini.set_current_section("server_local");
   ini.erase_section();
   for (Proxy &x : nodes) {
-    TargetNodeGenerationTracker generation_tracker(generation_stats, x.Type);
+    const auto trace = group_plan.node(nodes, x);
+    TargetNodeGenerationTracker generation_tracker(generation_stats, x.Type, trace);
     prepareRemark(x, used_remarks, ext.append_proxy_type);
 
     // server_local uses the prepared name as an unquoted tag. Validate
     // it after adding any type prefix and disambiguating duplicate names.
     if (x.Port == 0 || x.Hostname.empty() || x.Remark.empty() ||
         !quanxProxyScalarIsSafe(x.Hostname) ||
-        !quanxProxyScalarIsSafe(x.Remark))
+        !quanxProxyScalarIsSafe(x.Remark)) {
+      trace.reject(NodeReason::Endpoint);
       continue;
+    }
 
     std::string &hostname = x.Hostname, &method = x.EncryptMethod,
                 &id = x.UserId, &transproto = x.TransferProtocol,
@@ -762,15 +783,22 @@ static void populateQuanXConfig(
           !quanxProxyScalarIsSafe(quanx_method) ||
           !quanxProxyScalarIsSafe(id) ||
           !quanxSupportsPlainXrayOptions(x) ||
-          !quanxSupportsVmessOrVlessTls(x, reality))
+          !quanxSupportsVmessOrVlessTls(x, reality)) {
+        trace.reject(NodeReason::Options);
         continue;
+      }
       proxyStr = "vmess = " + endpoint + ", method=" + quanx_method +
                  ", password=" + id;
       if (x.AlterId != 0)
         proxyStr += ", aead=false";
-      if (!appendQuanXXrayTransport(x, reality, tls_active, proxyStr) ||
-          !append_xray_security(reality, tls_active))
+      if (!appendQuanXXrayTransport(x, reality, tls_active, proxyStr)) {
+        trace.reject(NodeReason::Transport);
         continue;
+      }
+      if (!append_xray_security(reality, tls_active)) {
+        trace.reject(NodeReason::Tls);
+        continue;
+      }
       break;
     }
     case ProxyType::VLESS: {
@@ -778,22 +806,40 @@ static void populateQuanXConfig(
       const bool tls_active = reality || tlssecure;
       const bool vision = x.Flow == "xtls-rprx-vision";
       if (id.empty() || !quanxProxyScalarIsSafe(id) ||
-          !quanxPlainXrayTransportIsSafe(x))
+          !quanxPlainXrayTransportIsSafe(x)) {
+        trace.reject(NodeReason::Options);
         continue;
-      if ((!x.Encryption.empty() && x.Encryption != "none") ||
-          (!x.PacketEncoding.empty() && x.PacketEncoding != "none"))
+      }
+      if (!x.Encryption.empty() && x.Encryption != "none") {
+        trace.reject(NodeReason::Cipher);
         continue;
-      if (!x.Flow.empty() && !vision)
+      }
+      if (!x.PacketEncoding.empty() && x.PacketEncoding != "none") {
+        trace.reject(NodeReason::Packet);
         continue;
-      if (vision && (!reality || transproto != "tcp" || x.FakeType == "http"))
+      }
+      if (!x.Flow.empty() && !vision) {
+        trace.reject(NodeReason::Flow);
         continue;
-      if (!quanxSupportsVmessOrVlessTls(x, reality))
+      }
+      if (vision && (!reality || transproto != "tcp" || x.FakeType == "http")) {
+        trace.reject(NodeReason::Flow);
         continue;
+      }
+      if (!quanxSupportsVmessOrVlessTls(x, reality)) {
+        trace.reject(NodeReason::Tls);
+        continue;
+      }
       proxyStr =
           "vless = " + endpoint + ", method=none, password=" + id;
-      if (!appendQuanXXrayTransport(x, reality, tls_active, proxyStr) ||
-          !append_xray_security(reality, tls_active, vision))
+      if (!appendQuanXXrayTransport(x, reality, tls_active, proxyStr)) {
+        trace.reject(NodeReason::Transport);
         continue;
+      }
+      if (!append_xray_security(reality, tls_active, vision)) {
+        trace.reject(NodeReason::Tls);
+        continue;
+      }
       break;
     }
     case ProxyType::Shadowsocks:
@@ -810,6 +856,7 @@ static void populateQuanXConfig(
           appendQuanXV2rayPlugin(x, tls13, proxyStr);
           break;
         default:
+          trace.reject(NodeReason::Plugin);
           continue;
         }
       }
@@ -844,39 +891,60 @@ static void populateQuanXConfig(
       const bool tls_active = reality || tlssecure;
       if (!tls_active || password.empty() ||
           !quanxProxyScalarIsSafe(password) ||
-          !quanxSupportsPlainXrayOptions(x))
+          !quanxSupportsPlainXrayOptions(x)) {
+        trace.reject(NodeReason::Options);
         continue;
+      }
       if ((!x.FakeType.empty() && x.FakeType != "none") ||
-          (transproto != "tcp" && transproto != "ws"))
+          (transproto != "tcp" && transproto != "ws")) {
+        trace.reject(NodeReason::Transport);
         continue;
+      }
       if ((!x.TLSStr.empty() && x.TLSStr != "tls" && x.TLSStr != "reality") ||
-          (!x.ShortId.empty() && !reality))
+          (!x.ShortId.empty() && !reality)) {
+        trace.reject(NodeReason::Tls);
         continue;
+      }
       proxyStr = "trojan = " + endpoint + ", password=" + password;
-      if (!appendQuanXTrojanTransport(x, reality, proxyStr) ||
-          !append_xray_security(reality, tls_active))
+      if (!appendQuanXTrojanTransport(x, reality, proxyStr)) {
+        trace.reject(NodeReason::Transport);
         continue;
+      }
+      if (!append_xray_security(reality, tls_active)) {
+        trace.reject(NodeReason::Tls);
+        continue;
+      }
       break;
     }
     case ProxyType::AnyTLS: {
       const bool reality = x.TLSStr == "reality" || !x.PublicKey.empty();
       if (password.empty() || !quanxProxyScalarIsSafe(password) ||
-          !quanxSupportsPlainXrayOptions(x))
+          !quanxSupportsPlainXrayOptions(x)) {
+        trace.reject(NodeReason::Options);
         continue;
+      }
       if ((!transproto.empty() && transproto != "tcp") ||
-          (!x.FakeType.empty() && x.FakeType != "none") || !x.Path.empty())
+          (!x.FakeType.empty() && x.FakeType != "none") || !x.Path.empty()) {
+        trace.reject(NodeReason::Transport);
         continue;
+      }
       if ((!x.TLSStr.empty() && x.TLSStr != "tls" && x.TLSStr != "reality") ||
-          !quanxProxyScalarIsSafe(x.ServerName))
+          !quanxProxyScalarIsSafe(x.ServerName)) {
+        trace.reject(NodeReason::Tls);
         continue;
-      if ((!x.ShortId.empty() && !reality) || (reality && x.ServerName.empty()))
+      }
+      if ((!x.ShortId.empty() && !reality) || (reality && x.ServerName.empty())) {
+        trace.reject(NodeReason::Tls);
         continue;
+      }
       proxyStr =
           "anytls = " + endpoint + ", password=" + password + ", over-tls=true";
       if (!x.ServerName.empty())
         proxyStr += ", tls-host=" + x.ServerName;
-      if (!append_xray_security(reality, true))
+      if (!append_xray_security(reality, true)) {
+        trace.reject(NodeReason::Tls);
         continue;
+      }
       break;
     }
     case ProxyType::SOCKS5:
@@ -910,6 +978,14 @@ static void populateQuanXConfig(
     used_remarks.emplace(x.Remark);
     if (!ext.nodelist && !group_plan.entries().empty())
       nodelist.emplace_back(x);
+    if (trace) {
+      if (force_disable_tfo)
+        trace.field(NodeField::Tfo, NodeFieldAction::Fixed);
+      else
+        trace.option(NodeField::Tfo, ext.tfo, x.TCPFastOpen);
+      trace.option(NodeField::Udp, ext.udp, x.UDP);
+      trace.option(NodeField::Scv, ext.skip_cert_verify, x.AllowInsecure, emit_tls_verification);
+    }
     generation_tracker.markEmitted();
   }
 

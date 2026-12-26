@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "policy/source.h"
+#include "policy/node_outcome.h"
 
 namespace subscription {
 
@@ -35,8 +36,21 @@ struct RuleOutcome {
   bool expanded = false;
   bool direct = false;
   bool managed = false;
+  bool limited = false;
+  bool empty_source = false;
+  bool unsupported_format = false;
+  bool option_omitted = false;
+  size_t filtered_count = 0;
+
+  bool emitted() const { return inline_rule || expanded || direct || managed; }
 };
 using RuleOutcomes = std::vector<RuleOutcome>;
+
+inline void markRuleLimit(RuleOutcomes *outcomes, size_t first) {
+  if (outcomes)
+    for (size_t i = first; i < outcomes->size(); ++i)
+      (*outcomes)[i].limited = true;
+}
 
 // Count canonical mappings only. Provider overrides describe resources,
 // whose node values are not visible to the converter.
@@ -57,11 +71,15 @@ struct MihomoOptionOutcomes {
   NodeOptionOutcome tfo;
 };
 
+inline constexpr size_t kNodeDetailLimit = 256;
+
 struct PolicyOutcomes {
+  size_t node_count = 0;
   std::vector<SourceOutcome> sources;
   std::vector<GroupOutcome> groups;
   RuleOutcomes rules;
   MihomoOptionOutcomes mihomo;
+  std::vector<NodeOutcome> nodes;
 
   // Only the source array exists while the owner is waiting for inputs.
   uint64_t inputBytes() const noexcept {

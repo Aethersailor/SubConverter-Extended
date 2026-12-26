@@ -9,6 +9,7 @@
 #include <yaml-cpp/yaml.h>
 
 #include "parser/config/proxy.h"
+#include "policy/node_outcome.h"
 
 namespace subscription {
 struct MihomoOptionOutcomes;
@@ -29,6 +30,9 @@ YAML::Node buildCanonicalClashProxy(const Proxy &proxy,
 
 YAML::Node buildPlannedClashProxy(const Proxy &proxy, const ClashProxyOverlay &overlay,
                                   subscription::MihomoOptionOutcomes *outcomes);
+YAML::Node buildTracedClashProxy(const Proxy &proxy, const ClashProxyOverlay &overlay,
+                                 subscription::MihomoOptionOutcomes *outcomes,
+                                 subscription::NodeTrace trace);
 
 // Preserve string scalars that YAML readers would otherwise resolve as other types.
 YAML::Node buildYamlString(const std::string &value);

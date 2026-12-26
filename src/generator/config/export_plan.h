@@ -14,6 +14,24 @@ public:
       : groups_(groups), outcomes_(outcomes) {}
   ExportPlan(GroupPlan &&, PolicyOutcomes * = nullptr) = delete;
 
+  static ExportPlan unplanned() {
+    static const GroupPlan empty;
+    return ExportPlan(empty);
+  }
+
+  NodeTrace node(const std::vector<Proxy> &input, const Proxy &item) const {
+    if (!outcomes_ || outcomes_->nodes.empty())
+      return {};
+    // Exporters visit the input vector in place. Filtering and expansion
+    // (including multi-peer output) must not renumber later entries.
+    const auto index = static_cast<size_t>(&item - input.data());
+    if (index >= outcomes_->nodes.size())
+      return {};
+    auto &slot = outcomes_->nodes[index];
+    slot = NodeOutcome{item.Type};
+    return NodeTrace(slot);
+  }
+
   const ProxyGroupConfigs &configs() const { return groups_.configs(); }
   const std::vector<PlannedGroup> &entries() const { return groups_.entries(); }
   bool structured() const { return groups_.structured(); }

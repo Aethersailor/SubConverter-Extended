@@ -215,17 +215,25 @@ static bool appendSurgeVlessTransport(const Proxy &node, std::string &policy) {
   return appendSurgeVlessOption(policy, ws ? "ws-headers" : "xhttp-headers", join(headers, "|"));
 }
 
-static bool surgeVlessPolicy(const Proxy &node, tribool insecure, std::string &policy) {
-  if (!node.VlessSurgeCompatible || !surgeVlessSupportsTransport(node) ||
-      node.Hostname.empty() || !node.Port || node.UserId.empty() ||
-      (node.UserId.size() > 30 && !isV2RayProfileUuid(node.UserId)) ||
+static bool surgeVlessPolicy(const Proxy &node, tribool insecure, std::string &policy,
+                             NodeTrace trace) {
+  if (!node.VlessSurgeCompatible)
+    return trace.reject(NodeReason::Options);
+  if (!surgeVlessSupportsTransport(node))
+    return trace.reject(NodeReason::Transport);
+  if (node.Hostname.empty() || !node.Port || node.UserId.empty())
+    return trace.reject(NodeReason::Missing);
+  if ((node.UserId.size() > 30 && !isV2RayProfileUuid(node.UserId)) ||
       !surgeVlessScalar(node.Hostname) || !surgeVlessScalar(node.UserId) ||
       !surgeVlessScalar(node.UnderlyingProxy))
-    return false;
+    return trace.reject(NodeReason::Scalar);
   policy = "vless, " + node.Hostname + ", " + std::to_string(node.Port) +
            ", username=" + node.UserId;
-  return appendSurgeVlessSecurity(node, insecure, policy) &&
-         appendSurgeVlessTransport(node, policy);
+  if (!appendSurgeVlessSecurity(node, insecure, policy))
+    return trace.reject(NodeReason::Options);
+  if (!appendSurgeVlessTransport(node, policy))
+    return trace.reject(NodeReason::Transport);
+  return true;
 }
 
 static bool appendSurgeShadowsocksPlugin(const Proxy &x, std::string &proxy) {
@@ -444,6 +452,7 @@ std::string generateSurgeConfig(
   ini.set("{NONAME}", "DIRECT = direct");
 
   for (Proxy &x : nodes) {
+    const auto trace = group_plan.node(nodes, x);
     bool supported = true;
     if (ext.append_proxy_type) {
       std::string type = getProxyTypeName(x.Type);
@@ -455,11 +464,13 @@ std::string generateSurgeConfig(
     if (x.Type == ProxyType::VLESS && (x.Remark.empty() ||
         x.Remark.find_first_of("\"\r\n") != std::string::npos ||
         x.Remark.front() == '#' || x.Remark.front() == ';')) {
+      trace.reject(NodeReason::Name);
       generation_stats.unsupported_by_type[x.Type]++;
       continue;
     }
     processRemark(x.Remark, used_remarks);
     if (!subscription::surgeVersionSupports(surge_ver, x.Type)) {
+      trace.reject(surfboard ? NodeReason::Protocol : NodeReason::Version);
       generation_stats.unsupported_by_type[x.Type]++;
       continue;
     }
@@ -487,7 +498,7 @@ std::string generateSurgeConfig(
           !surgeProxyScalarIsSafe(hostname) ||
           !surgeProxyScalarIsSafe(method) ||
           !surgeProxyScalarIsSafe(password)) {
-        supported = false;
+        supported = trace.reject(NodeReason::Scalar);
         break;
       }
       if (surge_ver >= 3 || surfboard) {
@@ -501,9 +512,11 @@ std::string generateSurgeConfig(
             "https://github.com/pobizhe/SSEncrypt/raw/master/SSEncrypt.module";
       }
       supported = appendSurgeShadowsocksPlugin(x, proxy);
+      if (!supported)
+        trace.reject(NodeReason::Plugin);
       break;
     case ProxyType::VLESS:
-      supported = surgeVlessPolicy(x, scv, proxy);
+      supported = surgeVlessPolicy(x, scv, proxy, trace);
       break;
     case ProxyType::VMess:
       proxy = "vmess, " + hostname + ", " + port + ", username=" + id +
@@ -518,7 +531,7 @@ std::string generateSurgeConfig(
         appendSurgeVMessWebSocket(x, proxy);
         break;
       default:
-        supported = false;
+        supported = trace.reject(NodeReason::Transport);
         break;
       }
       if (!scv.is_undef())
@@ -526,7 +539,7 @@ std::string generateSurgeConfig(
       break;
     case ProxyType::ShadowsocksR:
       if (ext.surge_ssr_path.empty()) {
-        supported = false;
+        supported = trace.reject(NodeReason::ExternalMissing);
         break;
       }
       proxy = "external, exec=\"" + ext.surge_ssr_path + "\", args=\"";
@@ -592,9 +605,13 @@ std::string generateSurgeConfig(
       break;
     case ProxyType::Snell:
       supported = surgeSnellPolicy(x, port, proxy);
+      if (!supported)
+        trace.reject(NodeReason::Options);
       break;
     case ProxyType::Hysteria2:
       supported = surgeHysteria2Policy(x, port, scv, proxy);
+      if (!supported)
+        trace.reject(NodeReason::Options);
       break;
     case ProxyType::TUIC:
       if (x.token.empty() ||
@@ -602,7 +619,7 @@ std::string generateSurgeConfig(
           !surgeProxyScalarIsSafe(x.token) ||
           !surgeProxyScalarIsSafe(x.ServerName) ||
           !surgeProxyScalarIsSafe(x.Alpn)) {
-        supported = false;
+        supported = trace.reject(x.token.empty() ? NodeReason::Missing : NodeReason::Scalar);
         break;
       }
       proxy = "tuic, " + hostname + ", " + port + ", token=" + x.token;
@@ -622,7 +639,7 @@ std::string generateSurgeConfig(
           !surgeProxyScalarIsSafe(x.ServerName) ||
           (!x.AlpnList.empty() &&
            !surgeProxyScalarIsSafe(x.AlpnList.front()))) {
-        supported = false;
+        supported = trace.reject(NodeReason::Scalar);
         break;
       }
       proxy = "anytls, " + hostname + ", " + port + ", password=" +
@@ -636,7 +653,7 @@ std::string generateSurgeConfig(
       break;
     case ProxyType::WireGuard: {
       if (!wireGuardStructuredConfigIsSafe(x)) {
-        supported = false;
+        supported = trace.reject(NodeReason::WireGuard);
         break;
       }
       const std::string section = randomStr(5);
@@ -674,6 +691,27 @@ std::string generateSurgeConfig(
     }
     used_remarks.emplace(x.Remark);
     generation_stats.emitted_nodes++;
+    if (trace) {
+      trace.option(NodeField::Tfo, ext.tfo, x.TCPFastOpen);
+      trace.option(NodeField::Udp, ext.udp, x.UDP, x.Type != ProxyType::AnyTLS);
+      trace.option(NodeField::Scv, ext.skip_cert_verify, x.AllowInsecure,
+                   x.Type != ProxyType::Shadowsocks && x.Type != ProxyType::ShadowsocksR &&
+                   x.Type != ProxyType::Snell && x.Type != ProxyType::WireGuard &&
+                   (x.Type != ProxyType::VLESS || (x.PublicKey.empty() && x.TLSSecure)));
+      if ((x.Type == ProxyType::AnyTLS && x.AlpnList.size() > 1) ||
+          ((x.Type == ProxyType::TUIC || x.Type == ProxyType::Hysteria2) &&
+           x.Alpn.find(',') != std::string::npos)) {
+        trace.field(NodeField::Alpn, NodeFieldAction::Limited);
+        trace.emit(NodeDecision::Approximate, NodeReason::LimitedAlpn);
+      } else if (x.Type == ProxyType::Trojan && !transproto.empty() && transproto != "tcp") {
+        trace.field(NodeField::Transport, NodeFieldAction::Omitted);
+        trace.emit(NodeDecision::Approximate, NodeReason::TransportOmitted);
+      } else if (x.Type == ProxyType::ShadowsocksR) {
+        trace.emit(NodeDecision::Equivalent, NodeReason::External);
+      } else {
+        trace.emit();
+      }
+    }
   }
 
   if (ext.nodelist)

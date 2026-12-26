@@ -446,10 +446,8 @@ static std::string parseSubRequestArguments(Request &request,
 static std::string buildEffectiveSubPolicy(Request &request,
                                            Response &response,
                                            const Settings &settings,
-                                           RuleConversionStats *rule_stats,
                                            ParsedSubRequest &parsed,
                                            EffectiveSubPolicy &policy) {
-  policy.execution().rule_stats = rule_stats;
   if (parsed.include_remark == "(.*)*" || parsed.exclude_remark == "(.*)*") {
     response.status_code = 400;
     return "Invalid request: include or exclude filter is not allowed.\n"
@@ -513,13 +511,12 @@ static std::string buildEffectiveSubPolicy(Request &request,
 
 std::string prepareConversionRequest(Request &request, Response &response,
                                      const Settings &settings,
-                                     RuleConversionStats *rule_stats,
                                      ParsedSubRequest &parsed,
                                      EffectiveSubPolicy &policy) {
   std::string error = parseSubRequestArguments(request, response, settings, parsed);
   if (!error.empty())
     return error;
-  return buildEffectiveSubPolicy(request, response, settings, rule_stats, parsed,
+  return buildEffectiveSubPolicy(request, response, settings, parsed,
                                  policy);
 }
 
