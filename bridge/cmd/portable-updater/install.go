@@ -83,6 +83,9 @@ func (u *updater) apply() (int, error) {
 	if candidate.Version != metadata.Version || candidate.Revision != metadata.Revision || candidate.BuildDate != metadata.BuildDate {
 		return 1, errors.New("candidate BUILD-INFO.json does not match the selected stable Release manifest")
 	}
+	if err := preserveLocalResources(u.root, current, candidateRoot, candidate, nil); err != nil {
+		return 1, fmt.Errorf("preserve portable resources: %w", err)
+	}
 	if err := u.preserveMutableFiles(u.root, candidateRoot); err != nil {
 		return 1, fmt.Errorf("preserve portable user data: %w", err)
 	}
@@ -196,6 +199,9 @@ func (u *updater) rollback() (int, error) {
 		if info, err := os.Lstat(dir); err != nil || !info.IsDir() {
 			return 1, fmt.Errorf("rollback requires a real directory: %s", dir)
 		}
+	}
+	if err := preserveLocalResources(u.root, current, rollbackRoot, rollbackInfo, u.rollbackResourceBackup()); err != nil {
+		return 1, fmt.Errorf("preserve resources during rollback: %w", err)
 	}
 	if err := u.preserveMutableFiles(u.root, rollbackRoot); err != nil {
 		return 1, err

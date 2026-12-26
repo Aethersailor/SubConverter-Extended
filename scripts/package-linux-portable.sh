@@ -30,7 +30,7 @@ mkdir -p "${PACKAGE_DIR}"
 
 install -m755 subconverter "${PACKAGE_DIR}/subconverter"
 install -m755 subconverter-update "${PACKAGE_DIR}/subconverter-update"
-python3 "${SCRIPT_DIR}/ci/stage_base.py" "${PACKAGE_DIR}/base"
+python3 "${SCRIPT_DIR}/ci/stage_base.py" "${PACKAGE_DIR}/base" --portable
 
 copy_dir_contents runtime-libs
 copy_dir_contents runtime-root

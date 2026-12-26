@@ -41,7 +41,7 @@ function Invoke-PackagePython {
   }
   if ($LASTEXITCODE -ne 0) { throw "Package preparation failed: $($args[0])" }
 }
-Invoke-PackagePython "scripts/ci/stage_base.py" (Join-Path $PackageDir "base")
+Invoke-PackagePython "scripts/ci/stage_base.py" (Join-Path $PackageDir "base") "--portable"
 
 $IdentityArgs = @(
   "scripts/ci/write_build_info.py",

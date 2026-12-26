@@ -23,6 +23,7 @@
 #include "handler/dashboard_page.h"
 #include "handler/inspect_page.h"
 #include "handler/policy_analysis.h"
+#include "handler/portable_migration.h"
 #include "handler/interfaces.h"
 #include "handler/multithread.h"
 #include "handler/settings.h"
@@ -229,6 +230,13 @@ void signal_handler(int sig) {
   }
 }
 
+// Portable validation starts a short-lived copy with the user's preferences.
+// It must not run scheduled jobs or count as a real service startup.
+static bool validatingPortableUpdate() {
+  static const bool validating = getEnv("SUBCONVERTER_UPDATE_VALIDATION") == "1";
+  return validating;
+}
+
 void cron_tick_caller() {
   const std::sig_atomic_t signal = pendingShutdownSignal;
   if (signal != 0) {
@@ -241,7 +249,8 @@ void cron_tick_caller() {
     webServer.stop_web_server();
     return;
   }
-  cron_tick();
+  if (!validatingPortableUpdate())
+    cron_tick();
 }
 
 void begin_runtime_shutdown();
@@ -342,6 +351,8 @@ int main(int argc, char *argv[]) {
   std::string prgpath = argv[0];
   setcd(prgpath); // first switch to program directory
 #endif            // _DEBUG
+  if (!preparePortableMigration())
+    return 1;
   const PreferenceFileSelection default_preference =
       prepareDefaultPreferenceFile();
   global.prefPath = default_preference.path;
@@ -418,9 +429,11 @@ int main(int argc, char *argv[]) {
     return 1;
   if (!commitRuntimeCoordinator())
     return 1;
-  statistics::initialize();
-  if (!policy_generator && !global.updateRulesetOnRequest)
-    refreshRulesets(global.customRulesets, global.rulesetsContent);
+  if (!validatingPortableUpdate()) {
+    statistics::initialize();
+    if (!policy_generator && !global.updateRulesetOnRequest)
+      refreshRulesets(global.customRulesets, global.rulesetsContent);
+  }
   startResourceControlRuntime();
 
   publishSettingsSnapshot(std::make_shared<const Settings>(global));

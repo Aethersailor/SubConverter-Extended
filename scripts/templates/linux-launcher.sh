@@ -22,6 +22,12 @@ if [ "$CONFIG_MODE" = "portable" ]; then
     export SUBCONVERTER_RUNTIME_STATE_FILE
   fi
 
+  # A v1 updater validates the exchanged package using this launcher before
+  # deciding whether to keep it. Restore local inputs before reading pref.
+  if [ "${SUBCONVERTER_UPDATE_VALIDATION:-0}" = "1" ] && [ -f "$UPDATE_STATE_DIR/pending.json" ]; then
+    "$ROOT/subconverter-update" migrate-resources
+  fi
+
   if [ "${SUBCONVERTER_UPDATE_VALIDATION:-0}" != "1" ] && \
      [ -x "$ROOT/subconverter-update" ]; then
     recover_update() {

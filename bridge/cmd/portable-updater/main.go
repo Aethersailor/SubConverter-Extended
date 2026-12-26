@@ -379,6 +379,15 @@ func usage() {
 }
 
 func main() {
+	// Only the validation child of a running updater uses this operation.
+	// The parent owns the update lock and will undo the swap on failure.
+	if len(os.Args) == 2 && os.Args[1] == "migrate-resources" {
+		if err := migrateExchangedResources(); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
 	u, err := newUpdater()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)

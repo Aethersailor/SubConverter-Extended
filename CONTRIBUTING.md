@@ -7,7 +7,7 @@ SubConverter-Extended 接受缺陷修复、兼容性改进、文档修正和可�
 - `dev` 是默认分支，用于 v1.x 维护。通用修复和依赖更新先合入 `dev`，再从 `dev` 同步到 `v2`。
 - `v2` 用于统一策略模型及其专属功能。相关 PR 以 `v2` 为目标，正式合流前保持两个版本独立。
 - 两条开发分支分别构建 Docker Hub 和 GHCR 上的 `:dev` 与 `:v2` 镜像，均为 Linux amd64。依赖刷新和生成文件自动回写只在 `dev` 执行。
-- `master` 用于正式 Release。`dev` 上的 `Prepare Formal Release` 工作流在打版本标签时更新 `master`。
+- `master` 用于正式 Release。从对应的开发分支运行 `Prepare Formal Release`。准备 v2 时必须选 `v2`，旧 `dev` 工作流不会因填写 v2 版本号而切换源码。两个分支共用正式发布渠道，切换后停止从旧分支推进 `master` 和 `latest`。如需仅构建候选包，使用带 `package_version` 的手动构建，详见[版本与制品说明](.github/RELEASE_IDENTITY.md)。
 - README 和配图只在 `dev` 维护。README、Wiki 和 Docker Hub 说明面向用户，描述当前正式 Release 和与之对应的 Docker `latest`。尚未发布的行为只应出现在贡献说明、代码注释或内部开发文档中。
 
 ## 开发版 HTTP 服务迁移
@@ -147,6 +147,8 @@ subconverter --gen-policy --offline -f /absolute/path/to/pref.ini --artifact per
 
 原有部署继续使用同一份偏好、模板和持久化路径。用户保持原订阅链接，继续使用 `/sub` 或原有别名，命令行仍可使用 `-g`。使用新策略功能才需显式切换到新版入口。已有同名别名优先。如果静态目录中已存在 `v2/sub` 文件或 `v2/editor` 目录，原有 GET、HEAD 和目录跳转也会保留。
 
+便携版请直接使用 v1.16.1 自带的更新器演练首跳。检查偏好目录下新增和改写的本地模板、规则、脚本与静态文件，同时确认未改动的出厂文件随新包更新。保持包内的 `BASE-RESOURCES.json` 完整。迁移边界与冲突备份见 [Linux 更新说明](scripts/templates/portable-update-readme.txt)及 [Windows 更新说明](scripts/templates/portable-update-readme-windows.txt)。验证进程不会运行定时任务、预拉取规则或增加统计启动次数，正常服务仍按原偏好运行。
+
 验证升级时，在隔离副本上保留环境变量、挂载、认证设置及统计目录。分别用原镜像、候选镜像、原镜像启动，核对健康状态、订阅响应、托管更新地址、偏好文件校验值、统计首次启动时间和累计数。避免两个实例同时写入同一份统计数据。记录各镜像的不可变摘要以供回退。新版入口仅在运行新版后端时可用。
 
 ## SCE Policy 开发版验证
@@ -178,6 +180,8 @@ curl --get 'http://127.0.0.1:25500/v2/sub' \
 各项的 `decision` 使用 `native`（原生）、`server-side`（服务端处理）、`equivalent`（等效表达）、`approximate`（存在差异）和 `unsupported`（无法按要求表达）。未参与该次转换的项可以没有此字段。实际保留、跳过、回退或报错仍取决于执行结果和兼容策略。
 
 节点的 `protocol`、`action`、`reason` 与 `fields` 说明协议、生成结果和已知的参数调整。Surge 的 `minimum_version` 取自生成器的版本判断，达到门槛后仍需符合传输方式和参数限制。规则的 `filtered_count` 记录导出阶段明确跳过的规则行数，`limited` 表示达到数量上限后仍有来源或规则待处理。两者不统计上游解析前已丢弃的内容。没有实际写出的来源可通过 `reason` 区分数量上限、空内容、格式不支持及其他情况。
+
+仅在新版实转诊断中，显式请求 `tls13` 后可按实际写入数区分全部、部分或未生效，统计覆盖全部生成节点。单个规则来源可能同时遭遇过滤和选项损失，`omitted_options` 会单独列出被忽略的 `no-resolve`。HTTP 预检沿用实例的默认插入开关；如实际请求覆盖此开关，结果可能不同。
 
 `local_members` 包含组引用和内置动作，按移除空组引用后、自动兜底前的结果统计。`remote_references` 是客户端引用的资源数。若组有远程引用，`membership` 为 `dynamic` 或 `mixed`，实际节点数要等客户端更新后才能确定。
 
@@ -232,7 +236,7 @@ overrides:
 | `unsupported-group` | `error` | `skip` 可跳过无法导出的组。若产生悬空引用或没有剩余组，仍返回错误。 |
 | `unsupported-node` | `skip` | `error` 在后端检测到来源解析失败或生成器过滤节点时拒绝生成。客户端自行下载的节点无法由后端逐个验证。 |
 | `empty-group` | `fallback` | `error` 在实际导出的组没有成员和远程引用时拒绝生成。显式指定的 `DIRECT`、有效的组引用和客户端管理的远程资源都算成员。仅输出节点时不检查组。 |
-| `approximate-mapping` | `warn` | `error` 拒绝已知的组类型替换和探测选项损失。实际成员数量及运行时策略仍取决于目标客户端。 |
+| `approximate-mapping` | `warn` | `error` 拒绝已知的组类型替换和探测选项损失。因实际成员筛选而发生的单成员折叠还会在写文件或上传前复核。 |
 | `server-side-subscription` | `allow` | `deny` 禁止后端下载节点订阅及导入来源列表。直链和内联数据可在本地解析，客户端仍可更新原生资源。此项不限制正常的策略文档、基础模板和规则下载。 |
 
 示例选择了 `deny`。切换到需要后端下载订阅的目标时，使用直链或明确调整该选项。即使启用 `deny`，转换服务依然能看到请求中的订阅地址，请仅使用可信实例。
