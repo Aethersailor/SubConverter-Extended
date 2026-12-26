@@ -311,7 +311,9 @@ uint64_t forceMaxGenerationWorkingEstimate(
     const std::vector<Proxy> &nodes,
     const GroupPlan &group_plan,
     const std::vector<RulesetContent> &rulesets,
-    const std::string *base_content, bool nodelist) noexcept {
+    const std::string *base_content, bool nodelist,
+    uint64_t &included_group_bytes) noexcept {
+  included_group_bytes = 0;
   // Saturate on overflow. Wrapping would make an oversized conversion
   // appear cheap enough to admit under the force_max memory budget.
   uint64_t total = UINT64_C(64) * 1024;
@@ -437,6 +439,7 @@ uint64_t forceMaxGenerationWorkingEstimate(
       return UINT64_MAX;
   }
 
+  const uint64_t before_groups = total;
   const auto &groups = group_plan.configs();
   for (const ProxyGroupConfig &group : groups) {
     uint64_t bytes = sizeof(ProxyGroupConfig);
@@ -447,6 +450,12 @@ uint64_t forceMaxGenerationWorkingEstimate(
     if (!add(scaled(bytes, 8)) || !add(2048))
       return UINT64_MAX;
   }
+
+  // The legacy 8x allowance covers both group input and generation. Count
+  // the immutable copy and parsed selectors within it, leaving at least
+  // half the allowance for rendering. Larger plans pay the excess in full.
+  if (!group_plan.structured())
+    included_group_bytes = std::min(group_plan.retainedBytes(), (total - before_groups) / 2);
 
   // Structured members bypass Proxies. Budget their generated references
   // separately from the immutable input retained across suspensions.

@@ -129,13 +129,16 @@ GroupPlanResult planDocumentGroups(const std::shared_ptr<const PolicyDocument> &
 namespace {
 
 uint64_t groupBytes(const ProxyGroupConfigs &groups) {
+  auto storage = [](const std::string &text) {
+    return text.capacity() > std::string().capacity() ? text.capacity() + 1 : 0;
+  };
   uint64_t bytes = groups.size() * sizeof(ProxyGroupConfig);
   for (const auto &group : groups) {
-    bytes += group.Name.capacity() + group.Url.capacity();
+    bytes += storage(group.Name) + storage(group.Url);
     for (const auto *values : {&group.Proxies, &group.UsingProvider}) {
       bytes += values->size() * sizeof(std::string);
       for (const auto &value : *values)
-        bytes += value.capacity();
+        bytes += storage(value);
     }
   }
   return bytes;

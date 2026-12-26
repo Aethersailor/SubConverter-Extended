@@ -158,8 +158,9 @@ bool matchesRemoteSource(const ParsedSelector &selector, int group_id,
 uint64_t selectorStorageBytes(const GroupSelectors &selectors) noexcept {
   uint64_t bytes = selectors.capacity() * sizeof(ParsedSelector);
   for (const auto &selector : selectors)
-    bytes += selector.original.capacity() + selector.target.capacity() +
-             selector.pattern.capacity();
+    for (const auto *text : {&selector.original, &selector.target, &selector.pattern})
+      if (text->capacity() > std::string().capacity())
+        bytes += text->capacity() + 1;
   return bytes;
 }
 

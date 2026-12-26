@@ -491,10 +491,15 @@ private:
         fetch_plan_ && fetch_plan_->target->base.required
             ? &resolved_base_content_
             : nullptr;
+    uint64_t included_group_bytes = 0;
     const uint64_t estimate = forceMaxGenerationWorkingEstimate(
         subscription_->nodes, *policy_->groups,
-        fetch_plan_->ruleset_content, base, policy_->view().target.nodelist);
-    const uint64_t structural_partition = remainingWorkingBytes() / 2;
+        fetch_plan_->ruleset_content, base, policy_->view().target.nodelist,
+        included_group_bytes);
+    // preparePlan already reserved this part of the legacy group allowance.
+    // Keep the same structural/output split as before plans were retained.
+    const auto prepaid = std::min(included_group_bytes, external_config_charge_bytes_);
+    const uint64_t structural_partition = (remainingWorkingBytes() + prepaid) / 2;
     uint64_t script_native_limit = 0;
     bool group_script = false;
     if (policy_->view().target.nodes.authorized) {
@@ -515,8 +520,7 @@ private:
               .quickjs_heap_bytes_per_worker,
           structural_partition - estimate);
     }
-    const uint64_t total_estimate = estimate;
-    if (estimate == UINT64_MAX || total_estimate > structural_partition ||
+    if (estimate == UINT64_MAX || estimate > structural_partition ||
         (group_script && script_native_limit == 0)) {
       working_capacity_exceeded_ = true;
       return false;
@@ -533,7 +537,7 @@ private:
         (parsed_->explain.policy_outcomes &&
          !retain(parsed_->explain.policy_outcomes->inputBytes())) ||
         !retain(fetch_plan_->resolved_base_content.capacity()) ||
-        !retain(total_estimate)) return false;
+        !retain(estimate - prepaid)) return false;
     for (const auto &[key, content] : resolved_imports_) {
       if (!retain(key.capacity()) || !retain(content.capacity())) return false;
     }
@@ -545,7 +549,7 @@ private:
     fetch_plan_->exporter.force_max_group_script_remaining_bytes =
         static_cast<size_t>(std::min<uint64_t>(
             script_native_limit, std::numeric_limits<size_t>::max()));
-    generation_structure_charge_bytes_ = total_estimate;
+    generation_structure_charge_bytes_ = estimate - prepaid;
     return true;
   }
 

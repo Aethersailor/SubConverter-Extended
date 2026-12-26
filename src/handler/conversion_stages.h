@@ -118,7 +118,8 @@ uint64_t forceMaxGenerationWorkingEstimate(
     const std::vector<Proxy> &nodes,
     const GroupPlan &group_plan,
     const std::vector<RulesetContent> &rulesets,
-    const std::string *base_content, bool nodelist) noexcept;
+    const std::string *base_content, bool nodelist,
+    uint64_t &included_group_bytes) noexcept;
 
 SubStageResponse dispatchTargetGenerator(
     Request &request, Response &response, const Settings &settings,
