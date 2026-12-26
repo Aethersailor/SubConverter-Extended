@@ -50,5 +50,7 @@ bash "${RENDER_LAUNCHER}" "${PACKAGE_DIR}/start.sh" portable "__PORTABLE_ROOT__"
 install -m755 "${UPDATE_LAUNCHER}" "${PACKAGE_DIR}/update.sh"
 install -m644 "${UPDATE_README}" "${PACKAGE_DIR}/UPDATE-README.txt"
 if [ "${PACKAGE_PORTABLE:-true}" = "true" ]; then
-  tar -czf "SubConverter-Extended-${VERSION}-linux-${ARCH}.tar.gz" "${PACKAGE_DIR}"
+  # The installed v1 updater accepts only directories and regular files.
+  # Store each timezone alias as a file even when tzdata shares inodes.
+  tar --hard-dereference -czf "SubConverter-Extended-${VERSION}-linux-${ARCH}.tar.gz" "${PACKAGE_DIR}"
 fi
