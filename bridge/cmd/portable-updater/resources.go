@@ -106,7 +106,7 @@ func putResource(root *os.Root, name string, data []byte) error {
 
 // Only compare files inside the portable data tree. Factory defaults follow
 // the new release. Keep new and edited user files at their original paths.
-func preserveLocalResources(from string, old buildInfo, to string, next buildInfo, backup func(string, []byte) error) error {
+func preserveLocalResources(from string, old buildInfo, to string, next buildInfo, managed map[string]bool, backup func(string, []byte) error) error {
 	sourceFiles, err := factoryResources(from, old)
 	if err != nil {
 		return err
@@ -141,7 +141,7 @@ func preserveLocalResources(from string, old buildInfo, to string, next buildInf
 		return errors.New("wrong candidate identity during portable migration")
 	}
 	rollback := backup != nil && len(sourceFiles) != 0 && len(targetFiles) != 0
-	err = walkLocalResources(source, func(path, name string, directory bool) error {
+	err = walkLocalResources(source, managed, func(path, name string, directory bool) error {
 		if directory {
 			dest, err := target.Lstat(name)
 			if errors.Is(err, os.ErrNotExist) {
@@ -179,7 +179,7 @@ func preserveLocalResources(from string, old buildInfo, to string, next buildInf
 	}
 	// Walking the active tree alone misses resources the user deleted or
 	// restored to factory defaults. Never remove an old package default.
-	return walkLocalResources(target, func(path, name string, directory bool) error {
+	return walkLocalResources(target, managed, func(path, name string, directory bool) error {
 		if directory {
 			return nil
 		}
@@ -205,7 +205,7 @@ func preserveLocalResources(from string, old buildInfo, to string, next buildInf
 	})
 }
 
-func walkLocalResources(root *os.Root, visit func(path, name string, directory bool) error) error {
+func walkLocalResources(root *os.Root, managed map[string]bool, visit func(path, name string, directory bool) error) error {
 	return fs.WalkDir(root.FS(), ".", func(path string, entry fs.DirEntry, err error) error {
 		if err != nil || path == "." {
 			return err
@@ -216,8 +216,7 @@ func walkLocalResources(root *os.Root, visit func(path, name string, directory b
 		if runtime.GOOS == "windows" {
 			key = strings.ToLower(key)
 		}
-		switch key {
-		case "pref.toml", "pref.ini", "pref.yml", "pref.yaml", "generate.ini", "gistconf.ini", "profiles", "cache", "stats":
+		if managed[key] {
 			if entry.IsDir() {
 				return fs.SkipDir
 			}
@@ -316,20 +315,26 @@ func migrateExchangedResources() error {
 	if tx.Schema != stateSchema || tx.Root != root {
 		return errors.New("portable migration transaction does not match the application")
 	}
-	if !strings.HasPrefix(tx.Old.Version, "v1.") || (tx.Phase != "exchanged" && tx.Phase != "prepared") {
+	if !strings.HasPrefix(tx.Old.Version, "v1.") {
 		return nil
 	}
-	staging := filepath.Join(state, "staging")
-	if tx.CandidateRoot != filepath.Join(staging, "SubConverter-Extended") {
-		return errors.New("unexpected previous portable location")
+	u := updater{root: root, stateDir: state}
+	// After a rollback to v1, a second rollback starts the retained v2
+	// through the v1 updater. Its old tree is now under rollback/, not staging/.
+	var backup func(string, []byte) error
+	candidate, err := u.transactionLocation(tx)
+	if err != nil {
+		return err
 	}
-	u := updater{stateDir: state}
-	if info, err := os.Lstat(staging); err != nil || !info.IsDir() {
-		return errors.New("invalid portable migration staging directory")
+	if candidate == u.rollbackRoot() {
+		backup = u.rollbackResourceBackup()
+	}
+	if info, err := os.Lstat(filepath.Dir(candidate)); err != nil || !info.IsDir() {
+		return errors.New("invalid portable migration parent directory")
 	}
 	if info, err := os.Lstat(tx.CandidateRoot); errors.Is(err, os.ErrNotExist) {
 		// A recovered update can already have finalized the previous tree.
-		if retained, err := u.currentBuildInfo(u.rollbackRoot()); err == nil && retained == tx.Old {
+		if retained, err := u.currentBuildInfo(u.rollbackRoot()); backup == nil && err == nil && retained == tx.Old {
 			return nil
 		}
 		return errors.New("previous portable root is missing")
@@ -353,5 +358,5 @@ func migrateExchangedResources() error {
 			}
 		}
 	}()
-	return preserveLocalResources(tx.CandidateRoot, tx.Old, root, tx.New, nil)
+	return u.preservePortableData(tx.CandidateRoot, tx.Old, root, tx.New, backup)
 }

@@ -83,10 +83,7 @@ func (u *updater) apply() (int, error) {
 	if candidate.Version != metadata.Version || candidate.Revision != metadata.Revision || candidate.BuildDate != metadata.BuildDate {
 		return 1, errors.New("candidate BUILD-INFO.json does not match the selected stable Release manifest")
 	}
-	if err := preserveLocalResources(u.root, current, candidateRoot, candidate, nil); err != nil {
-		return 1, fmt.Errorf("preserve portable resources: %w", err)
-	}
-	if err := u.preserveMutableFiles(u.root, candidateRoot); err != nil {
+	if err := u.preservePortableData(u.root, current, candidateRoot, candidate, nil); err != nil {
 		return 1, fmt.Errorf("preserve portable user data: %w", err)
 	}
 	if err := u.validateRuntime(candidateRoot, candidate, true); err != nil {
@@ -200,17 +197,11 @@ func (u *updater) rollback() (int, error) {
 			return 1, fmt.Errorf("rollback requires a real directory: %s", dir)
 		}
 	}
-	if err := preserveLocalResources(u.root, current, rollbackRoot, rollbackInfo, u.rollbackResourceBackup()); err != nil {
-		return 1, fmt.Errorf("preserve resources during rollback: %w", err)
-	}
-	if err := u.preserveMutableFiles(u.root, rollbackRoot); err != nil {
+	if err := u.preservePortableData(u.root, current, rollbackRoot, rollbackInfo, u.rollbackResourceBackup()); err != nil {
 		return 1, err
 	}
 	if err := u.validateRuntime(rollbackRoot, rollbackInfo, true); err != nil {
 		return 1, fmt.Errorf("rollback root validation failed before exchange: %w", err)
-	}
-	if err := u.setAsideShadowingPreferences(); err != nil {
-		return 1, fmt.Errorf("preserve active preferences during rollback: %w", err)
 	}
 	pending := pendingTransaction{
 		Schema:        stateSchema,
@@ -255,49 +246,20 @@ func (u *updater) rollback() (int, error) {
 	return updaterExitChanged, nil
 }
 
-// Only the Windows launchers select the first existing preference by format.
-// Keep superseded files beside the old defaults, outside the launcher's search.
-func (u *updater) setAsideShadowingPreferences() error {
-	if u.platform != "windows" || os.Getenv("PREF_PATH") != "" {
-		return nil
+func (u *updater) transactionLocation(tx pendingTransaction) (string, error) {
+	var expected string
+	switch tx.Phase {
+	case "prepared", "exchanged":
+		expected = filepath.Join(u.stateDir, "staging", "SubConverter-Extended")
+	case "rollback-prepared", "rollback-exchanged":
+		expected = u.rollbackRoot()
+	default:
+		return "", errors.New("invalid portable transaction phase")
 	}
-	base := filepath.Join(u.rollbackRoot(), "base")
-	var stale []string
-	for _, name := range portablePreferenceNames {
-		_, err := os.Lstat(filepath.Join(u.root, "base", name))
-		if errors.Is(err, os.ErrNotExist) {
-			target := filepath.Join(base, name)
-			info, err := os.Lstat(target)
-			if errors.Is(err, os.ErrNotExist) {
-				continue
-			}
-			if err != nil {
-				return err
-			}
-			if !info.Mode().IsRegular() && info.Mode()&os.ModeSymlink == 0 {
-				return fmt.Errorf("unexpected preference path: %s", name)
-			}
-			stale = append(stale, target)
-			continue
-		}
-		if err != nil || len(stale) == 0 {
-			return err
-		}
-		if info, err := os.Stat(filepath.Join(base, name)); err != nil || !info.Mode().IsRegular() {
-			return fmt.Errorf("missing or invalid copied preference file: %s", name)
-		}
-		saved, err := os.MkdirTemp(base, "previous-preferences-")
-		if err != nil {
-			return err
-		}
-		for _, path := range stale {
-			if err := os.Rename(path, filepath.Join(saved, filepath.Base(path))); err != nil {
-				return err
-			}
-		}
-		return nil
+	if tx.CandidateRoot != expected {
+		return "", errors.New("unexpected portable transaction location")
 	}
-	return nil
+	return expected, nil
 }
 
 func (u *updater) recover() (int, error) {
@@ -311,8 +273,12 @@ func (u *updater) recover() (int, error) {
 	if pending.Schema != stateSchema || pending.Root != u.root || pending.CandidateRoot == "" {
 		return 1, errors.New("pending portable update metadata is invalid")
 	}
-	if !pathWithin(u.stateDir, pending.CandidateRoot) {
-		return 1, errors.New("pending candidate root is outside the persistent updater directory")
+	expected, err := u.transactionLocation(pending)
+	if err != nil {
+		return 1, err
+	}
+	if info, err := os.Lstat(filepath.Dir(expected)); err == nil && !info.IsDir() {
+		return 1, errors.New("pending portable parent is not a directory")
 	}
 	if err := repairInterruptedSwap(u.root, pending.CandidateRoot); err != nil {
 		return 1, fmt.Errorf("repair interrupted portable root exchange: %w", err)
@@ -326,6 +292,16 @@ func (u *updater) recover() (int, error) {
 	candidateIsOld := candidateErr == nil && candidateInfo == pending.Old
 
 	if rootIsOld && candidateIsNew {
+		// A previous attempt may have been interrupted before the exchange.
+		// Honor subsequent edits to the still-active installation on retry.
+		for _, path := range []string{u.root, pending.CandidateRoot} {
+			if info, err := os.Lstat(path); err != nil || !info.IsDir() {
+				return 1, errors.New("invalid portable directory during recovery")
+			}
+		}
+		if err := u.preservePortableData(u.root, pending.Old, pending.CandidateRoot, pending.New, u.rollbackResourceBackup()); err != nil {
+			return 1, fmt.Errorf("preserve portable data during recovery: %w", err)
+		}
 		if err := u.validateRuntime(pending.CandidateRoot, pending.New, true); err != nil {
 			return 1, fmt.Errorf("pending candidate no longer validates: %w", err)
 		}
@@ -488,125 +464,6 @@ func pathWithin(root, target string) bool {
 	}
 	relative, err := filepath.Rel(rootAbs, targetAbs)
 	return err == nil && relative != ".." && !strings.HasPrefix(relative, ".."+string(filepath.Separator))
-}
-
-func (u *updater) preserveMutableFiles(sourceRoot, destinationRoot string) error {
-	paths := []string{
-		filepath.Join("base", "pref.toml"),
-		filepath.Join("base", "pref.yml"),
-		filepath.Join("base", "pref.yaml"),
-		filepath.Join("base", "pref.ini"),
-		filepath.Join("base", "generate.ini"),
-		filepath.Join("base", "gistconf.ini"),
-		filepath.Join("base", "profiles"),
-		filepath.Join("base", "cache"),
-		filepath.Join("base", "stats"),
-		"stats",
-	}
-	if configured := os.Getenv("PREF_PATH"); configured != "" {
-		configuredPath := configured
-		if !filepath.IsAbs(configuredPath) {
-			configuredPath = filepath.Join(sourceRoot, configuredPath)
-		}
-		if pathWithin(sourceRoot, configuredPath) {
-			relative, err := filepath.Rel(sourceRoot, configuredPath)
-			if err == nil {
-				paths = append(paths, relative)
-			}
-		}
-	}
-	seen := map[string]struct{}{}
-	for _, relative := range paths {
-		relative = filepath.Clean(relative)
-		if _, exists := seen[relative]; exists {
-			continue
-		}
-		seen[relative] = struct{}{}
-		source := filepath.Join(sourceRoot, relative)
-		if _, err := os.Lstat(source); errors.Is(err, os.ErrNotExist) {
-			continue
-		} else if err != nil {
-			return err
-		}
-		if err := copyMutablePath(source, filepath.Join(destinationRoot, relative)); err != nil {
-			return fmt.Errorf("copy mutable path %s: %w", relative, err)
-		}
-	}
-	return nil
-}
-
-func copyMutablePath(source, destination string) error {
-	info, err := os.Lstat(source)
-	if err != nil {
-		return err
-	}
-	if info.Mode()&os.ModeSymlink != 0 {
-		target, err := os.Readlink(source)
-		if err != nil {
-			return err
-		}
-		if target == "" {
-			return fmt.Errorf("refusing to preserve empty symlink %s", source)
-		}
-		if err := os.MkdirAll(filepath.Dir(destination), 0o755); err != nil {
-			return err
-		}
-		if err := os.RemoveAll(destination); err != nil {
-			return err
-		}
-		return os.Symlink(target, destination)
-	}
-	if info.IsDir() {
-		if err := os.MkdirAll(destination, 0o755); err != nil {
-			return err
-		}
-		entries, err := os.ReadDir(source)
-		if err != nil {
-			return err
-		}
-		for _, entry := range entries {
-			if err := copyMutablePath(filepath.Join(source, entry.Name()), filepath.Join(destination, entry.Name())); err != nil {
-				return err
-			}
-		}
-		return nil
-	}
-	if !info.Mode().IsRegular() || info.Size() > maxMutableFileSize {
-		return fmt.Errorf("unsupported mutable file %s", source)
-	}
-	input, err := os.Open(source)
-	if err != nil {
-		return err
-	}
-	defer input.Close()
-	if err := os.MkdirAll(filepath.Dir(destination), 0o755); err != nil {
-		return err
-	}
-	temporary, err := os.CreateTemp(filepath.Dir(destination), ".mutable-*")
-	if err != nil {
-		return err
-	}
-	temporaryPath := temporary.Name()
-	defer os.Remove(temporaryPath)
-	if err := temporary.Chmod(0o600); err != nil {
-		temporary.Close()
-		return err
-	}
-	written, err := io.Copy(temporary, io.LimitReader(input, maxMutableFileSize+1))
-	if err == nil && written != info.Size() {
-		err = errors.New("mutable file size changed while copying")
-	}
-	if err == nil {
-		err = temporary.Sync()
-	}
-	closeErr := temporary.Close()
-	if err != nil {
-		return err
-	}
-	if closeErr != nil {
-		return closeErr
-	}
-	return os.Rename(temporaryPath, destination)
 }
 
 func (u *updater) applicationRunning() bool {
