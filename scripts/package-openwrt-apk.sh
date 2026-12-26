@@ -149,6 +149,18 @@ files are never overwritten. Compatibility links resolve the built-in relative
 resource paths and keep older generated configurations working after an
 in-place package upgrade.
 
+When upgrading from v1.16.1, edits to shipped files reached through the
+default /etc/subconverter/base or snippets link are kept in a private copy
+under /etc/subconverter. The link then points to that copy across upgrades
+and rollbacks. Unmodified directories keep tracking the packaged defaults.
+This covers regular files in the two linked directories. Custom directories
+and custom top-level links are left alone. Nested symlinks are copied as
+links without reading their targets. Check relative links outside the copied
+tree after upgrading. Special files stay at their original location.
+Back up edits made directly under /opt before upgrading. Ensure /etc has
+space for the whole edited directory. APK can replace files even if a hook
+fails; inspect the recovery path printed by the installer in that case.
+
 The package includes LuCI under Services -> SubConverter-Extended and an
 external updater. LuCI pages provide English and Simplified Chinese and follow
 the LuCI language setting automatically. Stable GitHub Releases are the only
@@ -284,6 +296,18 @@ package_arch() (
   write_package_file_list "${PKG_ROOT}"
   mkdir -p "${PKG_SCRIPT_DIR}"
   cp -a "${APK_SCRIPTS_DIR}/." "${PKG_SCRIPT_DIR}/"
+  # apk can replace files after a failed pre-upgrade. Always save the
+  # service state for post-upgrade. Each hook retains its own set -e and
+  # early exits; invoking either as an if/|| condition would disable that.
+  {
+    printf '%s\n' '#!/bin/sh' 'set +e' '('
+    cat "${PKG_DIR}/ipk/control/preinst"
+    printf '\n%s\n' ')' 'migration_result=$?' '('
+    cat "${APK_SCRIPTS_DIR}/pre-upgrade"
+    printf '\n%s\n' ')' 'upgrade_result=$?' \
+      '[ "$upgrade_result" -eq 0 ] || exit "$upgrade_result"' \
+      'exit "$migration_result"'
+  } > "${PKG_SCRIPT_DIR}/pre-upgrade"
   sed -i 's/\r$//' "${PKG_SCRIPT_DIR}"/*
   chmod 0755 "${PKG_SCRIPT_DIR}"/*
   PKG_OWNER="$(stat -c '%u:%g' "${PKG_ROOT}")"

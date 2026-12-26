@@ -32,11 +32,23 @@ Source: https://github.com/Aethersailor/SubConverter-Extended
 Description: SubConverter-Extended portable package with LuCI
 EOF
 printf '/etc/config/%s\n' "${PACKAGE_NAME}" > "${WORK_DIR}/control/conffiles"
+python3 - "$SCRIPT_DIR/.." > "${WORK_DIR}/control/preinst" <<'PY'
+import json
+from pathlib import Path
+import sys
+
+root = Path(sys.argv[1])
+inventory = json.loads((root / "bridge/cmd/portable-updater/base-v1.16.1.json").read_text())
+lines = [f"{digest} {path}" for path, digest in inventory.items()
+         if path.startswith(("base/", "snippets/"))]
+template = (root / "openwrt/preserve-resources.sh").read_text()
+sys.stdout.write(template.replace("@FACTORY_HASHES@", "\n".join(lines)))
+PY
 cp "${SCRIPT_DIR}/../openwrt/apk-scripts/post-install" "${WORK_DIR}/control/postinst"
 cp "${SCRIPT_DIR}/../openwrt/apk-scripts/pre-deinstall" "${WORK_DIR}/control/prerm"
 cp "${SCRIPT_DIR}/../openwrt/apk-scripts/post-deinstall" "${WORK_DIR}/control/postrm"
 chmod 0644 "${WORK_DIR}/control/control" "${WORK_DIR}/control/conffiles"
-chmod 0755 "${WORK_DIR}/control/postinst" "${WORK_DIR}/control/prerm" "${WORK_DIR}/control/postrm"
+chmod 0755 "${WORK_DIR}/control/preinst" "${WORK_DIR}/control/postinst" "${WORK_DIR}/control/prerm" "${WORK_DIR}/control/postrm"
 
 tar --owner=0 --group=0 --numeric-owner -czf "${WORK_DIR}/control.tar.gz" -C "${WORK_DIR}/control" .
 tar --owner=0 --group=0 --numeric-owner -czf "${WORK_DIR}/data.tar.gz" -C "${WORK_DIR}/root" .
