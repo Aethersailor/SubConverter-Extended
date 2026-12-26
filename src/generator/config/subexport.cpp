@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cctype>
 #include <climits>
+#include <utility>
 
 #include "handler/settings.h"
 #include "handler/settings_view.h"
@@ -24,6 +25,20 @@ template <> struct qjs::js_traits<std::reference_wrapper<const Proxy>> {
 #endif
 
 namespace subexport {
+
+bool splitRenameGroupRule(const std::string &match, std::string &group_pattern,
+                          std::string &name_pattern) {
+  ParsedSelector selector(match);
+  if (selector.kind != SelectorKind::Group)
+    return false;
+  // The rename helper reported a recognized prefix even on extraction
+  // failure. In that case it did not overwrite the caller's patterns.
+  if (selector.isSource()) {
+    group_pattern = std::move(selector.target);
+    name_pattern = std::move(selector.pattern);
+  }
+  return true;
+}
 
 bool isNumeric(const std::string &str) {
   for (char c : str) {
@@ -140,6 +155,12 @@ void prepareRemark(Proxy &node, const RemarkSet &used_remarks,
   if (append_type)
     node.Remark = "[" + getProxyTypeName(node.Type) + "] " + node.Remark;
   processRemark(node.Remark, used_remarks, quote_comma);
+}
+
+void groupGenerate(const std::string &rule, const GroupNodes &nodelist,
+                   string_array &filtered_nodelist, bool add_direct,
+                   extra_settings &ext) {
+  groupGenerate(ParsedSelector(rule), nodelist, filtered_nodelist, add_direct, ext);
 }
 
 void groupGenerate(const ParsedSelector &selector, const GroupNodes &nodelist,

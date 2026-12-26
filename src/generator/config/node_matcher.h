@@ -29,4 +29,14 @@ private:
   std::optional<CompiledRegex> remark_regex_;
 };
 
+namespace subexport {
+
+// Compatibility entry points for callers that still pass selector text.
+bool parseProviderGroupIdMatcher(const std::string &rule, std::string &target,
+                                 std::string &real_rule);
+bool parseSourceGroupRule(const std::string &rule, std::string &source_pattern,
+                          std::string &server_pattern);
+
+} // namespace subexport
+
 #endif // SUBCONVERTER_NODE_MATCHER_H

@@ -516,7 +516,7 @@ static std::string proxyToSingleProfile(const std::vector<Proxy> &nodes,
 
   for (const Proxy &x : nodes) {
     const auto trace = plan.node(nodes, x);
-    TargetNodeGenerationTracker generation_tracker(generation_stats, x.Type, trace);
+    TracedNodeGenerationTracker generation_tracker(generation_stats, x.Type, trace);
     NodeReason mapping = NodeReason::None;
     proxyStr.clear();
     const std::string &remark = x.Remark, &hostname = x.Hostname,
@@ -792,7 +792,7 @@ std::string generateSSSub(std::string base_conf, std::vector<Proxy> &nodes,
   rapidjson::Value proxies(rapidjson::kArrayType);
   for (Proxy &x : nodes) {
     const auto trace = plan.node(nodes, x);
-    TargetNodeGenerationTracker generation_tracker(generation_stats, x.Type, trace);
+    TracedNodeGenerationTracker generation_tracker(generation_stats, x.Type, trace);
     std::string &remark = x.Remark;
     std::string &hostname = x.Hostname;
     std::string &password = x.Password;
@@ -902,7 +902,7 @@ std::string generateSSD(std::vector<Proxy> &nodes, std::string &group,
 
   for (Proxy &x : nodes) {
     const auto trace = plan.node(nodes, x);
-    TargetNodeGenerationTracker generation_tracker(generation_stats, x.Type, trace);
+    TracedNodeGenerationTracker generation_tracker(generation_stats, x.Type, trace);
     std::string &hostname = x.Hostname, &password = x.Password,
                 &method = x.EncryptMethod, &plugin = x.Plugin,
                 &pluginopts = x.PluginOption, &protocol = x.Protocol,

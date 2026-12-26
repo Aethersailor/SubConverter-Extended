@@ -1047,7 +1047,7 @@ static std::string proxyToStashImpl(
 
   for (const Proxy &original : nodes) {
     const auto trace = group_plan.node(nodes, original);
-    TargetNodeGenerationTracker tracker(stats, original.Type, trace);
+    TracedNodeGenerationTracker tracker(stats, original.Type, trace);
     Proxy node = original;
     prepareRemark(node, used_remarks, ext.append_proxy_type, false);
     // Some protocols lack UDP or fast-open switches. For those, only an

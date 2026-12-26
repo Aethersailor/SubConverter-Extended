@@ -586,7 +586,7 @@ static void buildSingBoxOutbounds(std::vector<Proxy> &nodes,
 
   for (Proxy &x : nodes) {
     const auto trace = group_plan.node(nodes, x);
-    TargetNodeGenerationTracker generation_tracker(generation_stats, x.Type, trace);
+    TracedNodeGenerationTracker generation_tracker(generation_stats, x.Type, trace);
     prepareRemark(x, used_remarks, ext.append_proxy_type, false);
 
     const auto udp = resolveNodeOption(ext.udp, x.UDP);

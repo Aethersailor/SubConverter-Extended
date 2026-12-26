@@ -658,7 +658,7 @@ std::string generateV2RayClient(std::vector<Proxy> &nodes, V2RayClientTarget tar
 
   for (const Proxy &proxy : nodes) {
     const auto trace = plan.node(nodes, proxy);
-    TargetNodeGenerationTracker generation_tracker(generation_stats, proxy.Type, trace);
+    TracedNodeGenerationTracker generation_tracker(generation_stats, proxy.Type, trace);
     bool emitted = false;
     const size_t plain_checkpoint = plain_links ? plain_links->size() : 0;
     std::optional<Base64OutputSink::Checkpoint> encoded_checkpoint;

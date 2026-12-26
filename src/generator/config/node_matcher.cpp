@@ -1,6 +1,7 @@
 #include "node_matcher.h"
 
 #include <map>
+#include <utility>
 
 #include "parser/config/proxy.h"
 #include "utils/string.h"
@@ -73,3 +74,31 @@ bool NodeMatcher::matchesSelector(const Proxy &node) {
   }
   return false;
 }
+
+namespace subexport {
+
+// v1 left outputs untouched on a prefix mismatch, but cleared both before
+// attempting to extract a malformed selector of the requested kind.
+static bool parseSourceSelector(const std::string &rule, std::string_view prefix,
+                                std::string &target, std::string &pattern) {
+  if (!rule.starts_with(prefix))
+    return false;
+  target.clear();
+  pattern.clear();
+  ParsedSelector selector(rule);
+  target = std::move(selector.target);
+  pattern = std::move(selector.pattern);
+  return !target.empty();
+}
+
+bool parseProviderGroupIdMatcher(const std::string &rule, std::string &target,
+                                 std::string &real_rule) {
+  return parseSourceSelector(rule, "!!GROUPID=", target, real_rule);
+}
+
+bool parseSourceGroupRule(const std::string &rule, std::string &source_pattern,
+                          std::string &server_pattern) {
+  return parseSourceSelector(rule, "!!GROUP=", source_pattern, server_pattern);
+}
+
+} // namespace subexport

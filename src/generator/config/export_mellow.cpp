@@ -101,7 +101,7 @@ static void populateMellowConfig(
 
   for (Proxy &x : nodes) {
     const auto trace = group_plan.node(nodes, x);
-    TargetNodeGenerationTracker generation_tracker(generation_stats, x.Type, trace);
+    TracedNodeGenerationTracker generation_tracker(generation_stats, x.Type, trace);
     prepareRemark(x, used_remarks, ext.append_proxy_type);
 
     std::string &hostname = x.Hostname, &username = x.Username,

@@ -51,4 +51,12 @@ inline void applyClashHealthDefaults(YAML::Node &group,
   }
 }
 
+inline void applyClashHealthDefaults(YAML::Node &group,
+                                     const ClashHealthDefaultsByName &defaults,
+                                     const ProxyGroupConfig &config) {
+  const auto type = config.Type == ProxyGroupType::Smart
+                        ? ProxyGroupType::URLTest : config.Type;
+  applyClashHealthDefaults(group, defaults, config.Name, proxyGroupTypeName(type));
+}
+
 #endif // CLASH_GROUP_DEFAULTS_H_INCLUDED
