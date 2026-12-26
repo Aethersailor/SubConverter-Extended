@@ -627,7 +627,9 @@ private:
 #ifdef NO_JS_RUNTIME
     return false;
 #else
-    if (!parsed_ || !policy_)
+    // A capacity rejection can reach retry diagnostics before target
+    // compilation. No script-bearing stage has run at that point.
+    if (!parsed_ || !policy_ || !fetch_plan_ || !fetch_plan_->target)
       return false;
     const auto &target = *fetch_plan_->target;
     if (target.transforms.requiresScriptLane())
