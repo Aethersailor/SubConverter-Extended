@@ -23,7 +23,6 @@
 #include "handler/dashboard_page.h"
 #include "handler/inspect_page.h"
 #include "handler/policy_analysis.h"
-#include "handler/portable_migration.h"
 #include "handler/interfaces.h"
 #include "handler/multithread.h"
 #include "handler/settings.h"
@@ -230,7 +229,7 @@ void signal_handler(int sig) {
   }
 }
 
-// Portable validation starts a short-lived copy with the user's preferences.
+// Portable validation starts a short-lived copy with isolated preferences.
 // It must not run scheduled jobs or count as a real service startup.
 static bool validatingPortableUpdate() {
   static const bool validating = getEnv("SUBCONVERTER_UPDATE_VALIDATION") == "1";
@@ -347,12 +346,17 @@ int main(int argc, char *argv[]) {
   defer(if (console_output_code_page_changed)
             SetConsoleOutputCP(original_console_output_code_page);)
 #endif
-#ifndef _DEBUG
-  std::string prgpath = argv[0];
-  setcd(prgpath); // first switch to program directory
-#endif            // _DEBUG
-  if (!preparePortableMigration())
+  const auto portable = preparePortableRuntime(validatingPortableUpdate());
+  if (portable == PortableRuntime::Invalid) {
+    std::cerr << "Invalid portable runtime directories or factory inventory.\n";
     return 1;
+  }
+#ifndef _DEBUG
+  if (portable == PortableRuntime::Disabled) {
+    std::string prgpath = argv[0];
+    setcd(prgpath);
+  }
+#endif
   const PreferenceFileSelection default_preference =
       prepareDefaultPreferenceFile();
   global.prefPath = default_preference.path;

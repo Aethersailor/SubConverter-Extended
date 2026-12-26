@@ -6,10 +6,33 @@ enum { MRS_OK, MRS_INVALID, MRS_OUTPUT_LIMIT, MRS_DECODE_LIMIT };
 */
 import "C"
 import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"runtime/debug"
 	"unsafe"
 )
+
+// PortableResourceMatches compares an already opened local file to the
+// installation's factory inventory. v1.16.1 shipped CRLF on Windows but
+// its reconstructed inventory uses the original LF files.
+//
+//export PortableResourceMatches
+func PortableResourceMatches(data *C.char, size C.size_t, digest *C.char, legacy C.int) C.int {
+	if data == nil || digest == nil || uint64(size) > uint64(^uint(0)>>1) {
+		return 0
+	}
+	input := unsafe.Slice((*byte)(unsafe.Pointer(data)), int(size))
+	if legacy != 0 {
+		input = bytes.ReplaceAll(input, []byte("\r\n"), []byte("\n"))
+	}
+	sum := sha256.Sum256(input)
+	if hex.EncodeToString(sum[:]) == C.GoString(digest) {
+		return 1
+	}
+	return 0
+}
 
 // ReleaseUnusedMemory forces the embedded Go runtime to return unused heap
 // pages after an unusually large subscription parse.

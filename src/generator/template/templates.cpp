@@ -494,7 +494,15 @@ int render_template(const std::string &content, const template_args &vars,
         std::string absolute_path;
         try
         {
-            absolute_path = std::filesystem::canonical(include_path).string();
+            std::error_code error;
+            absolute_path = std::filesystem::canonical(include_path, error).string();
+            // Newly shipped portable templates have a logical path in the
+            // user's tree but no physical file there. Authorize that path
+            // below before asking the file provider to read the include.
+            if(error == std::errc::no_such_file_or_directory)
+                absolute_path = std::filesystem::absolute(include_path).string();
+            else if(error)
+                throw std::filesystem::filesystem_error("include", include_path, error);
         }
         catch(std::exception &e)
         {

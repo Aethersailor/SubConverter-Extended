@@ -4,6 +4,7 @@
 #include <cerrno>
 #include <climits>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <cstdio>
 #include <cwctype>
@@ -34,6 +35,14 @@
 
 #include "utils/file.h"
 #include "utils/bounded_output.h"
+
+#ifdef USE_MIHOMO_PARSER
+#include <fstream>
+#include <unordered_map>
+#include <unordered_set>
+#include <nlohmann/json.hpp>
+#include "libmihomo.h"
+#endif
 
 namespace {
 
@@ -242,11 +251,7 @@ std::filesystem::path fileSystemPath(const std::string &path,
     }
 }
 
-std::FILE *openReadFile(const std::string &path) {
-    std::error_code error;
-    const std::filesystem::path native_path = fileSystemPath(path, error);
-    if(error)
-        return nullptr;
+std::FILE *openNativeFile(const std::filesystem::path &native_path) {
 #ifdef _WIN32
     // Use the same path interpretation as canonical containment and writes.
     // Passing the original bytes to fopen would reinterpret UTF-8 as CP_ACP.
@@ -337,7 +342,8 @@ bool windowsFileIdentity(const std::filesystem::path &path,
 }
 #endif
 
-bool inspectTarget(const std::filesystem::path &path, TargetState &state) {
+bool inspectTarget(const std::filesystem::path &path, TargetState &state,
+                   bool for_write = true) {
 #ifdef _WIN32
     const DWORD attributes = GetFileAttributesW(path.c_str());
     if(attributes == INVALID_FILE_ATTRIBUTES) {
@@ -350,7 +356,7 @@ bool inspectTarget(const std::filesystem::path &path, TargetState &state) {
     }
     if((attributes & FILE_ATTRIBUTE_DIRECTORY) != 0)
         return false;
-    if(_waccess(path.c_str(), 2) != 0)
+    if(for_write && _waccess(path.c_str(), 2) != 0)
         return false;
     BY_HANDLE_FILE_INFORMATION information {};
     if(!windowsFileIdentity(path, information) || information.nNumberOfLinks > 1)
@@ -373,7 +379,7 @@ bool inspectTarget(const std::filesystem::path &path, TargetState &state) {
         return false;
     }
     if(!S_ISREG(information.st_mode) || information.st_nlink > 1 ||
-       ::access(path.c_str(), W_OK) != 0)
+       (for_write && ::access(path.c_str(), W_OK) != 0))
         return false;
     state.exists = true;
     state.device = information.st_dev;
@@ -414,6 +420,123 @@ bool targetUnchanged(const std::filesystem::path &path,
            sameTime(modifiedTime(information), expected.modified) &&
            sameTime(changedTime(information), expected.changed);
 #endif
+}
+
+#ifdef USE_MIHOMO_PARSER
+namespace fs = std::filesystem;
+
+struct FactoryResource {
+    fs::path source;
+    fs::path canonical_source;
+    std::string original_digest;
+    bool legacy = false;
+    std::mutex mutex;
+    TargetState checked;
+    bool original = false;
+};
+
+// Only paths added or changed since the original installation need a lookup.
+// This index is built from package metadata, never by walking the data tree.
+std::unordered_map<fs::path, FactoryResource> factory_resources;
+std::unordered_set<fs::path> factory_names;
+
+fs::path factoryName(const fs::path &path) {
+#ifdef _WIN32
+    auto name = path.filename().native();
+    for(auto &c : name)
+        c = static_cast<wchar_t>(std::towlower(c));
+    return name;
+#else
+    return path.filename();
+#endif
+}
+
+FactoryResource *factoryResource(const fs::path &path) {
+    if(factory_names.empty() || !factory_names.contains(factoryName(path)))
+        return nullptr;
+    std::error_code error;
+    const auto resolved = canonicalScopePath(path, error);
+    if(error)
+        return nullptr;
+    auto item = factory_resources.find(resolved);
+    if(item == factory_resources.end())
+        return nullptr;
+    auto &resource = item->second;
+    // A package entry must not redirect a scoped read through a symlink or
+    // Windows junction. Only ever open a path derived from the package index.
+    if(canonicalScopePath(resource.source, error) != resource.canonical_source || error ||
+       !fs::is_regular_file(resource.source, error))
+        return nullptr;
+    return &resource;
+}
+
+bool missingNewResource(const fs::path &path, const FactoryResource &resource) {
+    std::error_code error;
+    return resource.original_digest.empty() &&
+           fs::symlink_status(path, error).type() == fs::file_type::not_found;
+}
+
+// A local override can be arbitrarily large. Only small, ordinary files can
+// be the factory copies shipped to date. Larger files use normal local reads.
+constexpr std::size_t maxFactoryComparison = 1 << 20;
+
+std::FILE *openFactoryResource(const fs::path &path, FactoryResource &resource,
+                               std::size_t max_bytes) {
+    if(resource.original_digest.empty())
+        return openNativeFile(missingNewResource(path, resource) ? resource.source : path);
+
+    std::lock_guard lock(resource.mutex);
+    const bool cached = resource.checked.exists && targetUnchanged(path, resource.checked);
+    TargetState identity;
+    if(!cached && (!inspectTarget(path, identity, false) || !identity.exists))
+        return openNativeFile(path);
+    // Always check access to the original, including after ACL changes.
+    std::unique_ptr<std::FILE, decltype(&closeFile)> local(openNativeFile(path), closeFile);
+    if(!local)
+        return nullptr;
+    if(!cached) {
+        if(std::fseek(local.get(), 0, SEEK_END) != 0)
+            return nullptr;
+        const long size = std::ftell(local.get());
+        if(size < 0 || std::fseek(local.get(), 0, SEEK_SET) != 0)
+            return nullptr;
+        if(static_cast<std::size_t>(size) > max_bytes)
+            throw BoundedOutputExceeded();
+        bool matched = false;
+        if(static_cast<std::size_t>(size) <= maxFactoryComparison) {
+            if(max_bytes != SIZE_MAX)
+                reserveBoundedOutputBytes(static_cast<std::size_t>(size) + 1);
+            std::string content(static_cast<std::size_t>(size), '\0');
+            if(std::fread(content.data(), 1, content.size(), local.get()) != content.size() ||
+               std::fseek(local.get(), 0, SEEK_SET) != 0)
+                return nullptr;
+            matched = PortableResourceMatches(content.data(), content.size(),
+                                              resource.original_digest.data(), resource.legacy);
+        }
+        if(!targetUnchanged(path, identity))
+            return local.release();
+        resource.checked = identity;
+        resource.original = matched;
+    }
+    if(resource.original) {
+        if(auto *factory = openNativeFile(resource.source))
+            return factory;
+    }
+    return local.release();
+}
+#endif
+
+std::FILE *openReadFile(const std::string &path,
+                        [[maybe_unused]] std::size_t max_bytes = SIZE_MAX) {
+    std::error_code error;
+    const auto native = fileSystemPath(path, error);
+    if(error)
+        return nullptr;
+#ifdef USE_MIHOMO_PARSER
+    if(auto *resource = factoryResource(native))
+        return openFactoryResource(native, *resource, max_bytes);
+#endif
+    return openNativeFile(native);
 }
 
 std::uint64_t processId() {
@@ -708,7 +831,98 @@ FileCommitResult atomicWriteLocked(const std::filesystem::path &target,
                : FileCommitResult::CommittedUnsynced;
 }
 
+#ifdef USE_MIHOMO_PARSER
+nlohmann::json readInventory(const fs::path &path) {
+    std::error_code error;
+    if(!fs::is_regular_file(fs::symlink_status(path, error)) ||
+       fs::file_size(path, error) > maxFactoryComparison || error)
+        return {};
+    std::ifstream input(path, std::ios::binary);
+    return input ? nlohmann::json::parse(input, nullptr, false) : nlohmann::json{};
+}
+
+bool loadFactoryResources(const fs::path &data, const fs::path &program, bool validation) {
+    // MinGW may normalize the Win32 extended-length prefix in the comparison
+    // keys. Keep the launcher-supplied native paths for actual file I/O.
+    std::error_code error;
+    const auto data_root = canonicalScopePath(data, error);
+    if(error)
+        return false;
+    const auto program_root = canonicalScopePath(program, error);
+    if(error)
+        return false;
+    if(data_root == program_root)
+        return true;
+    const auto current = readInventory(program / "BASE-RESOURCES.json");
+    if(!current.is_object())
+        return false;
+    bool legacy = false;
+    auto installed = nlohmann::json::object();
+    if(!validation) {
+        installed = readInventory(data / "BASE-RESOURCES.json");
+        if(!installed.is_object()) {
+            const auto build = readInventory(data / "BUILD-INFO.json");
+            if(!build.contains("version") || build["version"] != "v1.16.1" ||
+               !build.contains("revision") ||
+               build["revision"] != "cc86ec5413c78220c5fc42ed395f056519cb66cf")
+                return true; // Unknown baseline: trust only existing local files.
+            installed = readInventory(program / "BASE-V1.16.1.json");
+            if(!installed.is_object())
+                return false;
+            legacy = true;
+        }
+    }
+    for(const auto &[name, digest] : current.items()) {
+        // Only plain relative package names, including on Windows (no drive
+        // prefixes, alternate streams, native separators or embedded NULs).
+        fs::path relative(std::u8string(name.begin(), name.end()));
+        relative.make_preferred();
+        if(name.empty() || name.find('\0') != name.npos || name.find_first_of(":\\") != name.npos ||
+           relative.has_root_path() || relative.lexically_normal() != relative ||
+           *relative.begin() == ".." || relative == "." ||
+           !digest.is_string() || digest.get_ref<const std::string &>().size() != 64)
+            return false;
+        const auto old = installed.find(name);
+        if(old != installed.end() &&
+           (*old == digest || !old->is_string() || old->get_ref<const std::string &>().size() != 64))
+            continue;
+        factory_names.insert(factoryName(relative));
+        auto &entry = factory_resources[data_root / "base" / relative];
+        entry.source = program / "base" / relative;
+        entry.canonical_source = program_root / "base" / relative;
+        if(old != installed.end())
+            entry.original_digest = old->get<std::string>();
+        entry.legacy = legacy;
+    }
+    return true;
+}
+#endif
+
 } // namespace
+
+PortableRuntime preparePortableRuntime(bool validation) {
+#ifdef USE_MIHOMO_PARSER
+#ifdef _WIN32
+    const auto *data = _wgetenv(L"SUBCONVERTER_PORTABLE_DATA_ROOT");
+    const auto *program = _wgetenv(L"SUBCONVERTER_PORTABLE_PROGRAM_ROOT");
+#else
+    const auto *data = std::getenv("SUBCONVERTER_PORTABLE_DATA_ROOT");
+    const auto *program = std::getenv("SUBCONVERTER_PORTABLE_PROGRAM_ROOT");
+#endif
+    if(!data && !program)
+        return PortableRuntime::Disabled;
+    if(!data || !program || !fs::path(data).is_absolute() || !fs::path(program).is_absolute())
+        return PortableRuntime::Invalid;
+    std::error_code error;
+    fs::current_path(data, error);
+    if(error || !loadFactoryResources(data, program, validation))
+        return PortableRuntime::Invalid;
+    return PortableRuntime::Ready;
+#else
+    (void)validation;
+    return PortableRuntime::Disabled;
+#endif
+}
 
 bool isPathInScope(const std::string &path, const std::string &root)
 {
@@ -863,7 +1077,7 @@ std::string fileGetBounded(const std::string &path, std::size_t max_bytes,
 {
     if(scope_limit && !isInScope(path))
         return "";
-    std::FILE *fp = openReadFile(path);
+    std::FILE *fp = openReadFile(path, max_bytes);
     if(!fp)
         return "";
     if(std::fseek(fp, 0, SEEK_END) != 0)
@@ -917,11 +1131,18 @@ bool fileExist(const std::string &path, bool scope_limit)
     if(error)
         return false;
 #ifdef _WIN32
-    return std::filesystem::is_regular_file(native_path, error) && !error;
+    if(std::filesystem::is_regular_file(native_path, error) && !error)
+        return true;
 #else
     struct stat st;
-    return stat(native_path.c_str(), &st) == 0 && S_ISREG(st.st_mode);
+    if(stat(native_path.c_str(), &st) == 0 && S_ISREG(st.st_mode))
+        return true;
 #endif
+#ifdef USE_MIHOMO_PARSER
+    if(auto *resource = factoryResource(native_path))
+        return missingNewResource(native_path, *resource);
+#endif
+    return false;
 }
 
 bool fileReadable(const std::string &path, bool scope_limit)

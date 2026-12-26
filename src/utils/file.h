@@ -15,6 +15,10 @@
 
 #include <sys/types.h>
 
+// Called once before argument processing and before starting worker threads.
+enum class PortableRuntime { Disabled, Ready, Invalid };
+PortableRuntime preparePortableRuntime(bool validation);
+
 // scope_limit=false intentionally permits trusted local configuration to read
 // an arbitrary operator-selected path. Request-controlled paths must pass true.
 std::string fileGet(const std::string &path, bool scope_limit = false);

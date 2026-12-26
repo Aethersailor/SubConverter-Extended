@@ -88,6 +88,7 @@ typedef struct { void *data; GoInt len; GoInt cap; } GoSlice;
 extern "C" {
 #endif
 
+extern int PortableResourceMatches(char* data, size_t size, char* digest, int legacy);
 extern void ReleaseUnusedMemory(void);
 extern char* ResolveAgeRecipient(char* key);
 extern char* EncryptAgeArmored(char* data, char* recipient);
