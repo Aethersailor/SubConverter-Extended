@@ -19,19 +19,14 @@ void GroupPlan::validateNodeNames(const std::unordered_set<std::string_view> &na
       throw PolicyNameConflict{};
 }
 
-GroupPlan::GroupPlan(const ProxyGroupConfigs &groups, TargetKind kind, int version)
-    : configs_(groups) {
+GroupPlan::GroupPlan(ProxyGroupConfigs groups, TargetKind kind, int version)
+    : configs_(std::move(groups)) {
   if (isSimpleTarget(kind))
     return;
-  legacy_selectors_.reserve(configs_.size());
   entries_.reserve(configs_.size());
   for (const auto &group : configs_) {
     auto projection = projectGroup(kind, group.Type, version);
-    // SSID values are literal network mappings. Remote preflight still
-    // examines their original spelling before deciding whether to fall back.
-    const auto &members = legacy_selectors_.emplace_back(
-        parseGroupSelectors(group.Proxies));
-    entries_.push_back({group, projection, members, entries_.size()});
+    entries_.push_back({group, projection, nullptr, entries_.size()});
   }
 }
 
@@ -99,7 +94,7 @@ GroupPlanResult planDocumentGroups(const std::shared_ptr<const PolicyDocument> &
       if (kind == TargetKind::SingBox && member.literalValue() == "REJECT")
         return {Error::RejectMember, nullptr, index};
     }
-    selected.push_back({group, projection, members, index});
+    selected.push_back({group, projection, &members, index});
   }
 
   // Only surviving groups and rules need a valid destination. Check the
@@ -128,15 +123,15 @@ GroupPlanResult planDocumentGroups(const std::shared_ptr<const PolicyDocument> &
 
 namespace {
 
-uint64_t groupBytes(const ProxyGroupConfigs &groups) {
+uint64_t groupBytes(const ProxyGroupConfigs &groups, bool retained) {
   auto storage = [](const std::string &text) {
     return text.capacity() > std::string().capacity() ? text.capacity() + 1 : 0;
   };
-  uint64_t bytes = groups.size() * sizeof(ProxyGroupConfig);
+  uint64_t bytes = (retained ? groups.capacity() : groups.size()) * sizeof(ProxyGroupConfig);
   for (const auto &group : groups) {
     bytes += storage(group.Name) + storage(group.Url);
     for (const auto *values : {&group.Proxies, &group.UsingProvider}) {
-      bytes += values->size() * sizeof(std::string);
+      bytes += (retained ? values->capacity() : values->size()) * sizeof(std::string);
       for (const auto &value : *values)
         bytes += storage(value);
     }
@@ -148,23 +143,16 @@ uint64_t groupBytes(const ProxyGroupConfigs &groups) {
 
 uint64_t GroupPlan::minimumLegacyBytes(const ProxyGroupConfigs &groups,
                                        TargetKind kind) noexcept {
-  uint64_t bytes = sizeof(GroupPlan) + groupBytes(groups);
-  if (!isSimpleTarget(kind)) {
-    bytes += groups.size() * (sizeof(PlannedGroup) + sizeof(GroupSelectors));
-    for (const auto &group : groups)
-      bytes += static_cast<uint64_t>(group.Proxies.size()) * sizeof(ParsedSelector);
-  }
+  uint64_t bytes = sizeof(GroupPlan) + groupBytes(groups, false);
+  if (!isSimpleTarget(kind))
+    bytes += groups.size() * sizeof(PlannedGroup);
   return bytes;
 }
 
 uint64_t GroupPlan::retainedBytes() const noexcept {
-  uint64_t bytes = sizeof(GroupPlan) + groupBytes(configs_) +
-                   entries_.capacity() * sizeof(PlannedGroup) +
-                   legacy_selectors_.capacity() * sizeof(GroupSelectors);
-  // Structured members are already owned and charged by the policy document.
-  for (const auto &selectors : legacy_selectors_)
-    bytes += selectorStorageBytes(selectors);
-  return bytes;
+  // Structured members are already owned and charged by the document.
+  return sizeof(GroupPlan) + groupBytes(configs_, true) +
+         entries_.capacity() * sizeof(PlannedGroup);
 }
 
 } // namespace subscription

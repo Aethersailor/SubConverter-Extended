@@ -816,7 +816,7 @@ struct StashGroupProviderSelection {
 };
 
 StashGroupProviderSelection stashProvidersForGroup(
-    const ProxyGroupConfig &group, const GroupSelectors &selectors,
+    const ProxyGroupConfig &group, const auto &selectors,
     const std::vector<StashProxyProvider> &providers) {
   StashGroupProviderSelection selection;
   if (providers.empty())
@@ -1240,7 +1240,7 @@ static std::string proxyToStashImpl(
           "无效请求：Stash 目标无法表示一个或多个已启用的自定义策略组选项。";
       return "";
     }
-    const auto &selectors = entry.selectors;
+    const auto selectors = entry.selectors();
     const StashGroupProviderSelection remote =
         stashProvidersForGroup(group, selectors, ext.stash_proxy_providers);
     if (!remote.valid) {
@@ -1321,7 +1321,7 @@ static std::string proxyToStashImpl(
       generated_group_names.find("Proxy") == generated_group_names.end()) {
     bool references_proxy = false;
     for (const auto &entry : planned_groups)
-      if (std::any_of(entry.selectors.begin(), entry.selectors.end(),
+      if (std::ranges::any_of(entry.selectors(),
                       [](const ParsedSelector &selector) {
                         return selector.kind == SelectorKind::Literal &&
                                selector.literalValue() == "Proxy";

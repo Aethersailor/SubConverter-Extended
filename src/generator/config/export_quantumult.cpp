@@ -389,7 +389,7 @@ static void populateQuanConfig(
       continue;
     }
 
-    for (const auto &selector : entry.selectors)
+    for (const auto &selector : entry.selectors())
       groupGenerate(selector, nodelist, filtered_nodelist, true, ext);
 
     const size_t local_count = filtered_nodelist.size();
@@ -461,7 +461,7 @@ struct QuanXRemoteSelector {
 };
 
 static QuanXRemoteSelector quanxRemoteSelectorForGroup(
-    const ProxyGroupConfig &group, const GroupSelectors &selectors,
+    const ProxyGroupConfig &group, const auto &selectors,
     const std::vector<QuanXServerRemote> &resources) {
   QuanXRemoteSelector selector;
   if (resources.empty())
@@ -1017,7 +1017,7 @@ static void populateQuanXConfig(
       for (const auto &proxy : x.Proxies)
         filtered_nodelist.emplace_back(replaceAllDistinct(proxy, "=", ":"));
     } else {
-      const auto &selectors = entry.selectors;
+      const auto selectors = entry.selectors();
       for (const auto &selector : selectors)
         groupGenerate(selector, nodelist, filtered_nodelist, true, ext);
 

@@ -3,6 +3,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <ranges>
 #include <optional>
 #include <string_view>
 #include <unordered_set>
@@ -19,8 +20,19 @@ struct PolicyNameConflict {};
 struct PlannedGroup {
   const ProxyGroupConfig &config;
   GroupProjection projection;
-  const GroupSelectors &selectors;
+  const GroupSelectors *typed_members;
   size_t input_index;
+
+  // The policy document already owns typed members. Legacy templates store
+  // the exact spellings in config.Proxies. Decode one selector at a time so
+  // a large group never retains a second, expanded array across source waits.
+  auto selectors() const {
+    const size_t count = typed_members ? typed_members->size() : config.Proxies.size();
+    return std::views::iota(size_t{0}, count) |
+           std::views::transform([this](size_t i) {
+             return typed_members ? (*typed_members)[i] : ParsedSelector(config.Proxies[i]);
+           });
+  }
 };
 
 struct GroupAdjustments {
@@ -34,7 +46,7 @@ struct GroupAdjustments {
 class GroupPlan {
 public:
   GroupPlan() = default;
-  GroupPlan(const ProxyGroupConfigs &groups, TargetKind kind, int version = 3);
+  GroupPlan(ProxyGroupConfigs groups, TargetKind kind, int version = 3);
   GroupPlan(std::shared_ptr<const PolicyDocument> document,
             std::vector<PlannedGroup> selected, GroupAdjustments changes);
   GroupPlan(const GroupPlan &) = delete;
@@ -53,7 +65,6 @@ public:
 private:
   std::shared_ptr<const PolicyDocument> document_;
   ProxyGroupConfigs configs_;
-  std::vector<GroupSelectors> legacy_selectors_;
   std::vector<PlannedGroup> entries_;
   GroupAdjustments changes_;
 };

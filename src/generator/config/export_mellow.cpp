@@ -195,7 +195,7 @@ static void populateMellowConfig(
     if (projection.action == subscription::GroupAction::Skip)
       continue;
 
-    for (const auto &selector : entry.selectors)
+    for (const auto &selector : entry.selectors())
       groupGenerate(selector, nodelist, filtered_nodelist, false, ext);
 
     // An unmatched group falls back to all endpoints before trying DIRECT.

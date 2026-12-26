@@ -222,7 +222,7 @@ PolicyIssue providerIssue(const GroupPlan &groups, const SourceDeliveryPlan &pla
     return {};
   std::vector<bool> used(plan.sources.size());
   for (const auto &entry : groups.entries()) {
-    ProviderFilter filter(entry.selectors);
+    ProviderFilter filter(*entry.typed_members);
     for (const auto &remote : plan.remotes) {
       auto match = filter.add(static_cast<int>(remote.index),
                               plan.sources[remote.index].options().tag);

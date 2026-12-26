@@ -451,9 +451,8 @@ uint64_t forceMaxGenerationWorkingEstimate(
       return UINT64_MAX;
   }
 
-  // The legacy 8x allowance covers both group input and generation. Count
-  // the immutable copy and parsed selectors within it, leaving at least
-  // half the allowance for rendering. Larger plans pay the excess in full.
+  // The legacy 8x allowance covers input and generation together. Identify
+  // the already reserved input, leaving at least half for rendering.
   if (!group_plan.structured())
     included_group_bytes = std::min(group_plan.retainedBytes(), (total - before_groups) / 2);
 
@@ -461,8 +460,8 @@ uint64_t forceMaxGenerationWorkingEstimate(
   // separately from the immutable input retained across suspensions.
   if (group_plan.structured()) {
     for (const auto &entry : group_plan.entries()) {
-      uint64_t bytes = scaled(entry.selectors.size(), sizeof(std::string));
-      for (const auto &selector : entry.selectors) {
+      uint64_t bytes = scaled(entry.typed_members->size(), sizeof(std::string));
+      for (const auto &selector : *entry.typed_members) {
         if (!add_to(bytes, string_bytes(selector.original)) ||
             !add_to(bytes, string_bytes(selector.target)))
           return UINT64_MAX;

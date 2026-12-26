@@ -214,7 +214,7 @@ static const char *quanxFallbackReason(
       continue;
 
     size_t dynamic_rule_count = 0;
-    for (const auto &selector : entry.selectors) {
+    for (const auto &selector : entry.selectors()) {
       if (selector.isRemoteLiteral())
         continue;
       if (const char *reason =
@@ -268,7 +268,7 @@ static const char *policyPathFallbackReason(
     const auto &group = entry.config;
     const auto &projection = entry.projection;
     size_t dynamic_rule_count = 0;
-    for (const auto &selector : entry.selectors) {
+    for (const auto &selector : entry.selectors()) {
       if (selector.isRemoteLiteral())
         continue;
       if (const char *reason =
@@ -344,7 +344,7 @@ static const char *namedRemoteFallbackReason(
     if (projection.remote == RemoteGroupPolicy::Reject)
       return "unsupported-group-type";
     size_t dynamic_selector_count = 0;
-    for (const auto &selector : entry.selectors) {
+    for (const auto &selector : entry.selectors()) {
       if (selector.isRemoteLiteral() || mihomo::isHttpSchemeLink(selector.original))
         continue;
       const auto safe = stash ? remotePolicyRegexIsSafe : policyPathRegexIsSafe;

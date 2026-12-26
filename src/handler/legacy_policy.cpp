@@ -192,7 +192,7 @@ const RulesetConfigs &LegacyPolicyAdapter::selectedRules(
   return settings.customRulesets;
 }
 
-PolicyResources LegacyPolicyAdapter::apply(const ExternalConfig &extconf,
+PolicyResources LegacyPolicyAdapter::apply(ExternalConfig &extconf,
                                            FetchContext context) const {
   PolicyResources resources;
   const auto &rules = selectedRules(extconf);
@@ -239,7 +239,13 @@ PolicyResources LegacyPolicyAdapter::apply(const ExternalConfig &extconf,
     // The legacy Surge -3 selector shares the Surfboard renderer.
     const auto kind = target.kind == TargetKind::Surge && parsed.surge_version == -3
                           ? TargetKind::Surfboard : target.kind;
-    policy.groups = std::make_shared<const GroupPlan>(groups, kind, parsed.surge_version);
+    // Move only request-owned data. Resumed passes reattach this same plan;
+    // preference groups stay immutable for the lifetime of the settings.
+    if (&groups == &extconf.custom_proxy_group)
+      policy.groups = std::make_shared<const GroupPlan>(
+          std::move(extconf.custom_proxy_group), kind, parsed.surge_version);
+    else
+      policy.groups = std::make_shared<const GroupPlan>(groups, kind, parsed.surge_version);
   }
 
   if (!extconf.rename.empty()) {

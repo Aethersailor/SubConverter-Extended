@@ -30,7 +30,7 @@ template <typename Resource> struct PolicyPathSelector {
 
 template <typename Resource>
 PolicyPathSelector<Resource> policyPathSelectorForGroup(
-    const ProxyGroupConfig &group, const GroupSelectors &selectors,
+    const ProxyGroupConfig &group, const auto &selectors,
     const std::vector<Resource> &resources) {
   PolicyPathSelector<Resource> selector;
   if (resources.size() != 1)
@@ -740,7 +740,7 @@ std::string generateSurgeConfig(
       continue;
     }
 
-    const auto &selectors = entry.selectors;
+    const auto selectors = entry.selectors();
     const auto surge_remote_selector =
         policyPathSelectorForGroup(x, selectors, ext.surge_policy_paths);
     const auto surfboard_remote_selector =

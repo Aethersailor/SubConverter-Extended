@@ -1,6 +1,8 @@
 #ifndef BINDING_H_INCLUDED
 #define BINDING_H_INCLUDED
 
+#include <algorithm>
+#include <string_view>
 #include <toml.hpp>
 
 #include "handler/settings.h"
@@ -209,12 +211,14 @@ namespace INIBinding
                 unsigned int rules_upper_bound = 0;
                 ProxyGroupConfig conf;
 
-                StrArray vArray = split(x, "`");
+                // Keep the line alive while splitting. Copy each member only
+                // once, into its final group, including repeated selectors.
+                const auto vArray = split(std::string_view(x), '`');
                 if(vArray.size() < 3)
                     continue;
 
                 conf.Name = vArray[0];
-                String type = vArray[1];
+                const String type(vArray[1]);
 
                 rules_upper_bound = vArray.size();
                 switch(hash_(type))
@@ -251,19 +255,22 @@ namespace INIBinding
                         continue;
                     rules_upper_bound -= 2;
                     conf.Url = vArray[rules_upper_bound];
-                    parseGroupTimes(vArray[rules_upper_bound + 1], &conf.Interval, &conf.Timeout, &conf.Tolerance);
+                    parseGroupTimes(String(vArray[rules_upper_bound + 1]), &conf.Interval, &conf.Timeout, &conf.Tolerance);
                 }
 
+                const auto members = std::count_if(vArray.begin() + 2, vArray.begin() + rules_upper_bound,
+                                                   [](std::string_view rule) { return !rule.starts_with("!!PROVIDER="); });
+                conf.Proxies.reserve(members);
                 for(unsigned int i = 2; i < rules_upper_bound; i++)
                 {
-                    if(startsWith(vArray[i], "!!PROVIDER="))
+                    if(vArray[i].starts_with("!!PROVIDER="))
                     {
-                        string_array list = split(vArray[i].substr(11), ",");
+                        string_array list = split(String(vArray[i].substr(11)), ",");
                         conf.UsingProvider.reserve(conf.UsingProvider.size() + list.size());
                         std::move(list.begin(), list.end(), std::back_inserter(conf.UsingProvider));
                     }
                     else
-                        conf.Proxies.emplace_back(std::move(vArray[i]));
+                        conf.Proxies.emplace_back(vArray[i]);
                 }
                 normalizeSelectHealthCheck(conf);
                 confs.emplace_back(std::move(conf));

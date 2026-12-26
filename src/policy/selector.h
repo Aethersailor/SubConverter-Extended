@@ -87,7 +87,6 @@ using GroupSelectors = std::vector<ParsedSelector>;
 bool matchRange(const std::string &range, int target);
 bool matchesRemoteSource(const ParsedSelector &selector, int group_id,
                          const std::string &tag);
-GroupSelectors parseGroupSelectors(const std::vector<std::string> &rules);
 uint64_t selectorStorageBytes(const GroupSelectors &selectors) noexcept;
 
 #endif

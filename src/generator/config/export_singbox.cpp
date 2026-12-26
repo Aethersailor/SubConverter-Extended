@@ -901,7 +901,7 @@ static void buildSingBoxOutbounds(std::vector<Proxy> &nodes,
     if (projection.action == subscription::GroupAction::Skip)
       continue;
     string_array filtered_nodelist;
-    for (const auto &selector : entry.selectors)
+    for (const auto &selector : entry.selectors())
       groupGenerate(selector, nodelist, filtered_nodelist, true, ext);
 
     const size_t local_count = filtered_nodelist.size();

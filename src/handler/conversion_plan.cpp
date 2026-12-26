@@ -94,7 +94,7 @@ TargetPlan compileTargetPlan(TargetContext context, const Settings &settings,
 std::string buildExternalConfigFetchPlan(
     Response &response, const Settings &settings, ParsedSubRequest &parsed,
     EffectiveSubPolicy &policy, ExecutionState &plan,
-    const ResolvedExternalConfigSelection *resolved_config,
+    ResolvedExternalConfigSelection *resolved_config,
     ConversionDependencyResolution *dependency_resolution) {
   plan.user_provided_external_config = !parsed.external_config.empty();
   plan.structured = parsed.dialect == ConfigDialect::Policy;
@@ -102,7 +102,7 @@ std::string buildExternalConfigFetchPlan(
   policy.rules = resolved_config ? resolved_config->rules : nullptr;
   const LegacyPolicyAdapter adapter{settings, parsed, policy};
   std::optional<PolicyResources> selected;
-  auto apply = [&](const ExternalConfig &config, FetchContext context) -> std::string {
+  auto apply = [&](ExternalConfig &config, FetchContext context) -> std::string {
     if (config.document) {
       selected.emplace();
       policy.document = config.document;

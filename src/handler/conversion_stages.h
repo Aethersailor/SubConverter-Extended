@@ -105,7 +105,7 @@ void prepareTargetTemplateArguments(
 std::string buildExternalConfigFetchPlan(
     Response &response, const Settings &settings, ParsedSubRequest &parsed,
     EffectiveSubPolicy &policy, ExecutionState &plan,
-    const ResolvedExternalConfigSelection *resolved_config = nullptr,
+    ResolvedExternalConfigSelection *resolved_config = nullptr,
     ConversionDependencyResolution *dependency_resolution = nullptr);
 
 SubStageResponse processSubscriptionNodes(

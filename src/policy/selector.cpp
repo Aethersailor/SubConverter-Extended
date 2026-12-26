@@ -163,11 +163,3 @@ uint64_t selectorStorageBytes(const GroupSelectors &selectors) noexcept {
         bytes += text->capacity() + 1;
   return bytes;
 }
-
-GroupSelectors parseGroupSelectors(const std::vector<std::string> &rules) {
-  GroupSelectors selectors;
-  selectors.reserve(rules.size());
-  for (const auto &rule : rules)
-    selectors.emplace_back(rule);
-  return selectors;
-}

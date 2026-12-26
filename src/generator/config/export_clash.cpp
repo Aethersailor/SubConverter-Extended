@@ -1369,13 +1369,13 @@ void populateClashConfig(std::vector<Proxy> &nodes, YAML::Node &yamlnode,
     if (!x.DisableUdp.is_undef())
       setClashBoolean(singlegroup["disable-udp"], x.DisableUdp.get());
 
-    const auto &selectors = entry.selectors;
+    const auto selectors = entry.selectors();
     for (const auto &selector : selectors)
       groupGenerate(selector, nodelist, filtered_nodelist, true, ext);
 
     const bool use_providers = ext.use_proxy_provider && !ext.providers.empty();
     if (use_providers && group_plan.structured()) {
-      if (!addPolicyProviders(singlegroup, selectors, ext.providers,
+      if (!addPolicyProviders(singlegroup, *entry.typed_members, ext.providers,
                               !filtered_nodelist.empty())) {
         ext.external_rule_error =
             "The policy group is empty or needs distinct provider filters.\n"

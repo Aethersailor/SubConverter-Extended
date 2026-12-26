@@ -547,7 +547,7 @@ std::string generateLoonConfig(
       continue;
     }
 
-    const auto &selectors = entry.selectors;
+    const auto selectors = entry.selectors();
     for (const auto &selector : selectors)
       groupGenerate(selector, nodelist, filtered_nodelist, true, ext);
 

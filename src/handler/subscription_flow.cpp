@@ -492,14 +492,20 @@ private:
             ? &resolved_base_content_
             : nullptr;
     uint64_t included_group_bytes = 0;
-    const uint64_t estimate = forceMaxGenerationWorkingEstimate(
+    const uint64_t gross = forceMaxGenerationWorkingEstimate(
         subscription_->nodes, *policy_->groups,
         fetch_plan_->ruleset_content, base, policy_->view().target.nodelist,
         included_group_bytes);
-    // preparePlan already reserved this part of the legacy group allowance.
-    // Keep the same structural/output split as before plans were retained.
+    if (gross == UINT64_MAX) {
+      working_capacity_exceeded_ = true;
+      return false;
+    }
+    // preparePlan has charged the retained input. Split the remaining space
+    // between new generator allocations and output. The input is neither a
+    // new allocation nor an output buffer, even for a very large group.
     const auto prepaid = std::min(included_group_bytes, external_config_charge_bytes_);
-    const uint64_t structural_partition = (remainingWorkingBytes() + prepaid) / 2;
+    const uint64_t estimate = gross - prepaid;
+    const uint64_t structural_partition = remainingWorkingBytes() / 2;
     uint64_t script_native_limit = 0;
     bool group_script = false;
     if (policy_->view().target.nodes.authorized) {
@@ -520,7 +526,7 @@ private:
               .quickjs_heap_bytes_per_worker,
           structural_partition - estimate);
     }
-    if (estimate == UINT64_MAX || estimate > structural_partition ||
+    if (estimate > structural_partition ||
         (group_script && script_native_limit == 0)) {
       working_capacity_exceeded_ = true;
       return false;
@@ -537,7 +543,7 @@ private:
         (parsed_->explain.policy_outcomes &&
          !retain(parsed_->explain.policy_outcomes->inputBytes())) ||
         !retain(fetch_plan_->resolved_base_content.capacity()) ||
-        !retain(estimate - prepaid)) return false;
+        !retain(estimate)) return false;
     for (const auto &[key, content] : resolved_imports_) {
       if (!retain(key.capacity()) || !retain(content.capacity())) return false;
     }
@@ -549,7 +555,7 @@ private:
     fetch_plan_->exporter.force_max_group_script_remaining_bytes =
         static_cast<size_t>(std::min<uint64_t>(
             script_native_limit, std::numeric_limits<size_t>::max()));
-    generation_structure_charge_bytes_ = estimate - prepaid;
+    generation_structure_charge_bytes_ = estimate;
     return true;
   }
 
