@@ -247,6 +247,7 @@ private:
   uint64_t admission_observer_generation_ = 0;
   uint64_t body_read_generation_ = 0;
   bool body_read_active_ = false;
+  bool analysis_alias_at_header_ = false;
 };
 
 class BeastServerState : public std::enable_shared_from_this<BeastServerState> {
@@ -557,6 +558,7 @@ void BeastSession::read() {
 }
 
 void BeastSession::resetParser() {
+  analysis_alias_at_header_ = false;
   parser_ =
       std::make_unique<http::request_parser<http::string_body>>();
   parser_->body_limit(state_->request_body_limit);
@@ -601,8 +603,14 @@ void BeastSession::onHeader(beast::error_code error, std::size_t) {
   if (incoming.method() == http::verb::post &&
       httpTargetPath({incoming.target().data(), incoming.target().size()}) ==
           subscription::kAnalyzeRoute) {
-    body_limit = std::min(body_limit, subscription::kMaxAnalysisBytes);
-    parser_->body_limit(body_limit);
+    // An existing v1 alias is GET-only. Its POST keeps the original
+    // transport limit and must never enter analysis, even across a reload.
+    analysis_alias_at_header_ =
+        captureSettingsSnapshot()->aliases.contains(subscription::kAnalyzeRoute);
+    if (!analysis_alias_at_header_) {
+      body_limit = std::min(body_limit, subscription::kMaxAnalysisBytes);
+      parser_->body_limit(body_limit);
+    }
   }
   const uint64_t expected_body = parser_->content_length()
                                      ? *parser_->content_length()
@@ -926,7 +934,7 @@ void BeastSession::process() {
     const bool policy_alias = (request.url == subscription::kPolicyRoute ||
                                request.url == subscription::kEditorRoute ||
                                request.url == subscription::kAnalyzeRoute) &&
-                              settings->aliases.contains(request.url);
+                              (analysis_alias_at_header_ || settings->aliases.contains(request.url));
     const auto &policy = settings->dashboardClientIpPolicy;
     const char *client_header =
         policy.enabled() ? client_ip::headerName(policy.header) : nullptr;
@@ -945,6 +953,30 @@ void BeastSession::process() {
     if (client_header)
       request.client_address =
           client_ip::resolve(request.client_address, forwarded, policy).address;
+
+    const auto serveStatic = [&]() {
+      if ((incoming.method() != http::verb::get && incoming.method() != http::verb::head) ||
+          settings->serveFileRoot.empty())
+        return false;
+      switch (safeStaticFile(settings->serveFileRoot, request, response,
+                             static_head_size)) {
+      case StaticFileResult::File:
+        break;
+      case StaticFileResult::Capacity:
+        context_->suggestFailure(RequestFailureAttribution::Capacity);
+        break;
+      case StaticFileResult::Redirect:
+        response.status_code = 301;
+        response.headers["Location"] = request.url + "/";
+        break;
+      case StaticFileResult::Forbidden:
+        response.status_code = 403;
+        break;
+      case StaticFileResult::NotFound:
+        return false;
+      }
+      return true;
+    };
 
     if (incoming.find("SubConverter-Request") != incoming.end()) {
       response.status_code = 500;
@@ -977,6 +1009,11 @@ void BeastSession::process() {
         response.headers["Access-Control-Allow-Headers"] =
             "Content-Type,Authorization";
       }
+    } else if (!policy_alias &&
+               (request.url == subscription::kPolicyRoute ||
+                request.url == subscription::kEditorRoute) && serveStatic()) {
+      // A v1 file or directory owns this optional route. Authentication
+      // and containment checks are the same as for other static requests.
     } else if (const auto *route = policy_alias ? nullptr : findResponseRoute(
                    state_->server.responses, request.method, request.url)) {
       if (incoming.method() == http::verb::post ||
@@ -998,28 +1035,7 @@ void BeastSession::process() {
       response.status_code = 302;
       response.headers["Location"] =
           redirectLocation(alias->second, request.argument);
-    } else if ((incoming.method() == http::verb::get ||
-                incoming.method() == http::verb::head) &&
-               !settings->serveFileRoot.empty()) {
-      switch (safeStaticFile(settings->serveFileRoot, request, response,
-                             static_head_size)) {
-      case StaticFileResult::File:
-        break;
-      case StaticFileResult::Capacity:
-        context_->suggestFailure(RequestFailureAttribution::Capacity);
-        break;
-      case StaticFileResult::Redirect:
-        response.status_code = 301;
-        response.headers["Location"] = request.url + "/";
-        break;
-      case StaticFileResult::Forbidden:
-        response.status_code = 403;
-        break;
-      case StaticFileResult::NotFound:
-        response.status_code = 404;
-        break;
-      }
-    } else {
+    } else if (!serveStatic()) {
       response.status_code = 404;
     }
   } catch (const std::exception &error) {
