@@ -1041,6 +1041,13 @@ jobs:
           - `linux/arm64`
           - `linux/arm/v7`
 
+          ## Upgrading from v1.16.1 / 从 v1.16.1 升级
+
+          - **Portable** — If the old updater stops on a statistics file over 32 MiB, keep the file. Once v2 is the latest stable release, verify and extract the matching package separately. Stop the service and run the new updater with `apply --root <old-directory>` as described in `UPDATE-README.txt`.
+          - **便携版** — 旧更新器遇到超过 32 MiB 的统计文件时，请保留原文件。等 v2 成为最新稳定版后，校验同平台包并单独解压。停服后按 `UPDATE-README.txt` 用新更新器执行 `apply --root <原安装目录>`。
+          - **OpenWrt IPK** — The first upgrade follows the boot setting because v1 stops the service before v2 runs. Check the service afterwards if you had manually started or stopped it.
+          - **OpenWrt IPK** — v1 会在 v2 接管前停服，首次升级按开机自启设置恢复。若之前手动启停过服务，请在升级后核对运行状态。
+
           ## Downloads
 
           ### Linux (portable, glibc runtime bundled)
