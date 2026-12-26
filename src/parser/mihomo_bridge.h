@@ -10,6 +10,8 @@ struct Proxy;
 
 namespace mihomo {
 
+void waitForRuntime() noexcept;
+
 enum class MrsBehavior { Domain, IPCidr };
 
 std::string decodeMrsRuleset(const std::string &content, MrsBehavior behavior,

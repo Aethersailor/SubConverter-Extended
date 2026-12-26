@@ -180,6 +180,15 @@ void projectProxyOptions(const Value &canonical, Proxy &node) {
 
 namespace mihomo {
 
+void waitForRuntime() noexcept {
+#ifdef USE_MIHOMO_PARSER
+  // Every cgo entry waits for package initialization. FreeString delegates
+  // to free(3), so a null argument synchronizes with the existing bridge
+  // without allocating, parsing input or requiring a new exported symbol.
+  FreeString(nullptr);
+#endif
+}
+
 std::string decodeMrsRuleset(const std::string &content, MrsBehavior behavior,
                              std::size_t max_output_bytes, uint64_t workspace_bytes) {
 #ifdef USE_MIHOMO_PARSER

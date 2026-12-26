@@ -32,6 +32,7 @@
 #include "generator/config/ruleconvert.h"
 #include "handler/settings.h"
 #include "handler/webget.h"
+#include "parser/mihomo_bridge.h"
 #include "runtime/owner_admission.h"
 #include "runtime/transport_admission.h"
 #include "server/request_context.h"
@@ -1652,13 +1653,21 @@ void configureResourceControl(Settings &settings, const Settings &previous) {
     return;
   }
 
-  // Include the public DNS workers in the measured startup thread and memory
-  // footprint. Slow lookups must not occupy the blocking-I/O lane.
-  if (*parsed == ResourceControlMode::ForceMax &&
-      (settings.securityProfile == "public" || settings.securityProfile == "strict"))
-    preparePublicDnsResolver(settings.maxConcurThreads);
-  ResourceControlSnapshot snapshot = discover(settings, *parsed);
   const bool apply_force_max = *parsed == ResourceControlMode::ForceMax;
+  if (apply_force_max) {
+    // The Go runtime can raise RLIMIT_NOFILE during package initialization.
+    // Take the first sample only after that change, never relax validation.
+    mihomo::waitForRuntime();
+    // Synchronous preference imports may have started a default curl engine
+    // before the resource mode was known. Retire it before measuring the
+    // startup footprint so the coordinator can build the budgeted engine.
+    if (asyncFetchEngineSnapshot().available && !resetAsyncFetchEngine())
+      throw std::runtime_error("failed to retire the preference import fetch engine");
+    // Slow lookups must not occupy the blocking-I/O lane.
+    if (settings.securityProfile == "public" || settings.securityProfile == "strict")
+      preparePublicDnsResolver(settings.maxConcurThreads);
+  }
+  ResourceControlSnapshot snapshot = discover(settings, *parsed);
   if (apply_force_max &&
       !forceMaxStartupBudgetReady(
           snapshot.hardware_complete,
