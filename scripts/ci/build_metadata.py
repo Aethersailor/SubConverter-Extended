@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
-DEVELOPMENT_CHANNELS = {"dev", "v2"}
+DEVELOPMENT_CHANNELS = {"dev": 1, "v2": 2}
 RELEASE_RE = re.compile(r"^v[0-9]+\.[0-9]+\.[0-9]+$")
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 
@@ -39,13 +39,27 @@ def resolve_build_metadata(
     event_name: str,
     sha: str,
     commit_date: str,
+    package_version: str = "",
 ) -> BuildMetadata:
     sha = sha.strip().lower()
     if not SHA_RE.fullmatch(sha):
         raise ValueError("source revision must be a full 40-character Git SHA")
     sha_short = sha[:7]
 
-    if ref.startswith("refs/tags/"):
+    if package_version:
+        branch = ref.removeprefix("refs/heads/")
+        if (
+            event_name != "workflow_dispatch"
+            or not ref.startswith("refs/heads/")
+            or branch not in DEVELOPMENT_CHANNELS
+        ):
+            raise ValueError("package-only builds require a manual dev or v2 branch dispatch")
+        version = package_version.strip()
+        major = DEVELOPMENT_CHANNELS[branch]
+        if not RELEASE_RE.fullmatch(version) or not version.startswith(f"v{major}."):
+            raise ValueError(f"package version for {branch} must match v{major}.Y.Z")
+        mode = "package"
+    elif ref.startswith("refs/tags/"):
         mode = "release"
         version = ref.removeprefix("refs/tags/")
     elif event_name == "pull_request":
@@ -104,6 +118,7 @@ def main() -> int:
     parser.add_argument("--event-name", default=os.environ.get("GITHUB_EVENT_NAME", ""))
     parser.add_argument("--sha")
     parser.add_argument("--commit-date")
+    parser.add_argument("--package-version", default="")
     parser.add_argument("--github-output", type=Path)
     args = parser.parse_args()
 
@@ -115,6 +130,7 @@ def main() -> int:
         event_name=args.event_name,
         sha=args.sha or _git("rev-parse", "HEAD"),
         commit_date=args.commit_date or _git("show", "-s", "--format=%cI", "HEAD"),
+        package_version=args.package_version,
     )
 
     if args.github_output:
