@@ -494,6 +494,17 @@ int render_template(const std::string &content, const template_args &vars,
         {
             absolute_path = std::filesystem::canonical(include_path).string();
         }
+#ifdef USE_MIHOMO_PARSER
+        catch(const std::filesystem::filesystem_error &error)
+        {
+            // A new factory template has no physical copy in the user tree.
+            // Keep the original diagnostic for genuinely missing includes.
+            if(error.code() != std::errc::no_such_file_or_directory ||
+               !fileExist(include_path.string(), false))
+                throw inja::FileError(error.what());
+            absolute_path = std::filesystem::absolute(include_path).string();
+        }
+#endif
         catch(std::exception &e)
         {
             throw inja::FileError(e.what());
