@@ -189,6 +189,29 @@ install_overlay() {
   fi
 }
 
+embed_resource_migration() {
+  python3 - "$1" "$OPENWRT_DIR/preserve-resources.sh" <<'PY'
+import hashlib
+from pathlib import Path
+import sys
+
+root = Path(sys.argv[1])
+base = root / "opt/subconverter-extended/base"
+updater = root / "usr/libexec/subconverter-extended-update"
+template = Path(sys.argv[2]).read_text()
+lines = []
+for section in ("base", "snippets"):
+    for path in sorted((base / section).iterdir()):
+        if path.is_file() and not path.is_symlink():
+            lines.append(f"{hashlib.sha256(path.read_bytes()).hexdigest()} {path.relative_to(base)}")
+marker = "exit 1 # @INSTALLED_RESOURCES@"
+script = updater.read_text()
+if not lines or script.count(marker) != 1 or template.count("@FACTORY_HASHES@") != 1:
+    raise SystemExit("Cannot embed the OpenWrt resource inventory")
+updater.write_text(script.replace(marker, template.replace("@FACTORY_HASHES@", "\n".join(lines))))
+PY
+}
+
 normalize_package_modes() {
   local root="$1"
 
@@ -290,6 +313,7 @@ package_arch() (
 
   cp -a "${SOURCE_DIR}/." "${PKG_ROOT}${ROOT_DIR}/"
   install_overlay "${PKG_ROOT}"
+  embed_resource_migration "${PKG_ROOT}"
   create_launcher "${PKG_ROOT}/usr/bin/subconverter-extended"
   create_readme "${PKG_ROOT}/usr/share/doc/${PACKAGE_NAME}/README.OpenWrt"
   mkdir -p "${PKG_ROOT}/usr/share/${PACKAGE_NAME}"

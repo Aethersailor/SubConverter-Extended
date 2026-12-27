@@ -4,22 +4,25 @@ set -e
 # Save local edits before opkg/apk replaces the installed resources.
 # Embed the inventory in the hook. The new tree is not live yet.
 (
-	[ "${IPKG_NO_SCRIPT:-}" != 1 ] && [ -z "${IPKG_INSTROOT:-}" ] || exit 0
+	mode="${1:-}"
 	root=/opt/subconverter-extended
 	dir=/etc/subconverter
-	info="$root/BUILD-INFO.json"
-	[ -f "$info" ] && [ ! -L "$info" ] || exit 0
 	[ "$(readlink -f "$dir")" = "$dir" ] || exit 0
 	[ "$(readlink -f "$root/base")" = "$root/base" ] || exit 0
-	# v1.16.2 ships the same base/ and snippets/ files as v1.16.1.
-	# Users can edit either directory for the first time after upgrading.
-	case "$(jsonfilter -i "$info" -e '@.version')" in
-		v1.16.1)
-			[ "$(jsonfilter -i "$info" -e '@.revision')" = cc86ec5413c78220c5fc42ed395f056519cb66cf ] || exit 0
-			;;
-		v1.16.2) ;;
-		*) exit 0 ;;
-	esac
+	# The running updater has already verified its own build identity.
+	# Incoming package hooks only know the common v1.16.1/v1.16.2 inventory.
+	if [ "$mode" != --installed ]; then
+		[ "${IPKG_NO_SCRIPT:-}" != 1 ] && [ -z "${IPKG_INSTROOT:-}" ] || exit 0
+		info="$root/BUILD-INFO.json"
+		[ -f "$info" ] && [ ! -L "$info" ] || exit 0
+		case "$(jsonfilter -i "$info" -e '@.version')" in
+			v1.16.1)
+				[ "$(jsonfilter -i "$info" -e '@.revision')" = cc86ec5413c78220c5fc42ed395f056519cb66cf ] || exit 0
+				;;
+			v1.16.2) ;;
+			*) exit 0 ;;
+		esac
+	fi
 	umask 077
 	failed=0
 
@@ -76,6 +79,7 @@ FACTORY_HASHES
 		# Keep the edited directory together for relative references. Leave
 		# the original link intact until the private copy has been verified.
 		saved="$(mktemp -d "$dir/.v1-$section.XXXXXX")" || {
+			[ "$mode" != --installed ] || exit 1
 			echo "Cannot save edits under $source: check free space in $dir. APK may replace these files: $*" >&2
 			rescue_edits "$@"
 			failed=1
@@ -138,6 +142,7 @@ FACTORY_HASHES
 			    !fs.rename(saved + "/link", link))
 				die("Cannot switch resource directory: " + link);
 		' -- "$source" "$link" "$saved" "$@"; then
+			[ "$mode" != --installed ] || exit 1
 			# The partial copy can be the only surviving edited data.
 			echo "Migration failed for $source. Check free space and recover edits from $saved/data. APK may continue." >&2
 			rescue_edits "$@"
