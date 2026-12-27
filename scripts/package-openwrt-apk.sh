@@ -95,6 +95,11 @@ Install or upgrade on opkg-based OpenWrt:
   opkg install ./<package>.ipk
 
 IPK updates are installed manually. The automatic updater is APK-only.
+When upgrading from v1.16.1 or earlier, opkg stops the old service before
+the new package can check whether it was running. Services enabled at boot
+start again. If you had manually started a disabled service, start it again
+after upgrading. From v1.16.2 onward, IPK upgrades preserve the running
+state independently of boot enablement.
 
 Install on apk-based OpenWrt:
   if [ ! -e /etc/apk/cache ] && [ ! -L /etc/apk/cache ]; then
@@ -148,6 +153,22 @@ On first start, if no user configuration exists, the launcher creates
 files are never overwritten. Compatibility links resolve the built-in relative
 resource paths and keep older generated configurations working after an
 in-place package upgrade.
+
+When upgrading from v1.16.1 or v1.16.2, edits to shipped files reached through the
+default /etc/subconverter/base or snippets link are kept in a private copy
+under /etc/subconverter. The link then points to that copy across upgrades
+and rollbacks. Unmodified directories keep tracking the packaged defaults.
+This covers regular files in the two linked directories. Custom directories
+and custom top-level links are left alone. Nested symlinks are copied as
+links without reading their targets. Check relative links outside the copied
+tree after upgrading. Special files stay at their original location.
+Back up edits made directly under /opt before upgrading. Ensure /etc has
+space for the whole edited directory. APK can replace files even if a hook
+fails. On failure, check /opt/subconverter-extended/.recovery-* for saved
+edits. Copy any /tmp/subconverter-extended-recovery-* directories off the
+device before rebooting. After freeing space, compare the recovered files
+with the installed defaults and merge them into your own base or snippets
+directory under /etc/subconverter. Keep backups until you verify the result.
 
 The package includes LuCI under Services -> SubConverter-Extended and an
 external updater. LuCI pages provide English and Simplified Chinese and follow
@@ -284,6 +305,18 @@ package_arch() (
   write_package_file_list "${PKG_ROOT}"
   mkdir -p "${PKG_SCRIPT_DIR}"
   cp -a "${APK_SCRIPTS_DIR}/." "${PKG_SCRIPT_DIR}/"
+  # apk can replace files after a failed pre-upgrade. Always save the
+  # service state for post-upgrade. Each hook retains its own set -e and
+  # early exits; invoking either as an if/|| condition would disable that.
+  {
+    printf '%s\n' '#!/bin/sh' 'set +e' '('
+    cat "${PKG_DIR}/ipk/preserve-resources.sh"
+    printf '\n%s\n' ')' 'migration_result=$?' '('
+    cat "${APK_SCRIPTS_DIR}/pre-upgrade"
+    printf '\n%s\n' ')' 'upgrade_result=$?' \
+      '[ "$upgrade_result" -eq 0 ] || exit "$upgrade_result"' \
+      'exit "$migration_result"'
+  } > "${PKG_SCRIPT_DIR}/pre-upgrade"
   sed -i 's/\r$//' "${PKG_SCRIPT_DIR}"/*
   chmod 0755 "${PKG_SCRIPT_DIR}"/*
   PKG_OWNER="$(stat -c '%u:%g' "${PKG_ROOT}")"
