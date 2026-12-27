@@ -7,19 +7,12 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"syscall"
 
 	"golang.org/x/sys/unix"
 )
-
-func validationCommand(root, _ string) (*exec.Cmd, error) {
-	command := exec.Command(filepath.Join(root, "start.sh"))
-	command.Dir = root
-	return command, nil
-}
 
 func requiresCleanRuntimeShutdown() bool {
 	return true

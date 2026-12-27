@@ -1314,18 +1314,68 @@ verify_installed_release() {
   return 0
 }
 
+# The incoming package may predate migration support. Use this build's
+# inventory while the original service and package are still intact.
+preserve_installed_resources() {
+  /bin/sh -s -- --installed <<'SCE_INSTALLED_RESOURCES'
+exit 1 # @INSTALLED_RESOURCES@
+SCE_INSTALLED_RESOURCES
+}
+
+# apk-tools 3 counts the installed package's broken-script flag as an error
+# even when it successfully solves a one-package recovery. A real replacement
+# clears that flag. Only accept that exact plan for the journaled local APK.
+broken_script_recovery() (
+  file="$1"
+  shift
+  [ -f "$PENDING_FILE" ] && [ ! -L "$PENDING_FILE" ] || return 1
+  [ "$(json_one "$PENDING_FILE" '@.schema')" = 1 ] || return 1
+  [ "$(json_one "$PENDING_FILE" '@.phase')" = installing ] || return 1
+  target="$(json_one "$PENDING_FILE" '@.target_version')"
+  revision="$(json_one "$PENDING_FILE" '@.target_revision')"
+  previous="$(json_one "$PENDING_FILE" '@.recovery_version')"
+  is_release_tag "$target" && is_revision "$revision" && is_release_tag "$previous" || return 1
+  [ "$(json_one "$PENDING_FILE" '@.previous_version')" = "$previous" ] || return 1
+  [ "$file" = "$ROLLBACK_DIR/$DISPLAY_NAME-$previous-openwrt-$ARCH.apk" ] &&
+    [ "$(json_one "$PENDING_FILE" '@.recovery_cache_file')" = "$file" ] &&
+    [ "$(readlink -f "$file")" = "$file" ] || return 1
+  verify_cached_apk "$file" "$(json_one "$PENDING_FILE" '@.recovery_size')" \
+    "$(json_one "$PENDING_FILE" '@.recovery_sha256')" || return 1
+  installed="$(apk query --from installed --format json --fields version,commit,status "$PACKAGE_NAME" |
+    jsonfilter -e '@[0].version' -e '@[0].commit' -e '@[0].status[*]')" || return 1
+  [ "$installed" = "${target#v}-r0
+$revision
+installed
+broken-script" ] || return 1
+  # Recheck and install using only the local APK and installed database,
+  # independent of unavailable feed indexes on an offline router.
+  result=0
+  plan="$(SUBCONVERTER_UPDATE_TRANSACTION=1 apk "$@" --no-network --repositories-file /dev/null \
+    --simulate add "$file" 2>&1)" || result=$?
+  [ "$result" = 1 ] || return 1
+  printf '%s\n' "$plan" | awk -v pkg="$PACKAGE_NAME" -v from="${target#v}-r0" -v to="${previous#v}-r0" '
+    NR == 1 && ($2 == "Downgrading" || $2 == "Upgrading") &&
+      $0 == "(1/1) " $2 " " pkg " (" from " -> " to ")" { change = 1 }
+    NR == 2 && /^1 error; [0-9.]+ [a-zA-Z]+ in [0-9]+ packages$/ { summary = 1 }
+    END { exit !(NR == 2 && change && summary) }'
+)
+
 install_cached_apk() {
   local apk_file="$1" operation="${2:-apply}"
+  local install_log="$RUNTIME_DIR/apk-install.log"
+  [ "$operation" != recover ] || install_log="$RUNTIME_DIR/apk-recovery.log"
   set -- --preserve-env --wait 60 --allow-untrusted --force-non-repository --cache-packages
   if [ "$operation" != apply ] &&
      SUBCONVERTER_UPDATE_TRANSACTION=1 apk "$@" --no-network --simulate add "$apk_file" >/dev/null 2>&1; then
     set -- "$@" --no-network
+  elif [ "$operation" = recover ] && broken_script_recovery "$apk_file" "$@"; then
+    set -- "$@" --no-network --repositories-file /dev/null
   elif ! SUBCONVERTER_UPDATE_TRANSACTION=1 apk "$@" --simulate add "$apk_file" >/dev/null 2>&1; then
     INSTALL_ERROR='APK simulation rejected the selected local Release package.'
     return 1
   fi
-  if ! SUBCONVERTER_UPDATE_TRANSACTION=1 apk "$@" add "$apk_file" > "${RUNTIME_DIR}/apk-install.log" 2>&1; then
-    INSTALL_ERROR="APK installation failed: $(sanitize_text "$(tail -n 8 "${RUNTIME_DIR}/apk-install.log" 2>/dev/null || :)")."
+  if ! SUBCONVERTER_UPDATE_TRANSACTION=1 apk "$@" add "$apk_file" > "$install_log" 2>&1; then
+    INSTALL_ERROR="APK installation failed: $(sanitize_text "$(tail -n 8 "$install_log" 2>/dev/null || :)")."
     return 1
   fi
   return 0
@@ -1525,6 +1575,15 @@ perform_transaction() {
   if [ -e "$PENDING_FILE" ]; then
     STATE_ERROR='A previous update transaction requires recovery before another package change.'
     set_state recovery_failed false 100 '' "$STATE_ERROR"
+    return 1
+  fi
+  if ! verify_build_identity "$recovery_version" "$recovery_revision" "$recovery_build_date"; then
+    set_state error false 100 '' "$VERIFY_ERROR"
+    return 1
+  fi
+  if ! preserve_installed_resources > "$RUNTIME_DIR/resource-migration.log" 2>&1; then
+    STATE_ERROR="Cannot save edited resources under /etc/subconverter. Check permissions, free space and $RUNTIME_DIR/resource-migration.log."
+    set_state error false 100 '' "$STATE_ERROR"
     return 1
   fi
 
@@ -2013,7 +2072,15 @@ recover_impl() {
     return 1
   fi
   rm -f "$DEFERRED_MAIN_RELOAD" 2>/dev/null || :
-  set_state recovered true 100 "Restored ${pending_previous}; normal service startup may continue." ''
+  local notice="Restored $pending_previous. Before the update, running=$was_running."
+  if [ "$was_running" = true ]; then
+    notice="$notice If you ran recover directly, run $SERVICE_INIT start."
+  fi
+  if grep -q 'Recover saved edits from' "$RUNTIME_DIR/apk-install.log" 2>/dev/null; then
+    notice="$notice See $RUNTIME_DIR/apk-install.log for the original recovery paths."
+  fi
+  set_state recovered true 100 "$notice" ''
+  printf '%s\n' "$notice" >&2
   log_message warning "Recovered interrupted update targeting ${pending_target}."
   return 10
 }

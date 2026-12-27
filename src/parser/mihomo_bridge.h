@@ -10,6 +10,10 @@ struct Proxy;
 
 namespace mihomo {
 
+#ifdef USE_MIHOMO_PARSER
+bool matchesFactoryCopy(std::string &content, std::string &digest, bool legacy);
+#endif
+
 enum class MrsBehavior { Domain, IPCidr };
 
 std::string decodeMrsRuleset(const std::string &content, MrsBehavior behavior,

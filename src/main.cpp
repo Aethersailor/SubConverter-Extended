@@ -183,6 +183,13 @@ void signal_handler(int sig) {
   }
 }
 
+// Portable validation starts a short-lived copy with isolated preferences.
+// It must not run scheduled jobs or count as a real service startup.
+static bool validatingPortableUpdate() {
+  static const bool validating = getEnv("SUBCONVERTER_UPDATE_VALIDATION") == "1";
+  return validating;
+}
+
 void cron_tick_caller() {
   const std::sig_atomic_t signal = pendingShutdownSignal;
   if (signal != 0) {
@@ -195,7 +202,8 @@ void cron_tick_caller() {
     webServer.stop_web_server();
     return;
   }
-  cron_tick();
+  if (!validatingPortableUpdate())
+    cron_tick();
 }
 
 void begin_runtime_shutdown();
@@ -260,10 +268,17 @@ int main(int argc, char *argv[]) {
   defer(if (console_output_code_page_changed)
             SetConsoleOutputCP(original_console_output_code_page);)
 #endif
+  const auto portable = preparePortableRuntime(validatingPortableUpdate());
+  if (portable == PortableRuntime::Invalid) {
+    std::cerr << "Invalid portable runtime directories or factory inventory.\n";
+    return 1;
+  }
 #ifndef _DEBUG
-  std::string prgpath = argv[0];
-  setcd(prgpath); // first switch to program directory
-#endif            // _DEBUG
+  if (portable == PortableRuntime::Disabled) {
+    std::string prgpath = argv[0];
+    setcd(prgpath);
+  }
+#endif
   const PreferenceFileSelection default_preference =
       prepareDefaultPreferenceFile();
   global.prefPath = default_preference.path;
@@ -336,9 +351,11 @@ int main(int argc, char *argv[]) {
     return 1;
   if (!commitRuntimeCoordinator())
     return 1;
-  statistics::initialize();
-  if (!global.updateRulesetOnRequest)
-    refreshRulesets(global.customRulesets, global.rulesetsContent);
+  if (!validatingPortableUpdate()) {
+    statistics::initialize();
+    if (!global.updateRulesetOnRequest)
+      refreshRulesets(global.customRulesets, global.rulesetsContent);
+  }
   startResourceControlRuntime();
 
   publishSettingsSnapshot(std::make_shared<const Settings>(global));

@@ -180,6 +180,12 @@ void projectProxyOptions(const Value &canonical, Proxy &node) {
 
 namespace mihomo {
 
+#ifdef USE_MIHOMO_PARSER
+bool matchesFactoryCopy(std::string &content, std::string &digest, bool legacy) {
+  return PortableResourceMatches(content.data(), content.size(), digest.data(), legacy) != 0;
+}
+#endif
+
 std::string decodeMrsRuleset(const std::string &content, MrsBehavior behavior,
                              std::size_t max_output_bytes, uint64_t workspace_bytes) {
 #ifdef USE_MIHOMO_PARSER
