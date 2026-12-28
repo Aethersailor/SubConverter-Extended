@@ -294,7 +294,7 @@ See the [SubConverter-Extended Wiki](https://github.com/Aethersailor/SubConverte
 - Self-hosted operators are responsible for TLS, access controls, firewalls, logs, backups, and updates.
 - `lan` is the default security level for compatibility with existing deployments. Exposing a service with this setting directly to the internet can be unsafe.
 - Project logs redact known sensitive fields. This redaction does not provide general-purpose data leak prevention.
-- Report unpatched vulnerabilities privately through the [Security Policy](SECURITY.md). Keep exploitation details out of public issues.
+- Report unpatched vulnerabilities privately. Keep exploitation details out of public issues.
 
 > [!WARNING]
 > The project remains neutral and provides no features for evading regulatory controls. It is intended only for learning computer technology and converting configurations in lawful contexts. Users must comply with local laws and regulations and with the terms of use of remote service providers.
