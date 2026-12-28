@@ -54,7 +54,7 @@ The project provides a dedicated parsing bridge and Proxy Provider support for M
 
 | Task | Where to start |
 | :--- | :--- |
-| Generate your first configuration using the public instance | [Getting Started](https://github.com/Aethersailor/SubConverter-Extended/wiki/Getting-Started) |
+| Generate your first configuration | [Getting Started](https://github.com/Aethersailor/SubConverter-Extended/wiki/Getting-Started) |
 | Find the right `target` for your client | [Clients and Target Formats](https://github.com/Aethersailor/SubConverter-Extended/wiki/Compatibility) |
 | Deploy your own instance | [Docker Deployment](https://github.com/Aethersailor/SubConverter-Extended/wiki/Docker-Deployment) · [Native Deployment](https://github.com/Aethersailor/SubConverter-Extended/wiki/Native-Deployment) |
 | Use OpenClash templates and rules | [Custom_OpenClash_Rules](https://github.com/Aethersailor/Custom_OpenClash_Rules) |
@@ -69,7 +69,7 @@ The project provides a dedicated parsing bridge and Proxy Provider support for M
 | [Custom_OpenClash_Rules](https://github.com/Aethersailor/Custom_OpenClash_Rules) | Provides OpenClash templates, rules, and tutorials | Can supply templates and rules for conversion. OpenClash can also use them directly. |
 | **SubConverter-Extended** | Converts subscriptions, templates, and rules into configurations for target clients | It does not collect Mihomo `MATCH` domains or supply subscriptions or nodes. |
 | [Rule-Bot Client](https://github.com/Aethersailor/Rule-Bot-Client) | Collects domains from Mihomo connections that match the `MATCH` rule, stores them locally by default, and can optionally submit them | Helps identify missing rules. Subscription conversion works independently of it. |
-| [Rule-Bot](https://github.com/Aethersailor/Rule-Bot) | Checks domains and submits them to the target rules repository according to its policy | The public Rule-Bot instance targets Custom_OpenClash_Rules. Self-hosted instances can maintain other repositories. |
+| [Rule-Bot](https://github.com/Aethersailor/Rule-Bot) | Checks domains and submits them to the target rules repository according to its policy | You can configure the target repository, for example Custom_OpenClash_Rules. |
 
 A common workflow is **Custom_OpenClash_Rules template → optional conversion with SubConverter-Extended → Mihomo/OpenClash**. The rule feedback workflow runs independently of conversion. It goes from **Mihomo `MATCH` → optional submission by Rule-Bot Client → Rule-Bot → target rules repository**. You can deploy either workflow on its own.
 
@@ -179,7 +179,7 @@ The `proxy-providers` path reduces access problems that arise when the conversio
 | Runtime reliability | Adds request coalescing, response microcaching, bounded rule processing tasks, connection reuse, graceful shutdown, redaction of sensitive log fields, and configurable resource limits. |
 
 > [!TIP]
-> SubConverter-Extended handles high concurrency on public instances with bounded admission, cooperative asynchronous conversion, request coalescing, connection reuse, response microcaching, and execution resource isolation. Operators of public instances can also enable `force_max` to maximize throughput within the resource limits detected by the application. This mode can substantially increase CPU, memory, thread, and connection usage. It is generally discouraged for personal deployments. See [`force_max` Performance Mode](https://github.com/Aethersailor/SubConverter-Extended/wiki/Force-Max-Mode) in the Wiki for use cases, configuration, runtime effects, and deployment requirements.
+> SubConverter-Extended handles high concurrency with bounded admission, cooperative asynchronous conversion, request coalescing, connection reuse, response microcaching, and execution resource isolation. For high-traffic deployments, you can also enable `force_max` to maximize throughput within the resource limits detected by the application. This mode can substantially increase CPU, memory, thread, and connection usage. It is generally discouraged for personal deployments. See [`force_max` Performance Mode](https://github.com/Aethersailor/SubConverter-Extended/wiki/Force-Max-Mode) in the Wiki for use cases, configuration, runtime effects, and deployment requirements.
 
 See [Upstream Relationship and Support Scope](https://github.com/Aethersailor/SubConverter-Extended/wiki/Support-and-License) for the full list of differences, limitations, and compatibility behavior.
 
@@ -214,20 +214,10 @@ Rules and external configurations also support the following options.
 
 ## 🚀 Quick Start
 
-You can use the public instance or deploy your own. The public instance requires no service maintenance on your part. Self-hosting gives you control over security policies, outbound access, and data boundaries.
-
-### 🌍 Use the Public Instance
-
-The public instance is available at the following address.
-
-```text
-https://api.asailor.org
-```
-
-Visit [`/version`](https://api.asailor.org/version) to check the current release identity, then follow [Getting Started](https://github.com/Aethersailor/SubConverter-Extended/wiki/Getting-Started) to generate your first request.
+Start the service with the Docker example below or follow [Native Deployment](https://github.com/Aethersailor/SubConverter-Extended/wiki/Native-Deployment). Open `/version` on your instance to verify the version, then follow [Getting Started](https://github.com/Aethersailor/SubConverter-Extended/wiki/Getting-Started) to generate your first configuration.
 
 > [!WARNING]
-> The public instance does not safeguard your subscription secrets. The conversion request can still contain the subscription URL even when the backend skips downloading the subscription content in Proxy Provider mode. Your browser, network ingress, CDN, or reverse proxy may also see request details. For sensitive subscriptions, self-host the service and read [Security and Privacy](https://github.com/Aethersailor/SubConverter-Extended/wiki/Security-and-Privacy).
+> Conversion requests can contain subscription URLs even when the backend skips downloading the subscription content in Proxy Provider mode. Your browser, network ingress, CDN, or reverse proxy may also see request details. See [Security and Privacy](https://github.com/Aethersailor/SubConverter-Extended/wiki/Security-and-Privacy) for ways to protect your credentials.
 
 > [!IMPORTANT]
 > The dedicated Stash template is an exception to the usual default output, which is minimal and lacks full DNS settings. Enable DNS overrides in your client or use a custom base template with DNS settings. Without one of these, the client may fail to resolve node hostnames.
@@ -271,7 +261,7 @@ Download from the [latest release](https://github.com/Aethersailor/SubConverter-
 | Task | Documentation |
 | :--- | :--- |
 | Check whether the project supports your client | [Clients and Target Formats](https://github.com/Aethersailor/SubConverter-Extended/wiki/Compatibility) |
-| Use the public instance | [Getting Started](https://github.com/Aethersailor/SubConverter-Extended/wiki/Getting-Started) |
+| Verify your deployment and generate a configuration | [Getting Started](https://github.com/Aethersailor/SubConverter-Extended/wiki/Getting-Started) |
 | Self-host with Docker | [Docker Deployment](https://github.com/Aethersailor/SubConverter-Extended/wiki/Docker-Deployment) |
 | Deploy on Linux, Windows, or OpenWrt | [Native Deployment](https://github.com/Aethersailor/SubConverter-Extended/wiki/Native-Deployment) |
 | Evaluate maximum-throughput mode for a public service | [`force_max` Performance Mode](https://github.com/Aethersailor/SubConverter-Extended/wiki/Force-Max-Mode) |
