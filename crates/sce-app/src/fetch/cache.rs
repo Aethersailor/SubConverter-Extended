@@ -1,6 +1,7 @@
 use super::{FetchContext, Fetched, Kind, Request, Result, Settings, transfer};
 use sha2::{Digest, Sha256};
 use std::{
+    cell::Cell,
     collections::HashMap,
     fs::{self, File},
     io::{self, Read, Write},
@@ -8,6 +9,7 @@ use std::{
     sync::{
         Arc, Condvar, LazyLock, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc::{SyncSender, TrySendError, sync_channel},
     },
     thread,
     time::{Duration, Instant},
@@ -360,6 +362,40 @@ impl Flight {
     }
 }
 
+type Download = Box<dyn FnOnce() + Send>;
+
+thread_local! {
+    static DOWNLOADER: Cell<Option<SyncSender<Download>>> = const { Cell::new(None) };
+}
+
+// Each blocking owner can reuse one idle thread, never its curl handle or
+// request data. A zero-capacity handoff cannot queue behind a stalled DNS
+// lookup. Outstanding work still owns its independent outbound permit.
+fn dispatch(job: Download) -> io::Result<()> {
+    let job = if let Some(tx) = DOWNLOADER.take() {
+        match tx.try_send(job) {
+            Ok(()) => {
+                DOWNLOADER.set(Some(tx));
+                return Ok(());
+            }
+            Err(TrySendError::Full(job) | TrySendError::Disconnected(job)) => job,
+        }
+    } else {
+        job
+    };
+    let (tx, rx) = sync_channel::<Download>(0);
+    thread::Builder::new()
+        .name("sce-fetch".into())
+        .spawn(move || {
+            job();
+            while let Ok(next) = rx.recv_timeout(Duration::from_secs(1)) {
+                next();
+            }
+        })?;
+    DOWNLOADER.set(Some(tx));
+    Ok(())
+}
+
 pub(super) fn fetch(
     req: Request,
     s: &Settings,
@@ -421,24 +457,22 @@ pub(super) fn fetch(
     // Blocking getaddrinfo can outlive a request. A timed-out consumer leaves
     // immediately, but its job keeps the slot until the real operation exits.
     let worker = flight.clone();
-    let started = thread::Builder::new()
-        .name("sce-fetch".into())
-        .spawn(move || {
-            let result = std::panic::catch_unwind(|| worker.run(req, &path, &id))
-                .unwrap_or(Err("fetch aborted"));
-            let mut registry = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
-            registry.active -= 1;
-            if registry
-                .work
-                .get(&key)
-                .is_some_and(|active| Arc::ptr_eq(active, &worker))
-            {
-                registry.work.remove(&key);
-            }
-            drop(registry);
-            *worker.result.lock().unwrap_or_else(|e| e.into_inner()) = Some(result);
-            worker.changed.notify_all();
-        });
+    let started = dispatch(Box::new(move || {
+        let result = std::panic::catch_unwind(|| worker.run(req, &path, &id))
+            .unwrap_or(Err("fetch aborted"));
+        let mut registry = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+        registry.active -= 1;
+        if registry
+            .work
+            .get(&key)
+            .is_some_and(|active| Arc::ptr_eq(active, &worker))
+        {
+            registry.work.remove(&key);
+        }
+        drop(registry);
+        *worker.result.lock().unwrap_or_else(|e| e.into_inner()) = Some(result);
+        worker.changed.notify_all();
+    }));
     if started.is_err() {
         registry.active -= 1;
         if cached {
