@@ -642,7 +642,7 @@ func (u *updater) auto() (int, error) {
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return 0, err
 	}
-	if err := u.checkAndEmit(true); err != nil {
+	if code, err := u.runUpdate("check", true); err != nil || code != 0 {
 		return 0, nil
 	}
 	state := u.readState()
@@ -652,5 +652,5 @@ func (u *updater) auto() (int, error) {
 		}
 		return 0, nil
 	}
-	return u.apply()
+	return u.runUpdate("apply", false)
 }

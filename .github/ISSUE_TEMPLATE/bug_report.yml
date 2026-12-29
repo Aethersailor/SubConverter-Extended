@@ -5,7 +5,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        请先阅读 [故障排查](https://github.com/Aethersailor/SubConverter-Extended/wiki/Troubleshooting) 并检索现有 Issue。第三方公共实例的运行问题，请先联系对应服务提供者。
+        请先阅读 [故障排查](https://github.com/Aethersailor/SubConverter-Extended/wiki/Troubleshooting) 并检索现有 Issue。第三方部署的运行问题，请先联系相应的服务提供者。请勿向第三方发送敏感订阅以复现问题。
 
         **敏感信息警告：** 不要提交真实订阅 URL、节点凭据、Token、Cookie、密码、私有主机名或未脱敏日志。`explain=true` 会隐藏已知敏感字段，但提交前仍需人工检查输出。未修复的安全漏洞请使用 [GitHub 私密报告](https://github.com/Aethersailor/SubConverter-Extended/security/advisories/new)。
   - type: checkboxes
@@ -19,16 +19,6 @@ body:
           required: true
         - label: 我已删除或替换订阅、节点、凭据和其他敏感信息。
           required: true
-  - type: dropdown
-    id: public-instance
-    attributes:
-      label: 公共实例复现情况（可选）
-      description: 不要为了测试而向公共实例提交敏感订阅。
-      options:
-        - 未测试
-        - 可以复现
-        - 无法复现
-        - 不适用
   - type: input
     id: version-revision
     attributes:
@@ -42,7 +32,6 @@ body:
     attributes:
       label: 部署方式
       options:
-        - 官方公共实例
         - Docker
         - Linux 便携包
         - Windows 便携包

@@ -268,13 +268,9 @@ int main(int argc, char *argv[]) {
   defer(if (console_output_code_page_changed)
             SetConsoleOutputCP(original_console_output_code_page);)
 #endif
-  const auto portable = preparePortableRuntime(validatingPortableUpdate());
-  if (portable == PortableRuntime::Invalid) {
-    std::cerr << "Invalid portable runtime directories or factory inventory.\n";
-    return 1;
-  }
 #ifndef _DEBUG
-  if (portable == PortableRuntime::Disabled) {
+  // The v1.16.2 launcher already selected the data directory (or probe).
+  if (getEnv("SUBCONVERTER_PORTABLE_RUNTIME") != "1") {
     std::string prgpath = argv[0];
     setcd(prgpath);
   }

@@ -5,7 +5,6 @@ on:
   push:
     branches:
       - dev
-      - v2
     paths-ignore:
       - 'README.md'
       - 'README-*.md'
@@ -1041,12 +1040,12 @@ jobs:
           - `linux/arm64`
           - `linux/arm/v7`
 
-          ## Upgrading from v1.16.1 / 从 v1.16.1 升级
+          ## Portable updates / 便携版更新
 
-          - **Portable** — After manual installation through the v1 updater, run the installed update command with `status` before editing data. If v1 stops on a file over 32 MiB, keep the file. Once v1.16.2 or newer is the latest stable release, verify and extract the matching package separately. Stop the service and run the new updater with `apply --root <old-directory>` as described in `UPDATE-README.txt`.
-          - **便携版** — 用旧更新器手动升级后，请先通过原更新命令执行 `status` 完成接管，再编辑文件。若旧版因文件超过 32 MiB 停止，请保留原文件。在最新稳定版为 v1.16.2 或更新版本时，校验同平台包并单独解压。停服后按 `UPDATE-README.txt` 用新更新器执行 `apply --root <原安装目录>`。
-          - **OpenWrt IPK** — The first upgrade follows the boot setting because v1 stops the service before v2 runs. Check the service afterwards if you had manually started or stopped it.
-          - **OpenWrt IPK** — v1 会在 v2 接管前停服，首次升级按开机自启设置恢复。若之前手动启停过服务，请在升级后核对运行状态。
+          - Existing v1.16.2 installations can use the usual update command or automatic updates. Keep the original directory and its adjacent `.update` directory together. No file migration is needed.
+          - 已安装 v1.16.2 的用户可照常使用原更新命令或自动更新。保留原安装目录及其旁边的 `.update` 目录，无需迁移文件。
+          - On v1.16.1 or earlier, use the updater in your own installation. Do not use an external v1.16.2 updater with `--root` to install this release.
+          - 仍在使用 v1.16.1 或更早版本时，请使用原安装目录内的更新器。请勿借用 v1.16.2 的外置更新器通过 `--root` 安装此版本。
 
           ## Downloads
 
