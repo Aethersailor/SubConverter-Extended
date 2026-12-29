@@ -6,6 +6,22 @@ use std::{
     process::Command,
 };
 
+fn has_preference_arg() -> bool {
+    // Follow main's argument consumption. A trailing -f is ignored, and an
+    // option-looking log path or artifact name is still a value.
+    let mut args = env::args_os().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.to_str() {
+            Some("-f" | "--file") => return args.next().is_some(),
+            Some("-l" | "--log" | "--artifact") => {
+                args.next();
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 fn program(root: &Path, dir: &Path) -> io::Result<Command> {
     let exe = dir.join(format!("subconverter{}", env::consts::EXE_SUFFIX));
     let mut child = Command::new(&exe);
@@ -53,9 +69,7 @@ fn program(root: &Path, dir: &Path) -> io::Result<Command> {
             state.join("runtime.json"),
         );
     }
-    if env::var_os("PREF_PATH").is_none()
-        && !env::args_os().any(|arg| arg == "-f" || arg == "--file")
-    {
+    if env::var_os("PREF_PATH").is_none_or(|s| s.is_empty()) && !has_preference_arg() {
         let base = root.join("base");
         let pref = sce_config::prepare_default_preference(base).map_err(io::Error::other)?;
         child.arg("-f").arg(pref);

@@ -124,13 +124,16 @@ refresh_rollback_available() {
   fi
 }
 
-write_state() {
+print_state() {
   refresh_persistent_summary
-  state_tmp="${STATE_FILE}.$$"
-  cat > "$state_tmp" <<EOF
+  cat <<EOF
 {"ok":${STATE_OK},"state":"$(json_escape "$STATE_NAME")","current_version":"$(json_escape "$STATE_CURRENT_VERSION")","latest_version":"$(json_escape "$STATE_LATEST_VERSION")","architecture":"$(json_escape "$ARCH")","available":${STATE_AVAILABLE},"updated_at":$(now_epoch),"source":"$(json_escape "$STATE_SOURCE")","api_source":"$(json_escape "$STATE_API_SOURCE")","download_source":"$(json_escape "$STATE_DOWNLOAD_SOURCE")","operation":"$(json_escape "$STATE_OPERATION")","message":"$(json_escape "$STATE_MESSAGE")","error":"$(json_escape "$STATE_ERROR")","progress":${STATE_PROGRESS},"rollback_available":${STATE_ROLLBACK_AVAILABLE},"last_good_version":"$(json_escape "$STATE_LAST_GOOD_VERSION")","last_good_at":"$(json_escape "$STATE_LAST_GOOD_AT")","last_failure_version":"$(json_escape "$STATE_LAST_FAILURE_VERSION")","last_failure_at":"$(json_escape "$STATE_LAST_FAILURE_AT")","manual_rollback_cooldown":${STATE_MANUAL_ROLLBACK_COOLDOWN}}
 EOF
-  mv -f "$state_tmp" "$STATE_FILE"
+}
+
+write_state() {
+  state_tmp="${STATE_FILE}.$$"
+  print_state > "$state_tmp" && mv -f "$state_tmp" "$STATE_FILE"
 }
 
 refresh_persistent_summary() {
@@ -160,6 +163,15 @@ emit_state() {
     cat "$STATE_FILE"
     return 0
   fi
+  # An older package may reuse this directory after an external APK downgrade.
+  # A read must not leave a synthetic status for the next installed version.
+  if ! require_commands; then
+    STATE_OK='false'
+    STATE_NAME='error'
+    STATE_ERROR='Updater runtime dependencies are unavailable.'
+    print_state
+    return
+  fi
   [ -n "$ARCH" ] || read_architecture >/dev/null 2>&1 || :
   refresh_current_version
   STATE_OK='true'
@@ -169,8 +181,7 @@ emit_state() {
   STATE_ERROR=''
   STATE_PROGRESS='0'
   refresh_rollback_available
-  write_state
-  cat "$STATE_FILE"
+  print_state
 }
 
 json_one() {
@@ -2192,6 +2203,7 @@ daemon_loop() {
   while [ "$daemon_stop" = '0' ]; do
     enabled="$(uci_get enabled 0)"
     auto_check="$(uci_get auto_check 1)"
+    [ "$STATE_CURRENT_VERSION" != dev ] || auto_check=0
     auto_install="$(uci_get auto_install 0)"
     interval="$(uci_get check_interval 86400)"
     valid_interval "$interval" || interval=86400
@@ -2239,14 +2251,27 @@ if ! /usr/libexec/subconverter-extended-runtime-dir; then
   printf '%s\n' '{"ok":false,"state":"error","error":"Cannot use the private runtime directory."}'
   exit 1
 fi
+# Development builds have no formal Release to back up. Reject unsupported
+# requests without queuing a worker or overwriting a transaction's status.
+if { [ "$command_name" = check ] || [ "$command_name" = apply ]; } &&
+   [ "$(read_build_info version)" = dev ]; then
+  if [ -d "$LOCK_DIR" ] || [ -s "$PENDING_FILE" ]; then
+    emit_state
+    exit 1
+  fi
+  read_architecture || :
+  STATE_OPERATION="$command_name"
+  STATE_CURRENT_VERSION=dev
+  STATE_OK='false'
+  STATE_NAME='error'
+  STATE_PROGRESS=100
+  STATE_ERROR='Installed build identity dev is not an upgradable formal version.'
+  refresh_rollback_available
+  print_state
+  exit 1
+fi
 case "$command_name" in
   status)
-    if ! require_commands; then
-      STATE_OK='false'
-      STATE_NAME='error'
-      STATE_ERROR='Updater runtime dependencies are unavailable.'
-      write_state
-    fi
     emit_state
     ;;
   check)
