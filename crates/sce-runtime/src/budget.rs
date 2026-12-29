@@ -92,7 +92,7 @@ impl Envelope {
 
 /// Distinct admission ceilings draw on one shared balance. No allocation is
 /// made for potential future connections, waiters or downloads.
-#[derive(Debug, Clone, Copy, Serialize)]
+#[derive(Default, Debug, Clone, Copy, Serialize)]
 pub struct Budget {
     pub formula_revision: &'static str,
     pub compute_workers: u64,
@@ -124,6 +124,49 @@ pub struct Budget {
 }
 
 impl Budget {
+    /// Keep the historical v7 projection separate from the running limits.
+    /// All byte ceilings in that projection refer to the same shared balance.
+    pub(crate) fn dashboard(
+        result: Result<Self, &'static str>,
+        used: u64,
+        peak: u64,
+    ) -> serde_json::Value {
+        let b = result.unwrap_or_default();
+        let mut value = serde_json::json!(b);
+        let shared = b.shared_memory_bytes;
+        for field in [
+            "transport_queue_bytes",
+            "owner_queue_bytes",
+            "flow_queue_bytes",
+            "blocking_io_queue_bytes",
+            "retained_response_bytes",
+            "fetch_bytes",
+            "cache_bytes",
+            "working_memory_bytes",
+            "transport_active_bytes",
+            "owner_active_bytes",
+            "quickjs_queue_bytes",
+            "quickjs_heap_bytes_per_worker",
+        ] {
+            value[field] = shared.into();
+        }
+        value["formula_revision"] = FORMULA_REVISION.into();
+        value["valid"] = result.is_ok().into();
+        value["validation_error"] = result.err().unwrap_or_default().into();
+        value["applied"] = false.into();
+        value["compute_permits"] = b.compute_workers.into();
+        value["handler_permits"] = b.compute_workers.into();
+        value["quickjs_workers"] = b.compute_workers.into();
+        value["outbound_per_host"] = b.outbound_active.into();
+        value["memory_budget_total"] = b.memory_headroom_bytes.into();
+        value["shared_memory_used"] = used.into();
+        value["shared_memory_peak"] = peak.into();
+        value["shared_memory_active_limit"] = 0.into();
+        value["handler_stack_bytes"] = 0.into();
+        value["fixed_threads"] = if result.is_ok() { 7 } else { 0 }.into();
+        value
+    }
+
     pub fn calculate(e: &Envelope) -> Result<Self, &'static str> {
         if !e.cgroup_scope_known {
             return Err("unknown_cgroup_scope");

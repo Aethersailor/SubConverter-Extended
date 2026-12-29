@@ -23,12 +23,11 @@ services:
       # confirmed, explicitly select public or strict.
       # SUBCONVERTER_SECURITY_PROFILE: public
       # SUBCONVERTER_ALLOW_PUBLIC_UPLOAD: "false"
-      # 默认 Beast 后端下，compat 使用同步有界路径，adaptive 和 force_max 使用协作式异步路径。force_max 要求 CPU、内存、PID 和文件描述符边界可完整探测且启动预算有效，否则拒绝启动。旧指纹已弃用且不会改变容量。所有模式保留有限请求截止时间。
-      # With the default Beast backend, compat uses the bounded synchronous path,
-      # while adaptive and force_max use the cooperative asynchronous path.
-      # force_max requires a complete CPU, memory, PID, and file-limit envelope
-      # plus a valid startup budget, or startup fails. The legacy fingerprint is
-      # deprecated and does not change capacity. Deadlines stay finite.
+      # compat 适合低配置设备。adaptive 按负载调整。独占服务器可用 force_max，
+      # 由系统管理资源，不设应用层资源配额。请求超时和显式输入校验仍然生效。
+      # compat suits low-resource devices. adaptive responds to load. On a dedicated
+      # server, force_max relies on system limits without adding application quotas.
+      # Request deadlines and explicit input checks still apply.
       # SUBCONVERTER_RESOURCE_CONTROL: compat
       # SUBCONVERTER_FORCE_MAX_CURVE_FINGERPRINT: ""
       # SUBCONVERTER_REQUEST_DEADLINE_MS: "15000"

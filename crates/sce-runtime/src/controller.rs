@@ -103,7 +103,8 @@ pub(crate) struct Inner {
     pub resume: Condvar,
     source: &'static str,
     initial: Envelope,
-    budget: Option<Budget>,
+    budget: Result<Budget, &'static str>,
+    configured_cpu_cap: usize,
     full: Limits,
     fingerprint: String,
     pin_matched: bool,
@@ -140,9 +141,7 @@ impl Controller {
         };
         // Preserve the old hardware estimate for dashboard consumers only.
         // Missing cgroup information must not prevent a dedicated server starting.
-        let budget = (mode == Mode::ForceMax)
-            .then(|| Budget::calculate(&e).ok())
-            .flatten();
+        let budget = Budget::calculate(&e);
         let full = Limits::full(mode, s, &e);
         let mut limits = full;
         let (phase, reason) = match mode {
@@ -169,6 +168,7 @@ impl Controller {
             source,
             initial: e,
             budget,
+            configured_cpu_cap: s.max_concurrent_threads,
             full,
             pin_matched: pin.is_empty() || (e.complete && *pin == fingerprint),
             fingerprint,
@@ -284,28 +284,44 @@ impl Controller {
     pub fn snapshot(&self) -> Value {
         let i = &self.0;
         let s = self.state();
-        json!({
+        let e = s.current;
+        let peak = s.usage.peak_bytes;
+        let used = s.usage.total_bytes;
+        let mut value = json!({
             "mode": i.mode.name(), "effective_mode": i.mode.name(), "source": i.source,
             "hardware_fingerprint": i.fingerprint, "hardware_pin_matched": i.pin_matched,
             "hardware_detected": i.initial.complete, "startup_budget_applied": false,
-            "formula_revision": FORMULA_REVISION, "calculated_force_max_budget":i.budget,
+            "formula_revision": FORMULA_REVISION, "configured_cpu_cap":i.configured_cpu_cap,
             "sample_count":s.samples,"sample_age_ms":s.sampled_at.elapsed().as_millis() as u64,
             "controller_state":s.phase,"controller_reason":s.reason,
             "pressure_guarded":false, "pressure_guard_activations":0,
             "pressure_guard_recoveries":0,
             "pressure_guard_repeated_activations":0,
             "freeze_cache_growth":false, "pressure_fallback":s.phase=="pressure_guarded",
+            "cache_growth_frozen":false,"cache_guard_generation":0,
             "max_cpu_permits": i.full.cpu, "suggested_cpu_permits":s.limits.cpu,
             "suggested_active_flows":s.limits.active, "suggested_outbound_connections":s.limits.outbound,
             "envelope":s.current, "limits":s.limits, "usage":s.usage, "queued_entries":s.usage.queue.len(),
-        })
+        });
+        drop(s);
+        value["calculated_force_max_budget"] = Budget::dashboard(i.budget, used, peak);
+        e.add_legacy_fields(&mut value);
+        value
+    }
+
+    pub fn dashboard(&self, data: &mut Value) {
+        data["resource_control"] = self.snapshot();
+        let s = self.state();
+        s.usage.dashboard(s.limits, data);
+        data["outbound_fetch"]["recoverable_retry_limit"] =
+            if self.0.mode == Mode::Compat { 1 } else { 3 }.into();
     }
 
     pub fn log_line(&self) -> String {
         let i = &self.0;
         let e = &i.initial;
         let s = self.state();
-        let b = Budget::calculate(e).ok();
+        let b = i.budget.ok();
         let limit = s.limits;
         format!(
             concat!(
@@ -352,6 +368,47 @@ impl Controller {
             FORMULA_REVISION,
             b.is_some()
         )
+    }
+}
+
+impl Envelope {
+    fn add_legacy_fields(&self, value: &mut Value) {
+        let e = self;
+        let events = e.events.unwrap_or_default();
+        let fields = json!({
+            "hardware_complete":e.complete,"curve_valid":false,"permits_applied":false,
+            "affinity_cpus":e.affinity_cpus,"cpuset_cpus":e.cpuset_cpus,
+            "cpu_quota_millis":e.cpu_quota_millis,"effective_cpu_millis":e.effective_cpu_millis,
+            "memory_current_bytes":e.memory_current_bytes,"memory_peak_bytes":e.memory_peak_bytes,
+            "memory_high_bytes":e.memory_high_bytes,"memory_max_bytes":e.memory_max_bytes,
+            "swap_current_bytes":e.swap_current_bytes,"host_total_memory_bytes":e.host_total_memory_bytes,
+            "host_available_memory_bytes":e.host_available_memory_bytes,"nofile_soft":e.nofile_soft,
+            "open_fds":e.open_fds,"pids_current":e.pids_current,"pids_max":e.pids_max,
+            "memory_events_high":events.high,"memory_events_max":events.max,
+            "memory_events_oom":events.oom,"memory_events_oom_kill":events.oom_kill,
+            "memory_events_sock_throttled":events.sock_throttled,
+            "cpu_psi_some_milli_percent":e.cpu_psi_some_milli_percent.unwrap_or_default(),
+            "cpu_psi_full_milli_percent":e.cpu_psi_full_milli_percent.unwrap_or_default(),
+            "memory_psi_some_milli_percent":e.memory_psi_some_milli_percent.unwrap_or_default(),
+            "memory_psi_full_milli_percent":e.memory_psi_full_milli_percent.unwrap_or_default(),
+            "io_psi_some_milli_percent":e.io_psi_some_milli_percent.unwrap_or_default(),
+            "telemetry_capabilities":{
+                "cpu_pressure":e.cpu_psi_some_milli_percent.is_some(),
+                "memory_pressure":e.memory_psi_some_milli_percent.is_some(),
+                "io_pressure":e.io_psi_some_milli_percent.is_some(),
+                "memory_events":e.memory_events_supported,"memory_events_sample_valid":e.events.is_some(),
+                "open_fds":e.open_fds > 0,"cgroup_scope_known":e.cgroup_scope_known
+            },
+            "resource_envelope":{
+                "schedulable_cpu_millis":e.effective_cpu_millis,"memory_boundary_bytes":e.memory_boundary(),
+                "nofile_soft":e.nofile_soft,"open_fds":e.open_fds,"pids_current":e.pids_current,"pids_max":e.pids_max,
+                "http_handler_threads_per_compute":0,"http_handler_control_reserve":0,
+                "http_handler_stack_bytes":0,"http_handlers_own_inbound":false,"complete":e.complete
+            }
+        });
+        if let (Some(output), Value::Object(fields)) = (value.as_object_mut(), fields) {
+            output.extend(fields);
+        }
     }
 }
 

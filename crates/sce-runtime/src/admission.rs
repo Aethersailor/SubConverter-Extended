@@ -1,8 +1,9 @@
 use crate::{
     Controller,
-    controller::{Mode, State},
+    controller::{Limits, Mode, State},
 };
 use serde::Serialize;
+use serde_json::{Value, json};
 use std::{
     cell::RefCell,
     collections::VecDeque,
@@ -78,7 +79,7 @@ impl Cancellation {
 #[derive(Default, Serialize)]
 pub(crate) struct Usage {
     #[serde(skip)]
-    pub queue: VecDeque<Arc<Notify>>,
+    pub queue: VecDeque<Arc<Waiter>>,
     pub accepted: u64,
     pub active: u64,
     waiting_io: u64,
@@ -86,7 +87,7 @@ pub(crate) struct Usage {
     pub fetches: u64,
     pub total_bytes: u64,
     pub released_bytes: u64,
-    peak_bytes: u64,
+    pub peak_bytes: u64,
     connections: u64,
     active_bytes: u64,
     queued_bytes: u64,
@@ -97,12 +98,45 @@ pub(crate) struct Usage {
     connection_bytes: u64,
     rejected: u64,
     abandoned: u64,
+    #[serde(skip)]
+    requests: Counts,
+    #[serde(skip)]
+    owners: Counts,
+    fetch_peak: u64,
+    retained_rejected: u64,
+}
+
+#[derive(Default)]
+struct Counts {
+    accepted: u64,
+    rejected: u64,
+    cancelled: u64,
+    deadline: u64,
+    active: u64,
+    bytes: u64,
+}
+
+// Cron jobs share the worker pool but are not HTTP requests. Only conversion
+// jobs occupy an owner slot; a cache hit or follower never joins this queue.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum JobKind {
+    Background,
+    Request,
+    Conversion,
+}
+
+pub(crate) struct Waiter {
+    notify: Notify,
+    queued: Instant,
+    deadline: Instant,
+    kind: JobKind,
+    bytes: u64,
 }
 
 impl Usage {
     pub fn wake_next(&self) {
         if let Some(next) = self.queue.front() {
-            next.notify_one();
+            next.notify.notify_one();
         }
     }
 
@@ -110,19 +144,95 @@ impl Usage {
         match slot {
             Slot::Connection => &mut self.connection_bytes,
             Slot::Queued(_) => &mut self.queued_bytes,
-            Slot::Active => &mut self.active_bytes,
+            Slot::Active(_) => &mut self.active_bytes,
             Slot::Fetch => &mut self.fetch_bytes,
             Slot::Response => &mut self.retained_bytes,
             Slot::Cache => &mut self.cache_bytes,
             Slot::Working => &mut self.working_bytes,
         }
     }
+
+    fn count(&mut self, kind: JobKind, update: impl Fn(&mut Counts)) {
+        if kind != JobKind::Background {
+            update(&mut self.requests);
+        }
+        if kind == JobKind::Conversion {
+            update(&mut self.owners);
+        }
+    }
+
+    fn start(&mut self, kind: JobKind, bytes: u64) {
+        self.active += 1;
+        self.count(kind, |n| {
+            n.active += 1;
+            n.bytes += bytes;
+        });
+    }
+
+    fn waiting(&self, filter: impl Fn(JobKind) -> bool) -> (u64, u64, u64) {
+        let mut waiting = self.queue.iter().filter(|w| filter(w.kind)).peekable();
+        let oldest = waiting
+            .peek()
+            .map_or(0, |w| w.queued.elapsed().as_millis() as u64);
+        waiting.fold((0, 0, oldest), |(n, b, age), w| (n + 1, b + w.bytes, age))
+    }
+
+    pub fn dashboard(&self, l: Limits, data: &mut Value) {
+        let owner = &self.owners;
+        let (count, bytes, oldest) = self.waiting(|kind| kind == JobKind::Conversion);
+        data["owner_admission"] = json!({
+            "source":"sce-runtime", "waiting_entries":count,"waiting_bytes":bytes,
+            "active":owner.active,"active_bytes":owner.bytes,"accepted_total":owner.accepted,
+            "rejected_total":owner.rejected,"cancelled_total":owner.cancelled,
+            "deadline_total":owner.deadline,"shutdown_total":0,
+            "max_active_entries":l.active.min(l.workers),"max_active_bytes":l.admission_bytes,
+            "max_wait_entries":l.queued,"max_wait_bytes":l.admission_bytes,"oldest_wait_ms":oldest
+        });
+        data["conversion_scheduler"] = json!({
+            "source":"sce-runtime","queued_entries":count,"queued_bytes":bytes,"active":owner.active,
+            "accepted":owner.accepted,"rejected":owner.rejected,"cancelled":owner.cancelled,
+            "oldest_queued_age_ms":oldest
+        });
+        data["conversion_flows"] = json!({
+            "source":"sce-runtime","active":owner.active,"created_total":owner.accepted,
+            "completed_total":owner.accepted - owner.active - count - owner.deadline - owner.cancelled,
+            "rejected_total":owner.rejected,"stopping":false
+        });
+        data["cpu_permits"] = json!({
+            "limit":l.cpu,"active":self.active-self.waiting_io,
+            "waiting":self.resuming+self.queue.len() as u64
+        });
+        let (count, bytes, oldest) = self.waiting(|kind| kind != JobKind::Background);
+        data["request_admission"] = json!({
+            "source":"sce-runtime","active_entries":self.requests.active,"active_bytes":self.requests.bytes,
+            "accepted":self.requests.accepted,"rejected":self.requests.rejected,"max_entries":l.active,
+            "max_bytes":l.admission_bytes,"waiting_entries":count,"waiting_bytes":bytes,
+            "cancelled":self.requests.cancelled,"deadline":self.requests.deadline,"shutdown":0,
+            "max_wait_entries":l.queued,"max_wait_bytes":l.admission_bytes,
+            "oldest_wait_ms":oldest
+        });
+        data["retained_response_bytes"] = json!({
+            "used":self.retained_bytes,"limit":if l.retained_bytes == u64::MAX {0} else {l.retained_bytes},
+            "rejected":self.retained_rejected
+        });
+        data["outbound_fetch"] = json!({
+            "source":"curl-easy","available":true,"wakeup_available":false,
+            "pending":0,"active":self.fetches,"running":self.fetches,"buffered_bytes":self.fetch_bytes,
+            "handle_window":l.outbound,"active_connection_limit":l.outbound,"open_connection_limit":l.outbound,
+            "connection_cache_limit":0,"per_host_connection_limit":0,"runtime_limit_generation":0,
+            "runtime_limit_updates":0
+        });
+        data["fetch_memory_budget"] = json!({
+            "enabled":false,"limit":0,"used":self.fetch_bytes,"peak":self.fetch_peak,
+            "waiters":0,"wait_total":0,"resumed_total":0,"capacity_generation":0
+        });
+    }
 }
 
 enum Slot {
     Connection,
-    Queued(Arc<Notify>),
-    Active,
+    Queued(Arc<Waiter>),
+    Active(JobKind),
     Fetch,
     Response,
     Cache,
@@ -157,7 +267,7 @@ impl State {
                 return self.reject();
             }
             match slot {
-                Slot::Queued(_) | Slot::Active
+                Slot::Queued(_) | Slot::Active(_)
                     if delta
                         > l.admission_bytes
                             .saturating_sub(u.active_bytes)
@@ -166,6 +276,7 @@ impl State {
                     return self.reject();
                 }
                 Slot::Response if delta > l.retained_bytes.saturating_sub(u.retained_bytes) => {
+                    u.retained_rejected += 1;
                     return self.reject();
                 }
                 _ => (),
@@ -175,6 +286,9 @@ impl State {
         u.peak_bytes = u.peak_bytes.max(u.total_bytes);
         let charged = u.bytes(slot);
         *charged = *charged - old + new;
+        if matches!(slot, Slot::Fetch) {
+            u.fetch_peak = u.fetch_peak.max(u.fetch_bytes);
+        }
         Ok(())
     }
 }
@@ -208,14 +322,23 @@ impl Drop for Permit {
         match &self.slot {
             Slot::Connection => u.connections -= 1,
             Slot::Fetch => u.fetches -= 1,
-            Slot::Active => {
+            Slot::Active(kind) => {
                 u.active -= 1;
+                u.count(*kind, |n| {
+                    n.active -= 1;
+                    n.bytes -= self.bytes;
+                });
                 self.rt.0.resume.notify_one();
                 u.wake_next();
             }
             Slot::Queued(waiter) => {
                 u.queue.retain(|entry| !Arc::ptr_eq(entry, waiter));
                 u.abandoned = u.abandoned.saturating_add(1);
+                if Instant::now() >= waiter.deadline {
+                    u.count(waiter.kind, |n| n.deadline += 1);
+                } else {
+                    u.count(waiter.kind, |n| n.cancelled += 1);
+                }
                 u.wake_next();
             }
             _ => (),
@@ -256,24 +379,35 @@ impl Controller {
         self.acquire(Slot::Cache, bytes as u64)
     }
 
-    fn enqueue(&self, bytes: u64) -> Result<Permit, Error> {
+    fn enqueue(&self, bytes: u64, deadline: Instant, kind: JobKind) -> Result<Permit, Error> {
         let mut s = self.state();
         if !s.limits.unrestricted
             && (s.usage.queue.len() as u64 >= s.limits.queued
                 || s.usage.active + s.usage.queue.len() as u64 >= s.limits.active)
         {
+            s.usage.count(kind, |n| n.rejected += 1);
             return s.reject();
         }
         let slot = if s.can_start() && s.usage.queue.is_empty() {
-            Slot::Active
+            Slot::Active(kind)
         } else {
-            Slot::Queued(Arc::new(Notify::new()))
+            Slot::Queued(Arc::new(Waiter {
+                notify: Notify::new(),
+                queued: Instant::now(),
+                deadline,
+                kind,
+                bytes,
+            }))
         };
-        s.resize(&slot, 0, bytes)?;
+        if let Err(e) = s.resize(&slot, 0, bytes) {
+            s.usage.count(kind, |n| n.rejected += 1);
+            return Err(e);
+        }
+        s.usage.count(kind, |n| n.accepted += 1);
         if let Slot::Queued(waiter) = &slot {
             s.usage.queue.push_back(waiter.clone());
         } else {
-            s.usage.active += 1;
+            s.usage.start(kind, bytes);
         }
         s.usage.accepted = s.usage.accepted.saturating_add(1);
         Ok(Permit {
@@ -286,9 +420,32 @@ impl Controller {
     /// FIFO admission occurs before submitting to the blocking executor.
     /// A dropped future returns its queue entry and its bytes automatically.
     pub async fn admit(&self, bytes: usize, cancel: &Cancellation) -> Result<Job, Error> {
+        self.admit_job(bytes, cancel, JobKind::Background).await
+    }
+
+    pub async fn admit_request(
+        &self,
+        bytes: usize,
+        cancel: &Cancellation,
+        owner: bool,
+    ) -> Result<Job, Error> {
+        let kind = if owner {
+            JobKind::Conversion
+        } else {
+            JobKind::Request
+        };
+        self.admit_job(bytes, cancel, kind).await
+    }
+
+    async fn admit_job(
+        &self,
+        bytes: usize,
+        cancel: &Cancellation,
+        kind: JobKind,
+    ) -> Result<Job, Error> {
         cancel.check()?;
         let bytes = bytes.max(1) as u64;
-        let mut permit = self.enqueue(bytes)?;
+        let mut permit = self.enqueue(bytes, cancel.0.deadline, kind)?;
         if let Slot::Queued(waiter) = &permit.slot {
             loop {
                 let cancelled = cancel.0.event.notified();
@@ -305,7 +462,7 @@ impl Controller {
                         u.queue.pop_front();
                         u.queued_bytes -= bytes;
                         u.active_bytes += bytes;
-                        u.active += 1;
+                        u.start(kind, bytes);
                         if s.can_start() {
                             s.usage.wake_next()
                         }
@@ -313,12 +470,12 @@ impl Controller {
                     }
                 }
                 tokio::select! {
-                    _ = waiter.notified() => (),
+                    _ = waiter.notify.notified() => (),
                     _ = cancelled => return Err(Error::Cancelled),
                     _ = tokio::time::sleep_until(cancel.0.deadline.into()) => return Err(Error::Deadline),
                 }
             }
-            permit.slot = Slot::Active;
+            permit.slot = Slot::Active(kind);
         }
         Ok(Job {
             permit,
