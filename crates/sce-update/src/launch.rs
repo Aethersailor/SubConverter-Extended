@@ -113,8 +113,14 @@ pub fn run(args: &[OsString]) -> Result<()> {
             .env("SUBCONVERTER_RUNTIME_STATE_FILE", state)
             .env("SUBCONVERTER_STATISTICS_ENABLED", "false");
         #[cfg(windows)]
-        if let Some(system) = env::var_os("SystemRoot") {
-            child.env("SystemRoot", system);
+        {
+            // Go waits for the outer launcher only. Its job's descendants
+            // can still be exiting when Go renames the candidate directory.
+            // Release our handle before the probe is able to report ready.
+            env::set_current_dir(scratch.path())?;
+            if let Some(system) = env::var_os("SystemRoot") {
+                child.env("SystemRoot", system);
+            }
         }
         // The original installer owns staging and removes it after exit.
         let _ = scratch.keep();
