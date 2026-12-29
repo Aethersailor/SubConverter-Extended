@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 mod cron;
+mod files;
 mod host;
 mod http;
 mod node;
@@ -54,7 +55,7 @@ struct Limits {
 impl Limits {
     fn new(s: &Settings, deadline: Instant) -> Self {
         Self {
-            deadline: deadline.min(Instant::now() + MAX_RUN),
+            deadline,
             cancel: sce_runtime::cancellation(),
             max_io: match s.max_allowed_download_size {
                 0 => HEAP,
@@ -104,7 +105,7 @@ pub fn filter(
     {
         return Ok(());
     }
-    let limits = Limits::new(s, deadline);
+    let limits = Limits::new(s, deadline.min(Instant::now() + MAX_RUN));
     limits.check()?;
     let configured = s
         .document
@@ -112,7 +113,7 @@ pub fn filter(
         .ok_or(Error::Script)?;
     let loaded;
     let source = if let Some(path) = configured.strip_prefix("path:") {
-        loaded = host::read(&s.root, path, false, limits.max_io).ok_or(Error::Script)?;
+        loaded = files::read(&s.root, path, false, limits.max_io).ok_or(Error::Script)?;
         loaded.as_str()
     } else {
         configured
@@ -195,8 +196,22 @@ fn run(
     let context = Context::full(&rt).map_err(|_| Error::Capacity)?;
     let mut removed = Vec::new();
     context.with(|ctx| {
+        let script_error = |err: rquickjs::Error| {
+            if matches!(err, rquickjs::Error::Allocation)
+                || (err.is_exception()
+                    && ctx
+                        .catch()
+                        .as_exception()
+                        .and_then(|e| e.message())
+                        .is_some_and(|m| m == "out of memory"))
+            {
+                Error::Capacity
+            } else {
+                Error::Script
+            }
+        };
+        let timers = host::install(&ctx, root, limits, tx).map_err(script_error)?;
         let result = (|| -> rquickjs::Result<()> {
-            let timers = host::install(&ctx, root, limits, tx)?;
             let mut options = EvalOptions::default();
             options.strict = false;
             ctx.eval_with_options::<(), _>(source, options)?;
@@ -218,29 +233,25 @@ fn run(
                     id += 1;
                 }
             }
-            // Drain Promise callbacks and timers under the same deadline.
+            Ok(())
+        })()
+        .map_err(script_error);
+        // The old runtime drains queued work during cleanup even after a
+        // filter exception. A failed timer cannot undo a successful filter.
+        if result != Err(Error::Capacity) {
             while limits.check().is_ok() {
-                if !ctx.execute_pending_job() && !timers.call::<_, bool>(())? {
-                    break;
+                if ctx.execute_pending_job() {
+                    continue;
+                }
+                match timers.call::<_, bool>(()).map_err(script_error) {
+                    Ok(false) => break,
+                    Ok(true) | Err(Error::Script) => {}
+                    Err(e) => return Err(e),
                 }
             }
-            Ok(())
-        })();
+        }
         limits.check()?;
-        result.map_err(|err| {
-            if matches!(err, rquickjs::Error::Allocation)
-                || (err.is_exception()
-                    && ctx
-                        .catch()
-                        .as_exception()
-                        .and_then(|e| e.message())
-                        .is_some_and(|m| m == "out of memory"))
-            {
-                Error::Capacity
-            } else {
-                Error::Script
-            }
-        })
+        result
     })?;
     Ok(removed)
 }

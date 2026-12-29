@@ -194,7 +194,12 @@ pub(super) fn project<'js>(
     o.set("QUICSecret", text(&meta["quic-secret"]))?;
     o.set("UDP", tri(ctx, &n["udp"])?)?;
     o.set("TCPFastOpen", tri(ctx, &legacy["tfo"])?)?;
-    o.set("AllowInsecure", tri(ctx, &hy2["skip-cert-verify"])?)?;
+    let insecure = if mihomo && n["_sce"]["explicit_http"] == true {
+        &n["skip-cert-verify"]
+    } else {
+        &hy2["skip-cert-verify"]
+    };
+    o.set("AllowInsecure", tri(ctx, insecure)?)?;
     o.set("TLS13", tri(ctx, &legacy["tls13"])?)?;
     o.set("SnellVersion", number(&legacy["version"]))?;
     o.set("SnellReuse", tri(ctx, &legacy["reuse"])?)?;

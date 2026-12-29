@@ -1,85 +1,12 @@
-use super::{Limits, http, node};
+use super::{Limits, files, http, node};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use rquickjs::{Ctx, Function, Object, Result};
 use std::{
-    fs::File,
-    io::{self, Read, Write},
-    path::{Path, PathBuf},
-    sync::Mutex,
+    io::{self, Write},
+    path::Path,
+    sync::OnceLock,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-
-pub(super) fn read(root: &Path, name: &str, confined: bool, max: usize) -> Option<String> {
-    let path = root.join(name).canonicalize().ok()?;
-    if (confined && !path.starts_with(root)) || !path.is_file() {
-        return None;
-    }
-    let mut data = String::new();
-    File::open(path)
-        .ok()?
-        .take(max as u64 + 1)
-        .read_to_string(&mut data)
-        .ok()?;
-    (data.len() <= max).then_some(data)
-}
-
-// Trusted configuration can deliberately specify an absolute path. Script
-// inputs from requests are never accepted here. Serialize append transactions
-// so two successful writers cannot silently discard each other's updates.
-fn write(path: &Path, content: &str, overwrite: bool, limits: &Limits) -> io::Result<i32> {
-    static WRITES: Mutex<()> = Mutex::new(());
-    let _guard = WRITES
-        .lock()
-        .map_err(|_| io::Error::other("script write lock"))?;
-    if limits.check().is_err() || content.len() > limits.max_io {
-        return Ok(-1);
-    }
-    let existing = match path.symlink_metadata() {
-        Ok(_) => Some(path.canonicalize()?),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-        Err(e) => return Err(e),
-    };
-    let target = existing.as_deref().unwrap_or(path);
-    let Some(parent) = target.parent() else {
-        return Ok(-1);
-    };
-    if existing.is_some() && !target.is_file() {
-        return Ok(-1);
-    }
-    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
-    if existing.is_some() {
-        let metadata = target.metadata()?;
-        if metadata.permissions().readonly() {
-            return Ok(-1);
-        }
-        if !overwrite {
-            let mut in_file = File::open(target)?;
-            let mut buf = [0; 16 * 1024];
-            loop {
-                if limits.check().is_err() {
-                    return Ok(-1);
-                }
-                let n = in_file.read(&mut buf)?;
-                if n == 0 {
-                    break;
-                }
-                temp.write_all(&buf[..n])?;
-            }
-        }
-        temp.as_file().set_permissions(metadata.permissions())?;
-    }
-    temp.write_all(content.as_bytes())?;
-    temp.as_file().sync_all()?;
-    if limits.check().is_err() {
-        return Ok(-1);
-    }
-    temp.persist(target)?;
-    #[cfg(unix)]
-    if File::open(parent).and_then(|dir| dir.sync_all()).is_err() {
-        return Ok(1);
-    }
-    Ok(0)
-}
 
 fn url_arg(url: String, key: String) -> String {
     let pattern = format!("{key}=");
@@ -132,24 +59,69 @@ fn decode(input: String, url_safe: bool, preserve: bool) -> String {
     String::from_utf8_lossy(&buf).into_owned()
 }
 
-fn module(root: &Path, name: &str, limit: usize) -> Option<PathBuf> {
-    let mut path = root.join(name);
-    if path.is_dir() {
-        let main = read(&path, "package.json", false, limit)
-            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-            .and_then(|pkg| Some(path.join(pkg["main"].as_str()?)));
-        path = [
-            main,
-            Some(path.join("index.js")),
-            Some(path.join("main.js")),
-        ]
-        .into_iter()
-        .flatten()
-        .find(|p| p.is_file())?;
-    } else if !path.is_file() && !name.ends_with(".js") {
-        path = root.join(format!("{name}.js"));
+// Rust's decimal conversion, like printf, rounds ties to even.
+fn float(value: f64, kind: String, precision: i32, alternate: bool) -> String {
+    let mut digits = if precision < 0 {
+        6
+    } else {
+        precision.min(65535) as usize
+    };
+    let mut exponent = String::new();
+    let mut mantissa = match kind.as_str() {
+        "f" => format!("{value:.digits$}"),
+        "a" => {
+            let bits = value.to_bits();
+            let raw = (bits >> 52) as i32;
+            let exp = if value == 0.0 { 0 } else { raw.max(1) - 1023 };
+            exponent = format!("p{exp:+}");
+            let mut fraction = bits & ((1 << 52) - 1);
+            if raw > 0 {
+                fraction |= 1 << 52;
+            }
+            if precision < 0 {
+                digits = 13;
+            }
+            let shift = 4 * (13_usize.saturating_sub(digits));
+            if shift != 0 {
+                let half = 1 << (shift - 1);
+                fraction = (fraction + half - 1 + ((fraction >> shift) & 1)) >> shift;
+            }
+            let mut result = format!("{fraction:0width$x}", width = 1 + digits.min(13));
+            result.insert(1, '.');
+            if digits > 13 {
+                result.push_str(&"0".repeat(digits - 13));
+            }
+            result
+        }
+        _ => {
+            let general = kind == "g";
+            if general {
+                digits = digits.saturating_sub(1);
+            }
+            let scientific = format!("{value:.digits$e}");
+            let Some((coefficient, exp)) = scientific.split_once('e') else {
+                return scientific;
+            };
+            let exp = exp.parse::<i32>().unwrap_or(0);
+            if general && (-4..=digits as i32).contains(&exp) {
+                digits = (digits as i32 - exp).min(65535) as usize;
+                format!("{value:.digits$}")
+            } else {
+                exponent = format!("e{exp:+03}");
+                coefficient.to_owned()
+            }
+        }
+    };
+    if (kind == "g" && !alternate || kind == "a" && precision < 0) && mantissa.contains('.') {
+        mantissa.truncate(mantissa.trim_end_matches('0').len());
     }
-    path.is_file().then(|| path.canonicalize().ok()).flatten()
+    if alternate && !mantissa.contains('.') {
+        mantissa.push('.');
+    }
+    if !alternate && mantissa.ends_with('.') {
+        mantissa.pop();
+    }
+    mantissa + &exponent
 }
 
 pub(super) fn install<'js>(
@@ -187,43 +159,37 @@ pub(super) fn install<'js>(
             }
         })?,
     )?;
+    files::install(ctx, &host, root, limits)?;
     let dir = root.to_owned();
-    let stop = limits.clone();
     host.set(
-        "write",
-        Function::new(
-            ctx.clone(),
-            move |name: String, content: String, overwrite: bool| {
-                write(&dir.join(name), &content, overwrite, &stop).unwrap_or(-1)
-            },
-        )?,
-    )?;
-    let dir = root.to_owned();
-    let stop = limits.clone();
-    host.set(
-        "read",
-        Function::new(ctx.clone(), move |name: String, confined: bool| {
-            stop.check().ok()?;
-            read(&dir, &name, confined, stop.max_io)
-        })?,
-    )?;
-    let dir = root.to_owned();
-    let max = limits.max_io;
-    host.set(
-        "module",
+        "kind",
         Function::new(ctx.clone(), move |name: String| {
-            module(&dir, &name, max).map(|p| p.to_string_lossy().replace('\\', "/"))
+            let path = dir.join(name);
+            match path.metadata() {
+                Ok(m) if m.is_dir() => "dir",
+                Ok(m) if m.is_file() => "file",
+                Ok(_) => "other",
+                Err(_) => "",
+            }
         })?,
     )?;
-    let dir = root.to_owned();
+    host.set("float", Function::new(ctx.clone(), float)?)?;
     host.set(
-        "realpath",
-        Function::new(ctx.clone(), move |name: String| {
-            dir.join(name)
-                .canonicalize()
-                .ok()
-                .map(|p| p.to_string_lossy().into_owned())
+        "puts",
+        Function::new(ctx.clone(), |text: String| {
+            let _ = io::stdout().write_all(text.as_bytes());
         })?,
+    )?;
+    host.set(
+        "now",
+        Function::new(ctx.clone(), || {
+            static START: OnceLock<Instant> = OnceLock::new();
+            START.get_or_init(Instant::now).elapsed().as_secs_f64() * 1000.0
+        })?,
+    )?;
+    host.set(
+        "gc",
+        Function::new(ctx.clone(), |ctx: Ctx<'js>| ctx.run_gc())?,
     )?;
     host.set("cwd", root.to_string_lossy().as_ref())?;
     host.set(
@@ -262,5 +228,6 @@ pub(super) fn install<'js>(
         false,
     )?;
     let bootstrap: Function = ctx.eval(include_str!("bootstrap.js"))?;
-    bootstrap.call((host, defaults))
+    let stdio: Function = ctx.eval(include_str!("stdio.js"))?;
+    bootstrap.call((host, defaults, stdio))
 }

@@ -14,6 +14,34 @@ struct Task {
     next: Option<DateTime<Local>>,
 }
 
+// LibCron numbers Sunday as 0 and Saturday as 6. Croner's normal mode
+// accepts 7 as another Sunday, which LibCron rejects.
+fn expression(spec: &str) -> Result<Cron, Error> {
+    let fields: Vec<_> = spec.split_whitespace().collect();
+    let [_, _, _, day, _, weekday] = fields.as_slice() else {
+        return Err(Error::Script);
+    };
+    if (*day == "*" && *weekday == "*")
+        || (!matches!(*day, "*" | "?") && !matches!(*weekday, "*" | "?"))
+        || weekday.split(',').any(|item| {
+            item.split('/')
+                .next()
+                .unwrap_or_default()
+                .split('-')
+                .any(|part| part.parse::<u32>().is_ok_and(|n| n > 6))
+        })
+    {
+        return Err(Error::Script);
+    }
+    CronParser::builder()
+        .seconds(Seconds::Required)
+        .year(Year::Disallowed)
+        .sloppy_ranges(true)
+        .build()
+        .parse(spec)
+        .map_err(|_| Error::Script)
+}
+
 fn parse(line: &str) -> Option<Result<Task, Error>> {
     let mut parts = line.split('\u{60}');
     let _name = parts.next()?;
@@ -22,18 +50,11 @@ fn parse(line: &str) -> Option<Result<Task, Error>> {
     let path = parts.next()?.to_owned();
     let timeout = parts
         .next()
-        .and_then(|s| s.parse::<u32>().ok())
+        .and_then(|s| s.trim().parse::<i32>().ok())
         .filter(|n| *n > 0)
-        .map(|n| Duration::from_secs(n.into()))
+        .map(|n| Duration::from_secs(n as u64))
         .unwrap_or(MAX_RUN);
-    let parsed = CronParser::builder()
-        .seconds(Seconds::Required)
-        .year(Year::Disallowed)
-        .alternative_weekdays(true)
-        .sloppy_ranges(true)
-        .build()
-        .parse(spec);
-    Some(parsed.map_err(|_| Error::Script).map(|expression| Task {
+    Some(expression(spec).map(|expression| Task {
         next: expression.find_next_occurrence(&Local::now(), false).ok(),
         expression,
         path,
@@ -45,11 +66,21 @@ fn parse(line: &str) -> Option<Result<Task, Error>> {
 pub struct Schedule {
     entries: Vec<String>,
     tasks: Vec<Task>,
+    run_budget: Duration,
 }
 
 impl Schedule {
     pub fn validate(entries: &[String]) -> bool {
         entries.iter().filter_map(|s| parse(s)).all(|r| r.is_ok())
+    }
+
+    /// A single admission covers the whole tick, including sequential script
+    /// downloads. Keep the admission allowance separate from each JS timeout.
+    pub fn deadline(&self) -> Instant {
+        let now = Instant::now();
+        let admission = Duration::from_secs(120);
+        now.checked_add(admission.saturating_add(self.run_budget))
+            .unwrap_or(now + admission)
     }
 
     /// Call from the application's single scheduler thread. Re-reading the
@@ -66,6 +97,9 @@ impl Schedule {
                         .ok()
                 })
                 .collect();
+            self.run_budget = self.tasks.iter().fold(Duration::ZERO, |sum, task| {
+                sum.saturating_add(MAX_RUN).saturating_add(task.timeout)
+            });
         }
         let now = Local::now();
         for task in &mut self.tasks {
@@ -90,7 +124,7 @@ impl Task {
         if source.is_empty() {
             return Err(Error::Script);
         }
-        let limits = Limits::new(s, Instant::now() + self.timeout.min(MAX_RUN));
+        let limits = Limits::new(s, Instant::now() + self.timeout);
         execute(s, host, limits, &source, None).map(|_| ())
     }
 }
