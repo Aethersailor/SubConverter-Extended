@@ -200,12 +200,7 @@ impl Budget {
         let control = (lo / 2).max(1);
         let inbound = (headroom / METADATA).min(inbound_fds - control);
         let mut active = (open / 2).min(desired);
-        if let Some(slots) = (pids - threads(lo)).checked_div(e.resolver_threads_per_transfer) {
-            active = active.min(slots);
-        }
-        let resolver = active * e.resolver_threads_per_transfer;
-        let flows = active.min((inbound - 2) / 2).min(shared / (MIB / 2));
-        let owners = flows.min(shared / MIB);
+        let flow_limit = ((inbound - 2) / 2).min(shared / (MIB / 2));
         // A conversion waiting on I/O holds an owner and a download thread.
         // Account for their stacks separately from the resolver: dividing
         // the transfer count by three charges the resolver stack three times.
@@ -216,10 +211,20 @@ impl Budget {
             .max(2 * MIB);
         let per_worker = transfer_bytes.saturating_add(rust_stack.saturating_mul(2));
         let worker_pids = 2u64.saturating_add(e.resolver_threads_per_transfer);
-        let blocking_workers = owners
+        let blocking_workers = active
+            .min(flow_limit)
             .min(shared / per_worker)
             .min((pids - threads(lo)) / worker_pids)
-            .max(lo);
+            .max(1);
+        // The original compute pools already cover one pair per CPU.
+        // Deduct extra pairs before sharing the remaining PIDs with DNS.
+        let native_threads = threads(lo) + 2 * blocking_workers.saturating_sub(lo);
+        if let Some(slots) = (pids - native_threads).checked_div(e.resolver_threads_per_transfer) {
+            active = active.min(slots);
+        }
+        let resolver = active * e.resolver_threads_per_transfer;
+        let flows = active.min(flow_limit);
+        let owners = flows.min(shared / MIB);
         let js_stack = MIB.min(reserve / lo);
         if js_stack == 0 {
             return Err("invalid_quickjs_budget");
@@ -251,7 +256,7 @@ impl Budget {
             reserved_fds,
             reserved_pids: lo.max(4),
             resolver_thread_budget: resolver,
-            thread_budget_total: threads(lo) + resolver,
+            thread_budget_total: native_threads + resolver,
         })
     }
 
