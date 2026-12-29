@@ -33,13 +33,58 @@ const BUILD_ID: &str = match option_env!("SCE_BUILD_ID") {
 };
 
 struct RuntimeState(Option<PathBuf>);
-static LOG: std::sync::OnceLock<fs::File> = std::sync::OnceLock::new();
+
+#[cfg(unix)]
+fn limit_stderr_log() {
+    use rustix::fs::{FileType, SeekFrom, fstat, ftruncate, seek};
+    static LIMIT: std::sync::LazyLock<i64> = std::sync::LazyLock::new(|| {
+        env::var("SUBCONVERTER_LOG_FILE_MAX_BYTES")
+            .ok()
+            .and_then(|v| v.trim_start().parse().ok())
+            .unwrap_or_default()
+    });
+    // OpenWrt redirects stderr in procd without passing --log. Check the
+    // actual descriptor, leaving terminals and service manager pipes alone.
+    if *LIMIT > 0
+        && let Ok(stat) = fstat(io::stderr())
+        && FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile
+        && stat.st_size >= *LIMIT
+        && ftruncate(io::stderr(), 0).is_ok()
+    {
+        let _ = seek(io::stderr(), SeekFrom::Start(0));
+    }
+}
+
 fn log(text: &str) {
     use std::io::Write;
-    if let Some(mut f) = LOG.get() {
-        let _ = writeln!(f, "{text}");
-    } else {
-        eprintln!("{text}")
+    let mut stderr = io::stderr().lock();
+    #[cfg(unix)]
+    limit_stderr_log();
+    let _ = writeln!(stderr, "{text}");
+}
+
+fn redirect_log(path: &Path) {
+    let mut options = fs::OpenOptions::new();
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o644);
+    let mut stage = "open";
+    let result = options
+        .create(true)
+        .append(true)
+        .open(path)
+        .and_then(|file| {
+            stage = "dup2";
+            #[cfg(unix)]
+            return rustix::stdio::dup2_stderr(file).map_err(io::Error::from);
+            #[cfg(windows)]
+            return sce_platform::redirect_stderr(file);
+        });
+    match result {
+        Ok(()) => log("LOG_REDIRECT_ACTIVE mode=append rotation=external"),
+        Err(e) => log(&format!(
+            "LOG_REDIRECT_FAILED stage={stage} errno={} action=continue-with-stderr",
+            e.raw_os_error().unwrap_or_default()
+        )),
     }
 }
 
@@ -47,7 +92,7 @@ impl RuntimeState {
     fn publish(s: &Settings) -> Self {
         let path = env::var_os("SUBCONVERTER_RUNTIME_STATE_FILE")
             .filter(|v| !v.is_empty())
-            .map(PathBuf::from);
+            .map(|p| s.root.join(p));
         let record = json!({"schema":1,"pid":std::process::id(),"listen_address":s.listen_address,
             "listen_port":s.listen_port,"statistics_enabled":s.statistics_enabled,"version":VERSION,"build_id":BUILD_ID});
         if let Some(p) = &path {
@@ -60,7 +105,7 @@ impl RuntimeState {
                 Ok(())
             })();
             if result.is_err() {
-                eprintln!("RUNTIME_STATE_WRITE_FAILED action=continue-without-state");
+                log("RUNTIME_STATE_WRITE_FAILED action=continue-without-state");
                 return Self(None);
             }
         }
@@ -83,6 +128,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if !curl::Version::get().feature_ssl() {
         return Err("the selected libcurl has no TLS support".into());
     }
+    let root = if env::var("SUBCONVERTER_PORTABLE_RUNTIME").as_deref() == Ok("1") {
+        env::current_dir()?
+    } else {
+        env::current_exe()?
+            .parent()
+            .ok_or("invalid program location")?
+            .to_owned()
+    };
     let mut args = env::args_os().skip(1);
     let mut pref = None;
     let mut cfw = false;
@@ -105,26 +158,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             Some("-l" | "--log") => {
                 if let Some(path) = args.next() {
-                    match fs::OpenOptions::new().create(true).append(true).open(path) {
-                        Ok(file) => {
-                            let _ = LOG.set(file);
-                            log("LOG_REDIRECT_ACTIVE mode=append rotation=external");
-                        }
-                        Err(_) => log("LOG_REDIRECT_FAILED action=continue-with-stderr"),
-                    }
+                    redirect_log(&root.join(path));
+                } else {
+                    log("LOG_REDIRECT_FAILED reason=missing-path action=continue-with-stderr");
                 }
             }
-            _ => return Err("unsupported command-line argument".into()),
+            // Legacy wrappers can supply options intended for the launcher.
+            _ => {}
         }
     }
-    let root = if env::var("SUBCONVERTER_PORTABLE_RUNTIME").as_deref() == Ok("1") {
-        env::current_dir()?
-    } else {
-        env::current_exe()?
-            .parent()
-            .ok_or("invalid program location")?
-            .to_owned()
-    };
     let mut settings = Settings::discover_with(&root, pref.as_deref(), fetch::preference_import)?;
     for warning in &settings.warnings {
         log(&format!("PREFERENCE_WARNING {warning}"))
@@ -133,11 +175,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if generate {
         std::process::exit(generator::run(&settings, artifacts.as_deref()))
     }
-    let runtime = tokio::runtime::Builder::new_multi_thread()
+    let mut builder = if settings.resource_control == "compat" && controller.worker_threads() == 1 {
+        // A single-core deployment can run socket I/O on the main thread.
+        tokio::runtime::Builder::new_current_thread()
+    } else {
+        let mut builder = tokio::runtime::Builder::new_multi_thread();
+        builder.worker_threads(controller.worker_threads());
+        builder
+    };
+    let runtime = builder
         .enable_all()
-        .worker_threads(controller.worker_threads())
+        // Retire idle workers after bursts, before a subsequent serial
+        // conversion can populate a separate heap on every parked thread.
+        .thread_keep_alive(std::time::Duration::from_millis(100))
         .max_blocking_threads(controller.blocking_threads())
         .build()?;
-    runtime.block_on(server::serve(Arc::new(settings), cfw, controller))?;
+    let remaining = runtime.block_on(server::serve(Arc::new(settings), cfw, controller))?;
+    runtime.shutdown_timeout(remaining);
     Ok(())
 }

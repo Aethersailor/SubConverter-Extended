@@ -12,6 +12,13 @@ pub enum Format {
     Yaml,
 }
 
+#[derive(PartialEq, Eq)]
+enum IniMode {
+    Preference,
+    External,
+    Generator,
+}
+
 /// A key in the normalized INI vocabulary. Repeated keys retain their order.
 #[derive(Clone)]
 pub struct Entry {
@@ -39,7 +46,7 @@ impl Document {
             .to_ascii_lowercase();
         let text = text.trim_start_matches('\u{feff}');
         if extension == "ini" {
-            return Self::ini(text, false);
+            return Self::ini(text, IniMode::Preference);
         }
         if matches!(extension.as_str(), "yml" | "yaml")
             || (extension != "toml" && text.contains("common:"))
@@ -53,7 +60,12 @@ impl Document {
         if extension == "toml" {
             return Err(ConfigError::Invalid("TOML preferences or version"));
         }
-        Self::ini(text, false)
+        Self::ini(text, IniMode::Preference)
+    }
+
+    /// generate.ini and generator profiles require unique nonempty sections.
+    pub fn parse_generator(text: &str) -> Result<Self> {
+        Self::ini(text.trim_start_matches('\u{feff}'), IniMode::Generator)
     }
 
     /// The caller renders templates before parsing. Format detection is based
@@ -68,7 +80,7 @@ impl Document {
         if let Some(table) = structured::toml(text) {
             return structured::normalize(table, Format::Toml, true);
         }
-        Self::ini(text, true)
+        Self::ini(text, IniMode::External)
     }
 
     pub(crate) fn new(format: Format) -> Self {
@@ -91,6 +103,10 @@ impl Document {
 
     pub fn has_section(&self, name: &str) -> bool {
         self.sections.iter().any(|section| section == name)
+    }
+
+    pub fn section_names(&self) -> impl Iterator<Item = &str> {
+        self.sections.iter().map(String::as_str)
     }
 
     pub fn get(&self, section: &str, key: &str) -> Option<&str> {
@@ -173,11 +189,12 @@ impl Document {
         }
     }
 
-    fn ini(text: &str, external: bool) -> Result<Self> {
+    fn ini(text: &str, mode: IniMode) -> Result<Self> {
         if text.is_empty() {
             return Err(ConfigError::Invalid("empty INI document"));
         }
         let mut doc = Self::new(Format::Ini);
+        let external = mode == IniMode::External;
         let mut section = if external { "custom" } else { "" };
         let mut has_content = false;
         let separator = if text.contains('\n') { '\n' } else { '\r' };
@@ -191,15 +208,15 @@ impl Document {
                 if external && doc.sections.is_empty() && name == "custom" {
                     // The first explicit [custom] replaces an isolated preamble.
                     doc.entries.clear();
-                } else if external
+                } else if mode != IniMode::Preference
                     && doc.has_section(name)
-                    && name != "custom"
+                    && !(external && name == "custom")
                     && doc.entries.iter().any(|e| e.section == name)
                 {
                     return Err(ConfigError::InvalidIni(i + 1));
                 }
                 section = name;
-                if !section.is_empty() {
+                if !section.is_empty() && (mode != IniMode::Generator || !doc.has_section(name)) {
                     doc.sections.push(name.to_owned());
                 }
             } else if let Some((key, value)) = line.split_once('=') {

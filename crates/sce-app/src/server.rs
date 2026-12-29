@@ -313,7 +313,7 @@ pub async fn serve(
     settings: Arc<Settings>,
     cfw: bool,
     controller: sce_runtime::Controller,
-) -> io::Result<()> {
+) -> io::Result<Duration> {
     let _monitor = controller.monitor()?;
     let listener =
         TcpListener::bind((settings.listen_address.as_str(), settings.listen_port)).await?;
@@ -420,11 +420,23 @@ pub async fn serve(
         }
     }
     drop(listener);
+    let shutdown_ms = std::env::var("SUBCONVERTER_SHUTDOWN_DEADLINE_MS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(4500)
+        .clamp(1000, 60000);
+    let grace = Duration::from_millis(shutdown_ms);
+    let until = Instant::now() + grace;
     let _ = stop_cron.send(true);
     let _ = drain.send(true);
-    while tasks.join_next().await.is_some() {}
-    if let Some(cron) = cron {
-        let _ = cron.await;
+    let drain = async {
+        while tasks.join_next().await.is_some() {}
+        if let Some(cron) = cron {
+            let _ = cron.await;
+        }
+    };
+    if timeout(grace, drain).await.is_err() {
+        crate::log("SHUTDOWN_DEADLINE_EXCEEDED");
     }
-    Ok(())
+    Ok(until.saturating_duration_since(Instant::now()))
 }

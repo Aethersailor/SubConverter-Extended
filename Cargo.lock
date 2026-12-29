@@ -1263,6 +1263,7 @@ dependencies = [
  "minijinja",
  "pcre2",
  "percent-encoding",
+ "rustix",
  "sce-config",
  "sce-core",
  "sce-formats",

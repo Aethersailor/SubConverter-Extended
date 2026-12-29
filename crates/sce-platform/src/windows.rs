@@ -1,12 +1,26 @@
-use std::io;
+use std::{fs::File, io, os::windows::io::AsRawHandle, sync::Mutex};
 use windows_sys::Win32::{
     Foundation::CloseHandle,
     System::{
-        Console::{CTRL_BREAK_EVENT, CTRL_C_EVENT, SetConsoleCtrlHandler},
+        Console::{
+            CTRL_BREAK_EVENT, CTRL_C_EVENT, STD_ERROR_HANDLE, SetConsoleCtrlHandler, SetStdHandle,
+        },
         JobObjects::*,
         Threading::GetCurrentProcess,
     },
 };
+
+/// Keep the selected handle alive while it is installed as process stderr.
+pub fn redirect_stderr(file: File) -> io::Result<()> {
+    static LOG: Mutex<Option<File>> = Mutex::new(None);
+    let mut current = LOG.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: the new handle is valid and the old one is replaced only on success.
+    if unsafe { SetStdHandle(STD_ERROR_HANDLE, file.as_raw_handle()) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    *current = Some(file);
+    Ok(())
+}
 
 unsafe extern "system" fn forward_interrupt(event: u32) -> i32 {
     // The service receives the same console event and performs its own drain.

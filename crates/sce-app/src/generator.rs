@@ -7,17 +7,9 @@ use sce_core::Query;
 use std::{
     fs,
     io::Write,
-    path::Path,
     time::{Duration, Instant},
 };
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-
-fn read(path: &Path) -> Result<Document> {
-    Ok(Document::parse_preference(
-        "generate.ini",
-        &fs::read_to_string(path)?,
-    )?)
-}
 
 fn arguments(doc: &Document, name: &str) -> Query {
     Query(
@@ -35,7 +27,8 @@ fn profiles(settings: &Settings, input: &str) -> Result<Query> {
         let doc = settings
             .resolve_local(path, FetchContext::TrustedConfig)
             .ok()
-            .and_then(|path| read(&path).ok());
+            .and_then(|path| fs::read_to_string(path).ok())
+            .and_then(|data| Document::parse_generator(&data).ok());
         let Some(doc) = doc.filter(|d| d.has_section("Profile")) else {
             if index == 0 {
                 return Err("first generator profile is missing".into());
@@ -44,6 +37,9 @@ fn profiles(settings: &Settings, input: &str) -> Result<Query> {
         };
         if index == 0 {
             args = arguments(&doc, "Profile");
+            if args.0.is_empty() {
+                return Err("empty first generator profile".into());
+            }
             continue;
         }
         if let Some(url) = doc.get("Profile", "url").filter(|s| !s.is_empty()) {
@@ -112,10 +108,15 @@ fn generate(settings: &Settings, doc: &Document, name: &str) -> Result<()> {
 
 pub fn run(settings: &Settings, selection: Option<&str>) -> i32 {
     let path = settings.root.join("generate.ini");
-    if fs::metadata(&path).is_err() {
+    let Ok(data) = fs::read_to_string(&path) else {
+        return -1;
+    };
+    if data.is_empty() {
         return -1;
     }
-    let Ok(doc) = read(&path) else { return -2 };
+    let Ok(doc) = Document::parse_generator(&data) else {
+        return -2;
+    };
     let mut names = Vec::new();
     if let Some(selection) = selection.filter(|s| !s.is_empty()) {
         for name in selection.split(',').map(str::trim) {
@@ -125,11 +126,7 @@ pub fn run(settings: &Settings, selection: Option<&str>) -> i32 {
             names.push(name)
         }
     } else {
-        for item in &doc.entries {
-            if !names.contains(&item.section.as_str()) {
-                names.push(item.section.as_str())
-            }
-        }
+        names.extend(doc.section_names());
     }
     let mut status = 0;
     for name in names {

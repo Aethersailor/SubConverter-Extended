@@ -44,8 +44,7 @@ impl Limits {
         if let Some(b) = budget {
             return Self {
                 cpu: b.compute_workers,
-                // Reserve room for the waiting owner, transfer and resolver.
-                workers: (b.outbound_active / 3).max(b.compute_workers),
+                workers: b.blocking_workers,
                 accepted_connections: b.accepted_connections,
                 active: b.active_owners.min(b.active_flows),
                 queued: b
@@ -103,9 +102,7 @@ impl Limits {
         };
         if let Some(b) = observed {
             reduced.cpu = reduced.cpu.min(b.compute_workers);
-            reduced.workers = reduced
-                .workers
-                .min((b.outbound_active / 3).max(b.compute_workers));
+            reduced.workers = reduced.workers.min(b.blocking_workers);
             reduced.active = reduced.active.min(b.active_owners);
             reduced.outbound = reduced.outbound.min(b.outbound_active);
             reduced.admission_bytes = reduced.admission_bytes.min(b.shared_memory_bytes);

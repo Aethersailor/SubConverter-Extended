@@ -96,6 +96,8 @@ impl Envelope {
 pub struct Budget {
     pub formula_revision: &'static str,
     pub compute_workers: u64,
+    #[serde(skip)]
+    pub(crate) blocking_workers: u64,
     pub io_runners: u64,
     pub active_flows: u64,
     pub active_owners: u64,
@@ -204,6 +206,20 @@ impl Budget {
         let resolver = active * e.resolver_threads_per_transfer;
         let flows = active.min((inbound - 2) / 2).min(shared / (MIB / 2));
         let owners = flows.min(shared / MIB);
+        // A conversion waiting on I/O holds an owner and a download thread.
+        // Account for their stacks separately from the resolver: dividing
+        // the transfer count by three charges the resolver stack three times.
+        let rust_stack = std::env::var("RUST_MIN_STACK")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(2 * MIB)
+            .max(2 * MIB);
+        let per_worker = transfer_bytes.saturating_add(rust_stack.saturating_mul(2));
+        let worker_pids = 2u64.saturating_add(e.resolver_threads_per_transfer);
+        let blocking_workers = owners
+            .min(shared / per_worker)
+            .min((pids - threads(lo)) / worker_pids)
+            .max(lo);
         let js_stack = MIB.min(reserve / lo);
         if js_stack == 0 {
             return Err("invalid_quickjs_budget");
@@ -211,6 +227,7 @@ impl Budget {
         Ok(Self {
             formula_revision: FORMULA_REVISION,
             compute_workers: lo,
+            blocking_workers,
             io_runners: lo.div_ceil(4),
             active_flows: flows,
             active_owners: owners,

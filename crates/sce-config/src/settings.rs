@@ -16,13 +16,16 @@ fn environment(name: &str) -> Option<String> {
 
 fn env_number(name: &str, fallback: i32) -> i32 {
     environment(name)
-        .and_then(|s| s.parse().ok())
+        .and_then(|s| s.trim().parse().ok())
         .unwrap_or(fallback)
 }
 
 fn split_list(value: &str) -> Vec<String> {
-    value
-        .split(',')
+    trim_list(value.split(','))
+}
+
+fn trim_list<'a>(items: impl Iterator<Item = &'a str>) -> Vec<String> {
+    items
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
@@ -114,6 +117,11 @@ impl Settings {
         previous: Option<&Self>,
         fetch: impl FnMut(&Settings, &str) -> Result<String>,
     ) -> Result<Self> {
+        // On Unix the legacy launcher resolved the whole preference path
+        // before selecting its working directory, including a final symlink.
+        #[cfg(unix)]
+        let pref_path = path.canonicalize()?;
+        #[cfg(not(unix))]
         let pref_path = std::path::absolute(path)?;
         let root = pref_path
             .parent()
@@ -276,7 +284,13 @@ impl Settings {
         };
         let cidrs = environment("SUBCONVERTER_DASHBOARD_TRUSTED_PROXY_CIDRS")
             .map(|s| split_list(&s))
-            .unwrap_or_else(|| list(cidr_key, ""));
+            .unwrap_or_else(|| {
+                if doc.format == Format::Ini {
+                    list(cidr_key, "")
+                } else {
+                    trim_list(doc.values("statistics", cidr_key))
+                }
+            });
         validate_dashboard(&header, &cidrs)?;
         if (header == "none") != cidrs.is_empty() {
             warnings.push("incomplete dashboard client IP policy, use socket peer");
