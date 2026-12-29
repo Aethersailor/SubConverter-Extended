@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -68,17 +69,18 @@ type pendingTransaction struct {
 }
 
 type updater struct {
-	root       string
-	stateDir   string
-	configPath string
-	statePath  string
-	pending    string
-	lockPath   string
-	logPath    string
-	platform   string
-	arch       string
-	assetName  string
-	config     updateConfig
+	root        string
+	hostUpdater string
+	stateDir    string
+	configPath  string
+	statePath   string
+	pending     string
+	lockPath    string
+	logPath     string
+	platform    string
+	arch        string
+	assetName   string
+	config      updateConfig
 }
 
 type portableTargetInfo struct {
@@ -98,7 +100,7 @@ func defaultConfig() updateConfig {
 	}
 }
 
-func newUpdater(explicitRoot string) (*updater, error) {
+func newUpdater() (*updater, error) {
 	executable, err := os.Executable()
 	if err != nil {
 		return nil, fmt.Errorf("resolve updater executable: %w", err)
@@ -107,16 +109,11 @@ func newUpdater(explicitRoot string) (*updater, error) {
 	if err != nil {
 		return nil, fmt.Errorf("resolve updater executable symlinks: %w", err)
 	}
-	var root string
-	if explicitRoot == "" {
-		root, err = resolvePortableRoot(executable)
-	} else {
-		root, err = existingPortableRoot(explicitRoot)
-	}
+	root, err := resolvePortableRoot(executable)
 	if err != nil {
 		return nil, fmt.Errorf("resolve portable root: %w", err)
 	}
-	if filepath.Dir(root) == root {
+	if root == string(filepath.Separator) {
 		return nil, errors.New("refusing to use the filesystem root as the portable root")
 	}
 
@@ -151,61 +148,23 @@ func newUpdater(explicitRoot string) (*updater, error) {
 	} else {
 		return nil, fmt.Errorf("inspect persistent updater directory %s: %w", stateDir, err)
 	}
+	// v1.16.2 forwards update commands to the selected program. Its root
+	// updater owns active.json, rollback and the lock. Never run a flat
+	// directory exchange on an installation using that protocol.
+	if _, err := os.Lstat(filepath.Join(stateDir, "active.json")); err == nil {
+		store, storeErr := os.Lstat(filepath.Join(stateDir, "versions"))
+		parent, parentErr := os.Stat(filepath.Dir(filepath.Dir(executable)))
+		if storeErr != nil || parentErr != nil || !store.IsDir() || !os.SameFile(store, parent) {
+			return nil, errors.New("use the original v1.16.2 update command for this installation")
+		}
+		u.hostUpdater = filepath.Join(root, filepath.Base(executable))
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
 	if err := u.loadConfig(); err != nil {
 		return nil, err
 	}
 	return u, nil
-}
-
-// Validate an explicit installation before creating or changing its state
-// directory. The first rename of an interrupted exchange can leave only the
-// persistent transaction, so the external recovery command also accepts it.
-func existingPortableRoot(path string) (string, error) {
-	root, err := filepath.Abs(path)
-	if err != nil {
-		return "", err
-	}
-	if filepath.Dir(root) == root {
-		return "", errors.New("expected a portable installation, not a filesystem root")
-	}
-	parent, err := filepath.EvalSymlinks(filepath.Dir(root))
-	if err != nil {
-		return "", err
-	}
-	root = filepath.Join(parent, filepath.Base(root))
-	u := updater{root: root, stateDir: root + ".update"}
-	info, err := os.Lstat(root)
-	if present, err := u.adoptionPending(); err != nil {
-		return "", err
-	} else if present {
-		return root, nil
-	}
-	if errors.Is(err, os.ErrNotExist) {
-		if dir, err := os.Lstat(u.stateDir); err != nil || !dir.IsDir() {
-			return "", errors.New("portable installation and recovery state are missing")
-		}
-		pending := filepath.Join(u.stateDir, "pending.json")
-		var tx pendingTransaction
-		if file, err := os.Lstat(pending); err != nil || !file.Mode().IsRegular() {
-			return "", errors.New("missing portable recovery transaction")
-		}
-		if err := readJSONFile(pending, maxStateFileSize, &tx); err != nil || tx.Root != root || tx.Schema != stateSchema {
-			return "", errors.New("invalid portable recovery transaction")
-		}
-		_, err = u.transactionLocation(tx)
-		return root, err
-	}
-	if err != nil || !info.IsDir() {
-		return "", fmt.Errorf("expected an existing portable installation at %s", root)
-	}
-	for _, name := range []string{platformFile("subconverter"), platformFile("subconverter-update")} {
-		file, err := os.Lstat(filepath.Join(root, name))
-		if err != nil || !file.Mode().IsRegular() {
-			return "", fmt.Errorf("missing portable program %q", name)
-		}
-	}
-	_, err = readBuildInfo(root)
-	return root, err
 }
 
 func (u *updater) loadConfig() error {
@@ -236,24 +195,19 @@ func (u *updater) saveConfig() error {
 	return writeJSONAtomic(u.configPath, u.config, 0o600)
 }
 
-func readBuildInfo(root string) (buildInfo, error) {
-	return readIdentity(root, false)
-}
-
-func readIdentity(root string, embedded bool) (buildInfo, error) {
+func (u *updater) currentBuildInfo(root string) (buildInfo, error) {
 	var info buildInfo
 	if err := readJSONFile(filepath.Join(root, "BUILD-INFO.json"), maxStateFileSize, &info); err != nil {
 		return info, err
 	}
-	return info, validateIdentity(info, embedded)
+	if err := validateBuildInfo(info); err != nil {
+		return info, err
+	}
+	return info, nil
 }
 
 func validateBuildInfo(info buildInfo) error {
-	return validateIdentity(info, false)
-}
-
-func validateIdentity(info buildInfo, embedded bool) error {
-	if !validVersion(info.Version) && !(embedded && info.Version == "dev") {
+	if !validVersion(info.Version) {
 		return fmt.Errorf("invalid build version: %q", info.Version)
 	}
 	if !validRevision(info.Revision) {
@@ -272,11 +226,9 @@ func (u *updater) baseState() updateState {
 	}
 	rollbackVersion := ""
 	rollbackAvailable := false
-	if s, err := u.loadPrograms(); err == nil && validRef(s.Previous) {
-		if _, err := u.programPath(s.Previous); err == nil {
-			rollbackVersion = s.Previous.Build.Version
-			rollbackAvailable = true
-		}
+	if info, err := u.currentBuildInfo(u.rollbackRoot()); err == nil {
+		rollbackVersion = info.Version
+		rollbackAvailable = true
 	}
 	return updateState{
 		Schema:            stateSchema,
@@ -439,77 +391,70 @@ func writeJSONAtomic(path string, value any, mode os.FileMode) error {
 
 func usage() {
 	fmt.Fprintln(os.Stderr, "Usage: subconverter-update {status|check|apply|rollback|recover|auto|enable-auto|disable-auto|set-proxy <auto|gh-proxy|yylx|direct>}")
-	fmt.Fprintln(os.Stderr, "       subconverter-update {status|check|apply|rollback|recover} --root <portable-directory>")
+}
+
+// --root tells the installed v1.16.2 updater to operate directly, without
+// forwarding back to this executable. Keep its exit code (10 means restart).
+func (u *updater) runUpdate(command string, silent bool) (int, error) {
+	if u.hostUpdater != "" {
+		cmd := exec.Command(u.hostUpdater, command, "--root", u.root)
+		cmd.Stdin, cmd.Stderr = os.Stdin, os.Stderr
+		if !silent {
+			cmd.Stdout = os.Stdout
+		}
+		if err := cmd.Run(); err != nil {
+			var exit *exec.ExitError
+			if errors.As(err, &exit) {
+				return exit.ExitCode(), nil
+			}
+			return 1, err
+		}
+		return 0, nil
+	}
+	switch command {
+	case "status":
+		return 0, printState(u.readState())
+	case "check":
+		return 0, u.checkAndEmit(silent)
+	case "apply":
+		return u.apply()
+	case "rollback":
+		return u.rollback()
+	case "recover":
+		return u.recover()
+	}
+	return 2, errors.New("unknown update command")
 }
 
 func main() {
-	executable, err := os.Executable()
+	u, err := newUpdater()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
-	}
-	if strings.EqualFold(filepath.Base(executable), platformFile("subconverter")) {
-		code, err := runPortable(filepath.Dir(executable), os.Args[1:])
-		if err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			if code == 0 {
-				code = 1
-			}
-		}
-		os.Exit(code)
 	}
 	command := "status"
 	if len(os.Args) > 1 {
 		command = os.Args[1]
 	}
-	var root string
-	if len(os.Args) > 2 && command != "set-proxy" {
-		switch command {
-		case "status", "check", "apply", "rollback", "recover":
-			if len(os.Args) == 4 && os.Args[2] == "--root" {
-				root = os.Args[3]
-			}
-		}
-		if strings.TrimSpace(root) == "" {
-			usage()
-			os.Exit(2)
-		}
-	}
-	u, err := newUpdater(root)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		os.Exit(1)
-	}
-	if err := u.completeHandoff(command == "recover"); err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		os.Exit(1)
-	}
-	if root == "" {
-		if code, delegated, err := u.forwardUpdate(executable, os.Args[1:]); delegated || err != nil {
-			if err != nil {
-				fmt.Fprintln(os.Stderr, err)
-				if code == 0 {
-					code = 1
-				}
-			}
-			os.Exit(code)
-		}
-	}
 	exitCode := 0
 
 	switch command {
-	case "status":
-		err = printState(u.readState())
-	case "check":
-		exitCode, err = u.withLock(func() (int, error) { return 0, u.checkAndEmit(false) })
-	case "apply":
-		exitCode, err = u.withLock(u.apply)
-	case "rollback":
-		exitCode, err = u.withLock(u.rollback)
-	case "recover":
-		exitCode, err = u.withLock(u.recover)
-	case "auto":
-		exitCode, err = u.withLock(u.auto)
+	case "status", "check", "apply", "rollback", "recover", "auto":
+		if len(os.Args) > 2 {
+			usage()
+			os.Exit(2)
+		}
+		run := func() (int, error) {
+			if command == "auto" {
+				return u.auto()
+			}
+			return u.runUpdate(command, false)
+		}
+		if command == "status" || u.hostUpdater != "" {
+			exitCode, err = run()
+		} else {
+			exitCode, err = u.withLock(run)
+		}
 	case "enable-auto":
 		u.config.Enabled = true
 		u.config.AutoCheck = true

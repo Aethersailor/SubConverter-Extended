@@ -2,7 +2,7 @@ name: Dependency Review
 
 on:
   pull_request:
-    branches: [dev, v2]
+    branches: [dev]
 
 permissions:
   contents: read
