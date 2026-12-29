@@ -21,20 +21,22 @@ try {
     # A pkg-config lookup on UCRT64 can otherwise introduce a runtime
     # dependency on the PCRE2 DLL installed in the build environment.
     $env:PCRE2_SYS_STATIC = "1"
-    $messages = & cargo build --locked --release --target x86_64-pc-windows-gnu -p sce-app -p sce-update --bins --message-format=json-render-diagnostics
+    $messages = & cargo build --locked --release --target x86_64-pc-windows-gnu -p sce-app -p sce-update --features sce-update/windows-launcher --bins --message-format=json-render-diagnostics
     if ($LASTEXITCODE -ne 0) { throw 'Rust Windows build failed' }
-    $exe = $messages | ForEach-Object { ConvertFrom-Json -InputObject $_ } |
-        Where-Object { $_.reason -eq 'compiler-artifact' -and $_.target.name -eq 'subconverter' -and $_.executable } |
-        Select-Object -ExpandProperty executable -Last 1
-    if (-not $exe) { throw 'Expected the subconverter executable' }
-    $updater = $messages | ForEach-Object { ConvertFrom-Json -InputObject $_ } |
-        Where-Object { $_.reason -eq 'compiler-artifact' -and $_.target.name -eq 'subconverter-update' -and $_.executable } |
-        Select-Object -ExpandProperty executable -Last 1
-    if (-not $updater) { throw 'Expected the portable updater' }
+    $programs = @{}
+    foreach ($message in $messages) {
+        $item = ConvertFrom-Json -InputObject $message
+        if ($item.reason -eq 'compiler-artifact' -and $item.executable) {
+            $programs[$item.target.name] = $item.executable
+        }
+    }
     $stage = Join-Path $OutputDirectory "build"
     New-Item -ItemType Directory -Path $stage -Force | Out-Null
-    Copy-Item -LiteralPath $exe -Destination (Join-Path $stage 'subconverter.exe') -Force
-    Copy-Item -LiteralPath $updater -Destination (Join-Path $OutputDirectory 'subconverter-update.exe') -Force
+    foreach ($program in @('subconverter', 'subconverter-update', 'subconverter-launch')) {
+        if (-not $programs[$program]) { throw "Expected the $program executable" }
+        $directory = if ($program -eq 'subconverter') { $stage } else { $OutputDirectory }
+        Copy-Item -LiteralPath $programs[$program] -Destination (Join-Path $directory "$program.exe") -Force
+    }
     [IO.File]::WriteAllText((Join-Path $OutputDirectory 'runtime-dlls.txt'), '')
 } finally {
     Pop-Location

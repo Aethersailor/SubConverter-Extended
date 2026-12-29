@@ -2,6 +2,7 @@ $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $MyInvocation.MyCommand.Path
 $StateRoot = "$Root.update"
 $OriginalLocation = Get-Location
+$OriginalDirectory = [Environment]::CurrentDirectory
 $PreviousPortableRoot = $env:SUBCONVERTER_PORTABLE_ROOT
 $PreviousPortableRuntime = $env:SUBCONVERTER_PORTABLE_RUNTIME
 $PreviousProgram = $env:SUBCONVERTER_PROGRAM_DIR
@@ -35,22 +36,6 @@ function Invoke-UpdateRecovery {
   }
   if ($RecoveryResult -ne 0) {
     throw "Portable update recovery failed; refusing to start from an uncertain root."
-  }
-}
-
-if ($env:SUBCONVERTER_UPDATE_VALIDATION -ne "1") {
-  Invoke-UpdateRecovery
-  if ($env:SUBCONVERTER_SKIP_AUTO_UPDATE -ne "1") {
-    $AutomaticResult = Invoke-UpdateCommand "auto"
-    if ($AutomaticResult -eq 10) {
-      Enter-CurrentLauncher
-    }
-    if ($AutomaticResult -ne 0) {
-      if (Test-Path -LiteralPath (Join-Path $StateRoot "pending.json")) {
-        Invoke-UpdateRecovery
-      }
-      Write-Warning "Automatic update failed; starting the currently validated portable version."
-    }
   }
 }
 
@@ -118,6 +103,23 @@ function Resolve-PrefPath {
 }
 
 try {
+  if ($env:SUBCONVERTER_UPDATE_VALIDATION -ne "1") {
+    # Set-Location alone leaves the process holding the old root open.
+    [Environment]::CurrentDirectory = Split-Path -Parent $Root
+    Invoke-UpdateRecovery
+    if ($env:SUBCONVERTER_SKIP_AUTO_UPDATE -ne "1") {
+      $AutomaticResult = Invoke-UpdateCommand "auto"
+      if ($AutomaticResult -eq 10) {
+        Enter-CurrentLauncher
+      }
+      if ($AutomaticResult -ne 0) {
+        if (Test-Path -LiteralPath (Join-Path $StateRoot "pending.json")) {
+          Invoke-UpdateRecovery
+        }
+        Write-Warning "Automatic update failed; starting the currently validated portable version."
+      }
+    }
+  }
   Set-Location -LiteralPath $Root
   $PrefPath = Resolve-PrefPath
   $Program = $Root
@@ -138,9 +140,16 @@ try {
     $Program = Join-Path $Root 'SCE-RUNTIME'
   }
   $env:SUBCONVERTER_PROGRAM_DIR = $Program
-  & (Join-Path $Program "subconverter.exe") -f $PrefPath
+  $Service = Join-Path $Program 'subconverter.exe'
+  if ($Program -eq $Root -and (Test-Path -LiteralPath (Join-Path $Root 'sce-origin.exe') -PathType Leaf)) {
+    $Service = Join-Path $Root 'sce-origin.exe'
+  }
+  & $Service -f $PrefPath
   exit $LASTEXITCODE
 } finally {
+  if ([IO.Directory]::Exists($OriginalDirectory)) {
+    [Environment]::CurrentDirectory = $OriginalDirectory
+  }
   $env:SUBCONVERTER_PORTABLE_ROOT = $PreviousPortableRoot
   $env:SUBCONVERTER_PORTABLE_RUNTIME = $PreviousPortableRuntime
   $env:SUBCONVERTER_PROGRAM_DIR = $PreviousProgram

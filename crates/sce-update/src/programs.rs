@@ -13,6 +13,7 @@ use std::{
     io,
     path::{Path, PathBuf},
 };
+mod legacy;
 
 #[cfg(windows)]
 const SCRIPTS: &[&str] = &["start.ps1", "start.bat", "update.ps1", "update.bat"];
@@ -126,8 +127,21 @@ struct Entry {
     replacement: String,
 }
 
+impl Entry {
+    fn current(&self, root: &Path) -> Result<Option<String>> {
+        let path = root.join(&self.name);
+        if !exists(&path)? {
+            return Ok(None);
+        }
+        regular(&path, true)?;
+        digest(&path).map(Some)
+    }
+}
+
 fn installer_files() -> impl Iterator<Item = &'static str> {
-    std::iter::once(UPDATER).chain(SCRIPTS.iter().copied())
+    std::iter::once(UPDATER)
+        .chain(SCRIPTS.iter().copied())
+        .chain([SERVICE])
 }
 
 fn install_file(source: &Path, target: &Path, sha: &str) -> Result<()> {
@@ -150,22 +164,35 @@ fn install_file(source: &Path, target: &Path, sha: &str) -> Result<()> {
     sync_dir(parent)
 }
 
-// Hashes of LF-normalized v1.16.1 and dev 9fed3a31 launcher templates.
+// LF-normalized scripts from the official flat packages since v1.8.
 // Unknown/custom scripts must remain in place until ownership is resolved.
 fn check_launcher(name: &str, file: &Path) -> Result<()> {
     ensure!(regular(file, true)? <= 1 << 20, "unexpected launcher size");
     let data = fs::read_to_string(file)?.replace("\r\n", "\n");
-    let known = match name {
-        "start.sh" => "8e53b1243704b9f7d12d461e97192f432c6be1ef61d986db36f796b82c1e3adf",
-        "update.sh" => "b8fc88a16f80a50e015fb57147978b252c365de89a7fdfdda93f5c7994cc4f5d",
-        "start.ps1" => "2b82bbb684c6a05d0746d66bcec93b82ab673a2cf092387bec7d17531c292f5a",
-        "start.bat" => "312b3607cc4592015b6477a28ea2a64c76a616f21ff5faac1f2d1a63fdd1d61f",
-        "update.ps1" => "81e295261094482f173186914ecf05e28fb23f5dd530adb4e78e476a43070978",
-        "update.bat" => "2099b87af3452452d56eb3d71a8fc38e7ca850f698f4611664b072b6a018e4c7",
+    let known: &[&str] = match name {
+        "start.sh" => &[
+            "d2fa917a744bf9fd8fd50cff1e1287b2b04512caf25e0932fe048bd8fa99c9eb",
+            "95ccfce0941e413390b03bf6595e04e82a133d79323835918907e7be45ab0fa2",
+            "9463db3db3f0bc4ecc280f5a43dc05cf1ec2fbd2870167d01cbcd95b499243e5",
+            "74490e5ffc10154561cdf2f4458cb87f49919f7bf3890e6d8b89204cf4e38c72",
+            "e59fadddbed95232632e1d0cc8f52ca2705221d4c683415f93358c08b8c44683",
+            "8e53b1243704b9f7d12d461e97192f432c6be1ef61d986db36f796b82c1e3adf",
+        ],
+        "update.sh" => &["b8fc88a16f80a50e015fb57147978b252c365de89a7fdfdda93f5c7994cc4f5d"],
+        "start.ps1" => &[
+            "89ec8f575de79160c9349783aa748e783a3826c088daa8d5fe58d832a43be825",
+            "2b82bbb684c6a05d0746d66bcec93b82ab673a2cf092387bec7d17531c292f5a",
+        ],
+        "start.bat" => &[
+            "872555cfa53ea738af9b91970aab88ac3ce0c35a13169ff8ef1b2c576c235caa",
+            "312b3607cc4592015b6477a28ea2a64c76a616f21ff5faac1f2d1a63fdd1d61f",
+        ],
+        "update.ps1" => &["81e295261094482f173186914ecf05e28fb23f5dd530adb4e78e476a43070978"],
+        "update.bat" => &["2099b87af3452452d56eb3d71a8fc38e7ca850f698f4611664b072b6a018e4c7"],
         _ => bail!("unrecognized launcher"),
     };
     ensure!(
-        format!("{:x}", Sha256::digest(data)) == known,
+        known.contains(&format!("{:x}", Sha256::digest(data)).as_str()),
         "preserving customized launcher {}",
         file.display()
     );
@@ -230,7 +257,7 @@ impl Store {
         Ok(path)
     }
 
-    fn service(&self, p: &Program) -> Result<&'static str> {
+    pub(crate) fn service(&self, p: &Program) -> Result<&'static str> {
         Ok(
             if p.kind == Kind::Origin && exists(&self.root.join(ORIGIN))? {
                 ORIGIN
@@ -250,7 +277,7 @@ impl Store {
             let path = self.root.join(name);
             let original = if exists(&path)? {
                 regular(&path, true)?;
-                if name != UPDATER {
+                if SCRIPTS.contains(&name) {
                     check_launcher(name, &path)?;
                 }
                 let sha = digest(&path)?;
@@ -318,30 +345,87 @@ impl Store {
         );
         self.program(&tx.after.active)?;
         ensure!(!self.running()?, "stop the legacy runtime before adoption");
+        self.install_launchers(tx)?;
+        if selected != tx.after {
+            self.select(&tx.after)?;
+        }
+        fs::remove_file(self.dir.join("switch.json"))?;
+        sync_dir(&self.dir)
+    }
+
+    fn install_launchers(&self, tx: &Adoption) -> Result<()> {
+        // Older Rust journals only installed scripts and the updater.
+        let count = tx.bootstrap.len();
         ensure!(
-            installer_files().eq(tx.bootstrap.iter().map(|e| e.name.as_str())),
+            (SCRIPTS.len() + 1..=SCRIPTS.len() + 2).contains(&count)
+                && installer_files()
+                    .take(count)
+                    .eq(tx.bootstrap.iter().map(|e| e.name.as_str())),
             "invalid launcher list"
         );
         let staged = self.dir.join("new-launchers");
         directory(&staged)?;
+        // Check all paths before the first replacement. In particular, a
+        // modified start script must not leave just the updater switched.
+        for entry in &tx.bootstrap {
+            let current = entry.current(&self.root)?;
+            ensure!(
+                current == entry.original || current.as_ref() == Some(&entry.replacement),
+                "launcher modified during adoption"
+            );
+            let source = staged.join(&entry.name);
+            regular(&source, true)?;
+            ensure!(
+                digest(&source)? == entry.replacement,
+                "staged launcher changed"
+            );
+            if entry.name == SERVICE {
+                let origin = self.root.join(ORIGIN);
+                if exists(&origin)? {
+                    regular(&origin, true)?;
+                    ensure!(
+                        Some(digest(&origin)?) == entry.original,
+                        "invalid original program"
+                    );
+                } else {
+                    ensure!(
+                        entry.original.is_some() && current == entry.original,
+                        "original program missing"
+                    );
+                }
+            }
+        }
         for entry in &tx.bootstrap {
             let target = self.root.join(&entry.name);
-            let sha = if exists(&target)? {
-                Some(digest(&target)?)
-            } else {
-                None
-            };
+            let sha = entry.current(&self.root)?;
+            if entry.name == SERVICE {
+                let original = entry
+                    .original
+                    .as_deref()
+                    .context("missing original program")?;
+                let origin = self.root.join(ORIGIN);
+                if !exists(&origin)? {
+                    ensure!(sha.as_deref() == Some(original), "original program changed");
+                    // Reserve a distinct rollback entry before installing the
+                    // new dispatcher. Never overwrite an unrelated file.
+                    let mut temp = tempfile::NamedTempFile::new_in(&self.root)?;
+                    io::copy(&mut File::open(&target)?, &mut temp)?;
+                    temp.as_file()
+                        .set_permissions(target.metadata()?.permissions())?;
+                    temp.as_file().sync_all()?;
+                    ensure!(digest(temp.path())? == original, "original program changed");
+                    temp.persist_noclobber(&origin)?;
+                    sync_dir(&self.root)?;
+                }
+                ensure!(digest(&origin)? == original, "invalid original program");
+            }
             if sha.as_ref() == Some(&entry.replacement) {
                 continue;
             }
             ensure!(sha == entry.original, "launcher modified during adoption");
             install_file(&staged.join(&entry.name), &target, &entry.replacement)?;
         }
-        if selected != tx.after {
-            self.select(&tx.after)?;
-        }
-        fs::remove_file(self.dir.join("switch.json"))?;
-        sync_dir(&self.dir)
+        Ok(())
     }
 
     pub fn pending(&self) -> Result<bool> {

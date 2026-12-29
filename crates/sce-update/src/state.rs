@@ -307,16 +307,24 @@ impl Store {
             .unwrap_or_else(|| exe.parent().unwrap().into());
         let root = std::path::absolute(root)?;
         ensure!(root.file_name().is_some(), "refusing filesystem root");
-        directory(&root)?;
         let parent = root.parent().unwrap().canonicalize()?;
         let root = parent.join(root.file_name().unwrap());
-        regular(&root.join(SERVICE), true)?;
-        Build::load(&root, true)?;
         let mut name = root.as_os_str().to_owned();
         name.push(".update");
         let dir = PathBuf::from(name);
         if exists(&dir)? {
             directory(&dir)?;
+        }
+        // Non-exchange filesystems can lose the process between the two
+        // renames. A sibling journal and the retained new shell are required
+        // before the external recovery entry can open a temporarily absent root.
+        if exists(&root)? {
+            directory(&root)?;
+            regular(&root.join(SERVICE), true)?;
+            Build::load(&root, true)?;
+        } else {
+            regular(&dir.join("handoff.json"), false)?;
+            directory(&dir.join("first-update-copy"))?;
         }
         Ok(Self { root, dir })
     }

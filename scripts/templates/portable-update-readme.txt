@@ -1,30 +1,34 @@
 SubConverter-Extended 便携版更新说明
 
-从安装目录运行 ./start.sh。保留安装目录及其同级的 .update 目录。用户偏好、模板、规则、脚本、缓存、统计和生成文件仍保留在原位置。程序包的 SCE-RUNTIME 是初始运行版本，也供已安装的 v1.16.2 启动器读取。
+请从安装目录运行 ./start.sh。保留安装目录和同级的“安装目录名.update”目录。根目录入口选择要启动的程序。实际程序和配套库位于 SCE-RUNTIME 或 .update 下的版本目录中，请勿单独启动或覆盖其中的文件。
 
 旧版首次升级
 
-• 已使用 v1.16.2 版本目录的安装继续用原来的启动和更新命令。
-• 从平铺版本（含 v1.16.1）迁移时，先备份自定义文件并停止服务。将新便携包解压到独立目录，保留原安装目录。在包含目标版本的新稳定版已经发布后，从新目录运行下面的命令。它会查询最新稳定版并下载匹配的发行包。
+已启用自动安装的正式版照常启动即可。使用 v1.16.2 启动器的安装继续沿用原有版本目录。其他旧版首次更新时，旧更新器会先复制部分文件并交换目录。旧更新器结束后，第一次从原安装路径启动或执行新更新命令（含 status）会还原原始数据目录、保存旧程序，并完成版本选择。此后升级和回滚只切换程序。
 
-  ./update.sh apply --root "/opt/SubConverter-Extended"
+如需手动更新，请先停止服务，备份安装目录及其 .update 目录。请从安装目录外使用绝对路径。旧更新器换目录后，原终端的工作目录可能仍指向已经移走的旧程序。
 
-只允许接管已识别的官方启动脚本。发现自定义启动器、未完成的旧事务或身份不一致时，保留原文件并检查报错。旧平铺更新器会在运行新程序前复制部分用户文件，可能遗漏自定义资源或拒绝大文件。不要删除统计文件来规避错误，也不要把新包直接覆盖到旧目录。
+  "/opt/SubConverter-Extended/update.sh" apply
+  "/opt/SubConverter-Extended/start.sh"
 
-通过外置更新器首次接管后，请始终使用 ./start.sh 启动。为保留回滚能力，原平铺主程序仍在原位，直接运行该旧文件会绕过已选版本。
+apply 或 rollback 返回 10 表示已切换，返回 0 表示无需切换。首次更新期间请等原路径启动完成再编辑配置。旧更新器交换目录后至首次接管前，对临时副本的编辑保存在 .update/first-update-copy 中，不会自动合并到原始数据。请按需核对，勿把该目录整体覆盖回安装目录。
+
+旧更新器无法继续时
+
+旧平铺更新器在运行候选程序前可能因单个文件超过 32 MiB、旧包大小上限或文件系统限制而失败。请保留用户数据，停止服务，将新包解压到独立位置。在新包目录对原安装目录执行下列命令。该操作仍会从本项目最新稳定 Release 下载并校验程序。发现自定义启动脚本时会停止接管并保留原文件。
+
+  ./subconverter-update apply --root "/opt/SubConverter-Extended"
 
 日常使用
 
-使用与服务相同的账号执行。安装或回滚前请先停止服务。检查与应用针对本项目稳定 Release。未发布的开发分支不能通过此入口更新。
+使用与服务相同的账号执行。更新和回滚前请停止服务。以下命令针对正式版。开发构建不会自动切换到稳定版。
 
   ./update.sh status
   ./update.sh check
   ./update.sh apply
   ./update.sh rollback
 
-回滚只恢复上一个程序版本。不会回滚期间修改的用户配置或统计。发布失败或新旧配置存在差异时，检查当前生效的版本和服务日志。
-
-默认关闭自动更新。开启后，启动器在服务启动前执行检查。更新器校验发行身份和文件摘要，在独立端口验证候选程序，再原子切换 active.json。
+回滚只恢复上一个程序版本，保留现有偏好、模板、统计及其他用户文件。默认关闭自动更新。开启后，启动脚本会在服务启动前检查稳定版。更新器校验发行身份和文件摘要，使用独立端口验证程序，再原子切换 active.json。
 
   ./update.sh enable-auto
   ./update.sh disable-auto
@@ -38,4 +42,8 @@ SubConverter-Extended 便携版更新说明
 
 恢复
 
-常规切换被中断时，重新启动前先执行 ./update.sh status 核对当前选择。首次接管中断时可使用 ./update.sh recover。若旧启动脚本仍在，请从新包目录执行 ./update.sh recover --root "/opt/SubConverter-Extended"。不要手动删除 active.json、switch.json、versions、original-launchers 或其他事务文件。如果尚有旧版 pending.json 或 adoption.json，请先用对应的旧版恢复工具完成恢复。
+安装中断时，先从原安装路径执行 ./update.sh recover，再用 status 核对。若入口暂时不可用，可以从独立的新包目录执行下列命令。
+
+  ./subconverter-update recover --root "/opt/SubConverter-Extended"
+
+旧更新器尚未完成目录交换时，优先使用原 .update 目录下的恢复工具。保留 active.json、handoff.json、pending.json、switch.json、versions、original-launchers 和其他事务文件。

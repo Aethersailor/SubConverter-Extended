@@ -5,4 +5,4 @@ mod musl;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-pub use windows::{bind_launcher, redirect_stderr};
+pub use windows::{bind_launcher, forward_console_interrupts, redirect_stderr};

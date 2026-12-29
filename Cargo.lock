@@ -1390,6 +1390,7 @@ dependencies = [
  "chrono",
  "flate2",
  "libc",
+ "sce-platform",
  "serde",
  "serde_json",
  "sha2",

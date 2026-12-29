@@ -27,15 +27,21 @@ unsafe extern "system" fn forward_interrupt(event: u32) -> i32 {
     i32::from(matches!(event, CTRL_C_EVENT | CTRL_BREAK_EVENT))
 }
 
+pub fn forward_console_interrupts() -> io::Result<()> {
+    // SAFETY: the handler has static lifetime and accesses no process state.
+    if unsafe { SetConsoleCtrlHandler(Some(forward_interrupt), 1) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 /// Join the job before creating any child. The handle must remain open until
 /// process termination, when the OS closes it even after TerminateProcess.
 pub fn bind_launcher() -> io::Result<()> {
+    forward_console_interrupts()?;
     // SAFETY: the non-inheritable job is local, all buffers live through the
     // corresponding calls and the callback accesses no process state.
     unsafe {
-        if SetConsoleCtrlHandler(Some(forward_interrupt), 1) == 0 {
-            return Err(io::Error::last_os_error());
-        }
         let handle = CreateJobObjectW(std::ptr::null(), std::ptr::null());
         if handle.is_null() {
             return Err(io::Error::last_os_error());

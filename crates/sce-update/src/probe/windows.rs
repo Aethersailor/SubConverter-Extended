@@ -32,6 +32,7 @@ impl Probe {
         // argv[0] into the disposable probe directory. These fixed arguments
         // are file names or flags, never user-supplied command-line text.
         let image = wide(command.get_program());
+        let work = super::native_path(work)?;
         let cwd = wide(work.as_os_str());
         let argv0 = work.join(crate::state::SERVICE);
         let mut line = Vec::new();

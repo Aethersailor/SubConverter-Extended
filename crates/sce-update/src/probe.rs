@@ -18,9 +18,29 @@ use std::{
 #[cfg(windows)]
 use windows::Probe;
 
+#[cfg(windows)]
+pub(crate) fn native_path(path: &Path) -> Result<&Path> {
+    // Keep the normal Win32 spelling for the C++ launchers. MinGW's path
+    // handling can mistake the extended drive prefix for a relative path.
+    use std::path::{Component, Prefix};
+    if matches!(path.components().next(), Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::VerbatimDisk(_)))
+    {
+        let native = path
+            .to_str()
+            .and_then(|s| s.strip_prefix(r"\\?\"))
+            .context("invalid drive path")?;
+        return Ok(Path::new(native));
+    }
+    Ok(path)
+}
+
+#[cfg(windows)]
+pub(crate) fn program(dir: &Path, service: &str, _: Option<&Path>) -> Result<Command> {
+    Ok(Command::new(native_path(dir)?.join(service)))
+}
+
 #[cfg(unix)]
-fn program(dir: &Path, service: &str, scratch: &Path) -> Result<Command> {
-    use std::os::unix::process::CommandExt;
+pub(crate) fn program(dir: &Path, service: &str, scratch: Option<&Path>) -> Result<Command> {
     let mut cmd = Command::new(dir.join(service));
     for (arch, abi, name) in [
         ("x86_64", "x86_64-linux-gnu", "ld-linux-x86-64.so.2"),
@@ -42,14 +62,21 @@ fn program(dir: &Path, service: &str, scratch: &Path) -> Result<Command> {
         if let Some(loader) = dirs.iter().map(|p| p.join(name)).find(|p| p.is_file()) {
             regular(&loader, true)?;
             cmd = Command::new(loader);
-            cmd.arg("--argv0")
-                .arg(scratch.join("subconverter"))
-                .arg("--library-path")
+            if let Some(scratch) = scratch {
+                cmd.arg("--argv0").arg(scratch.join("subconverter"));
+            }
+            cmd.arg("--library-path")
                 .arg(env::join_paths(dirs)?)
                 .arg(dir.join(service));
             break;
         }
     }
+    Ok(cmd)
+}
+
+#[cfg(unix)]
+fn protect_probe(cmd: &mut Command) {
+    use std::os::unix::process::CommandExt;
     // A killed updater must not orphan a validation server.
     let parent = std::process::id();
     unsafe {
@@ -63,7 +90,6 @@ fn program(dir: &Path, service: &str, scratch: &Path) -> Result<Command> {
             Ok(())
         });
     }
-    Ok(cmd)
 }
 
 #[cfg(unix)]
@@ -134,10 +160,9 @@ impl Store {
             "[custom]\nenable_rule_generator=false\n",
         )?;
         let port = TcpListener::bind(("127.0.0.1", 0))?.local_addr()?.port();
+        let mut command = program(dir, service, Some(work))?;
         #[cfg(unix)]
-        let mut command = program(dir, service, work)?;
-        #[cfg(windows)]
-        let mut command = Command::new(dir.join(service));
+        protect_probe(&mut command);
         command
             .env_clear()
             .current_dir(work)
@@ -208,12 +233,20 @@ impl Store {
             thread::sleep(Duration::from_millis(100));
         }
         let identity: serde_json::Value = read(&state)?;
+        // v1.8 through v1.13 publish six fields. Never treat explicit
+        // statistics enablement as a successful isolated probe.
+        let old_schema = crate::state::version(&expected.version)
+            .is_ok_and(|v| ([1, 8, 0]..[1, 14, 0]).contains(&v));
         ensure!(
             identity["schema"] == 1
                 && identity["pid"] == probe.pid()
                 && identity["listen_address"] == "127.0.0.1"
                 && identity["listen_port"] == port
-                && identity["statistics_enabled"] == false,
+                && (identity["statistics_enabled"] == false
+                    || (old_schema
+                        && identity.get("statistics_enabled").is_none()
+                        && identity["version"] == expected.version
+                        && identity["build_id"] == expected.revision[..7])),
             "unexpected validation server identity"
         );
         let version = get("/version", 512)?;

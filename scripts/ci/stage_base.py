@@ -37,16 +37,12 @@ def stage_base(destination: Path, *, portable: bool = False) -> None:
 
 
 def stage_compat_runtime(package: Path) -> None:
-    # The released v1.16.2 updater extracts only this directory. It rejects
-    # archive links, so the payload must be able to run independently.
+    # The packager stages the service and libraries only here. v1.16.2 extracts
+    # just this directory, so it needs its own updater and factory resources.
     runtime = package / "SCE-RUNTIME"
-    runtime.mkdir()
-    for entry in package.iterdir():
-        if entry.is_dir():
-            if entry != runtime and entry.name != "base":
-                shutil.copytree(entry, runtime / entry.name)
-        elif entry.name == "BUILD-INFO.json" or entry.name.startswith("subconverter") or entry.suffix.lower() in (".dll", ".so"):
-            shutil.copy2(entry, runtime)
+    updater = "subconverter-update.exe" if (runtime / "subconverter.exe").is_file() else "subconverter-update"
+    shutil.copy2(package / updater, runtime)
+    shutil.copy2(package / "BUILD-INFO.json", runtime)
     stage_base(runtime / "base", portable=True)
     root = Path(__file__).resolve().parents[2]
     shutil.copyfile(root / "crates/sce-update/base-v1.16.1.json", runtime / "BASE-V1.16.1.json")

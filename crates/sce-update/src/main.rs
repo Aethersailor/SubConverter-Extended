@@ -1,4 +1,5 @@
 mod archive;
+mod launch;
 mod probe;
 mod programs;
 mod release;
@@ -175,6 +176,14 @@ impl Store {
             ARCH != "unsupported" && (!cfg!(windows) || ARCH == "amd64"),
             "unsupported portable target"
         );
+        if self.complete_legacy()? && command == "recover" {
+            return Ok(self.changed(
+                "recovered",
+                "Selected the updated portable program and restored the original data directory.",
+                &self.selection()?.active.build.version,
+                None,
+            ));
+        }
         if command == "program-path" {
             ensure!(
                 !self.pending()?,
@@ -259,6 +268,15 @@ fn main() -> ExitCode {
         .first()
         .map(|a| a.to_str().unwrap_or(""))
         .unwrap_or("status");
+    if command == "launch" {
+        return match launch::run(&args[1..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("Portable startup failed: {err:#}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let (root, mode) = match command {
         "status" | "check" | "apply" | "rollback" | "recover" | "auto" | "enable-auto"
         | "disable-auto" | "program-path"

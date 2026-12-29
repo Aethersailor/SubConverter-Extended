@@ -14,6 +14,11 @@ if [ "$CONFIG_DIR" = "__ROOT_BASE__" ]; then
 fi
 
 if [ "$CONFIG_MODE" = "portable" ]; then
+  # The legacy installer probes the staging tree and then the exchanged
+  # root. Neither probe should discover or initialize a user preference.
+  case "${SUBCONVERTER_UPDATE_VALIDATION:-0}:${SUBCONVERTER_RUNTIME_STATE_FILE:-}" in
+    1:*/validation-runtime-*.json) exec "$ROOT/subconverter" "$@" ;;
+  esac
   UPDATE_STATE_DIR="${ROOT}.update"
   umask 077
   mkdir -p "$UPDATE_STATE_DIR"
@@ -190,7 +195,7 @@ fi
 # Resolve user preferences against the stable installation root first. Only
 # the executable, loader and libraries belong to the selected program.
 CONF="$(resolve_portable_config)"
-if [ -f "$UPDATE_STATE_DIR/active.json" ] && [ "${SUBCONVERTER_UPDATE_VALIDATION:-0}" != "1" ]; then
+if [ -f "$UPDATE_STATE_DIR/active.json" ]; then
   program="$("$ROOT/update.sh" program-path)"
   case "$program" in
     /*) [ -x "$program/subconverter" ] || exit 1 ;;
@@ -205,6 +210,10 @@ cd "$ROOT"
 export SUBCONVERTER_PORTABLE_RUNTIME=1
 export SUBCONVERTER_PORTABLE_ROOT="$ROOT"
 export SUBCONVERTER_PROGRAM_DIR="$program"
+service="$program/subconverter"
+if [ "$program" = "$ROOT" ] && [ -x "$ROOT/sce-origin" ]; then
+  service="$ROOT/sce-origin"
+fi
 ROOT="$program"
 if [ -x "$ROOT/lib64/ld-linux-x86-64.so.2" ]; then
   LOADER="$ROOT/lib64/ld-linux-x86-64.so.2"
@@ -238,4 +247,4 @@ else
   exit 1
 fi
 
-exec "$LOADER" --library-path "$LIB_PATH" "$ROOT/subconverter" -f "$CONF"
+exec "$LOADER" --library-path "$LIB_PATH" "$service" -f "$CONF"
