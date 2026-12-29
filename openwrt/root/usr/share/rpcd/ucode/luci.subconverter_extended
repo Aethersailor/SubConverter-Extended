@@ -2,7 +2,7 @@
 
 'use strict';
 
-import { access, lstat, mkstemp, popen, readfile, readlink } from 'fs';
+import { access, lstat, mkstemp, popen, readfile } from 'fs';
 import { cursor } from 'uci';
 import { connect } from 'ubus';
 import { init_enabled } from 'luci.sys';
@@ -130,9 +130,9 @@ function save_preferences(file, args) {
 		return null;
 	const changes = sprintf('%J', args.changes);
 	let output = null;
-	if (input.write(changes) == length(changes) && input.flush()) {
-		const fd = `/proc/${readlink('/proc/self')}/fd/${input.fileno()}`;
-		output = read_command(`/usr/bin/subconverter-extended --preferences save ${shellquote(file)} ${shellquote(args.revision)} < ${fd} 2>/dev/null`);
+	// The child inherits the file offset and may not be able to reopen rpcd's fd via /proc.
+	if (input.write(changes) == length(changes) && input.flush() && input.seek(0)) {
+		output = read_command(`/usr/bin/subconverter-extended --preferences save ${shellquote(file)} ${shellquote(args.revision)} <&${input.fileno()} 2>/dev/null`);
 	}
 	input.close();
 	return parse_json(output);
