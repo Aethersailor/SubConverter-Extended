@@ -1,0 +1,236 @@
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
+use std::collections::HashSet;
+
+const COMPONENT: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'_')
+    .remove(b'.')
+    .remove(b'~');
+pub fn encode(text: &str) -> String {
+    utf8_percent_encode(text, COMPONENT).to_string()
+}
+
+pub fn decode(text: &str) -> String {
+    percent_decode_str(text).decode_utf8_lossy().into_owned()
+}
+
+// Paths also support legacy %uXXXX escapes. Decode only once, so that a
+// literal escaped percent never introduces a new escape on a second pass.
+fn path_component(path: &str) -> String {
+    let mut rest = path;
+    let mut out = String::new();
+    while let Some((before, after)) = rest.split_once("%u") {
+        out.push_str(&decode(before));
+        if let Some(ch) = after
+            .get(..4)
+            .filter(|v| v.bytes().all(|b| b.is_ascii_hexdigit()))
+            .and_then(|s| u32::from_str_radix(s, 16).ok())
+            .and_then(char::from_u32)
+        {
+            out.push(ch);
+            rest = &after[4..];
+        } else {
+            out.push_str("%u");
+            rest = after;
+        }
+    }
+    out.push_str(&decode(rest));
+    out
+}
+
+#[derive(Clone, Default, PartialEq, Eq, Hash)]
+pub struct Query(pub Vec<(String, String)>);
+
+impl Query {
+    pub fn parse(target: &str) -> (String, Self) {
+        let target = target.split('#').next().unwrap_or_default();
+        let (path, query) = target.split_once('?').unwrap_or((target, ""));
+        let mut seen = HashSet::new();
+        let mut pairs = Vec::new();
+        let value = |s: &str| decode(&s.replace('+', " "));
+        for raw in query.split('&') {
+            let raw = raw.trim_matches([' ', '\t']);
+            if raw.is_empty() || raw.starts_with('=') || !seen.insert(raw) {
+                continue;
+            }
+            let (name, val) = raw.split_once('=').unwrap_or((raw, ""));
+            pairs.push((value(name), value(val)));
+        }
+        (path_component(path), Self(pairs))
+    }
+    pub fn find(&self, name: &str) -> Option<&str> {
+        self.0
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.as_str())
+    }
+    pub fn get(&self, name: &str) -> &str {
+        self.find(name).unwrap_or_default()
+    }
+    pub fn flag(&self, name: &str) -> Option<bool> {
+        match self.get(name) {
+            "1" | "true" => Some(true),
+            "0" | "false" => Some(false),
+            _ => None,
+        }
+    }
+    pub fn yes(&self, name: &str) -> bool {
+        self.flag(name) == Some(true)
+    }
+    pub fn encoded(&self) -> String {
+        self.0
+            .iter()
+            .map(|(key, v)| format!("{}={}", encode(key), encode(v)))
+            .collect::<Vec<_>>()
+            .join("&")
+    }
+}
+
+pub fn boolean(text: &str) -> Option<bool> {
+    match text.to_ascii_lowercase().as_str() {
+        "1" | "true" => Some(true),
+        "0" | "false" => Some(false),
+        _ => None,
+    }
+}
+
+pub const TARGETS: [&str; 22] = [
+    "clash",
+    "clashr",
+    "surge",
+    "quan",
+    "quanx",
+    "loon",
+    "surfboard",
+    "stash",
+    "mellow",
+    "singbox",
+    "ss",
+    "ssd",
+    "ssr",
+    "sssub",
+    "v2ray",
+    "v2rayn",
+    "v2rayng",
+    "shadowrocket",
+    "trojan",
+    "vless",
+    "hysteria2",
+    "mixed",
+];
+
+pub fn unsupported_target() -> String {
+    format!(
+        "Invalid request: unsupported target value.\n无效请求：不支持的 target 参数值。\nSupported targets: {}.\n支持的 target：{}。",
+        TARGETS.join(", "),
+        TARGETS.join("、")
+    )
+}
+#[derive(Clone, Copy, Debug)]
+pub struct Target {
+    pub name: &'static str,
+    pub new_fields: Option<bool>,
+    pub surge_version: i32,
+}
+
+impl Target {
+    pub fn resolve(query: &Query, ua: &str) -> Option<Self> {
+        let mut name = query.get("target");
+        let mut new_fields = query.flag("new_name");
+        let mut surge_version = query.get("ver").parse().unwrap_or(3);
+        if name == "auto" {
+            let ua = ua.to_ascii_lowercase();
+            let version = ua.split_once('/').map_or("", |(_, s)| {
+                s.trim_start()
+                    .split(|c: char| !c.is_ascii_digit() && c != '.')
+                    .next()
+                    .unwrap_or_default()
+            });
+            let mut parts = version.split('.').map(|x| x.parse::<u32>().unwrap_or(0));
+            let major = parts.next().unwrap_or_default();
+            let minor = parts.next().unwrap_or_default();
+            name = match ua.as_str() {
+                s if s.starts_with("clashforandroid") => {
+                    let is_r = s.split_once('/').is_some_and(|(_, v)| {
+                        let Some(end) = v.strip_prefix(version).and_then(|v| v.strip_prefix('r'))
+                        else {
+                            return false;
+                        };
+                        !version.is_empty()
+                            && !end
+                                .trim_start_matches(|c: char| c.is_ascii_digit())
+                                .starts_with(|c: char| c.is_ascii_alphanumeric())
+                    });
+                    new_fields = Some(!is_r && major >= 2);
+                    if is_r { "clashr" } else { "clash" }
+                }
+                s if s.starts_with("clashr") => {
+                    new_fields = Some(false);
+                    "clashr"
+                }
+                s if ["clash", "flclash", "mihomo", "openclash"]
+                    .iter()
+                    .any(|x| s.starts_with(x)) =>
+                {
+                    new_fields = Some(if s.starts_with("clashforwindows") {
+                        (major, minor) >= (0, 11)
+                    } else if s.starts_with("clashx") && !s.starts_with("clashx pro") {
+                        (major, minor) >= (0, 13)
+                    } else {
+                        true
+                    });
+                    "clash"
+                }
+                s if s.starts_with("surge") => {
+                    new_fields = Some(false);
+                    let (v4, v3) = if s.contains("x86") {
+                        (906, 368)
+                    } else {
+                        (1419, 900)
+                    };
+                    surge_version = if major >= v4 {
+                        4
+                    } else if major >= v3 {
+                        3
+                    } else {
+                        2
+                    };
+                    "surge"
+                }
+                s => {
+                    new_fields = None;
+                    [
+                        ("kitsunebi", "v2ray"),
+                        ("loon", "loon"),
+                        ("pharos", "mixed"),
+                        ("potatso", "mixed"),
+                        ("quantumult%20x", "quanx"),
+                        ("quantumult", "quan"),
+                        ("qv2ray", "v2ray"),
+                        ("shadowrocket", "shadowrocket"),
+                        ("surfboard", "surfboard"),
+                        ("trojan-qt5", "trojan"),
+                        ("v2rayng", "v2rayng"),
+                        ("v2rayn", "v2rayn"),
+                        ("v2rayu", "v2ray"),
+                        ("v2rayx", "v2ray"),
+                    ]
+                    .into_iter()
+                    .find(|(prefix, _)| s.starts_with(prefix))?
+                    .1
+                }
+            }
+        }
+        Some(Self {
+            name: TARGETS.into_iter().find(|x| *x == name)?,
+            new_fields,
+            surge_version,
+        })
+    }
+    pub fn mihomo(self) -> bool {
+        matches!(self.name, "clash" | "clashr")
+    }
+    pub fn simple(self) -> bool {
+        TARGETS[10..].contains(&self.name)
+    }
+}
