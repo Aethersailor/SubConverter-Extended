@@ -118,13 +118,12 @@ impl Store {
         let work = scratch.path();
         let pref = work.join("pref.ini");
         let state = work.join("runtime.json");
-        // Legacy Windows builds read the environment via GetEnvironmentVariableA.
-        // The probe's working directory and preference directory are both work,
-        // so use an ASCII filename even when the installation path is Unicode.
+        // Legacy Windows builds decode both argv and the environment using
+        // the system code page. Both files live in the isolated working directory.
         #[cfg(windows)]
-        let state_arg = Path::new("runtime.json");
+        let (pref_arg, state_arg) = (Path::new("pref.ini"), Path::new("runtime.json"));
         #[cfg(unix)]
-        let state_arg = state.as_path();
+        let (pref_arg, state_arg) = (pref.as_path(), state.as_path());
         write(&work.join("BUILD-INFO.json"), expected)?;
         fs::write(
             &pref,
@@ -143,8 +142,8 @@ impl Store {
             .env_clear()
             .current_dir(work)
             .arg("-f")
-            .arg(&pref)
-            .env("PREF_PATH", &pref)
+            .arg(pref_arg)
+            .env("PREF_PATH", pref_arg)
             .env("SUBCONVERTER_UPDATE_VALIDATION", "1")
             .env("SUBCONVERTER_PORTABLE_RUNTIME", "1")
             .env("SUBCONVERTER_SKIP_AUTO_UPDATE", "1")
