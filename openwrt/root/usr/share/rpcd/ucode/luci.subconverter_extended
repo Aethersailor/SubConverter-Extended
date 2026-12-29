@@ -130,8 +130,8 @@ function save_preferences(file, args) {
 		return null;
 	const changes = sprintf('%J', args.changes);
 	let output = null;
-	// The child inherits the file offset and may not be able to reopen rpcd's fd via /proc.
-	if (input.write(changes) == length(changes) && input.flush() && input.seek(0)) {
+	// seek() flushes and rewinds the inherited fd. Older ucode returns null on a successful flush().
+	if (input.write(changes) == length(changes) && input.seek(0)) {
 		output = read_command(`/usr/bin/subconverter-extended --preferences save ${shellquote(file)} ${shellquote(args.revision)} <&${input.fileno()} 2>/dev/null`);
 	}
 	input.close();
