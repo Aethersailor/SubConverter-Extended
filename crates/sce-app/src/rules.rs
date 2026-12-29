@@ -136,13 +136,44 @@ pub fn load(
     native: bool,
 ) -> Result<Vec<String>, &'static str> {
     let mut out = Vec::new();
-    visit(s, item, ctx, deadline, native, |kind, line| {
+    let output = if native {
+        Output::Native
+    } else {
+        Output::Lines
+    };
+    visit(s, item, ctx, deadline, output, |kind, line| {
         out.push(match kind {
             Some(key) => format!("{key},{line}"),
             None => line.to_owned(),
         });
     })?;
     Ok(out)
+}
+
+enum Output {
+    Lines,
+    Native,
+    Surge,
+}
+
+enum Parsed {
+    Lines(bool),
+    Verbatim(String),
+}
+
+// Canonical text rules can be returned in the original download buffer.
+// Any normalisation, comment, unsupported key or excess uses the full parser.
+fn unchanged_surge(text: &str, limit: usize) -> bool {
+    text.ends_with('\n')
+        && !text.contains("//")
+        && text
+            .split_terminator('\n')
+            .enumerate()
+            .all(|(index, line)| {
+                (limit == 0 || index < limit)
+                    && !line.ends_with(char::is_whitespace)
+                    && allowed(line.split_once(',').map_or(line, |(key, _)| key), 1)
+            })
 }
 
 // Keep the generated key separate for domain and CIDR sources. The HTTP
@@ -152,12 +183,12 @@ fn visit(
     item: &str,
     ctx: FetchContext,
     deadline: Instant,
-    native: bool,
+    output: Output,
     mut emit: impl FnMut(Option<&str>, &str),
-) -> Result<bool, &'static str> {
+) -> Result<Parsed, &'static str> {
     if let Some(line) = item.strip_prefix("[]") {
         emit(None, line);
-        return Ok(true);
+        return Ok(Parsed::Lines(true));
     }
     let (kind, addr) = match item.split_once(':') {
         Some((
@@ -179,6 +210,12 @@ fn visit(
     } else {
         String::from_utf8(data).map_err(|_| "invalid ruleset encoding")?
     };
+    if matches!(output, Output::Surge)
+        && kind == "surge"
+        && unchanged_surge(&text, s.max_allowed_rules)
+    {
+        return Ok(Parsed::Verbatim(text));
+    }
     let text = text.trim_start_matches('\u{feff}');
     let payload = text.trim_start().starts_with("payload:");
     let lines = text.lines().filter_map(|raw| {
@@ -201,7 +238,7 @@ fn visit(
         any = true;
         let v = strip_comment(v, ip || domain);
         if domain {
-            if native {
+            if matches!(output, Output::Native) {
                 emit(None, v);
             } else if let Some(suffix) = v.strip_prefix("+.").or_else(|| v.strip_prefix('.')) {
                 emit(Some("DOMAIN-SUFFIX"), suffix);
@@ -235,7 +272,7 @@ fn visit(
             emit(None, v);
         }
     }
-    Ok(any)
+    Ok(Parsed::Lines(any))
 }
 
 pub fn get(s: &Settings, q: &Query, deadline: Instant) -> Reply {
@@ -312,15 +349,30 @@ pub fn get(s: &Settings, q: &Query, deadline: Instant) -> Reply {
                 _ => {}
             }
         };
+        let output = if native {
+            Output::Native
+        } else if mode == 1 {
+            Output::Surge
+        } else {
+            Output::Lines
+        };
         match visit(
             s,
             addr,
             FetchContext::PublicRequest,
             deadline,
-            native,
+            output,
             append,
         ) {
-            Ok(found) => any |= found,
+            Ok(Parsed::Lines(found)) => any |= found,
+            Ok(Parsed::Verbatim(text)) => {
+                any = true;
+                if content.is_empty() {
+                    content = text;
+                } else {
+                    content.push_str(&text);
+                }
+            }
             Err("fetch failed" | "failed response") => continue,
             Err(e) => {
                 return Reply::text(400, format!("Cannot convert ruleset / 无法转换规则集：{e}"));
