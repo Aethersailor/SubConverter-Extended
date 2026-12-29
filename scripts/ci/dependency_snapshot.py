@@ -32,53 +32,19 @@ GIT_DEPENDENCIES = {
         "repository": "https://github.com/MetaCubeX/mihomo.git",
         "ref": "refs/heads/Alpha",
     },
-    "quickjspp": {
-        "repository": "https://github.com/ftk/quickjspp.git",
-        "ref": "HEAD",
-    },
-    "libcron": {
-        "repository": "https://github.com/PerMalmberg/libcron.git",
-        "ref": "HEAD",
-    },
-    "toml11": {
-        "repository": "https://github.com/ToruNiina/toml11.git",
-        "ref": "HEAD",
-    },
-    "nlohmann_json": {
-        "repository": "https://github.com/nlohmann/json.git",
-        "ref": "latest-semver-tag",
-    },
-    "inja": {
-        "repository": "https://github.com/pantor/inja.git",
-        "ref": "HEAD",
-    },
-    "jpcre2": {
-        "repository": "https://github.com/jpcre2/jpcre2.git",
-        "ref": "HEAD",
-    },
 }
 
 IMAGE_DEPENDENCIES = {
     "golang": "mirror.gcr.io/library/golang:latest",
-    "debian_builder": "mirror.gcr.io/library/debian:latest",
+    "rust": "mirror.gcr.io/library/rust:1-slim-trixie",
     "alpine_runtime": "mirror.gcr.io/library/alpine:latest",
-    "debian_trixie": "mirror.gcr.io/library/debian:trixie",
-    "debian_trixie_slim": "mirror.gcr.io/library/debian:trixie-slim",
 }
 
 EXPORTS = {
     "MIHOMO_REF": ("git", "mihomo", "revision"),
-    "QUICKJSPP_REF": ("git", "quickjspp", "revision"),
-    "LIBCRON_REF": ("git", "libcron", "revision"),
-    "TOML11_REF": ("git", "toml11", "revision"),
-    "NLOHMANN_JSON_REF": ("git", "nlohmann_json", "revision"),
-    "INJA_REF": ("git", "inja", "revision"),
-    "JPCRE2_REF": ("git", "jpcre2", "revision"),
     "GO_IMAGE": ("images", "golang", "pinned"),
-    "DEBIAN_IMAGE": ("images", "debian_builder", "pinned"),
+    "RUST_IMAGE": ("images", "rust", "pinned"),
     "ALPINE_IMAGE": ("images", "alpine_runtime", "pinned"),
-    "DEBIAN_TRIXIE_IMAGE": ("images", "debian_trixie", "pinned"),
-    "DEBIAN_TRIXIE_SLIM_IMAGE": ("images", "debian_trixie_slim", "pinned"),
 }
 
 
@@ -94,36 +60,6 @@ def resolve_git(repository: str, ref: str) -> str:
     if len(matches) != 1 or not SHA_RE.fullmatch(matches[0]):
         raise RuntimeError(f"unable to resolve one exact revision for {repository} {ref}")
     return matches[0]
-
-
-def resolve_latest_semver_tag(repository: str) -> tuple[str, str]:
-    result = subprocess.run(
-        ["git", "ls-remote", "--tags", repository, "refs/tags/v*"],
-        check=True,
-        capture_output=True,
-        text=True,
-        timeout=90,
-    )
-    candidates: dict[tuple[int, int, int], dict[str, str]] = {}
-    pattern = re.compile(r"^refs/tags/v(\d+)\.(\d+)\.(\d+)(\^\{\})?$")
-    for line in result.stdout.splitlines():
-        if not line.strip():
-            continue
-        revision, ref = line.split(maxsplit=1)
-        match = pattern.fullmatch(ref)
-        if not match or not SHA_RE.fullmatch(revision):
-            continue
-        version = tuple(int(part) for part in match.groups()[:3])
-        values = candidates.setdefault(version, {})
-        values["peeled" if match.group(4) else "direct"] = revision
-    if not candidates:
-        raise RuntimeError(f"unable to resolve a stable semantic version tag for {repository}")
-    version = max(candidates)
-    revisions = candidates[version]
-    revision = revisions.get("peeled") or revisions.get("direct")
-    if not revision:
-        raise RuntimeError(f"latest semantic version tag has no revision for {repository}")
-    return revision, f"refs/tags/v{version[0]}.{version[1]}.{version[2]}"
 
 
 def image_manifest_url(source: str) -> str:
@@ -155,12 +91,7 @@ def refresh(path: Path) -> dict[str, object]:
     for name, dependency in GIT_DEPENDENCIES.items():
         print(f"Resolving {name} ({dependency['ref']})...", file=sys.stderr)
         entry = dict(dependency)
-        if dependency["ref"] == "latest-semver-tag":
-            revision, selected_ref = resolve_latest_semver_tag(dependency["repository"])
-            entry["selected_ref"] = selected_ref
-            entry["revision"] = revision
-        else:
-            entry["revision"] = resolve_git(dependency["repository"], dependency["ref"])
+        entry["revision"] = resolve_git(dependency["repository"], dependency["ref"])
         git_section[name] = entry
 
     for name, source in IMAGE_DEPENDENCIES.items():
@@ -204,10 +135,6 @@ def validate(snapshot: dict[str, object]) -> None:
             raise RuntimeError(f"Git dependency metadata changed unexpectedly for {name}")
         if not SHA_RE.fullmatch(str(actual.get("revision", ""))):
             raise RuntimeError(f"Git dependency {name} is not pinned to a full commit")
-        if expected["ref"] == "latest-semver-tag" and not re.fullmatch(
-            r"refs/tags/v\d+\.\d+\.\d+", str(actual.get("selected_ref", ""))
-        ):
-            raise RuntimeError(f"Git dependency {name} does not record its selected release tag")
 
     for name, source in IMAGE_DEPENDENCIES.items():
         actual = image_section.get(name)

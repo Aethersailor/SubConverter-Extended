@@ -214,6 +214,8 @@ Rules and external configurations also support the following options.
 
 ## 🚀 Quick Start
 
+The `rust` development branch builds the service and portable updater with Cargo and retains the Mihomo Go module. See [Building from source](BUILDING.md) for prerequisites, a local example and packaging instructions. The published releases below follow their own release cycle.
+
 Start the service with the Docker example below or follow [Native Deployment](https://github.com/Aethersailor/SubConverter-Extended/wiki/Native-Deployment). Open `/version` on your instance to verify the version, then follow [Getting Started](https://github.com/Aethersailor/SubConverter-Extended/wiki/Getting-Started) to generate your first configuration.
 
 > [!WARNING]

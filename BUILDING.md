@@ -1,0 +1,105 @@
+# Build SubConverter-Extended
+
+The `rust` branch is a development line. The default binary is `subconverter`.
+Build it with Cargo from the repository root. The workspace also contains the
+portable updater and the OpenWrt preference editor.
+
+## Prerequisites
+
+Use Rust 1.101.0, Go 1.26 or a compatible newer toolchain, a C compiler for
+the selected target and Python 3 for packaging. Debian builds need
+`build-essential`, `pkg-config`, `libcurl4-openssl-dev` and CA certificates.
+The service checks that libcurl provides TLS. On Windows use the Rust
+`x86_64-pc-windows-gnu` toolchain and MSYS2 UCRT64 GCC. Add the UCRT64 bin
+directory to the current build environment.
+
+Keep `Cargo.lock`, `bridge/go.mod`, `bridge/go.sum` and
+`scripts/ci/dependencies.lock.json` together when reproducing a build. The
+[Mihomo bridge](bridge/README.md) reads the pinned module's source during
+compilation. A cold build needs access to the module and crate registries.
+The development refresh updates Go modules and image pins. Review Cargo
+dependency updates separately and commit the resulting lockfile with the
+affected workspace manifests.
+
+## Local service
+
+For local development, use a disposable directory. The following Linux example
+uses a local preference and a synthetic node so no remote subscription is
+needed.
+
+```sh
+work=$(mktemp -d)
+printf '%s\n' '[common]' 'default_external_config=local.ini' '[server]' \
+  'listen=127.0.0.1' 'port=25500' > "$work/pref.ini"
+printf '%s\n' '[custom]' 'enable_rule_generator=false' > "$work/local.ini"
+cargo run --locked -p sce-app --bin subconverter -- -f "$work/pref.ini"
+```
+
+From a second terminal, request a node list.
+
+```sh
+curl --get 'http://127.0.0.1:25500/sub' \
+  --data-urlencode target=clash --data-urlencode list=true \
+  --data-urlencode 'url=ss://YWVzLTEyOC1nY206cGFzc3dvcmQ@example.com:8388#Smoke'
+```
+
+For a normal installation use a complete set of factory resources. The
+example preferences can reference remote templates. Configuration and
+relative resource paths follow the selected preference file.
+
+## Portable staging
+
+On GNU/Linux, use `bash scripts/build-rust-linux.sh ./build/rust` to stage
+the service, the updater and the matching Go library when shared. The
+script forwards additional Cargo build arguments. On Windows, run
+`./scripts/build-rust-windows.ps1 -OutputDirectory ./build/windows-amd64`
+from PowerShell. The Windows helper sets `PCRE2_SYS_STATIC=1` so a MinGW
+PCRE2 DLL does not have to be installed on the target.
+
+These are build outputs. Distribution packages additionally carry a launcher,
+templates, library dependencies and identity metadata. Use the repository's
+packagers in a clean build directory. Do not run packaging commands against
+a live installation. Launch extracted packages with `start.sh` on Linux or
+`start.ps1` / `start.bat` on Windows. For migration and rollback see the
+bundled `UPDATE-README.txt`.
+
+## Containers and OpenWrt
+
+```sh
+docker buildx build --load --platform linux/amd64 -t sce-local .
+docker run --rm -p 127.0.0.1:25500:25500 sce-local
+```
+
+The default Dockerfile also supports Linux arm64 and ARMv7. Its `ci-export`
+stage produces the inputs used by the GNU/Linux packager. The OpenWrt
+cross-build uses a separate Dockerfile with an x86-64 Linux build host.
+
+```sh
+docker buildx build --platform linux/amd64 -f docker/Dockerfile.openwrt-rust \
+  --build-arg OPENWRT_ARCH=arm64 --target openwrt-export \
+  --output type=local,dest=build/openwrt-arm64 .
+```
+
+The supported SDK groups are `amd64`, `arm64`, `armv7`, `armv6` and `armel`.
+The export includes the service, preference editor, private curl library and
+licenses. The packaging step adds the OpenWrt service scripts and LuCI assets.
+A successful cross-build does not validate installation on a specific device.
+
+## Workspace layout
+
+| Package | Responsibility |
+|---|---|
+| sce-app | HTTP, CLI, fetching, templates, rules, diagnostics and service orchestration |
+| sce-core | Request parameters, target selection, source tags, groups and YAML emission |
+| sce-config | Preferences, imports, external configuration and reload validation |
+| sce-native / sce-platform | Mihomo Go bindings and operating system entry points |
+| sce-links / sce-formats | Legacy inputs, share links and client-specific configuration |
+| sce-script | QuickJS host bindings, filtering and scheduled scripts |
+| sce-runtime | Resource discovery, budgets, admission and cancellation |
+| sce-statistics | Counters, time windows, checkpoints and write-ahead log |
+| sce-preferences | OpenWrt configuration editing and migration |
+| sce-update | Portable checks, installation, recovery and rollback |
+
+The former C++ source and static-library interface remain available in
+[the development baseline](https://github.com/Aethersailor/SubConverter-Extended/tree/9fed3a310defecfb5c90f55c72e4dcc177b8c7ec).
+The Rust crates do not provide a binary-compatible C++ static library.

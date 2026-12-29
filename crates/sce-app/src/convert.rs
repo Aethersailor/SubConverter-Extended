@@ -176,8 +176,10 @@ impl<'a> Plan<'a> {
             self.settings.document.tribool(
                 "node_pref",
                 match name {
-                    "scv" => "skip_cert_verify",
-                    "tfo" => "tcp_fast_open",
+                    "scv" => "skip_cert_verify_flag",
+                    "tfo" => "tcp_fast_open_flag",
+                    "udp" => "udp_flag",
+                    "tls13" => "tls13_flag",
                     _ => name,
                 },
             )
@@ -211,7 +213,12 @@ impl<'a> Plan<'a> {
                 .unwrap_or(base)
                 .clone()
         };
-        let groups = select(&s.custom_proxy_groups, |e| &e.custom_proxy_groups);
+        let full = !q.yes("list") && !target.simple();
+        let groups = if full {
+            select(&s.custom_proxy_groups, |e| &e.custom_proxy_groups)
+        } else {
+            s.custom_proxy_groups.clone()
+        };
         let mut include = select(&s.include_remarks, |e| &e.include_remarks);
         let mut exclude = select(&s.exclude_remarks, |e| &e.exclude_remarks);
         for (key, dest) in [("include", &mut include), ("exclude", &mut exclude)] {
@@ -222,15 +229,17 @@ impl<'a> Plan<'a> {
                     "Invalid request: include or exclude filter is not allowed.\n无效请求：include 或 exclude 过滤条件不被允许。\nPlease remove blocked filter patterns and try again.\n请移除被拦截的过滤表达式后重试。",
                 ));
             }
-            if !filter.is_empty() {
+            if !filter.is_empty() && pattern(filter).is_some() {
                 *dest = vec![filter.to_owned()]
             }
         }
         let rule_gen = ext
             .as_ref()
+            .filter(|_| full)
             .map_or(s.enable_rule_generator, |e| e.enable_rule_generator);
         let overwrite = ext
             .as_ref()
+            .filter(|_| full)
             .map_or(s.overwrite_original_rules, |e| e.overwrite_original_rules);
         let provider_ua = provider_ua(header(h, "user-agent"));
         Ok(Self {
@@ -302,6 +311,10 @@ impl<'a> Plan<'a> {
                 || !self.settings.rename.is_empty()
                 || self.ext.as_ref().is_some_and(|ext| !ext.rename.is_empty())
                 || sce_script::enabled(self.settings)
+                || (doc.tribool("emojis", "enabled") == Some(true)
+                    && (self.q.flag("emoji").is_some()
+                        || configured("add_emoji", "emojis", "add_emoji", false)
+                        || configured("remove_emoji", "emojis", "remove_old_emoji", false)))
                 || configured("append_type", "common", "append_proxy_type", false)
                 || configured("sort", "node_pref", "sort_flag", false)
                 || configured("fdn", "node_pref", "filter_deprecated_nodes", true)
@@ -445,8 +458,9 @@ fn external(
 
 #[derive(Default)]
 pub struct Batch {
-    pub direct_count:usize,
-    pub insert_count:usize,
+    pub unsupported: BTreeMap<String, usize>,
+    pub direct_count: usize,
+    pub insert_count: usize,
     pub nodes: Vec<Node>,
     pub providers: Vec<Provider>,
     pub userinfo: String,
@@ -622,8 +636,8 @@ fn sources(p: &Plan) -> Result<Batch> {
     if batch.providers.is_empty() && batch.nodes.is_empty() {
         return Err(Reply::text(400, EMPTY));
     }
-    batch.insert_count=batch.nodes.iter().filter(|n|n.group<0).count();
-    batch.direct_count=batch.nodes.len()-batch.insert_count;
+    batch.insert_count = batch.nodes.iter().filter(|n| n.group < 0).count();
+    batch.direct_count = batch.nodes.len() - batch.insert_count;
     if sce_script::enabled(s) && !batch.nodes.is_empty() {
         match sce_script::filter(
             s,
@@ -754,26 +768,26 @@ fn external_rules(p: &Plan, addr: &str, ctx: FetchContext) -> Result<Vec<String>
     rules::external(&text).ok_or_else(invalid)
 }
 
-fn generate(p: &Plan, batch: &Batch, rules: &rules::RulePlan) -> Result<String> {
+fn generate(p: &Plan, batch: &mut Batch, rules: &rules::RulePlan) -> Result<String> {
     let s = p.settings;
     let q = p.q;
     let name = p.target.name;
     let base = if p.target.simple() && name != "sssub"
-        || q.yes("list") && !matches!(name, "mellow" | "surfboard" | "sssub")
+        || q.yes("list") && !matches!(name, "mellow" | "surfboard" | "sssub" | "stash")
     {
         String::new()
     } else {
         p.base()?
     };
     let output = if p.target.mihomo() || name == "stash" {
-        clash::export(p, &base, &batch.nodes, &batch.providers, rules)
+        clash::export(p, &base, &mut batch.nodes, &batch.providers, rules)
     } else if p.target.simple() {
         let nodes = batch
             .nodes
             .iter()
             .map(|v| v.data.clone())
             .collect::<Vec<_>>();
-        sce_links::export_with_options(
+        sce_links::export_counted(
             name,
             &nodes,
             &sce_links::ExportOptions {
@@ -784,6 +798,7 @@ fn generate(p: &Plan, batch: &Batch, rules: &rules::RulePlan) -> Result<String> 
                 sssub_base: (!base.is_empty()).then_some(base),
                 max_output_bytes: 64 << 20,
             },
+            &mut batch.unsupported,
         )
     } else {
         let options = sce_formats::Options {
@@ -805,21 +820,42 @@ fn generate(p: &Plan, batch: &Batch, rules: &rules::RulePlan) -> Result<String> 
                 .document
                 .string("surge_external_proxy", "surge_ssr_path", ""),
         };
-        sce_formats::export_with_options(
+        let mut options_query = p.q.clone();
+        for key in ["udp", "tfo", "tls13", "scv"] {
+            if p.q.flag(key).is_none()
+                && let Some(value) = p.flag(key)
+            {
+                if let Some((_, raw)) = options_query.0.iter_mut().find(|(k, _)| k == key) {
+                    *raw = value.to_string();
+                } else {
+                    options_query.0.push((key.to_owned(), value.to_string()));
+                }
+            }
+        }
+        sce_formats::export_counted(
             p.target,
-            p.q,
+            &options_query,
             &base,
             &batch.nodes,
             &batch.providers,
             &p.groups,
             &rules.generated,
             &options,
+            &mut batch.unsupported,
         )
     };
-    let body = output.map_err(|_| Reply::text(400, "Cannot generate selected output.\n"))?;
+    let body = output.map_err(|error| {
+        if error == clash::STASH_REFERENCE_ERROR {
+            Reply::text(400, clash::STASH_REFERENCE_ERROR)
+        } else {
+            Reply::text(400, "Cannot generate selected output.\n")
+        }
+    })?;
     if !batch.nodes.is_empty()
         && batch.providers.is_empty()
-        && (body.is_empty() || name == "sssub" && body == "[]")
+        && (body.is_empty()
+            || matches!(name, "sssub" | "ssd")
+                && batch.unsupported.values().sum::<usize>() == batch.nodes.len())
     {
         return Err(Reply::text(
             400,
@@ -838,7 +874,7 @@ fn process(s: &Settings, q: &Query, h: &HeaderMap, head: bool, deadline: Instant
         return Err(Reply::text(400, MISSING));
     }
     let plan = Plan::new(s, q, target, h, deadline)?;
-    let batch = sources(&plan)?;
+    let mut batch = sources(&plan)?;
     let mut response = Reply::text(200, "");
     if !batch.userinfo.is_empty()
         && q.flag("append_info")
@@ -858,7 +894,7 @@ fn process(s: &Settings, q: &Query, h: &HeaderMap, head: bool, deadline: Instant
     }
     let rules = assemble_rules(&plan)?;
     response.rules = rules.len() as u64;
-    let mut body = generate(&plan, &batch, &rules)?;
+    let mut body = generate(&plan, &mut batch, &rules)?;
     if !q.yes("list")
         && matches!(target.name, "surge" | "surfboard")
         && s.write_managed_config
@@ -877,7 +913,10 @@ fn process(s: &Settings, q: &Query, h: &HeaderMap, head: bool, deadline: Instant
         } else {
             String::new()
         };
-        let strict = q.flag("strict").unwrap_or(s.config_update_strict);
+        let strict = q
+            .find("strict")
+            .filter(|v| !v.is_empty())
+            .map_or(s.config_update_strict, |v| v == "true");
         body.insert_str(
             0,
             &format!("#!MANAGED-CONFIG {url}{interval} strict={strict}\n\n"),
@@ -894,7 +933,7 @@ fn process(s: &Settings, q: &Query, h: &HeaderMap, head: bool, deadline: Instant
         response.set("profile-update-interval", &(interval / 3600).to_string())
     }
     if q.explain() {
-        response.body = crate::explain::report(&plan, &batch, rules.len(), body.len()).into();
+        response.body = crate::explain::report(&plan, &batch, &rules, body.len()).into();
         response.set("content-type", "application/json; charset=utf-8");
     } else {
         response.body = body.into();
@@ -942,7 +981,15 @@ pub fn subscription(
     };
     let mut r = process(s, q, h, head, deadline).unwrap_or_else(|reply| reply);
     if r.code == 200 && !head && !q.get("provider_headers").is_empty() {
-        r.set("vary", &format!("{}, {VARY}", q.get("provider_headers")));
+        if let Ok(fields) = selected_headers(q, h) {
+            let names = fields.keys().cloned().collect::<Vec<_>>().join(", ");
+            let vary = if s.enable_request_coalescing && !q.yes("upload") {
+                format!("{names}, {VARY}")
+            } else {
+                format!("User-Agent, {names}, X-Age-Public-Key")
+            };
+            r.set("vary", &vary);
+        }
     } else {
         r.set("vary", VARY);
     }

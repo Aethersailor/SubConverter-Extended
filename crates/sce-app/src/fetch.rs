@@ -1,7 +1,7 @@
 //! All HTTP(S) reads share the same routing, trust, transfer and cache policy.
 //! Local paths and inline data never go through curl or the network cache.
 mod cache;
-mod policy;
+pub(crate) mod policy;
 mod source;
 mod transfer;
 

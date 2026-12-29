@@ -205,14 +205,14 @@ fn validate_proxy(endpoint: &str, cors: bool) -> Result<Url> {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-pub(super) enum Mode {
+pub(crate) enum Mode {
     Direct,
     Explicit,
     System,
     Cors,
 }
 
-pub(super) struct Proxy {
+pub(crate) struct Proxy {
     pub mode: Mode,
     pub endpoint: String,
     pub bypass: String,
@@ -264,7 +264,7 @@ impl Proxy {
         })
     }
 
-    pub fn route(&self, initial: &Url, restricted: bool) -> Result<Route<'_>> {
+    pub(super) fn route(&self, initial: &Url, restricted: bool) -> Result<Route<'_>> {
         let mut route = Route {
             proxy: "",
             no_proxy: String::new(),

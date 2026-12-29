@@ -25,7 +25,7 @@ if [ "$CONFIG_MODE" = "portable" ]; then
   if [ "${SUBCONVERTER_UPDATE_VALIDATION:-0}" != "1" ] && \
      [ -x "$ROOT/subconverter-update" ]; then
     recover_update() {
-      if "$ROOT/subconverter-update" recover; then
+      if "$ROOT/update.sh" recover; then
         return 0
       else
         recovery_result=$?
@@ -40,7 +40,7 @@ if [ "$CONFIG_MODE" = "portable" ]; then
     recover_update "$@"
 
     if [ "${SUBCONVERTER_SKIP_AUTO_UPDATE:-0}" != "1" ]; then
-      if "$ROOT/subconverter-update" auto; then
+      if "$ROOT/update.sh" auto; then
         automatic_result=0
       else
         automatic_result=$?
@@ -191,7 +191,7 @@ fi
 # the executable, loader and libraries belong to the selected program.
 CONF="$(resolve_portable_config)"
 if [ -f "$UPDATE_STATE_DIR/active.json" ] && [ "${SUBCONVERTER_UPDATE_VALIDATION:-0}" != "1" ]; then
-  program="$(SUBCONVERTER_PORTABLE_ROOT="$ROOT" "$ROOT/subconverter-update" program-path)"
+  program="$("$ROOT/update.sh" program-path)"
   case "$program" in
     /*) [ -x "$program/subconverter" ] || exit 1 ;;
     *) echo "Invalid portable program directory." >&2; exit 1 ;;

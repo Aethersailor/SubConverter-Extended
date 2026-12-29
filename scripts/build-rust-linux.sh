@@ -10,10 +10,15 @@ output=$(realpath "$output")
 cd "$(dirname "$0")/.."
 log=$(mktemp)
 trap 'rm -f "$log"' EXIT
-cargo build --locked --release -p sce-app -p sce-update --bins \
+cargo build --locked --release -p sce-app --bin subconverter \
   --message-format=json-render-diagnostics "$@" >"$log"
+# Existing launchers can execute the updater before selecting a loader.
+# Keep its C runtime self-contained without changing how Go is linked.
+cargo rustc --locked --release -p sce-update --bin subconverter-update \
+  --message-format=json-render-diagnostics "$@" -- -C target-feature=+crt-static >>"$log"
 python3 - "$log" "$output" <<'PY'
 import json
+import os
 import shutil
 import sys
 from pathlib import Path
@@ -38,4 +43,9 @@ elif not (bridge / "libmihomo.a").is_file():
     raise SystemExit("missing Mihomo object")
 shutil.copy2(exe, output / "subconverter")
 shutil.copy2(updater, output / "subconverter-update")
+if destination := os.environ.get("SCE_BRIDGE_OUTPUT"):
+    generated = Path(destination)
+    generated.mkdir(parents=True, exist_ok=True)
+    for name in ("go.mod", "go.sum", "proxy_validation_generated.go", "mihomo_capabilities.json"):
+        shutil.copy2(bridge / "bridge" / name, generated / name)
 PY

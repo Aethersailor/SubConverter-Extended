@@ -1,0 +1,350 @@
+use crate::convert::Plan;
+use sce_core::{
+    Node, Provider,
+    group::{Group, Selector},
+};
+use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
+
+fn clash_selection<'a>(group: &Group<'a>, providers: &'a [Provider]) -> (Vec<&'a str>, String) {
+    let mut filter = String::new();
+    let mut requested = Vec::new();
+    let mut selected = Vec::new();
+    for &rule in &group.selectors {
+        if let Some(names) = rule.strip_prefix("!!PROVIDER=") {
+            requested.extend(names.split(',').filter(|v| !v.is_empty()));
+        }
+    }
+    for &rule in &group.selectors {
+        if providers.is_empty() {
+            break;
+        }
+        if rule.starts_with('[')
+            || rule.starts_with("!!PROVIDER=")
+            || matches!(rule, "" | "DIRECT" | "REJECT")
+        {
+            continue;
+        }
+        // An explicit source selector wins only before the first ordinary
+        // regex. Mihomo uses backticks between independent filter patterns.
+        let special = rule.starts_with("!!") || rule.starts_with("script:");
+        if !filter.is_empty() {
+            if !special {
+                filter.push('`');
+                filter.push_str(rule);
+            }
+            continue;
+        }
+        if rule.starts_with("!!GROUPID=") || rule.starts_with("!!GROUP=") {
+            let sel = Selector::new(rule);
+            selected.extend(
+                providers
+                    .iter()
+                    .filter(|pr| {
+                        let eligible = if sel.kind == "GROUPID" {
+                            pr.group >= 0
+                        } else {
+                            !pr.source.tag.is_empty()
+                        };
+                        eligible && sel.source(pr.group, &pr.source.tag)
+                    })
+                    .map(|pr| pr.name.as_str()),
+            );
+            if !selected.is_empty() {
+                filter.push_str(sel.filter);
+                break;
+            }
+            if sel.kind == "GROUPID" {
+                continue;
+            }
+        }
+        filter.push_str(rule);
+        if special {
+            break;
+        }
+    }
+    if !requested.is_empty() {
+        selected = requested;
+    } else if selected.is_empty() && !filter.is_empty() {
+        selected.extend(
+            providers
+                .iter()
+                .filter(|pr| pr.group >= 0)
+                .map(|pr| pr.name.as_str()),
+        );
+    }
+    (selected, filter)
+}
+
+fn generate_one(
+    p: &Plan,
+    line: &str,
+    group: &Group<'_>,
+    nodes: &[Node],
+    providers: &[Provider],
+    stash: bool,
+) -> Result<Value, String> {
+    let kind = if group.kind == "smart" {
+        "url-test"
+    } else {
+        group.kind
+    };
+    let mut v = json!({"name":group.name,"type":kind});
+    let doc = p
+        .ext
+        .as_ref()
+        .filter(|e| !e.custom_proxy_groups.is_empty())
+        .map_or(&p.settings.document, |e| &e.document);
+    let option = |k: &str| doc.group_options.get(line)?.get(k).map(String::as_str);
+    let interval = group.times.first().copied().unwrap_or(0);
+    let tolerance = group.times.get(2).copied().unwrap_or(0);
+    if kind == "load-balance" {
+        v["strategy"] = json!(option("strategy").unwrap_or("consistent-hashing"));
+    }
+    let members = group.members(nodes);
+    let (selected, filter) = if stash {
+        if matches!(group.kind, "ssid" | "smart")
+            || ["persistent", "disable-udp", "evaluate-before-use"]
+                .iter()
+                .any(|k| option(k) == Some("true"))
+        {
+            return Err("unsupported Stash group option".into());
+        }
+        let selected = super::stash::selection(group, providers)?;
+        if !members.is_empty() {
+            v["proxies"] = json!(members);
+        } else if selected.0.is_empty() {
+            v["proxies"] = json!(["DIRECT"]);
+        }
+        selected
+    } else {
+        if matches!(kind, "url-test" | "load-balance")
+            && let Some(lazy) = option("lazy")
+        {
+            v["lazy"] = json!(lazy == "true");
+        }
+        if let Some(url) = group.url {
+            v["url"] = json!(url);
+        }
+        if interval > 0 {
+            v["interval"] = json!(interval);
+        }
+        if tolerance > 0 {
+            v["tolerance"] = json!(tolerance);
+        }
+        if let Some(disable) = option("disable-udp") {
+            v["disable-udp"] = json!(disable == "true");
+        }
+        clash_selection(group, providers)
+    };
+    if !selected.is_empty() {
+        v["use"] = json!(selected);
+        if !filter.is_empty() {
+            v["filter"] = json!(filter);
+        }
+    }
+    if stash {
+        if interval != 0 {
+            v["interval"] = json!(interval);
+        }
+        if let Some(lazy) = option("lazy") {
+            v["lazy"] = json!(lazy == "true");
+        }
+    } else if !members.is_empty() {
+        v["proxies"] = json!(members);
+    } else if !selected.is_empty() {
+        v["empty-fallback"] = json!("REJECT");
+    }
+    Ok(v)
+}
+
+// Propagate empty groups through the reverse references without recursion
+// or reevaluating selectors. Relay hops must never be silently removed.
+fn prune(groups: &mut [Value]) {
+    if groups
+        .iter()
+        .all(|g| g.get("use").is_some() || g.get("proxies").is_some())
+    {
+        return;
+    }
+    let indexes: HashMap<_, _> = groups
+        .iter()
+        .enumerate()
+        .map(|(i, g)| (g["name"].as_str().unwrap_or_default().to_owned(), i))
+        .collect();
+    let mut parents = vec![Vec::new(); groups.len()];
+    let mut counts = vec![0; groups.len()];
+    let mut empty = Vec::new();
+    for (i, g) in groups.iter().enumerate() {
+        let members = g["proxies"].as_array().map_or(&[][..], Vec::as_slice);
+        counts[i] = members.len() + usize::from(g.get("use").is_some());
+        if counts[i] == 0 {
+            empty.push(i);
+        } else if g["type"] != "relay" {
+            for member in members {
+                if let Some(child) = member.as_str().and_then(|s| indexes.get(s)) {
+                    parents[*child].push(i);
+                }
+            }
+        }
+    }
+    while let Some(child) = empty.pop() {
+        for &i in &parents[child] {
+            counts[i] -= 1;
+            if counts[i] == 0 {
+                empty.push(i);
+            }
+        }
+    }
+    for (i, g) in groups.iter_mut().enumerate() {
+        if counts[i] == 0 {
+            g["proxies"] = json!(["REJECT"]);
+        } else if g["type"] != "relay"
+            && let Some(members) = g.get_mut("proxies").and_then(Value::as_array_mut)
+        {
+            members.retain(|m| {
+                m.as_str()
+                    .and_then(|s| indexes.get(s))
+                    .is_none_or(|child| counts[*child] != 0)
+            });
+            if members.is_empty() {
+                g.as_object_mut().unwrap().shift_remove("proxies");
+                g["empty-fallback"] = json!("REJECT");
+            }
+        }
+    }
+}
+
+// Resolve just the five inherited fields. Local values (including null)
+// precede all merge sources, and earlier sources in a sequence win.
+fn health_fields(base: &Value) -> Option<Value> {
+    let mut stack = vec![(base, 0)];
+    let mut fields = json!({});
+    let mut visits = 0;
+    while let Some((node, depth)) = stack.pop() {
+        visits += 1;
+        if depth >= 32 || visits > 256 || !node.is_object() {
+            return None;
+        }
+        for key in ["name", "type", "expected-status", "timeout", "lazy"] {
+            if fields.get(key).is_none()
+                && let Some(value) = node.get(key)
+            {
+                if value.is_object() || value.is_array() {
+                    fields[key] = Value::Null;
+                } else {
+                    fields[key] = value.clone();
+                }
+            }
+        }
+        match node.get("<<") {
+            Some(Value::Array(sources)) if sources.len() <= 256 => {
+                stack.extend(sources.iter().rev().map(|v| (v, depth + 1)));
+            }
+            Some(source) => stack.push((source, depth + 1)),
+            None => {}
+        }
+    }
+    Some(fields)
+}
+
+fn valid_status(text: &str) -> bool {
+    let text = text.trim();
+    if text == "*" {
+        return true;
+    }
+    let endpoint = |s: &str| {
+        let s = s.trim_matches(['[', ' ', ']']);
+        s.bytes().all(|b| b.is_ascii_digit()) && s.parse::<u64>().is_ok()
+    };
+    text.split([',', '/']).enumerate().all(|(i, term)| {
+        let term = term.trim();
+        i < 28
+            && (term.is_empty()
+                || match term.split_once('-') {
+                    Some((start, end)) => endpoint(start) && endpoint(end),
+                    None => endpoint(term),
+                })
+    })
+}
+
+fn inherit_health(group: &mut Value, base: &Value) {
+    if base["type"] != group["type"] {
+        return;
+    }
+    let status = &base["expected-status"];
+    if status.is_u64() {
+        group["expected-status"] = status.clone();
+    } else if let Some(text) = status.as_str()
+        && valid_status(text)
+    {
+        group["expected-status"] = text
+            .trim()
+            .parse::<u64>()
+            .map_or_else(|_| json!(text), Value::from);
+    }
+    let timeout = &base["timeout"];
+    if let Some(n) = timeout
+        .as_f64()
+        .map(f64::trunc)
+        .or_else(|| timeout.as_str()?.parse::<i32>().ok().map(f64::from))
+        && (0.0..=f64::from(i32::MAX)).contains(&n)
+    {
+        group["timeout"] = json!(n as i32);
+    }
+    let lazy = &base["lazy"];
+    if group.get("lazy").is_none()
+        && let Some(flag) = lazy.as_bool().or_else(|| lazy.as_i64().map(|n| n != 0))
+    {
+        group["lazy"] = json!(flag);
+    }
+}
+
+pub(super) fn generate(
+    p: &Plan,
+    nodes: &[Node],
+    providers: &[Provider],
+    base: Value,
+    stash: bool,
+) -> Result<Value, String> {
+    let mut groups = Vec::new();
+    let mut seen = HashSet::new();
+    let mut defaults = HashMap::new();
+    if !stash && let Some(items) = base.as_array() {
+        for item in items.iter().filter_map(health_fields) {
+            if let Some(name) = item["name"].as_str() {
+                defaults
+                    .entry(name.to_owned())
+                    .and_modify(|v| *v = None)
+                    .or_insert(Some(item));
+            }
+        }
+    }
+    for line in &p.groups {
+        let Some(group) = Group::parse(line) else {
+            continue;
+        };
+        if !seen.insert(group.name)
+            || (!stash
+                && !matches!(
+                    group.kind,
+                    "select" | "relay" | "load-balance" | "smart" | "url-test" | "fallback"
+                ))
+        {
+            continue;
+        }
+        let mut entry = generate_one(p, line, &group, nodes, providers, stash)?;
+        if let Some(Some(default)) = defaults.get(group.name) {
+            inherit_health(&mut entry, default);
+        }
+        groups.push(entry);
+    }
+    if stash {
+        return super::stash::attach(groups, base, nodes, providers);
+    }
+    if groups.is_empty() {
+        return Ok(Value::Null);
+    }
+    prune(&mut groups);
+    Ok(Value::Array(groups))
+}

@@ -2,6 +2,7 @@
 .github
 .vs
 build
+target
 cmake-build-*
 stats
 **/__pycache__
@@ -16,7 +17,7 @@ SubConverter-Extended-*.zip
 SubConverter-Extended-*.apk
 SubConverter-Extended-*.ipk
 
-# Release resources. The packagers and CMake install consume these literal paths.
+# The image and portable packagers consume these literal resource paths.
 base/**
 resources/package-defaults/**
 !base/base/all_base.tpl

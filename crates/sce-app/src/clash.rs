@@ -1,11 +1,17 @@
+mod emoji;
+mod groups;
+mod stash;
+
 use crate::convert::Plan;
 use sce_core::{
     Node, Provider,
-    group::{Group, Selector},
-    yaml,
+    group::{Selector, pattern},
+    yaml::{self, Style},
 };
 use serde_json::{Map, Value, json};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+
+pub(crate) const STASH_REFERENCE_ERROR: &str = "Invalid request: the final Stash configuration contains a dangling or cyclic policy reference.\n无效请求：最终 Stash 配置包含悬空或循环的策略引用。";
 
 fn proxy(p: &Plan, node: &Node) -> Value {
     let mut v = json!({});
@@ -54,9 +60,64 @@ pub(crate) fn provider_path(pr: &Provider) -> String {
     }
 }
 
-fn provider(p: &Plan, pr: &Provider) -> Value {
-    let source=&pr.source;
-    let path=provider_path(pr);
+fn name_overrides(p: &Plan, pr: &Provider) -> Vec<Value> {
+    let mut items = Vec::new();
+    let enabled =
+        p.q.yes("emoji") && p.settings.document.tribool("emojis", "enabled") == Some(true);
+    if enabled {
+        items.push(
+            json!({"pattern":r"\A[\x{1F000}-\x{1FFFF}]+(?=[^\x{1F000}-\x{1FFFF}])","target":""}),
+        );
+        items.push(json!({"pattern":r"\A +(?=[^ ])|(?<=[^ ]) +\z","target":""}));
+    }
+    let request = p.q.get("rename");
+    let lines = if request.is_empty() {
+        p.ext
+            .as_ref()
+            .into_iter()
+            .flat_map(|ext| ext.rename.iter().map(String::as_str))
+            .collect::<Vec<_>>()
+    } else {
+        request.split('`').collect()
+    };
+    for line in lines {
+        let Some((expr, target)) = line.rsplit_once('@') else {
+            continue;
+        };
+        if expr.is_empty() || expr.starts_with("script:") {
+            continue;
+        }
+        let expr = if expr.starts_with("!!") {
+            let selector = Selector::new(expr);
+            if selector.kind != "GROUP"
+                || selector.value.is_empty()
+                || selector.filter.is_empty()
+                || pr.source.tag.is_empty()
+                || !selector.source(pr.group, &pr.source.tag)
+            {
+                continue;
+            }
+            selector.filter
+        } else {
+            expr
+        };
+        items.push(json!({"pattern":expr,"target":target}));
+    }
+    if enabled {
+        let rules = p
+            .ext
+            .as_ref()
+            .filter(|e| !e.emoji.is_empty())
+            .map_or(&p.settings.emoji, |e| &e.emoji);
+        if emoji::append(&mut items, pr, rules).is_none() {
+            crate::log("PROVIDER_EMOJI_UNSUPPORTED action=skip-addition");
+        }
+    }
+    items
+}
+
+fn provider(p: &Plan, pr: &Provider, path: String) -> Value {
+    let source = &pr.source;
     if p.target.name == "stash" {
         let mut value = json!({"url":source.link,"path":path,"interval":pr.interval});
         if !p.headers.is_empty() {
@@ -70,8 +131,15 @@ fn provider(p: &Plan, pr: &Provider) -> Value {
     }
     val["path"] = json!(path);
     for (key, filters) in [("filter", &p.include), ("exclude-filter", &p.exclude)] {
-        if !filters.is_empty() {
-            val[key] = json!(format!("({})", filters.join(")|(")))
+        let valid: Vec<_> = filters
+            .iter()
+            .map(String::as_str)
+            .filter(|s| !s.is_empty() && pattern(s).is_some())
+            .collect();
+        match valid.as_slice() {
+            [] => {}
+            [one] => val[key] = json!(one),
+            _ => val[key] = json!(format!("({})", valid.join(")|("))),
         }
     }
     let inherited = p.provider_ua.as_ref().filter(|_| p.target.name == "clash");
@@ -96,211 +164,266 @@ fn provider(p: &Plan, pr: &Provider) -> Value {
     if let Some(x) = &source.dialer {
         val["override"]["dialer-proxy"] = json!(x)
     }
+    let overrides = name_overrides(p, pr);
+    if !overrides.is_empty() {
+        val["override"]["proxy-name"] = Value::Array(overrides);
+    }
     val
 }
 
-fn generate_group(group: Group<'_>, nodes: &[Node], providers: &[Provider], stash: bool) -> Value {
-    let mut v = json!({"name":group.name,"type":group.kind});
-    let members = group.members(nodes);
-    let mut matching = Vec::new();
-    let mut filters = Vec::new();
-    let mut seen = HashSet::new();
-    for expr in &group.selectors {
-        if expr.starts_with("[]") {
-            continue;
+fn prepare_names(nodes: &mut [Node], mut used: HashSet<String>) {
+    let mut suffixes = HashMap::new();
+    for node in nodes {
+        let mut unique = node.name().replace('=', "-");
+        if !used.insert(unique.clone()) {
+            let name = unique;
+            let next = suffixes.entry(name.clone()).or_insert(2);
+            loop {
+                unique = format!("{name} {next}");
+                *next += 1;
+                if used.insert(unique.clone()) {
+                    break;
+                }
+            }
         }
-        let selector = Selector::new(expr);
+        node.data["name"] = Value::String(unique);
+    }
+}
+
+fn normalized_path(path: &str) -> String {
+    path.replace('\\', "/")
+        .trim_start_matches("./")
+        .to_ascii_lowercase()
+}
+
+fn merge_providers(
+    p: &Plan,
+    base: &mut Value,
+    providers: &[Provider],
+    stash: bool,
+) -> Result<(), String> {
+    if base.is_null() {
+        *base = json!({});
+    }
+    let map = base.as_object_mut().ok_or("invalid provider map")?;
+    if !stash {
         for provider in providers {
-            if selector.source(provider.group, &provider.source.tag)
-                || (selector.kind == "PROVIDER"
-                    && selector.value.split(',').any(|s| s == provider.name))
-            {
-                if seen.insert(&provider.name) {
-                    matching.push(provider.name.as_str())
-                }
-                if !selector.filter.is_empty() && !filters.contains(&selector.filter) {
-                    filters.push(selector.filter)
-                }
-            }
+            map.shift_remove(&provider.name);
         }
     }
-    if !matching.is_empty() {
-        v["use"] = json!(matching);
-        if !filters.is_empty() {
-            v["filter"] = json!(filters.join("|"))
-        }
-        if members.is_empty() && !stash {
-            v["empty-fallback"] = json!("REJECT")
-        }
-    }
-    if !members.is_empty() {
-        v["proxies"] = json!(members)
-    } else if matching.is_empty() {
-        v["proxies"] = json!(["REJECT"])
-    }
-    if let Some(url) = group.url {
-        v["url"] = json!(url);
-        for (key, value) in ["interval", "timeout", "tolerance"]
-            .into_iter()
-            .zip(group.times)
+    let mut base_paths = HashSet::new();
+    let mut names = HashSet::new();
+    for (key, item) in map.iter() {
+        if stash && (!item.is_object() || key.is_empty() || !names.insert(key.to_ascii_lowercase()))
         {
-            if value > 0 {
-                v[key] = json!(value)
-            }
+            return Err("invalid Stash provider".into());
+        }
+        if let Some(path) = item["path"].as_str().filter(|s| !s.is_empty())
+            && !base_paths.insert(normalized_path(path))
+            && stash
+        {
+            return Err("duplicate Stash provider path".into());
         }
     }
-    v
+    let mut used = base_paths.clone();
+    if !stash {
+        used.extend(
+            providers
+                .iter()
+                .map(|pr| normalized_path(&provider_path(pr))),
+        );
+    }
+    for pr in providers {
+        let mut path = provider_path(pr);
+        if stash {
+            if !names.insert(pr.name.to_ascii_lowercase()) || !used.insert(normalized_path(&path)) {
+                return Err("conflicting Stash provider".into());
+            }
+        } else if base_paths.contains(&normalized_path(&path)) {
+            let stem = path.trim_end_matches(".yaml");
+            path = (1..)
+                .map(|n| format!("{stem}_{n}.yaml"))
+                .find(|candidate| used.insert(normalized_path(candidate)))
+                .expect("finite set of provider paths");
+        }
+        map.insert(pr.name.clone(), provider(p, pr, path));
+    }
+    Ok(())
+}
+
+// Reorder complete mapping entries only. A nested key or a scalar containing
+// the text "proxy-groups:" must never be treated as an insertion point.
+fn order_sources(mut root: Map<String, Value>) -> Map<String, Value> {
+    let mut sources = Map::new();
+    for key in ["proxy-providers", "proxies"] {
+        if let Some(value) = root.shift_remove(key) {
+            sources.insert(key.into(), value);
+        }
+    }
+    let mut result = Map::new();
+    for (key, value) in root {
+        if key == "proxy-groups" {
+            result.append(&mut sources);
+        }
+        result.insert(key, value);
+    }
+    result.append(&mut sources);
+    result
+}
+
+fn write_rules(
+    p: &Plan,
+    root: &mut Map<String, Value>,
+    rules: &crate::rules::RulePlan,
+    stash: bool,
+) -> Result<bool, String> {
+    let script = p.target.mihomo() && p.rule_gen && p.q.yes("script") && !p.q.yes("expand");
+    let managed = p.target.mihomo()
+        && p.rule_gen
+        && !p.q.yes("expand")
+        && (!p.settings.managed_config_prefix.is_empty() || script);
+    if managed && let Some(mode) = root.get_mut("mode") {
+        *mode = json!(if script { "script" } else { "rule" });
+    }
+    let external = !rules.prepend.is_empty() || !rules.append.is_empty();
+    let mut trailing_line = false;
+    if !script && (rules.len() > 0 || managed || stash && p.rule_gen) {
+        let mut original = Vec::new();
+        if !p.overwrite
+            && let Some(Value::Array(items)) = root.get_mut("rules")
+        {
+            for item in std::mem::take(items) {
+                if let Value::String(text) = item {
+                    original.push(text)
+                } else if stash {
+                    return Err("invalid Stash rule".into());
+                }
+            }
+        }
+        let limit = p.settings.max_allowed_rules;
+        if limit != 0 && original.len() + rules.len() > limit {
+            return Err("too many rules".into());
+        }
+        if external {
+            original = rules.merge(&original);
+        } else if stash {
+            // Only the template's terminal tail is deferred. A generated
+            // MATCH must precede that tail, like every other generated rule.
+            let pos = original
+                .iter()
+                .position(|rule| {
+                    matches!(
+                        rule.split(',').next().map(str::trim),
+                        Some("MATCH" | "FINAL")
+                    )
+                })
+                .unwrap_or(original.len());
+            original.splice(pos..pos, rules.generated.iter().cloned());
+        } else {
+            original.extend_from_slice(&rules.generated);
+            trailing_line = !managed && !original.is_empty();
+        }
+        root.insert("rules".into(), json!(original));
+    }
+    if stash && p.rule_gen && root.get("rule-providers").is_none_or(Value::is_null) {
+        root.insert("rule-providers".into(), json!({}));
+    }
+    crate::rule_provider::apply(root, &rules.references, stash)?;
+    if script {
+        root.insert(
+            "script".into(),
+            json!({"code":crate::rule_provider::script(&rules.generated)}),
+        );
+    }
+    Ok(trailing_line)
 }
 
 pub fn export(
     p: &Plan,
     base: &str,
-    nodes: &[Node],
+    nodes: &mut [Node],
     providers: &[Provider],
     rules: &crate::rules::RulePlan,
 ) -> Result<String, String> {
-    let list = p.q.yes("list");
     let stash = p.target.name == "stash";
+    // Stash list requests expand subscriptions locally but still render
+    // their complete template. Only Clash emits a bare proxy list.
+    let list = p.q.yes("list") && !stash;
     let mut root: Map<String, Value> = if list || base.trim().is_empty() {
         Map::new()
     } else {
         serde_yaml_ng::from_str(base).map_err(|_| "invalid YAML base")?
     };
-    // Both Mihomo targets force the modern schema even when a legacy UA
-    // requested the old field names.
-    let (pk, gk, rk) = ("proxies", "proxy-groups", "rules");
-    let mut fallback_groups = root.shift_remove(gk).unwrap_or_default();
-    let original_rules = root.shift_remove(rk);
-    let mut original_providers = root
-        .shift_remove("proxy-providers")
-        .unwrap_or_else(|| json!({}));
-    if original_providers.is_null() {
-        original_providers = json!({})
-    }
-    if !original_providers.is_object() {
-        return Err("invalid provider map".into());
-    }
-    if !list {
-        for pr in providers {
-            original_providers[&pr.name] = provider(p, pr)
+    let reserved = if stash {
+        stash::reserved(&root, &p.groups)?
+    } else {
+        HashSet::new()
+    };
+    prepare_names(nodes, reserved);
+    if stash || !nodes.is_empty() {
+        let mut entries = Vec::new();
+        if stash && let Some(Value::Array(items)) = root.get_mut("proxies") {
+            entries.append(items);
         }
-        if !stash
-            && original_providers
-                .as_object()
-                .is_some_and(|m| !m.is_empty())
-        {
-            root.insert("proxy-providers".into(), original_providers.clone());
-        }
+        entries.extend(nodes.iter().map(|node| proxy(p, node)));
+        root.insert("proxies".into(), Value::Array(entries));
+    } else if list {
+        root.insert("proxies".into(), Value::Null);
     }
-    if nodes.is_empty() && list && !stash {
-        root.insert(pk.into(), Value::Null);
-    } else if !nodes.is_empty() || stash {
-        root.insert(
-            pk.into(),
-            Value::Array(nodes.iter().map(|node| proxy(p, node)).collect()),
-        );
-    }
+    let mut trailing_line = false;
     if !list {
+        if stash || !providers.is_empty() {
+            let base = root.entry("proxy-providers").or_insert(Value::Null);
+            merge_providers(p, base, providers, stash)?;
+        }
+        let base = root
+            .get_mut("proxy-groups")
+            .map(Value::take)
+            .unwrap_or_default();
+        let groups = groups::generate(p, nodes, providers, base, stash)?;
+        root.insert("proxy-groups".into(), groups);
+        trailing_line = write_rules(p, &mut root, rules, stash)?;
         if stash {
-            root.insert("proxy-providers".into(), original_providers);
-        }
-        let mut groups: Vec<_> = p
-            .groups
-            .iter()
-            .filter_map(|line| {
-                let group = Group::parse(line)?;
-                let mut item = generate_group(group, nodes, providers, stash);
-                let doc = p
-                    .ext
-                    .as_ref()
-                    .filter(|ext| !ext.custom_proxy_groups.is_empty())
-                    .map_or(&p.settings.document, |e| &e.document);
-                if let Some(opts) = doc.group_options.get(line) {
-                    for (k, v) in opts {
-                        item[k] = if k == "strategy" {
-                            json!(v)
-                        } else {
-                            json!(v == "true")
-                        };
-                    }
-                }
-                Some(item)
-            })
-            .collect();
-        if stash && let Some(defaults) = fallback_groups.as_array_mut() {
-            for g in defaults {
-                if groups.iter().any(|entry| entry["name"] == g["name"]) {
-                    continue;
-                }
-                if let Some(first) = groups.first() {
-                    g["proxies"] = json!([first["name"]]);
-                }
-                groups.push(g.clone())
-            }
-        }
-        if !groups.is_empty() {
-            root.insert(gk.into(), Value::Array(groups));
-        } else if !fallback_groups.is_null() {
-            root.insert(gk.into(), fallback_groups);
-        }
-        let script = p.target.mihomo() && p.rule_gen && p.q.yes("script") && !p.q.yes("expand");
-        if p.target.mihomo()
-            && p.rule_gen
-            && !p.q.yes("expand")
-            && (!p.settings.managed_config_prefix.is_empty() || script)
-            && let Some(mode) = root.get_mut("mode")
-        {
-            *mode = json!(if script { "script" } else { "rule" });
-        }
-        crate::rule_provider::apply(&mut root, &rules.references)?;
-        if script {
-            root.insert(
-                "script".into(),
-                json!({"code":crate::rule_provider::script(&rules.generated)}),
-            );
-        } else if rules.len() == 0 {
-            if let Some(v) = original_rules {
-                root.insert(rk.into(), v);
-            }
+            stash::validate(&root).map_err(|_| STASH_REFERENCE_ERROR)?;
         } else {
-            let mut original_items = Vec::new();
-            if !p.overwrite
-                && let Some(Value::Array(original)) = original_rules
-            {
-                original_items.extend(
-                    original
-                        .into_iter()
-                        .filter_map(|v| v.as_str().map(str::to_string)),
-                );
-            }
-            let limit = p.settings.max_allowed_rules;
-            if limit != 0 && original_items.len() + rules.len() > limit {
-                return Err("too many rules".into());
-            }
-            root.insert(rk.into(), json!(rules.merge(&original_items)));
+            root = order_sources(root);
         }
     }
-    let mut flow = Vec::new();
-    if !stash
-        && p.settings
-            .document
-            .get("node_pref", "clash_proxies_style")
-            .unwrap_or("flow")
-            == "flow"
-    {
-        flow.push(pk)
-    }
-    if !stash
-        && p.settings
-            .document
-            .get("node_pref", "clash_proxy_groups_style")
-            == Some("flow")
-    {
-        flow.push(gk)
-    }
-    let mut body = yaml::emit(&Value::Object(root), &flow);
-    if stash && nodes.is_empty() {
-        body = body.replacen("\nproxies: []", "\nproxies:\n  []", 1);
+    let explicit_ua: HashSet<_> = providers
+        .iter()
+        .filter(|pr| pr.source.user_agent.is_some())
+        .map(|pr| pr.name.as_str())
+        .collect();
+    let doc = &p.settings.document;
+    let proxy_style = doc
+        .get("node_pref", "clash_proxies_style")
+        .unwrap_or("flow");
+    let group_style = doc
+        .get("node_pref", "clash_proxy_groups_style")
+        .unwrap_or("block");
+    let mut body = yaml::emit_styled(&Value::Object(root), |path, item| match path {
+        ["proxies"] if stash => Style::Block,
+        ["proxies"] if proxy_style == "compact" => Style::Flow,
+        ["proxies"] => Style::FlowItems,
+        ["proxy-groups"] if !stash && group_style == "compact" => Style::Flow,
+        ["proxy-groups"] if !stash && group_style == "flow" => Style::FlowItems,
+        ["rules"] => Style::Block,
+        ["rule-providers"] if stash && p.rule_gen => Style::Block,
+        ["rule-providers", _, "url"]
+            if item
+                .as_str()
+                .is_some_and(|url| url.contains("/getruleset?")) =>
+        {
+            Style::Quoted
+        }
+        ["proxy-providers", name, "header", "User-Agent"] if explicit_ua.contains(name) => {
+            Style::StringTag
+        }
+        ["proxy-providers", _, "override", "dialer-proxy"] => Style::Quoted,
+        _ => Style::Default,
+    });
+    if trailing_line {
+        body.push('\n');
     }
     Ok(body)
 }

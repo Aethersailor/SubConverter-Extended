@@ -6,7 +6,7 @@ param(
 )
 $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $PSScriptRoot
-$OutputDirectory = [IO.Path]::GetFullPath($OutputDirectory)
+$OutputDirectory = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDirectory)
 $names = @('SCE_VERSION','SCE_BUILD_ID','SCE_BUILD_DATE','PCRE2_SYS_STATIC')
 $before = @{}
 foreach ($name in $names) {

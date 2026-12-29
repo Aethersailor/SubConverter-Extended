@@ -100,7 +100,7 @@ func DecodeMrsRulesetWithBudget(data *C.char, size C.size_t, ipcidr C.int, textL
 	if data == nil || uint64(size) > uint64(^uint(0)>>1) {
 		return C.MRS_INVALID
 	}
-	// The C++ owner keeps this binary buffer alive for the synchronous call.
+	// The Rust owner keeps this binary buffer alive for the synchronous call.
 	input := unsafe.Slice((*byte)(unsafe.Pointer(data)), int(size))
 	text, err := decodeMrsRulesetWithBudget(input, ipcidr != 0, uint64(textLimit), uint64(decodeLimit))
 	if err == errMrsOutputLimit {
@@ -117,7 +117,7 @@ func DecodeMrsRulesetWithBudget(data *C.char, size C.size_t, ipcidr C.int, textL
 	return C.MRS_OK
 }
 
-// FreeString frees memory allocated by Go (must be called from C++ after using the result)
+// FreeString releases a bridge allocation once the caller has consumed it.
 //
 //export FreeString
 func FreeString(s *C.char) {

@@ -389,6 +389,7 @@ pub(crate) fn render(
     groups: &[Group],
     lines: &[String],
     opt: &Options,
+    unsupported: &mut std::collections::BTreeMap<String, usize>,
 ) -> Result<String, String> {
     let list = q.yes("list");
     let mut config = if list {
@@ -420,6 +421,7 @@ pub(crate) fn render(
         let name = prepare_name(n.name(), &used, false);
         let x = Proxy::new(&n.data, &name, q);
         let Some(proxy) = outbound(&x, opt, q.flag("udp")) else {
+            *unsupported.entry(x.kind.to_owned()).or_default() += 1;
             continue;
         };
         if opt.wireguard_endpoint && x.kind == "wireguard" {

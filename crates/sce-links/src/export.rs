@@ -12,8 +12,22 @@ pub fn export_with_options(
     nodes: &[Value],
     options: &ExportOptions,
 ) -> Result<String, String> {
+    export_counted(target, nodes, options, &mut Default::default())
+}
+
+pub fn export_counted(
+    target: &str,
+    nodes: &[Value],
+    options: &ExportOptions,
+    unsupported: &mut std::collections::BTreeMap<String, usize>,
+) -> Result<String, String> {
     match target {
-        "sssub" | "ssd" => return documents(target, nodes, options),
+        "sssub" | "ssd" => {
+            for n in nodes.iter().filter(|n| !as_ss(n)) {
+                *unsupported.entry(n.s("type").to_string()).or_default() += 1;
+            }
+            return documents(target, nodes, options);
+        }
         "ss" | "ssr" | "v2ray" | "trojan" | "vless" | "hysteria2" | "mixed" | "shadowrocket"
         | "v2rayn" | "v2rayng" => {}
         _ => return Err("Unsupported link target".into()),
@@ -32,7 +46,13 @@ pub fn export_with_options(
     for n in nodes {
         let line = if matches!(target, "v2rayn" | "v2rayng") {
             profile::links(n, target == "v2rayng", options)
-        } else if n.s("type") == "mieru" {
+        } else if n.s("type") == "mieru" && target == "shadowrocket" {
+            if n["_sce"]["source-id"]
+                .as_u64()
+                .is_some_and(|key| !groups.contains_key(&key))
+            {
+                continue;
+            }
             n["_sce"]["source-id"]
                 .as_u64()
                 .and_then(|id| groups.remove(&id))
@@ -49,6 +69,8 @@ pub fn export_with_options(
             )?;
             out.push_str(&line);
             out.push('\n');
+        } else {
+            *unsupported.entry(n.s("type").to_string()).or_default() += 1;
         }
     }
     if options.list {

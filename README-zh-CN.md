@@ -214,6 +214,8 @@ proxy_direct:false,https://example.com/sub
 
 ## 🚀 快速开始
 
+`rust` 开发分支使用 Cargo 构建服务和便携更新器，继续使用 Mihomo Go 模块。[源码构建说明](BUILDING.md)包含工具链要求、本地示例和打包方法。下方正式版入口仍按原发布周期更新。
+
 先按下方 Docker 示例启动服务，或参考[原生部署](https://github.com/Aethersailor/SubConverter-Extended/wiki/Native-Deployment)。在自己的实例上打开 `/version` 确认版本，再按[快速开始](https://github.com/Aethersailor/SubConverter-Extended/wiki/Getting-Started)生成第一份配置。
 
 > [!WARNING]

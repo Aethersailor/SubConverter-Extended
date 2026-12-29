@@ -14,7 +14,7 @@ mod xray;
 
 use serde_json::Value;
 
-pub use export::export_with_options;
+pub use export::{export_counted, export_with_options};
 pub use parse::{parse_subscription, parse_with_target};
 
 #[derive(Default, Clone)]

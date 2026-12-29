@@ -41,15 +41,34 @@ fn scalar(value: &str, flow: bool, force: bool) -> String {
         || value.ends_with(':')
         || value.contains(": ")
         || value.contains('#')
-        || value
-            .chars()
-            .any(|c| c.is_control() || matches!(c, '\u{85}' | '\u{2028}' | '\u{2029}' | '\u{feff}'))
-        || (flow && value.contains([',', '[', ']', '{', '}']))
+        || value.chars().any(|c| c.is_control() || needs_escape(c))
+        || (flow && (value.starts_with('?') || value.contains([',', '[', ']', '{', '}'])))
         || ambiguous(value)
     {
-        return serde_json::to_string(value).expect("strings serialize");
+        // JSON leaves C1 controls and Unicode line separators unescaped.
+        // YAML readers may reject them or treat them as physical line breaks.
+        let encoded = serde_json::to_string(value).expect("strings serialize");
+        if encoded.chars().any(needs_escape) {
+            let mut escaped = String::with_capacity(encoded.len());
+            for c in encoded.chars() {
+                if needs_escape(c) {
+                    let _ = write!(escaped, "\\u{:04X}", c as u32);
+                } else {
+                    escaped.push(c);
+                }
+            }
+            return escaped;
+        }
+        return encoded;
     }
     value.to_owned()
+}
+
+fn needs_escape(c: char) -> bool {
+    matches!(
+        c,
+        '\u{7f}'..='\u{9f}' | '\u{2028}' | '\u{2029}' | '\u{feff}' | '\u{fffe}' | '\u{ffff}'
+    )
 }
 
 fn inline(out: &mut String, v: &Value, flow: bool, short_id: bool) {
@@ -96,7 +115,24 @@ fn indent(out: &mut String, depth: usize) {
     out.extend(std::iter::repeat_n(' ', depth));
 }
 
-fn block(out: &mut String, v: &Value, depth: usize, flow_keys: &[&str], flow_items: bool) {
+#[derive(Clone, Copy, PartialEq)]
+pub enum Style {
+    Default,
+    Block,
+    Flow,
+    FlowItems,
+    Quoted,
+    StringTag,
+}
+
+fn block<'a>(
+    out: &mut String,
+    v: &'a Value,
+    depth: usize,
+    path: &mut Vec<&'a str>,
+    style: Style,
+    select: &impl Fn(&[&str], &Value) -> Style,
+) {
     match v {
         Value::Object(map) if !map.is_empty() => {
             for (i, (key, item)) in map.iter().enumerate() {
@@ -105,19 +141,23 @@ fn block(out: &mut String, v: &Value, depth: usize, flow_keys: &[&str], flow_ite
                 }
                 out.push_str(&scalar(key, false, false));
                 out.push(':');
-                if collection(item) {
+                path.push(key);
+                let field_style = select(path, item);
+                if (collection(item) && field_style != Style::Flow)
+                    || (field_style == Style::Block && (item.is_array() || item.is_object()))
+                {
                     indent(out, depth + 2);
-                    block(
-                        out,
-                        item,
-                        depth + 2,
-                        flow_keys,
-                        depth == 0 && flow_keys.contains(&key.as_str()),
-                    );
+                    block(out, item, depth + 2, path, field_style, select);
                 } else {
                     out.push(' ');
-                    inline(out, item, false, key == "short-id");
+                    inline(
+                        out,
+                        item,
+                        false,
+                        key == "short-id" || field_style == Style::Quoted,
+                    );
                 }
+                path.pop();
             }
         }
         Value::Array(items) if !items.is_empty() => {
@@ -126,10 +166,13 @@ fn block(out: &mut String, v: &Value, depth: usize, flow_keys: &[&str], flow_ite
                     indent(out, depth)
                 }
                 out.push_str("- ");
-                if flow_items {
-                    inline(out, item, true, false)
+                if style == Style::FlowItems {
+                    inline(out, item, true, false);
+                } else if style == Style::StringTag && item.is_string() {
+                    out.push_str("!<tag:yaml.org,2002:str> ");
+                    inline(out, item, false, false);
                 } else {
-                    block(out, item, depth + 2, flow_keys, false)
+                    block(out, item, depth + 2, path, Style::Default, select);
                 }
             }
         }
@@ -138,7 +181,15 @@ fn block(out: &mut String, v: &Value, depth: usize, flow_keys: &[&str], flow_ite
 }
 
 pub fn emit(root: &Value, flow_keys: &[&str]) -> String {
+    emit_styled(root, |path, _| match path {
+        [key] if flow_keys.contains(key) => Style::FlowItems,
+        _ => Style::Default,
+    })
+}
+
+/// Select presentation by mapping path, without rewriting serialized text.
+pub fn emit_styled(root: &Value, select: impl Fn(&[&str], &Value) -> Style) -> String {
     let mut out = String::new();
-    block(&mut out, root, 0, flow_keys, false);
+    block(&mut out, root, 0, &mut Vec::new(), Style::Default, &select);
     out
 }

@@ -12,7 +12,7 @@ while IFS= read -r arg; do
   [ -n "$arg" ] && args+=(--build-arg "$arg")
 done <<< "$build_args"
 rm -rf "$runtime"
-docker buildx build --file Dockerfile --platform linux/amd64 \
+docker buildx build --file docker/Dockerfile.openwrt-rust --platform linux/amd64 \
   --target openwrt-export --output "type=local,dest=$runtime" \
   --build-arg "OPENWRT_ARCH=$arch" "${args[@]}" .
 

@@ -7,7 +7,7 @@ SubConverter-Extended 便携版更新说明
 • 已使用 v1.16.2 版本目录的安装继续用原来的启动和更新命令。
 • 从平铺版本（含 v1.16.1）迁移时，先备份自定义文件并停止服务。将新便携包解压到独立目录，保留原安装目录。在包含目标版本的新稳定版已经发布后，从新目录运行下面的命令。它会查询最新稳定版并下载匹配的发行包。
 
-  ./subconverter-update apply --root "/opt/SubConverter-Extended"
+  ./update.sh apply --root "/opt/SubConverter-Extended"
 
 只允许接管已识别的官方启动脚本。发现自定义启动器、未完成的旧事务或身份不一致时，保留原文件并检查报错。旧平铺更新器会在运行新程序前复制部分用户文件，可能遗漏自定义资源或拒绝大文件。不要删除统计文件来规避错误，也不要把新包直接覆盖到旧目录。
 
@@ -38,4 +38,4 @@ SubConverter-Extended 便携版更新说明
 
 恢复
 
-常规切换被中断时，重新启动前先执行 ./update.sh status 核对当前选择。首次接管中断时可使用 ./update.sh recover。若旧启动脚本仍在，请从新包目录执行 ./subconverter-update recover --root "/opt/SubConverter-Extended"。不要手动删除 active.json、switch.json、versions、original-launchers 或其他事务文件。如果尚有旧版 pending.json 或 adoption.json，请先用对应的旧版恢复工具完成恢复。
+常规切换被中断时，重新启动前先执行 ./update.sh status 核对当前选择。首次接管中断时可使用 ./update.sh recover。若旧启动脚本仍在，请从新包目录执行 ./update.sh recover --root "/opt/SubConverter-Extended"。不要手动删除 active.json、switch.json、versions、original-launchers 或其他事务文件。如果尚有旧版 pending.json 或 adoption.json，请先用对应的旧版恢复工具完成恢复。

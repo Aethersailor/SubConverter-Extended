@@ -49,7 +49,7 @@ def stage_compat_runtime(package: Path) -> None:
             shutil.copy2(entry, runtime)
     stage_base(runtime / "base", portable=True)
     root = Path(__file__).resolve().parents[2]
-    shutil.copyfile(root / "bridge/cmd/portable-updater/base-v1.16.1.json", runtime / "BASE-V1.16.1.json")
+    shutil.copyfile(root / "crates/sce-update/base-v1.16.1.json", runtime / "BASE-V1.16.1.json")
     (runtime / "PORTABLE-LAYOUT").write_bytes(b"1\n")
 
 

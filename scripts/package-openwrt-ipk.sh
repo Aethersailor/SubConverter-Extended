@@ -38,7 +38,7 @@ from pathlib import Path
 import sys
 
 root = Path(sys.argv[1])
-inventory = json.loads((root / "bridge/cmd/portable-updater/base-v1.16.1.json").read_text())
+inventory = json.loads((root / "crates/sce-update/base-v1.16.1.json").read_text())
 lines = [f"{digest} {path}" for path, digest in inventory.items()
          if path.startswith(("base/", "snippets/"))]
 template = (root / "openwrt/preserve-resources.sh").read_text()

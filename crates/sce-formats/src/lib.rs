@@ -72,6 +72,31 @@ pub fn export_with_options(
     rules: &[String],
     options: &Options,
 ) -> Result<String, String> {
+    export_counted(
+        target,
+        q,
+        base,
+        nodes,
+        providers,
+        groups,
+        rules,
+        options,
+        &mut Default::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn export_counted(
+    target: Target,
+    q: &Query,
+    base: &str,
+    nodes: &[Node],
+    providers: &[Provider],
+    groups: &[String],
+    rules: &[String],
+    options: &Options,
+    unsupported: &mut std::collections::BTreeMap<String, usize>,
+) -> Result<String, String> {
     let list = q.yes("list") && target.name != "mellow";
     let groups: Vec<_> = groups
         .iter()
@@ -82,7 +107,7 @@ pub fn export_with_options(
         })
         .collect();
     if target.name == "singbox" {
-        return singbox::render(q, base, nodes, &groups, rules, options);
+        return singbox::render(q, base, nodes, &groups, rules, options, unsupported);
     }
     let (section, policy) = match target.name {
         "quan" => ("SERVER", "POLICY"),
@@ -121,6 +146,7 @@ pub fn export_with_options(
                 && target.name == "surge"
                 && (raw.starts_with(['#', ';']) || raw.contains('"')))
         {
+            *unsupported.entry(n.data.s("type").to_owned()).or_default() += 1;
             continue;
         }
         let name = prepare_name(raw, &used, true);
@@ -133,6 +159,7 @@ pub fn export_with_options(
             _ => surge::policy(&proxy, target, options, &mut ini, &mut local_port),
         };
         let Some(line) = result.filter(|s| !s.contains(['\r', '\n', '\0'])) else {
+            *unsupported.entry(n.data.s("type").to_owned()).or_default() += 1;
             continue;
         };
         ini.line(section, line);

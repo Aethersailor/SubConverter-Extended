@@ -46,7 +46,11 @@ fn normalized(v: &str) -> String {
         .to_ascii_lowercase()
 }
 
-pub fn apply(root: &mut Map<String, Value>, items: &[Reference]) -> Result<(), String> {
+pub fn apply(
+    root: &mut Map<String, Value>,
+    items: &[Reference],
+    stash: bool,
+) -> Result<(), String> {
     if items.is_empty() {
         return Ok(());
     }
@@ -66,6 +70,21 @@ pub fn apply(root: &mut Map<String, Value>, items: &[Reference]) -> Result<(), S
             "text" => "txt",
             _ => "yaml",
         };
+        if stash {
+            let path = format!("./rules/{}.{ext}", pr.name);
+            if !used.insert(normalized(&path))
+                || map.keys().any(|v| v.eq_ignore_ascii_case(&pr.name))
+            {
+                return Err("conflicting Stash rule-provider name or path".into());
+            }
+            let mut value =
+                json!({"behavior":pr.behavior,"format":pr.format,"url":pr.url,"path":path});
+            if pr.interval > 0 {
+                value["interval"] = json!(pr.interval)
+            }
+            map.insert(pr.name.clone(), value);
+            continue;
+        }
         let mut num = 1;
         let path = loop {
             let suffix = if num == 1 {
@@ -111,7 +130,7 @@ pub fn plan(
     entry: &str,
     ctx: FetchContext,
 ) -> Result<bool, &'static str> {
-    if p.q.yes("expand") || entry.starts_with("[]") {
+    if (p.q.yes("expand") && p.target.name != "stash") || entry.starts_with("[]") {
         return Ok(false);
     }
     let (typed, options) = entry.split_once(',').unwrap_or((entry, ""));
@@ -119,10 +138,73 @@ pub fn plan(
     let interval = options
         .next()
         .and_then(|s| s.trim().parse::<u32>().ok())
-        .unwrap_or_default();
-    let mut no_resolve = options.any(|v| v == "no-resolve");
+        .unwrap_or(86400);
+    let mut no_resolve = options.clone().any(|v| v == "no-resolve");
     let (addr, native) = source(typed);
     let remote = addr.starts_with("https://") || addr.starts_with("http://");
+    if p.target.name == "stash"
+        && remote
+        && let Some(behavior) = native
+    {
+        let leaf = addr
+            .split(['?', '#'])
+            .next()
+            .unwrap_or_default()
+            .rsplit('/')
+            .next()
+            .unwrap_or_default();
+        let (stem, extension) = leaf.rsplit_once('.').unwrap_or((leaf, ""));
+        let option = options.find_map(|v| v.strip_prefix("format="));
+        let format = match option.unwrap_or(extension).to_ascii_lowercase().as_str() {
+            "mrs" if behavior != "classical" => "mrs",
+            "yaml" | "yml" => "yaml",
+            "text" if option.is_some() => "text",
+            _ => return Err("unsupported Stash rule-provider format"),
+        };
+        let mut safe = String::new();
+        for c in stem.chars() {
+            if safe.len() == 48 {
+                break;
+            }
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                safe.push(c)
+            } else if !safe.is_empty() && !safe.ends_with('_') {
+                safe.push('_')
+            }
+        }
+        let safe = safe.trim_end_matches('_');
+        let safe = if safe.is_empty() {
+            "SubConverter_Rule"
+        } else {
+            safe
+        };
+        let mut name = safe.to_string();
+        let mut suffix = 2;
+        while out
+            .references
+            .iter()
+            .any(|v| v.name.eq_ignore_ascii_case(&name))
+        {
+            name = format!("{safe}_{suffix}");
+            suffix += 1;
+        }
+        let tail = if no_resolve && behavior == "ipcidr" {
+            ",no-resolve"
+        } else {
+            ""
+        };
+        out.generated.push(format!("RULE-SET,{name},{group}{tail}"));
+        out.references.push(Reference {
+            name,
+            stem: safe.to_owned(),
+            url: addr.to_owned(),
+            behavior,
+            format,
+            interval,
+            fingerprint: 0,
+        });
+        return Ok(true);
+    }
     if !p.target.mihomo() {
         if remote
             && native.is_none()
@@ -273,12 +355,27 @@ pub fn script(rules: &[String]) -> String {
         let group = fields.next().unwrap_or_default();
         match key {
             "RULE-SET" => {
+                let kind = if value.ends_with(" (Domain)") {
+                    " DOMAIN"
+                } else if value.ends_with(" (IP-CIDR)") {
+                    " IP"
+                } else {
+                    ""
+                };
+                let label = group
+                    .replace('\\', "\\\\")
+                    .replace('\'', "\\'")
+                    .replace('\n', "\\n")
+                    .replace('\r', "\\r");
                 let _ = writeln!(
                     text,
-                    "  if ctx.rule_providers[{}].match(md):\n    return {}",
+                    "\n  if ctx.rule_providers[{}].match(md):\n    ctx.log('[Script] matched {label}{kind} rule')\n    return {}",
                     json!(value),
                     json!(group)
                 );
+                if !kind.is_empty() {
+                    text.push_str("\n\n");
+                }
             }
             "DOMAIN-KEYWORD" => {
                 let _ = writeln!(
@@ -293,6 +390,7 @@ pub fn script(rules: &[String]) -> String {
             _ => {}
         }
     }
+    text.push_str("\n\n\n");
     if !geo.is_empty() {
         text.push_str("  ip = md[\"dst_ip\"]\n  if ip == \"\":\n    ip = ctx.resolve_ip(host)\n");
         for (cc, g) in geo {

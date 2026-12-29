@@ -203,7 +203,7 @@ impl Source {
     pub fn remote(&self) -> bool {
         !self.node && self.is_http()
     }
-    pub fn provider_name(&self) -> String {
+    pub fn explicit_provider_name(&self) -> Option<String> {
         let mut safe = String::new();
         for c in self.provider.trim().chars() {
             if safe.len() + c.len_utf8() > 64 {
@@ -231,18 +231,23 @@ impl Source {
                 [b'C', b'O', b'M', b'1'..=b'9'] | [b'L', b'P', b'T', b'1'..=b'9']
             )
         {
-            return safe.to_owned();
+            return Some(safe.to_owned());
         }
-        format!(
-            "Provider_{}",
-            &format!(
-                "{:X}",
-                md5::compute(if self.decoded {
-                    self.link.clone()
-                } else {
-                    decode(&self.link.replace('+', " "))
-                })
-            )[..6]
-        )
+        None
+    }
+    pub fn provider_name(&self) -> String {
+        self.explicit_provider_name().unwrap_or_else(|| {
+            format!(
+                "Provider_{}",
+                &format!(
+                    "{:X}",
+                    md5::compute(if self.decoded {
+                        self.link.clone()
+                    } else {
+                        decode(&self.link.replace('+', " "))
+                    })
+                )[..6]
+            )
+        })
     }
 }
