@@ -273,13 +273,13 @@ advanced:
   log_level: info
   # 是否强制输出详细调试信息；true 会覆盖 log_level 并使用 verbose 级别，可能包含敏感配置细节。
   print_debug_info: false
-  # 资源控制模式：默认 Beast 后端下，compat 使用同步有界转换路径，adaptive 和 force_max 使用协作式异步路径；显式 httplib 后端始终使用同步兼容路径。force_max 按 CPU、内存、PID 和文件描述符边界派生预算；工作集、下载、缓存与脚本按实际增长共享内存额度，不在启动时分配全部物理内存。边界探测不完整或启动预算无效时拒绝启动，未知值也会拒绝启动。
+  # 资源模式。compat 适合个人与低配置设备，adaptive 根据负载动态调整，force_max 适合独占服务器的公共服务。force_max 不设应用层资源配额，系统限制及单次请求的显式校验仍生效。
   resource_control: compat
   # 已弃用的诊断兼容项。新部署应留空；是否填写或匹配均不会改变 force_max 容量。
   force_max_curve_fingerprint: ""
-  # 普通模式的 HTTP 等待队列上限；force_max 会忽略此静态值，按可用内存和文件描述符上限计算。
+  # 普通模式的 HTTP 等待队列上限。force_max 忽略此设置。
   max_pending_connections: 10240
-  # HTTP 工作线程数，最小为 1，可用 SUBCONVERTER_MAX_CONCURRENT_THREADS 覆盖。force_max 按资源预算自动设置。
+  # HTTP 工作线程数，最小为 1，可用 SUBCONVERTER_MAX_CONCURRENT_THREADS 覆盖。force_max 由运行时调度，忽略此设置。
   max_concurrent_threads: 16
   # 整个 HTTP 请求的绝对截止时间，单位毫秒；所有资源模式使用同一有限截止时间。SUBCONVERTER_REQUEST_DEADLINE_MS 可覆盖，允许范围 100～300000。
   request_deadline_ms: 15000
@@ -287,7 +287,7 @@ advanced:
   max_allowed_rulesets: 256
   # 转换时允许生成的规则数量上限；0 表示不限制。
   max_allowed_rules: 0
-  # 单次远程下载允许的字节数上限；0 表示不设置静态上限。force_max 仍会按硬件内存账本派生安全上限。过大值会增加内存与带宽风险。
+  # 单次远程下载允许的字节数上限；0 表示不设置静态上限。force_max 不会另外按硬件容量缩小该值。过大值会增加内存与带宽风险。
   max_allowed_download_size: 0
   # 是否启用订阅、配置和规则集的磁盘缓存；关闭后下列三个 TTL 都按 0 处理。
   # 写入时自动清理下载缓存，上限取 256 MiB 与缓存所在文件系统容量的 1/8 中的较小值。允许失败时使用旧缓存的条目优先保留到容量不足时。

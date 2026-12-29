@@ -26,8 +26,9 @@ impl Mode {
     }
 }
 
-#[derive(Debug, Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Copy, Default, Serialize)]
 pub(crate) struct Limits {
+    pub unrestricted: bool,
     pub cpu: u64,
     pub workers: u64,
     pub accepted_connections: u64,
@@ -40,22 +41,13 @@ pub(crate) struct Limits {
 }
 
 impl Limits {
-    fn full(mode: Mode, s: &Settings, e: &Envelope, budget: Option<Budget>) -> Self {
-        if let Some(b) = budget {
+    fn full(mode: Mode, s: &Settings, e: &Envelope) -> Self {
+        if mode == Mode::ForceMax {
+            // Zero means unset in diagnostics. Admission bypasses every
+            // quota instead of turning sentinel values into allocations.
             return Self {
-                cpu: b.compute_workers,
-                workers: b.blocking_workers,
-                accepted_connections: b.accepted_connections,
-                active: b.active_owners.min(b.active_flows),
-                queued: b
-                    .owner_queue_entries
-                    .min(b.flow_queue_entries)
-                    .min(b.transport_queue_entries)
-                    .min(b.blocking_io_queue_entries),
-                outbound: b.outbound_active,
-                admission_bytes: b.shared_memory_bytes,
-                retained_bytes: b.shared_memory_bytes,
-                shared_bytes: b.shared_memory_bytes,
+                unrestricted: true,
+                ..Self::default()
             };
         }
         let compat = mode == Mode::Compat;
@@ -77,6 +69,7 @@ impl Limits {
             workers = workers.min(e.pids_max.saturating_sub(e.pids_current) / 3);
         }
         Self {
+            unrestricted: false,
             cpu,
             workers: workers.max(cpu),
             active: pending,
@@ -88,35 +81,11 @@ impl Limits {
             shared_bytes: u64::MAX,
         }
     }
-
-    fn guard(self, observed: Option<Budget>) -> Self {
-        let halve = |v: u64| (v / 2).max(1);
-        let mut reduced = Self {
-            cpu: halve(self.cpu),
-            workers: halve(self.workers),
-            active: halve(self.active),
-            outbound: halve(self.outbound),
-            admission_bytes: halve(self.admission_bytes),
-            retained_bytes: halve(self.retained_bytes),
-            ..self
-        };
-        if let Some(b) = observed {
-            reduced.cpu = reduced.cpu.min(b.compute_workers);
-            reduced.workers = reduced.workers.min(b.blocking_workers);
-            reduced.active = reduced.active.min(b.active_owners);
-            reduced.outbound = reduced.outbound.min(b.outbound_active);
-            reduced.admission_bytes = reduced.admission_bytes.min(b.shared_memory_bytes);
-            reduced.retained_bytes = reduced.retained_bytes.min(b.shared_memory_bytes);
-            reduced.accepted_connections = reduced.accepted_connections.min(b.accepted_connections);
-        }
-        reduced
-    }
 }
 
 pub(crate) struct State {
     pub limits: Limits,
     pub usage: Usage,
-    pub guarded: bool,
     current: Envelope,
     reason: &'static str,
     phase: &'static str,
@@ -126,8 +95,6 @@ pub(crate) struct State {
     previous_accepted: u64,
     stable: u32,
     idle: u32,
-    activations: u64,
-    recoveries: u64,
     monitoring: bool,
 }
 
@@ -140,7 +107,6 @@ pub(crate) struct Inner {
     full: Limits,
     fingerprint: String,
     pin_matched: bool,
-    derived: bool,
     download: usize,
     state: Mutex<State>,
 }
@@ -160,18 +126,6 @@ impl Drop for Monitor {
     }
 }
 
-fn download(s: &mut Settings, budget: Option<Budget>) -> Result<bool, String> {
-    let Some(b) = budget else { return Ok(false) };
-    if s.max_allowed_download_size > b.download_limit() {
-        return Err("maximum download size exceeds force_max capacity".into());
-    }
-    let derived = s.max_allowed_download_size == 0;
-    if derived {
-        s.max_allowed_download_size = b.download_limit()
-    }
-    Ok(derived)
-}
-
 impl Controller {
     pub fn new(s: &mut Settings) -> Result<Self, String> {
         Self::with_envelope(s, probe())
@@ -184,19 +138,12 @@ impl Controller {
             "force_max" => Mode::ForceMax,
             _ => return Err("invalid advanced.resource_control".into()),
         };
-        let budget = if mode == Mode::ForceMax {
-            if !e.complete {
-                return Err("force_max resource envelope is incomplete; restart under a fully observable CPU, memory, PID, and file-limit scope".into());
-            }
-            Some(
-                Budget::calculate(&e)
-                    .map_err(|msg| format!("force_max budget is invalid: {msg}"))?,
-            )
-        } else {
-            None
-        };
-        let derived = download(s, budget)?;
-        let full = Limits::full(mode, s, &e, budget);
+        // Preserve the old hardware estimate for dashboard consumers only.
+        // Missing cgroup information must not prevent a dedicated server starting.
+        let budget = (mode == Mode::ForceMax)
+            .then(|| Budget::calculate(&e).ok())
+            .flatten();
+        let full = Limits::full(mode, s, &e);
         let mut limits = full;
         let (phase, reason) = match mode {
             Mode::Compat => ("compat", "compat"),
@@ -204,7 +151,7 @@ impl Controller {
                 limits.cpu = (limits.cpu / 2).max(1);
                 ("observe_only", "shadow_controller")
             }
-            Mode::ForceMax => ("max_ready_static", "hardware_limits"),
+            Mode::ForceMax => ("unrestricted", "dedicated_server"),
         };
         let fingerprint = e.fingerprint();
         let pin = &s.force_max_curve_fingerprint;
@@ -225,12 +172,10 @@ impl Controller {
             full,
             pin_matched: pin.is_empty() || (e.complete && *pin == fingerprint),
             fingerprint,
-            derived,
             download: s.max_allowed_download_size,
             state: Mutex::new(State {
                 limits,
                 usage: Usage::default(),
-                guarded: false,
                 current: e,
                 phase,
                 reason,
@@ -240,8 +185,6 @@ impl Controller {
                 previous_accepted: 0,
                 stable: 0,
                 idle: 0,
-                activations: 0,
-                recoveries: 0,
                 monitoring: false,
             }),
         })))
@@ -251,23 +194,12 @@ impl Controller {
         self.0.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Reload keeps the startup budget, including after temporary pressure.
-    pub fn validate_download(&self, s: &mut Settings) -> Result<(), String> {
-        download(s, self.0.budget).map(|_| ())
-    }
-
     pub fn worker_threads(&self) -> usize {
-        self.0
-            .budget
-            .map_or_else(|| self.0.full.cpu.min(8), |b| b.io_runners) as usize
+        self.0.full.cpu.min(8) as usize
     }
 
     pub fn blocking_threads(&self) -> usize {
         self.0.full.workers.min(self.0.full.active) as usize
-    }
-
-    pub fn cache_growth_frozen(&self) -> bool {
-        self.state().guarded
     }
 
     pub fn monitor(&self) -> io::Result<Monitor> {
@@ -283,22 +215,12 @@ impl Controller {
         }
         let (tx, rx) = mpsc::channel();
         let rt = self.clone();
-        let interval = Duration::from_millis(if self.0.mode == Mode::ForceMax {
-            100
-        } else {
-            1000
-        });
+        let interval = Duration::from_secs(1);
         let task = thread::Builder::new()
             .name("sce-resource".into())
             .spawn(move || {
                 while let Err(mpsc::RecvTimeoutError::Timeout) = rx.recv_timeout(interval) {
-                    // Limit new charges to headroom measured after existing
-                    // reservations. Do not count growth during this probe twice.
-                    let before = {
-                        let s = rt.state();
-                        (s.usage.total_bytes, s.usage.released_bytes)
-                    };
-                    rt.sample(probe(), before);
+                    rt.sample(probe());
                 }
                 rt.state().monitoring = false;
             })?;
@@ -306,7 +228,7 @@ impl Controller {
         Ok(Monitor(Some((tx, task))))
     }
 
-    fn sample(&self, e: Envelope, before: (u64, u64)) {
+    fn sample(&self, e: Envelope) {
         let mut s = self.state();
         let full = self.0.full;
         let used = e.memory_current_bytes;
@@ -319,21 +241,7 @@ impl Controller {
         };
         let valid =
             used != 0 && boundary != 0 && (!e.memory_events_supported || e.events.is_some());
-        if let Some(b) = self.0.budget {
-            let danger = event
-                .or_else(|| pressure.then_some("memory_near_hard_boundary"))
-                .or_else(|| e.shrink(&self.0.initial, &b, s.usage.fetches));
-            s.guard(danger, valid && e.complete);
-            s.limits = if s.guarded {
-                full.guard(Budget::calculate(&e).ok())
-            } else {
-                full
-            };
-            let available = e.headroom().saturating_sub(b.reserved_memory_bytes);
-            let released = s.usage.released_bytes.wrapping_sub(before.1);
-            let existing = before.0.saturating_sub(released);
-            s.limits.shared_bytes = full.shared_bytes.min(existing.saturating_add(available));
-        } else {
+        if self.0.mode == Mode::Adaptive {
             let active = s.usage.active > 0
                 || !s.usage.queue.is_empty()
                 || s.usage.accepted != s.previous_accepted;
@@ -365,14 +273,14 @@ impl Controller {
         json!({
             "mode": i.mode.name(), "effective_mode": i.mode.name(), "source": i.source,
             "hardware_fingerprint": i.fingerprint, "hardware_pin_matched": i.pin_matched,
-            "hardware_detected": i.initial.complete, "startup_budget_applied": i.budget.is_some(),
+            "hardware_detected": i.initial.complete, "startup_budget_applied": false,
             "formula_revision": FORMULA_REVISION, "calculated_force_max_budget":i.budget,
             "sample_count":s.samples,"sample_age_ms":s.sampled_at.elapsed().as_millis() as u64,
             "controller_state":s.phase,"controller_reason":s.reason,
-            "pressure_guarded":s.guarded, "pressure_guard_activations":s.activations,
-            "pressure_guard_recoveries":s.recoveries,
-            "pressure_guard_repeated_activations":s.activations.saturating_sub(1),
-            "freeze_cache_growth":s.guarded, "pressure_fallback":s.guarded || s.phase=="pressure_guarded",
+            "pressure_guarded":false, "pressure_guard_activations":0,
+            "pressure_guard_recoveries":0,
+            "pressure_guard_repeated_activations":0,
+            "freeze_cache_growth":false, "pressure_fallback":s.phase=="pressure_guarded",
             "max_cpu_permits": i.full.cpu, "suggested_cpu_permits":s.limits.cpu,
             "suggested_active_flows":s.limits.active, "suggested_outbound_connections":s.limits.outbound,
             "envelope":s.current, "limits":s.limits, "usage":s.usage, "queued_entries":s.usage.queue.len(),
@@ -406,20 +314,24 @@ impl Controller {
             limit.cpu,
             e.complete,
             i.pin_matched,
-            i.budget.is_some(),
+            false,
             i.fingerprint,
             limit.active,
             limit.admission_bytes,
-            b.map_or(0, |v| v.inbound_connections),
-            b.map_or(0, |v| v.accepted_connections),
+            if limit.unrestricted {
+                0
+            } else {
+                b.map_or(0, |v| v.inbound_connections)
+            },
+            limit.accepted_connections,
             if i.mode == Mode::Compat {
                 0
             } else {
                 limit.retained_bytes
             },
             i.download,
-            if i.derived {
-                "hardware_budget"
+            if i.download == 0 {
+                "unlimited"
             } else {
                 "configured"
             },
@@ -467,36 +379,6 @@ impl State {
             };
         }
     }
-
-    fn guard(&mut self, danger: Option<&'static str>, valid: bool) {
-        if let Some(reason) = danger {
-            if self.phase != "pressure_guarded" {
-                self.activations += 1
-            }
-            self.stable = 0;
-            self.guarded = true;
-            self.phase = "pressure_guarded";
-            self.reason = reason;
-        } else if self.guarded && valid && self.stable < 2 {
-            self.stable += 1;
-            self.phase = "recovery_confirm";
-            self.reason = "hard_pressure_clear_confirm";
-        } else {
-            self.reason = if !valid {
-                "telemetry_unavailable_full"
-            } else if self.guarded {
-                "hard_pressure_recovered"
-            } else {
-                "hardware_limit"
-            };
-            if self.guarded {
-                self.recoveries += 1
-            }
-            self.guarded = false;
-            self.phase = "max_ready";
-            self.stable = 0;
-        }
-    }
 }
 
 impl Events {
@@ -514,33 +396,5 @@ impl Events {
         } else {
             None
         }
-    }
-}
-
-impl Envelope {
-    fn shrink(&self, initial: &Self, b: &Budget, fetches: u64) -> Option<&'static str> {
-        let boundary = self.memory_boundary();
-        if boundary != 0 && boundary < initial.memory_boundary() {
-            return Some("memory_limit_shrink");
-        }
-        if self.nofile_soft != 0 {
-            if self.nofile_soft < initial.nofile_soft {
-                return Some("nofile_limit_shrink");
-            }
-            if self.open_fds >= self.nofile_soft.saturating_sub(b.reserved_fds) {
-                return Some("nofile_headroom_exhausted");
-            }
-        }
-        if self.pids_max != 0 && self.pids_current != 0 {
-            if initial.pids_max != 0 && self.pids_max < initial.pids_max {
-                return Some("pids_limit_shrink");
-            }
-            let active = fetches.min(self.self_threads.saturating_sub(initial.self_threads));
-            let reserve = b.reserved_pids + b.resolver_thread_budget.saturating_sub(active);
-            if self.pids_max.saturating_sub(self.pids_current) < reserve {
-                return Some("pids_headroom_exhausted");
-            }
-        }
-        (self.effective_cpu_millis < initial.effective_cpu_millis).then_some("cpu_limit_shrink")
     }
 }

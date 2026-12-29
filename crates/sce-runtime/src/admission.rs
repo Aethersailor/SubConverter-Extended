@@ -1,6 +1,5 @@
 use crate::{
     Controller,
-    budget::METADATA,
     controller::{Mode, State},
 };
 use serde::Serialize;
@@ -132,8 +131,9 @@ enum Slot {
 
 impl State {
     fn can_start(&self) -> bool {
-        self.usage.active < self.limits.workers.min(self.limits.active)
-            && self.usage.active - self.usage.waiting_io + self.usage.resuming < self.limits.cpu
+        self.limits.unrestricted
+            || self.usage.active < self.limits.workers.min(self.limits.active)
+                && self.usage.active - self.usage.waiting_io + self.usage.resuming < self.limits.cpu
     }
 
     fn reject<T>(&mut self) -> Result<T, Error> {
@@ -142,12 +142,7 @@ impl State {
     }
 
     fn release(&mut self, bytes: u64) {
-        // An estimate may shrink without returning pages to the kernel.
-        // Only a new physical sample can restore that allocation credit.
         self.usage.released_bytes = self.usage.released_bytes.wrapping_add(bytes);
-        if self.limits.shared_bytes != u64::MAX {
-            self.limits.shared_bytes = self.limits.shared_bytes.saturating_sub(bytes);
-        }
     }
 
     fn resize(&mut self, slot: &Slot, old: u64, new: u64) -> Result<(), Error> {
@@ -156,7 +151,7 @@ impl State {
         }
         let u = &mut self.usage;
         let l = self.limits;
-        if new > old {
+        if new > old && !l.unrestricted {
             let delta = new - old;
             if delta > l.shared_bytes.saturating_sub(u.total_bytes) {
                 return self.reject();
@@ -173,7 +168,6 @@ impl State {
                 Slot::Response if delta > l.retained_bytes.saturating_sub(u.retained_bytes) => {
                     return self.reject();
                 }
-                Slot::Cache if self.guarded => return self.reject(),
                 _ => (),
             }
         }
@@ -232,9 +226,10 @@ impl Drop for Permit {
 impl Controller {
     fn acquire(&self, slot: Slot, bytes: u64) -> Result<Permit, Error> {
         let mut s = self.state();
-        if (matches!(slot, Slot::Connection)
-            && s.usage.connections >= s.limits.accepted_connections)
-            || (matches!(slot, Slot::Fetch) && s.usage.fetches >= s.limits.outbound)
+        if !s.limits.unrestricted
+            && ((matches!(slot, Slot::Connection)
+                && s.usage.connections >= s.limits.accepted_connections)
+                || (matches!(slot, Slot::Fetch) && s.usage.fetches >= s.limits.outbound))
         {
             return s.reject();
         }
@@ -252,14 +247,7 @@ impl Controller {
     }
 
     pub fn connection(&self) -> Result<Permit, Error> {
-        self.acquire(
-            Slot::Connection,
-            if self.0.mode == Mode::ForceMax {
-                4096
-            } else {
-                0
-            },
-        )
+        self.acquire(Slot::Connection, 0)
     }
     pub fn retain(&self, bytes: usize) -> Result<Permit, Error> {
         self.acquire(Slot::Response, bytes as u64)
@@ -270,9 +258,9 @@ impl Controller {
 
     fn enqueue(&self, bytes: u64) -> Result<Permit, Error> {
         let mut s = self.state();
-        if s.usage.queue.len() as u64 >= s.limits.queued
-            || (self.0.mode != Mode::ForceMax
-                && s.usage.active + s.usage.queue.len() as u64 >= s.limits.active)
+        if !s.limits.unrestricted
+            && (s.usage.queue.len() as u64 >= s.limits.queued
+                || s.usage.active + s.usage.queue.len() as u64 >= s.limits.active)
         {
             return s.reject();
         }
@@ -299,12 +287,7 @@ impl Controller {
     /// A dropped future returns its queue entry and its bytes automatically.
     pub async fn admit(&self, bytes: usize, cancel: &Cancellation) -> Result<Job, Error> {
         cancel.check()?;
-        let minimum = if self.0.mode == Mode::ForceMax {
-            METADATA
-        } else {
-            1
-        };
-        let bytes = minimum.max(bytes as u64);
+        let bytes = bytes.max(1) as u64;
         let mut permit = self.enqueue(bytes)?;
         if let Slot::Queued(waiter) = &permit.slot {
             loop {
@@ -422,7 +405,9 @@ impl Drop for Waiting {
 /// release its transfer locks before returning to the compute queue.
 pub fn wait_for_io<T>(wait: impl FnOnce() -> T) -> T {
     let rt = CURRENT.with_borrow_mut(|ctx| {
-        let ctx = ctx.as_mut().filter(|ctx| !ctx.waiting)?;
+        let ctx = ctx
+            .as_mut()
+            .filter(|ctx| !ctx.waiting && ctx.rt.0.mode != Mode::ForceMax)?;
         ctx.waiting = true;
         Some(ctx.rt.clone())
     });

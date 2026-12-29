@@ -96,8 +96,7 @@ impl Envelope {
 pub struct Budget {
     pub formula_revision: &'static str,
     pub compute_workers: u64,
-    #[serde(skip)]
-    pub(crate) blocking_workers: u64,
+    pub blocking_workers: u64,
     pub io_runners: u64,
     pub active_flows: u64,
     pub active_owners: u64,

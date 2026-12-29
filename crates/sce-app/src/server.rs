@@ -1,3 +1,4 @@
+use crate::logging::{self, Level};
 use crate::{RuntimeState, convert, pages, rules};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::{
@@ -51,7 +52,13 @@ impl Reply {
             self.headers.insert(HeaderName::from_static(name), v);
         }
     }
-    fn finish(mut self, head: bool, peer: IpAddr, health: bool) -> Response<Full<Bytes>> {
+    fn finish(
+        mut self,
+        head: bool,
+        peer: IpAddr,
+        health: bool,
+        event: RequestEvent,
+    ) -> Response<Full<Bytes>> {
         if self.code >= 400 && !self.headers.contains_key(header::CACHE_CONTROL) {
             self.set("cache-control", "private, no-store");
         }
@@ -60,7 +67,26 @@ impl Reply {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos() as u64;
-        self.set("x-request-id", &format!("{stamp:016x}{serial:016x}"));
+        let id = format!("{stamp:016x}{serial:016x}");
+        self.set("x-request-id", &id);
+        let level = if self.code >= 500 {
+            Level::Error
+        } else {
+            Level::Info
+        };
+        if logging::enabled(level) {
+            logging::write(
+                level,
+                &format!(
+                    "request_id={id} HTTP_RESPONSE_PREPARED method={} path={} status={} duration_ms={} response_bytes={} response_bytes_known=true",
+                    event.method,
+                    event.path,
+                    self.code,
+                    event.start.elapsed().as_millis(),
+                    if head { 0 } else { self.body.len() }
+                ),
+            );
+        }
         self.set("access-control-allow-origin", "*");
         self.set("access-control-expose-headers", "X-Request-ID");
         self.set(
@@ -157,11 +183,11 @@ impl App {
                     let candidate = s.reload_with(crate::fetch::preference_import);
                     let mut current = self.settings.lock().unwrap_or_else(|e| e.into_inner());
                     if Arc::ptr_eq(&current, &s)
-                        && let Ok(mut next) = candidate
-                        && self.controller.validate_download(&mut next).is_ok()
+                        && let Ok(next) = candidate
                         && sce_script::Schedule::validate(&next.tasks)
                         && !sce_runtime::cancelled()
                     {
+                        logging::configure(&next.log_level);
                         *current = Arc::new(next);
                     }
                     s = current.clone();
@@ -202,6 +228,12 @@ impl AsRef<[u8]> for Retained {
     }
 }
 
+struct RequestEvent {
+    start: Instant,
+    method: &'static str,
+    path: &'static str,
+}
+
 async fn request(
     app: Arc<App>,
     peer: IpAddr,
@@ -212,7 +244,27 @@ async fn request(
     let raw = parts.uri.path_and_query().map_or("/", |v| v.as_str());
     let health = (head || parts.method == Method::GET) && raw.split('?').next() == Some("/healthz");
     let limit = app.deadline;
-    let deadline = Instant::now() + limit;
+    // Log only known route names. Neither a subscription URL nor an
+    // arbitrary client-provided method or path belongs in a service log.
+    let event = RequestEvent {
+        start: Instant::now(),
+        method: match parts.method {
+            Method::GET => "GET",
+            Method::HEAD => "HEAD",
+            Method::OPTIONS => "OPTIONS",
+            _ => "<other>",
+        },
+        path: match parts.uri.path() {
+            "/sub" => "/sub",
+            "/version" => "/version",
+            "/getruleset" => "/getruleset",
+            "/healthz" => "/healthz",
+            "/dashboard" => "/dashboard",
+            "/dashboard/data" => "/dashboard/data",
+            _ => "<redacted>",
+        },
+    };
+    let deadline = event.start + limit;
     let job = async move {
         let mut body = Limited::new(body, 100 * 1024 * 1024);
         while let Some(frame) = body.frame().await {
@@ -273,7 +325,7 @@ async fn request(
         };
         let mut reply = if let Some((q, h)) = context {
             app.responses
-                .subscribe(&app.snapshot(), &q, &h, &app.controller, operation)
+                .subscribe(&app.snapshot(), &q, &h, operation)
                 .await
         } else {
             operation.await
@@ -292,7 +344,7 @@ async fn request(
     Ok(timeout(limit, job)
         .await
         .unwrap_or_else(|_| time_limit())
-        .finish(head, peer, health))
+        .finish(head, peer, health, event))
 }
 
 #[cfg(unix)]
@@ -332,7 +384,9 @@ pub async fn serve(
         controller,
         deadline: limit,
     });
-    crate::log(&app.controller.log_line());
+    if logging::enabled(Level::Info) {
+        logging::write(Level::Info, &app.controller.log_line());
+    }
     let (stop_cron, mut cron_shutdown) = watch::channel(false);
     let cron = if std::env::var("SUBCONVERTER_UPDATE_VALIDATION").as_deref() != Ok("1")
         && (!settings.tasks.is_empty() || cfw)
@@ -385,7 +439,7 @@ pub async fn serve(
                     Ok(pair)=>pair,
                     Err(error)=>{
                         if !matches!(error.kind(),io::ErrorKind::ConnectionAborted |io::ErrorKind::Interrupted) {
-                            crate::log("LISTENER_ACCEPT_FAILED action=retry");
+                            logging::write(Level::Error, "LISTENER_ACCEPT_FAILED action=retry");
                             tokio::time::sleep(Duration::from_millis(100)).await;
                         }
                         continue;

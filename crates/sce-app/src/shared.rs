@@ -82,14 +82,7 @@ impl Default for Responses {
     }
 }
 impl Responses {
-    pub async fn subscribe<F>(
-        &self,
-        settings: &Settings,
-        q: &Query,
-        h: &HeaderMap,
-        controller: &sce_runtime::Controller,
-        job: F,
-    ) -> Reply
+    pub async fn subscribe<F>(&self, settings: &Settings, q: &Query, h: &HeaderMap, job: F) -> Reply
     where
         F: Future<Output = Reply> + Send + 'static,
     {
@@ -122,7 +115,6 @@ impl Responses {
         if let Some(sender) = owner {
             let cache = self.state.clone();
             let max = self.bytes;
-            let controller = controller.clone();
             tokio::spawn(async move {
                 let response = tokio::select! {
                     _=sender.closed()=>None,
@@ -136,7 +128,6 @@ impl Responses {
                 {
                     state.inflight.remove(&key);
                     if ttl > 0
-                        && !controller.cache_growth_frozen()
                         && let Some(reply) = &response
                         && reply.code == 200
                         && !crate::server::header(&reply.headers, "cache-control")

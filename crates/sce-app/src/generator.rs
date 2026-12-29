@@ -131,7 +131,7 @@ pub fn run(settings: &Settings, selection: Option<&str>) -> i32 {
     let mut status = 0;
     for name in names {
         if generate(settings, &doc, name).is_err() {
-            crate::log("ARTIFACT_GENERATION_FAILED");
+            crate::logging::write(crate::logging::Level::Error, "ARTIFACT_GENERATION_FAILED");
             status = -1
         }
     }

@@ -179,7 +179,7 @@ subconverter 的节点解析器需要人工跟进协议、传输方式和参数�
 | 运行可靠性 | 增加请求合并、响应微缓存、有界规则任务、连接复用、优雅停机、敏感日志脱敏和可配置资源限制。 |
 
 > [!TIP]
-> SubConverter-Extended 针对高并发负载，提供有界准入、协作式异步转换、请求合并、连接复用、响应微缓存和执行资源隔离等优化。高并发部署还可启用 `force_max` 模式，在程序探测到的资源边界内尽量提高吞吐；该模式也可能显著提高 CPU、内存、线程和连接占用。个人私有部署通常不建议开启。用途、配置方法、运行效果和部署要求见 Wiki 的 [`force_max` 性能模式](https://github.com/Aethersailor/SubConverter-Extended/wiki/Force-Max-Mode)。
+> 个人和低配置设备建议使用 `compat`，需要动态调整时使用 `adaptive`。独占服务器上的公共服务可用 `force_max` 承接突发请求。该模式不设应用层 CPU、内存、连接和排队配额，实际容量由系统及运行时决定。请保留适合部署环境的请求截止时间和输入校验。
 
 完整差异、限制和兼容语义见[上游关系与支持边界](https://github.com/Aethersailor/SubConverter-Extended/wiki/Support-and-License)。
 

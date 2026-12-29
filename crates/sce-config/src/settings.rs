@@ -338,6 +338,9 @@ impl Settings {
         let enable_rule_generator = doc.boolean(rules, "enabled", doc.format != Format::Ini)?;
         let read_rules = enable_rule_generator || doc.format == Format::Toml;
 
+        // Explicit per-source validation settings remain portable. A
+        // dedicated server does not inherit implicit size/count quotas.
+        let dedicated = resource_control == "force_max";
         let mut next = Self {
             generation: previous.map_or(1, |p| p.generation + 1),
             pref_path,
@@ -362,10 +365,18 @@ impl Settings {
             max_allowed_download_size: doc.number(
                 "advanced",
                 "max_allowed_download_size",
-                DOWNLOAD_DEFAULT,
+                if dedicated { 0 } else { DOWNLOAD_DEFAULT },
             )?,
-            max_allowed_rulesets: doc.number("advanced", "max_allowed_rulesets", 256)?,
-            max_allowed_rules: doc.number("advanced", "max_allowed_rules", 32768)?,
+            max_allowed_rulesets: doc.number(
+                "advanced",
+                "max_allowed_rulesets",
+                if dedicated { 0 } else { 256 },
+            )?,
+            max_allowed_rules: doc.number(
+                "advanced",
+                "max_allowed_rules",
+                if dedicated { 0 } else { 32768 },
+            )?,
             enable_request_coalescing: !coalescing_disabled
                 && doc.boolean("advanced", "enable_request_coalescing", true)?,
             coalesce_retry_on_5xx: retry,
@@ -450,7 +461,9 @@ impl Settings {
             next.validate_reload(old)?;
         }
         next.preference_imports(
-            previous.map_or(DOWNLOAD_DEFAULT, |p| p.max_allowed_download_size),
+            previous.map_or(if dedicated { 0 } else { DOWNLOAD_DEFAULT }, |p| {
+                p.max_allowed_download_size
+            }),
             fetch,
         )?;
         Ok(next)

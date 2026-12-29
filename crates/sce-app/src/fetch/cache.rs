@@ -435,7 +435,10 @@ pub(super) fn fetch(
         return flight.wait(deadline);
     }
     let charge = sce_runtime::fetch()?;
-    if !charge.controlled() && registry.active >= s.max_concurrent_threads {
+    if !charge.controlled()
+        && s.resource_control != "force_max"
+        && registry.active >= s.max_concurrent_threads
+    {
         return Err("fetch capacity");
     }
     let flight = Arc::new(Flight {

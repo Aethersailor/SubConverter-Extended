@@ -5,6 +5,7 @@ mod dashboard;
 mod explain;
 mod fetch;
 mod generator;
+mod logging;
 mod pages;
 mod portable;
 mod rule_provider;
@@ -15,6 +16,7 @@ mod template;
 mod transform;
 mod upload;
 
+use logging::Level;
 use sce_config::Settings;
 use serde_json::json;
 use std::{
@@ -34,58 +36,8 @@ const BUILD_ID: &str = match option_env!("SCE_BUILD_ID") {
 
 struct RuntimeState(Option<PathBuf>);
 
-#[cfg(unix)]
-fn limit_stderr_log() {
-    use rustix::fs::{FileType, SeekFrom, fstat, ftruncate, seek};
-    static LIMIT: std::sync::LazyLock<i64> = std::sync::LazyLock::new(|| {
-        env::var("SUBCONVERTER_LOG_FILE_MAX_BYTES")
-            .ok()
-            .and_then(|v| v.trim_start().parse().ok())
-            .unwrap_or_default()
-    });
-    // OpenWrt redirects stderr in procd without passing --log. Check the
-    // actual descriptor, leaving terminals and service manager pipes alone.
-    if *LIMIT > 0
-        && let Ok(stat) = fstat(io::stderr())
-        && FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile
-        && stat.st_size >= *LIMIT
-        && ftruncate(io::stderr(), 0).is_ok()
-    {
-        let _ = seek(io::stderr(), SeekFrom::Start(0));
-    }
-}
-
 fn log(text: &str) {
-    use std::io::Write;
-    let mut stderr = io::stderr().lock();
-    #[cfg(unix)]
-    limit_stderr_log();
-    let _ = writeln!(stderr, "{text}");
-}
-
-fn redirect_log(path: &Path) {
-    let mut options = fs::OpenOptions::new();
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o644);
-    let mut stage = "open";
-    let result = options
-        .create(true)
-        .append(true)
-        .open(path)
-        .and_then(|file| {
-            stage = "dup2";
-            #[cfg(unix)]
-            return rustix::stdio::dup2_stderr(file).map_err(io::Error::from);
-            #[cfg(windows)]
-            return sce_platform::redirect_stderr(file);
-        });
-    match result {
-        Ok(()) => log("LOG_REDIRECT_ACTIVE mode=append rotation=external"),
-        Err(e) => log(&format!(
-            "LOG_REDIRECT_FAILED stage={stage} errno={} action=continue-with-stderr",
-            e.raw_os_error().unwrap_or_default()
-        )),
-    }
+    logging::write(Level::Warn, text);
 }
 
 impl RuntimeState {
@@ -123,7 +75,18 @@ impl Drop for RuntimeState {
         }
     }
 }
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> std::process::ExitCode {
+    match run() {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(error) => {
+            // Fatal startup failures are visible at every threshold.
+            logging::write(Level::Fatal, &format!("Error: {error}"));
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+fn run() -> Result<(), Box<dyn std::error::Error>> {
     portable::select()?;
     if !curl::Version::get().feature_ssl() {
         return Err("the selected libcurl has no TLS support".into());
@@ -157,9 +120,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             Some("-l" | "--log") => {
                 if let Some(path) = args.next() {
-                    redirect_log(&root.join(path));
+                    logging::redirect(&root.join(path));
                 } else {
-                    log("LOG_REDIRECT_FAILED reason=missing-path action=continue-with-stderr");
+                    logging::write(
+                        Level::Error,
+                        "LOG_REDIRECT_FAILED reason=missing-path action=continue-with-stderr",
+                    );
                 }
             }
             // Legacy wrappers can supply options intended for the launcher.
@@ -167,14 +133,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     let mut settings = Settings::discover_with(&root, pref.as_deref(), fetch::preference_import)?;
-    for warning in &settings.warnings {
-        log(&format!("PREFERENCE_WARNING {warning}"))
+    logging::configure(&settings.log_level);
+    if logging::enabled(Level::Debug) {
+        logging::write(
+            Level::Debug,
+            &format!("LOG_LEVEL_CONFIGURED level={}", settings.log_level),
+        );
+    }
+    if logging::enabled(Level::Warn) {
+        for warning in &settings.warnings {
+            log(&format!("PREFERENCE_WARNING {warning}"))
+        }
     }
     let controller = sce_runtime::Controller::new(&mut settings)?;
     if generate {
         std::process::exit(generator::run(&settings, artifacts.as_deref()))
     }
-    let mut builder = if settings.resource_control == "compat" && controller.worker_threads() == 1 {
+    let dedicated = settings.resource_control == "force_max";
+    let mut builder = if dedicated {
+        tokio::runtime::Builder::new_multi_thread()
+    } else if settings.resource_control == "compat" && controller.worker_threads() == 1 {
         // A single-core deployment can run socket I/O on the main thread.
         tokio::runtime::Builder::new_current_thread()
     } else {
@@ -182,12 +160,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         builder.worker_threads(controller.worker_threads());
         builder
     };
+    if !dedicated {
+        builder.max_blocking_threads(controller.blocking_threads());
+    }
     let runtime = builder
         .enable_all()
         // Retire idle workers after bursts, before a subsequent serial
         // conversion can populate a separate heap on every parked thread.
         .thread_keep_alive(std::time::Duration::from_millis(100))
-        .max_blocking_threads(controller.blocking_threads())
         .build()?;
     let remaining = runtime.block_on(server::serve(Arc::new(settings), cfw, controller))?;
     runtime.shutdown_timeout(remaining);
