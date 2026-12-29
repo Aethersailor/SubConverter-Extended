@@ -271,7 +271,7 @@ impl Flight {
         }
         self.deadline
             .checked_duration_since(Instant::now())
-            .filter(|t| t.as_millis() > 0)
+            .filter(|t| !t.is_zero())
             .ok_or("deadline")
     }
 

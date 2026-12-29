@@ -144,7 +144,11 @@ fn pin(easy: &mut Easy, url: &Url, ips: &[IpAddr]) -> Transfer<()> {
 }
 
 fn perform(easy: &mut Easy, flight: &Flight, left: usize) -> Transfer<Fetched> {
-    let remaining = flight.remaining()?;
+    // curl truncates to whole milliseconds and treats zero as unlimited.
+    // Round up so the precise request deadline wins over a download error.
+    let remaining = flight
+        .remaining()?
+        .saturating_add(Duration::from_nanos(999_999));
     easy.timeout(remaining)?;
     easy.connect_timeout(remaining.min(Duration::from_secs(10)))?;
     if left <= i64::MAX as usize && left > 0 {
