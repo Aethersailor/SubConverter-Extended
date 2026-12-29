@@ -104,6 +104,8 @@ function updater_status() {
 		result.ok = true;
 
 	result.locked = update_in_progress();
+	if (result.rollback_available && parse_json(readfile(build_info))?.version == 'dev')
+		result.rollback_available = false;
 	if (result.rollback_available)
 		result.rollback_version = parse_json(readfile(rollback_info))?.version;
 	return result;
@@ -309,7 +311,7 @@ const methods = {
 			if (!access(updater))
 				return { ok: false, error_code: 'updater_missing', error: 'The SubConverter-Extended updater is unavailable' };
 
-			if (action != 'rollback' && parse_json(readfile(build_info))?.version == 'dev')
+			if (parse_json(readfile(build_info))?.version == 'dev')
 				return { ok: false, error_code: 'manual_update', error: 'Development builds must be updated manually.' };
 
 			// The command contains only a fixed absolute path and an allowlisted token.

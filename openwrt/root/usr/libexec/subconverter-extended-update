@@ -112,6 +112,7 @@ log_message() {
 
 refresh_rollback_available() {
   STATE_ROLLBACK_AVAILABLE='false'
+  [ "$STATE_CURRENT_VERSION" != dev ] || return 0
   if [ -s "$ROLLBACK_FILE" ]; then
     rollback_path="$(json_one "$ROLLBACK_FILE" '@.cache_file' 2>/dev/null || :)"
     rollback_sha="$(json_one "$ROLLBACK_FILE" '@.sha256' 2>/dev/null || :)"
@@ -160,6 +161,16 @@ set_state() {
 
 emit_state() {
   if [ -s "$STATE_FILE" ] && json_one "$STATE_FILE" '@.state' >/dev/null 2>&1; then
+    # Older workers may still advertise a retained APK on a dev build.
+    # Mask the flag in the reply only, preserving the transaction on disk.
+    if [ "$(json_one "$STATE_FILE" '@.rollback_available' 2>/dev/null)" = true ] &&
+       [ "$(read_build_info version)" = dev ]; then
+      ucode -e 'import { readfile } from "fs";
+        const status = json(readfile(ARGV[0]));
+        status.rollback_available = false;
+        printf("%J\n", status);' -- "$STATE_FILE"
+      return
+    fi
     cat "$STATE_FILE"
     return 0
   fi
@@ -2253,7 +2264,7 @@ if ! /usr/libexec/subconverter-extended-runtime-dir; then
 fi
 # Development builds have no formal Release to back up. Reject unsupported
 # requests without queuing a worker or overwriting a transaction's status.
-if { [ "$command_name" = check ] || [ "$command_name" = apply ]; } &&
+if { [ "$command_name" = check ] || [ "$command_name" = apply ] || [ "$command_name" = rollback ]; } &&
    [ "$(read_build_info version)" = dev ]; then
   if [ -d "$LOCK_DIR" ] || [ -s "$PENDING_FILE" ]; then
     emit_state
