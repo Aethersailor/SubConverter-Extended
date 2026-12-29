@@ -152,10 +152,15 @@ impl App {
                     && s.reload_conf_on_request
                     && Target::resolve(&query, header(&headers, "user-agent")).is_some()
                 {
+                    // Imports can yield the compute permit. Publish under the
+                    // lock only if no other request has replaced our snapshot.
+                    let candidate = s.reload_with(crate::fetch::preference_import);
                     let mut current = self.settings.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Ok(mut next) = current.reload_with(crate::fetch::preference_import)
+                    if Arc::ptr_eq(&current, &s)
+                        && let Ok(mut next) = candidate
                         && self.controller.validate_download(&mut next).is_ok()
                         && sce_script::Schedule::validate(&next.tasks)
+                        && !sce_runtime::cancelled()
                     {
                         *current = Arc::new(next);
                     }

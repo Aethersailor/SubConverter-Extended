@@ -180,23 +180,25 @@ fn visit(
         String::from_utf8(data).map_err(|_| "invalid ruleset encoding")?
     };
     let text = text.trim_start_matches('\u{feff}');
-    let mut count = 0;
     let payload = text.trim_start().starts_with("payload:");
-    for raw in text.lines() {
+    let lines = text.lines().filter_map(|raw| {
         let mut v = raw.trim();
         if v.starts_with([';', '#']) || v.starts_with("//") || v.is_empty() {
-            continue;
+            return None;
         }
         if payload {
-            let Some(val) = v.strip_prefix('-') else {
-                continue;
-            };
+            let val = v.strip_prefix('-')?;
             v = val.trim().trim_matches(['\'', '"']);
         }
-        count += 1;
-        if s.max_allowed_rules > 0 && count > s.max_allowed_rules {
-            return Err("too many rules");
-        }
+        Some(v)
+    });
+    // Reject an over-limit source before expanding groups into the output.
+    if s.max_allowed_rules > 0 && lines.clone().nth(s.max_allowed_rules).is_some() {
+        return Err("too many rules");
+    }
+    let mut any = false;
+    for v in lines {
+        any = true;
         let v = strip_comment(v, ip || domain);
         if domain {
             if native {
@@ -233,7 +235,7 @@ fn visit(
             emit(None, v);
         }
     }
-    Ok(count != 0)
+    Ok(any)
 }
 
 pub fn get(s: &Settings, q: &Query, deadline: Instant) -> Reply {

@@ -354,6 +354,7 @@ struct Context {
     rt: Controller,
     cancel: Cancellation,
     retained: Vec<Permit>,
+    waiting: bool,
 }
 thread_local! {
     static CURRENT: RefCell<Option<Context>> = const { RefCell::new(None) };
@@ -374,6 +375,7 @@ impl Job {
             rt: self.permit.rt.clone(),
             cancel: self.cancel.clone(),
             retained: Vec::new(),
+            waiting: false,
         };
         let _reset = Reset(CURRENT.replace(Some(ctx)));
         f()
@@ -408,13 +410,22 @@ impl Drop for Waiting {
         }
         state.usage.resuming -= 1;
         state.usage.waiting_io -= 1;
+        CURRENT.with_borrow_mut(|ctx| {
+            if let Some(ctx) = ctx {
+                ctx.waiting = false;
+            }
+        });
     }
 }
 
 /// Run a blocking I/O wait outside the compute limit. The closure must
 /// release its transfer locks before returning to the compute queue.
 pub fn wait_for_io<T>(wait: impl FnOnce() -> T) -> T {
-    let rt = CURRENT.with_borrow(|ctx| ctx.as_ref().map(|ctx| ctx.rt.clone()));
+    let rt = CURRENT.with_borrow_mut(|ctx| {
+        let ctx = ctx.as_mut().filter(|ctx| !ctx.waiting)?;
+        ctx.waiting = true;
+        Some(ctx.rt.clone())
+    });
     let _waiting = rt.map(|rt| {
         let mut state = rt.state();
         state.usage.waiting_io += 1;
