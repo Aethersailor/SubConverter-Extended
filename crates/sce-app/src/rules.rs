@@ -78,6 +78,9 @@ fn allowed(kind: &str, mode: u8) -> bool {
 }
 
 fn strip_comment(line: &str, raw: bool) -> &str {
+    if !line.as_bytes().contains(&b'/') {
+        return line;
+    }
     let key = line.split(',').next().unwrap_or_default();
     if !raw
         && !matches!(
@@ -132,8 +135,29 @@ pub fn load(
     deadline: Instant,
     native: bool,
 ) -> Result<Vec<String>, &'static str> {
+    let mut out = Vec::new();
+    visit(s, item, ctx, deadline, native, |kind, line| {
+        out.push(match kind {
+            Some(key) => format!("{key},{line}"),
+            None => line.to_owned(),
+        });
+    })?;
+    Ok(out)
+}
+
+// Keep the generated key separate for domain and CIDR sources. The HTTP
+// writer can consume borrowed lines without building or re-parsing a list.
+fn visit(
+    s: &Settings,
+    item: &str,
+    ctx: FetchContext,
+    deadline: Instant,
+    native: bool,
+    mut emit: impl FnMut(Option<&str>, &str),
+) -> Result<bool, &'static str> {
     if let Some(line) = item.strip_prefix("[]") {
-        return Ok(vec![line.to_owned()]);
+        emit(None, line);
+        return Ok(true);
     }
     let (kind, addr) = match item.split_once(':') {
         Some((
@@ -156,7 +180,7 @@ pub fn load(
         String::from_utf8(data).map_err(|_| "invalid ruleset encoding")?
     };
     let text = text.trim_start_matches('\u{feff}');
-    let mut out = Vec::new();
+    let mut count = 0;
     let payload = text.trim_start().starts_with("payload:");
     for raw in text.lines() {
         let mut v = raw.trim();
@@ -169,24 +193,28 @@ pub fn load(
             };
             v = val.trim().trim_matches(['\'', '"']);
         }
+        count += 1;
+        if s.max_allowed_rules > 0 && count > s.max_allowed_rules {
+            return Err("too many rules");
+        }
         let v = strip_comment(v, ip || domain);
-        let line = if domain {
+        if domain {
             if native {
-                v.to_owned()
+                emit(None, v);
             } else if let Some(suffix) = v.strip_prefix("+.").or_else(|| v.strip_prefix('.')) {
-                format!("DOMAIN-SUFFIX,{suffix}")
+                emit(Some("DOMAIN-SUFFIX"), suffix);
             } else {
-                format!("DOMAIN,{v}")
+                emit(Some("DOMAIN"), v);
             }
         } else if ip {
-            format!(
-                "{},{v}",
-                if v.contains(':') {
+            emit(
+                Some(if v.contains(':') {
                     "IP-CIDR6"
                 } else {
                     "IP-CIDR"
-                }
-            )
+                }),
+                v,
+            );
         } else if kind == "quanx" {
             let mut parts = v.split(',').map(str::trim);
             let key = parts
@@ -196,24 +224,18 @@ pub fn load(
                 .replace("IP6-CIDR", "IP-CIDR6")
                 .replace("HOST", "DOMAIN");
             let value = parts.next().unwrap_or_default();
-            format!(
-                "{key},{value}{}",
-                if parts.any(|p| p == "no-resolve") {
-                    ",no-resolve"
-                } else {
-                    ""
-                }
-            )
+            if parts.any(|p| p == "no-resolve") {
+                emit(Some(&key), &format!("{value},no-resolve"));
+            } else {
+                emit(Some(&key), value);
+            }
         } else {
-            v.to_owned()
-        };
-        out.push(line);
-        if s.max_allowed_rules > 0 && out.len() > s.max_allowed_rules {
-            return Err("too many rules");
+            emit(None, v);
         }
     }
-    Ok(out)
+    Ok(count != 0)
 }
+
 pub fn get(s: &Settings, q: &Query, deadline: Instant) -> Reply {
     let url = decoded(q.get("url"));
     let group = decoded(q.get("group"));
@@ -221,36 +243,42 @@ pub fn get(s: &Settings, q: &Query, deadline: Instant) -> Reply {
     if url.is_empty() || !(1..=6).contains(&mode) || (mode == 2 && group.is_empty()) {
         return Reply::text(400, BAD);
     }
-    let mut content = String::new();
+    let yaml = matches!(mode, 3 | 4 | 6);
+    let mut content = if yaml {
+        String::from("payload:\n")
+    } else {
+        String::new()
+    };
     let mut any = false;
     for (idx, addr) in url.split('|').enumerate() {
         if s.max_allowed_rulesets > 0 && idx >= s.max_allowed_rulesets {
             return Reply::text(400, BAD);
         }
         let native = mode == 3 && addr.starts_with("clash-domain:");
-        let lines = match load(s, addr, FetchContext::PublicRequest, deadline, native) {
-            Ok(v) => v,
-            Err("fetch failed" | "failed response") => continue,
-            Err(e) => {
-                return Reply::text(400, format!("Cannot convert ruleset / 无法转换规则集：{e}"));
-            }
-        };
-        any |= !lines.is_empty();
-        for line in lines {
-            let mut parts = line.split(',');
-            let key = parts.next().unwrap_or_default();
-            let val = parts.next().unwrap_or_default();
+        let append = |kind: Option<&str>, line: &str| {
             if native {
                 let _ = writeln!(content, "  - '{}'", line.replace('\'', "''"));
-                continue;
+                return;
             }
+            let mut parts = line.split(',');
+            let key = kind.unwrap_or_else(|| parts.next().unwrap_or_default());
             if !allowed(key, mode) {
-                continue;
+                return;
             }
-            match mode {
-                1 => {
-                    let _ = writeln!(content, "{line}");
+            if matches!(mode, 1 | 6) {
+                if mode == 6 {
+                    content.push_str("  - ");
                 }
+                if kind.is_some() {
+                    content.push_str(key);
+                    content.push(',');
+                }
+                content.push_str(line);
+                content.push('\n');
+                return;
+            }
+            let val = parts.next().unwrap_or_default();
+            match mode {
                 2 => {
                     let _ = writeln!(
                         content,
@@ -279,26 +307,33 @@ pub fn get(s: &Settings, q: &Query, deadline: Instant) -> Reply {
                 4 if matches!(key, "IP-CIDR" | "IP-CIDR6") => {
                     let _ = writeln!(content, "  - '{}'", val.replace('\'', "''"));
                 }
-                6 => {
-                    let _ = writeln!(content, "  - {line}");
-                }
                 _ => {}
+            }
+        };
+        match visit(
+            s,
+            addr,
+            FetchContext::PublicRequest,
+            deadline,
+            native,
+            append,
+        ) {
+            Ok(found) => any |= found,
+            Err("fetch failed" | "failed response") => continue,
+            Err(e) => {
+                return Reply::text(400, format!("Cannot convert ruleset / 无法转换规则集：{e}"));
             }
         }
     }
     if !any {
         return Reply::text(400, EMPTY);
     }
-    if matches!(mode, 3 | 4 | 6) {
-        if content.is_empty() {
-            content = match mode {
-                3 => "  - '--placeholder--'",
-                4 => "  - '0.0.0.0/32'",
-                _ => "  - 'DOMAIN,--placeholder--'",
-            }
-            .to_owned()
-        }
-        content.insert_str(0, "payload:\n");
+    if yaml && content == "payload:\n" {
+        content.push_str(match mode {
+            3 => "  - '--placeholder--'",
+            4 => "  - '0.0.0.0/32'",
+            _ => "  - 'DOMAIN,--placeholder--'",
+        });
     }
     Reply::text(200, content)
 }
