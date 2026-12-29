@@ -51,7 +51,9 @@ impl Selection {
             "invalid program selection"
         );
         for p in std::iter::once(&self.active).chain(self.previous.iter()) {
-            p.build.validate(p.kind == Kind::Embedded)?;
+            // The operator's original program may be a dev build. Versions
+            // from the Release store must always carry a stable tag.
+            p.build.validate(p.kind != Kind::Version)?;
         }
         Ok(())
     }
@@ -208,11 +210,11 @@ impl Store {
     }
 
     pub fn program(&self, p: &Program) -> Result<PathBuf> {
-        p.build.validate(p.kind == Kind::Embedded)?;
+        p.build.validate(p.kind != Kind::Version)?;
         let path = match p.kind {
             Kind::Origin => {
                 ensure!(
-                    Build::load(&self.root, false)? == p.build,
+                    Build::load(&self.root, true)? == p.build,
                     "origin identity mismatch"
                 );
                 regular(&self.root.join(self.service(p)?), true)?;

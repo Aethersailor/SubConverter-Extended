@@ -118,6 +118,13 @@ impl Store {
         let work = scratch.path();
         let pref = work.join("pref.ini");
         let state = work.join("runtime.json");
+        // Legacy Windows builds read the environment via GetEnvironmentVariableA.
+        // The probe's working directory and preference directory are both work,
+        // so use an ASCII filename even when the installation path is Unicode.
+        #[cfg(windows)]
+        let state_arg = Path::new("runtime.json");
+        #[cfg(unix)]
+        let state_arg = state.as_path();
         write(&work.join("BUILD-INFO.json"), expected)?;
         fs::write(
             &pref,
@@ -142,7 +149,7 @@ impl Store {
             .env("SUBCONVERTER_PORTABLE_RUNTIME", "1")
             .env("SUBCONVERTER_SKIP_AUTO_UPDATE", "1")
             .env("SUBCONVERTER_STATISTICS_ENABLED", "false")
-            .env("SUBCONVERTER_RUNTIME_STATE_FILE", &state)
+            .env("SUBCONVERTER_RUNTIME_STATE_FILE", state_arg)
             .env("SUBCONVERTER_LISTEN_ADDRESS", "127.0.0.1")
             .env("SUBCONVERTER_LISTEN_PORT", port.to_string())
             .env("PORT", port.to_string())

@@ -73,9 +73,16 @@ pub fn select() -> io::Result<()> {
     {
         // A pre-selector updater swaps the complete installation after this
         // probe, losing custom assets omitted from its fixed copy list.
-        return Err(io::Error::other(
-            "Use the new updater with apply --root to preserve the original installation",
-        ));
+        // The old updater may write this diagnostic to disk. Keep operator
+        // paths and preference names out of the log. Use the executable
+        // directly so the shell wrapper cannot change the meaning of ".".
+        #[cfg(windows)]
+        let hint = "In PowerShell, from the original installation directory run & 'C:/path to new package/subconverter-update.exe' apply --root . and restart with ./start.bat";
+        #[cfg(not(windows))]
+        let hint = "From the original installation directory run '/path to new package/subconverter-update' apply --root . and restart with ./start.sh";
+        return Err(io::Error::other(format!(
+            "Update stopped to preserve your files. Stop the service and extract the new package separately. {hint} (replace the example path with the extracted package path)."
+        )));
     }
     if env::var("SUBCONVERTER_PORTABLE_RUNTIME").as_deref() == Ok("1")
         || env::var("SUBCONVERTER_UPDATE_VALIDATION").as_deref() == Ok("1")

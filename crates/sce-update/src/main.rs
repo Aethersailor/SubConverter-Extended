@@ -74,7 +74,7 @@ impl Store {
         CHANGED
     }
 
-    fn check(&self, config: &Config, command: &str) -> Result<u8> {
+    fn check(&self, config: &Config, command: &str, explicit_root: bool) -> Result<u8> {
         let auto = command == "auto";
         let apply = command == "apply" || auto && config.auto_install;
         if auto {
@@ -82,6 +82,9 @@ impl Store {
                 return Ok(0);
             }
             let last = self.status(true)?;
+            if last.current_version == "dev" {
+                return Ok(0);
+            }
             if last.ok
                 && !matches!(last.state.as_str(), "idle" | "error")
                 && last.updated_at > 0
@@ -91,8 +94,15 @@ impl Store {
                 return Ok(0);
             }
         }
-        let client = Client::new(&config.proxy_mode, apply);
         let mut state = self.status(false)?;
+        // Dev builds have no ordering relative to stable releases. Only an
+        // operator naming the target explicitly can move a dev installation.
+        let dev = state.current_version == "dev";
+        ensure!(
+            !dev || !apply || explicit_root,
+            "Switching a dev build to stable requires apply --root <portable-directory>"
+        );
+        let client = Client::new(&config.proxy_mode, apply);
         let mut release = match client.resolve() {
             Ok(r) => r,
             Err(err) => {
@@ -108,17 +118,29 @@ impl Store {
         state.latest_version = latest.clone();
         state.metadata_source = release.metadata_source.clone();
         state.download_source = release.download_source.clone();
-        match version(&state.current_version)?.cmp(&version(latest)?) {
-            Ordering::Less => {
+        let comparison = if dev {
+            None
+        } else {
+            Some(version(&state.current_version)?.cmp(&version(latest)?))
+        };
+        match comparison {
+            None => {
+                state.available = true;
+                state.state = "available".into();
+                state.message = format!(
+                    "Stable Release {latest} is available. Switching from dev requires apply --root <portable-directory>."
+                );
+            }
+            Some(Ordering::Less) => {
                 state.available = true;
                 state.state = "available".into();
                 state.message = format!("Stable Release {latest} is available.");
             }
-            Ordering::Equal => {
+            Some(Ordering::Equal) => {
                 state.state = "up_to_date".into();
                 state.message = "The portable installation is up to date.".into();
             }
-            Ordering::Greater => {
+            Some(Ordering::Greater) => {
                 state.state = "newer_local".into();
                 state.message =
                     "The portable installation is newer than the latest stable Release.".into();
@@ -148,7 +170,7 @@ impl Store {
         ))
     }
 
-    fn run(&self, command: &str, mode: Option<&str>) -> Result<u8> {
+    fn run(&self, command: &str, mode: Option<&str>, explicit_root: bool) -> Result<u8> {
         ensure!(
             ARCH != "unsupported" && (!cfg!(windows) || ARCH == "amd64"),
             "unsupported portable target"
@@ -202,7 +224,7 @@ impl Store {
         }
         match command {
             "recover" => return Ok(0),
-            "check" | "apply" | "auto" => return self.check(&config, command),
+            "check" | "apply" | "auto" => return self.check(&config, command, explicit_root),
             "rollback" => {
                 let current = self.selection()?.active.build.version;
                 self.rollback()?;
@@ -260,7 +282,7 @@ fn main() -> ExitCode {
         }
     };
     let result = Store::open(root).and_then(|store| {
-        store.run(command, mode).inspect_err(|err| {
+        store.run(command, mode, root.is_some()).inspect_err(|err| {
             if command != "program-path" && state::directory(&store.dir).is_ok() {
                 store.log(&format!("{command} failed: {err:#}"));
             }
