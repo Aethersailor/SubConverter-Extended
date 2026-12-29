@@ -286,6 +286,10 @@ impl Flight {
     }
 
     fn wait(&self, deadline: Instant) -> Result<Fetched> {
+        sce_runtime::wait_for_io(|| self.wait_result(deadline))
+    }
+
+    fn wait_result(&self, deadline: Instant) -> Result<Fetched> {
         let mut result = self.result.lock().unwrap_or_else(|e| e.into_inner());
         while result.is_none() && !sce_runtime::cancelled() {
             let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {

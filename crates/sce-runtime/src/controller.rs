@@ -4,7 +4,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
     io,
-    sync::{Arc, Mutex, MutexGuard, mpsc},
+    sync::{Arc, Condvar, Mutex, MutexGuard, mpsc},
     thread,
     time::{Duration, Instant},
 };
@@ -29,6 +29,7 @@ impl Mode {
 #[derive(Debug, Clone, Copy, Serialize)]
 pub(crate) struct Limits {
     pub cpu: u64,
+    pub workers: u64,
     pub accepted_connections: u64,
     pub active: u64,
     pub queued: u64,
@@ -43,6 +44,8 @@ impl Limits {
         if let Some(b) = budget {
             return Self {
                 cpu: b.compute_workers,
+                // Reserve room for the waiting owner, transfer and resolver.
+                workers: (b.outbound_active / 3).max(b.compute_workers),
                 accepted_connections: b.accepted_connections,
                 active: b.active_owners.min(b.active_flows),
                 queued: b
@@ -67,8 +70,16 @@ impl Limits {
         if e.nofile_soft != 0 {
             outbound = outbound.min((e.nofile_soft / 4).max(1))
         }
+        let mut workers = outbound;
+        if compat {
+            workers = workers.min(s.max_concurrent_threads as u64);
+        }
+        if e.pids_max != 0 {
+            workers = workers.min(e.pids_max.saturating_sub(e.pids_current) / 3);
+        }
         Self {
             cpu,
+            workers: workers.max(cpu),
             active: pending,
             accepted_connections: connections,
             queued: pending,
@@ -83,6 +94,7 @@ impl Limits {
         let halve = |v: u64| (v / 2).max(1);
         let mut reduced = Self {
             cpu: halve(self.cpu),
+            workers: halve(self.workers),
             active: halve(self.active),
             outbound: halve(self.outbound),
             admission_bytes: halve(self.admission_bytes),
@@ -91,6 +103,9 @@ impl Limits {
         };
         if let Some(b) = observed {
             reduced.cpu = reduced.cpu.min(b.compute_workers);
+            reduced.workers = reduced
+                .workers
+                .min((b.outbound_active / 3).max(b.compute_workers));
             reduced.active = reduced.active.min(b.active_owners);
             reduced.outbound = reduced.outbound.min(b.outbound_active);
             reduced.admission_bytes = reduced.admission_bytes.min(b.shared_memory_bytes);
@@ -121,6 +136,7 @@ pub(crate) struct State {
 
 pub(crate) struct Inner {
     pub mode: Mode,
+    pub resume: Condvar,
     source: &'static str,
     initial: Envelope,
     budget: Option<Budget>,
@@ -205,6 +221,7 @@ impl Controller {
         };
         Ok(Self(Arc::new(Inner {
             mode,
+            resume: Condvar::new(),
             source,
             initial: e,
             budget,
@@ -249,7 +266,7 @@ impl Controller {
     }
 
     pub fn blocking_threads(&self) -> usize {
-        self.0.full.cpu as usize
+        self.0.full.workers.min(self.0.full.active) as usize
     }
 
     pub fn cache_growth_frozen(&self) -> bool {
@@ -341,6 +358,7 @@ impl Controller {
         s.previous_accepted = s.usage.accepted;
         s.sampled_at = Instant::now();
         s.samples += 1;
+        self.0.resume.notify_all();
         s.usage.wake_next();
     }
 

@@ -82,6 +82,8 @@ pub(crate) struct Usage {
     pub queue: VecDeque<Arc<Notify>>,
     pub accepted: u64,
     pub active: u64,
+    waiting_io: u64,
+    resuming: u64,
     pub fetches: u64,
     pub total_bytes: u64,
     pub released_bytes: u64,
@@ -130,7 +132,8 @@ enum Slot {
 
 impl State {
     fn can_start(&self) -> bool {
-        self.usage.active < self.limits.cpu.min(self.limits.active)
+        self.usage.active < self.limits.workers.min(self.limits.active)
+            && self.usage.active - self.usage.waiting_io + self.usage.resuming < self.limits.cpu
     }
 
     fn reject<T>(&mut self) -> Result<T, Error> {
@@ -213,6 +216,7 @@ impl Drop for Permit {
             Slot::Fetch => u.fetches -= 1,
             Slot::Active => {
                 u.active -= 1;
+                self.rt.0.resume.notify_one();
                 u.wake_next();
             }
             Slot::Queued(waiter) => {
@@ -381,6 +385,45 @@ pub fn cancelled() -> bool {
 }
 pub fn cancellation() -> Option<Cancellation> {
     CURRENT.with_borrow(|ctx| ctx.as_ref().map(|ctx| ctx.cancel.clone()))
+}
+
+// A waiting owner keeps its bounded worker, memory and cancellation state.
+// Only the compute slot can be lent to another request. Prefer returning
+// owners over new arrivals, including after a pressure guard lowers the cap.
+struct Waiting {
+    rt: Controller,
+}
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        let mut state = self.rt.state();
+        state.usage.resuming += 1;
+        while state.usage.active - state.usage.waiting_io >= state.limits.cpu {
+            state = self
+                .rt
+                .0
+                .resume
+                .wait(state)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+        state.usage.resuming -= 1;
+        state.usage.waiting_io -= 1;
+    }
+}
+
+/// Run a blocking I/O wait outside the compute limit. The closure must
+/// release its transfer locks before returning to the compute queue.
+pub fn wait_for_io<T>(wait: impl FnOnce() -> T) -> T {
+    let rt = CURRENT.with_borrow(|ctx| ctx.as_ref().map(|ctx| ctx.rt.clone()));
+    let _waiting = rt.map(|rt| {
+        let mut state = rt.state();
+        state.usage.waiting_io += 1;
+        rt.0.resume.notify_one();
+        state.usage.wake_next();
+        drop(state);
+        Waiting { rt }
+    });
+    wait()
 }
 
 /// Keep converted input allocations accounted after ownership passes into a

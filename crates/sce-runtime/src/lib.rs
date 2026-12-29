@@ -8,7 +8,7 @@ mod probe;
 
 pub use admission::{
     CancelOnDrop, Cancellation, Error, Fetch, Job, Permit, cancellation, cancelled, fetch, keep,
-    working,
+    wait_for_io, working,
 };
 pub use budget::{Budget, Envelope, Events, FORMULA_REVISION};
 pub use controller::{Controller, Monitor};
