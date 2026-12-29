@@ -144,17 +144,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("-f" | "--file") => {
-                pref = Some(PathBuf::from(args.next().ok_or("missing preference path")?))
+                if let Some(path) = args.next() {
+                    pref = Some(PathBuf::from(path));
+                }
             }
             Some("-cfw") => cfw = true,
             Some("-g" | "--gen") => generate = true,
             Some("--artifact") => {
-                artifacts = Some(
-                    args.next()
-                        .ok_or("missing artifact name")?
-                        .into_string()
-                        .map_err(|_| "invalid artifact name")?,
-                )
+                if let Some(name) = args.next() {
+                    artifacts = Some(name.into_string().map_err(|_| "invalid artifact name")?);
+                }
             }
             Some("-l" | "--log") => {
                 if let Some(path) = args.next() {
