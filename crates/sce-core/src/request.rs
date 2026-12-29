@@ -77,6 +77,14 @@ impl Query {
     pub fn yes(&self, name: &str) -> bool {
         self.flag(name) == Some(true)
     }
+    // Diagnostic mode has a broader grammar than tri-state node options.
+    // Every side-effect and privacy decision must use this same predicate.
+    pub fn explain(&self) -> bool {
+        matches!(
+            self.get("explain").trim().to_ascii_lowercase().as_str(),
+            "yes" | "on" | "true" | "1"
+        )
+    }
     pub fn encoded(&self) -> String {
         self.0
             .iter()

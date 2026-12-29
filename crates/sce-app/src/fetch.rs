@@ -1,0 +1,214 @@
+//! All HTTP(S) reads share the same routing, trust, transfer and cache policy.
+//! Local paths and inline data never go through curl or the network cache.
+mod cache;
+mod policy;
+mod source;
+mod transfer;
+
+use sce_config::{FetchContext, Settings};
+use sce_core::decode_base64;
+use std::{
+    collections::BTreeMap,
+    io::Read,
+    path::PathBuf,
+    time::{Duration, Instant},
+};
+use url::Url;
+
+type Result<T> = std::result::Result<T, &'static str>;
+type Headers = BTreeMap<String, String>;
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub enum Kind {
+    Config,
+    Subscription,
+    Rules,
+}
+
+pub fn preference_import(
+    s: &Settings,
+    addr: &str,
+) -> std::result::Result<String, sce_config::ConfigError> {
+    let deadline = Instant::now() + Duration::from_millis(s.request_deadline_ms);
+    read(
+        s,
+        addr,
+        Kind::Config,
+        FetchContext::TrustedConfig,
+        deadline,
+        None,
+    )
+    .and_then(Fetched::text)
+    .map_err(|_| sce_config::ConfigError::ImportFailed)
+}
+
+#[derive(Clone, Default)]
+pub struct Fetched {
+    pub bytes: Vec<u8>,
+    pub userinfo: String,
+}
+
+impl Fetched {
+    fn checked(bytes: Vec<u8>, max: usize) -> Result<Self> {
+        if bytes.len() > max {
+            return Err("source too large");
+        }
+        Ok(Self {
+            bytes,
+            userinfo: String::new(),
+        })
+    }
+
+    pub fn text(self) -> Result<String> {
+        String::from_utf8(self.bytes).map_err(|_| "invalid text encoding")
+    }
+}
+
+struct Request {
+    original: Url,
+    url: Url,
+    proxy: policy::Proxy,
+    restricted: bool,
+    insecure: bool,
+    max: usize,
+    headers: Headers,
+    agent: String,
+    adaptive: bool,
+    cache_dir: PathBuf,
+    ttl: Duration,
+    max_age: Duration,
+    stale: bool,
+}
+
+fn inline(data: &str, max: usize) -> Result<Fetched> {
+    let (meta, body) = data.split_once(',').ok_or("malformed data URL")?;
+    let encoded = meta.ends_with(";base64");
+    // dev applies the transfer limit before and after Base64 decoding.
+    let limit = max;
+    let bytes = percent_encoding::percent_decode_str(body)
+        .filter(|b| !encoded || !matches!(*b, b'\n' | b'\r'))
+        .take(limit.saturating_add(1))
+        .collect::<Vec<_>>();
+    if bytes.len() > limit {
+        return Err("source too large");
+    }
+    let bytes = if encoded {
+        decode_base64(std::str::from_utf8(&bytes).map_err(|_| "invalid encoding")?)
+            .ok_or("invalid base64")?
+    } else {
+        bytes
+    };
+    if bytes.is_empty() {
+        return Err("empty data URL");
+    }
+    Fetched::checked(bytes, max)
+}
+
+pub fn read(
+    s: &Settings,
+    addr: &str,
+    kind: Kind,
+    context: FetchContext,
+    deadline: Instant,
+    ua: Option<&str>,
+) -> Result<Fetched> {
+    read_with_headers(s, addr, kind, context, deadline, ua, &Headers::new())
+}
+
+pub fn read_with_headers(
+    s: &Settings,
+    addr: &str,
+    kind: Kind,
+    context: FetchContext,
+    deadline: Instant,
+    ua: Option<&str>,
+    headers: &Headers,
+) -> Result<Fetched> {
+    if Instant::now() >= deadline {
+        return Err("deadline");
+    }
+    let max = match s.max_allowed_download_size {
+        0 => usize::MAX,
+        size => size,
+    };
+    let restricted = s.is_public_fetch_restricted(context);
+    if restricted && (addr.trim_ascii() != addr || addr.chars().any(char::is_control)) {
+        return Err("invalid source");
+    }
+    if let Some(data) = addr.strip_prefix("data:") {
+        return inline(data, max);
+    }
+    if addr.is_empty() || addr.chars().any(char::is_control) {
+        return Err("invalid source");
+    }
+    if !addr.contains("://") {
+        if kind == Kind::Subscription && context == FetchContext::PublicRequest {
+            return Err("local subscription denied");
+        }
+        let path = s
+            .resolve_local(addr, context)
+            .map_err(|_| "local file outside scope")?;
+        let mut bytes = Vec::new();
+        std::fs::File::open(path)
+            .and_then(|file| {
+                file.take((max as u64).saturating_add(1))
+                    .read_to_end(&mut bytes)
+            })
+            .map_err(|_| "cannot read source")?;
+        return Fetched::checked(bytes, max);
+    }
+
+    let (proxy, ttl) = match kind {
+        Kind::Config => (&s.proxy_config, s.cache_config),
+        Kind::Subscription => (&s.proxy_subscription, s.cache_subscription),
+        Kind::Rules => (&s.proxy_ruleset, s.cache_ruleset),
+    };
+    let original = policy::http(addr)?;
+    let url = if s
+        .document
+        .boolean("custom_openclash_rules", "fallback_enabled", false)
+        .map_err(|_| "invalid source switch")?
+        && let Some(url) = source::cocr(addr)
+    {
+        policy::http(&url)?
+    } else {
+        original.clone()
+    };
+    let agent = ua.unwrap_or("clash.meta");
+    if agent.chars().any(char::is_control) {
+        return Err("invalid user agent");
+    }
+    // The caller has already selected the permitted provider headers.
+    // Canonical names make both transport and cache insensitive to casing.
+    let mut selected = Headers::new();
+    for (name, value) in headers {
+        let name = hyper::header::HeaderName::from_bytes(name.as_bytes())
+            .map_err(|_| "invalid header name")?;
+        if hyper::header::HeaderValue::from_str(value).is_err()
+            || selected.insert(name.to_string(), value.clone()).is_some()
+        {
+            return Err("invalid header");
+        }
+    }
+    let request = Request {
+        original,
+        url,
+        proxy: policy::Proxy::capture(proxy, &s.proxy_bypass, restricted)?,
+        restricted,
+        insecure: s.allow_insecure_tls,
+        max,
+        headers: selected,
+        agent: agent.to_owned(),
+        adaptive: matches!(s.resource_control.as_str(), "adaptive" | "force_max"),
+        cache_dir: s.root.join("cache").join("rust-fetch-v1"),
+        ttl: Duration::from_secs(ttl.max(0) as u64),
+        max_age: Duration::from_secs(
+            s.cache_subscription
+                .max(s.cache_config)
+                .max(s.cache_ruleset)
+                .max(1) as u64,
+        ),
+        stale: s.serve_cache_on_fetch_fail,
+    };
+    cache::fetch(request, s, kind, context, deadline)
+}

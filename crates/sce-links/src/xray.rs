@@ -101,7 +101,14 @@ pub fn apply_tls(n: &mut Value, q: &Value, sec: &str, sni: &str) {
     }
 }
 
-fn transport(n: &mut Value, net: &str, header: &str, host: &str, path: &str, mode: &str) {
+pub(super) fn transport(
+    n: &mut Value,
+    net: &str,
+    header: &str,
+    host: &str,
+    path: &str,
+    mode: &str,
+) {
     let trojan = n.s("type") == "trojan";
     let grpc = n.s("type") == "vless" && net == "grpc";
     let host = if !trojan

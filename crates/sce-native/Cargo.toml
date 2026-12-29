@@ -8,5 +8,8 @@ links = "mihomo"
 [dependencies]
 serde_json = "1"
 
+[target.'cfg(all(target_os = "linux", target_env = "musl"))'.dependencies]
+sce-platform = {path = "../sce-platform"}
+
 [build-dependencies]
 cc = "1"

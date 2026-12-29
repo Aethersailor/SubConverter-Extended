@@ -1,0 +1,447 @@
+use super::{FetchContext, Fetched, Kind, Request, Result, Settings, transfer};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::HashMap,
+    fs::{self, File},
+    io::{self, Read, Write},
+    path::Path,
+    sync::{
+        Arc, Condvar, LazyLock, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+use tempfile::NamedTempFile;
+
+type Key = [u8; 32];
+
+fn identity(req: &Request, settings: &Settings, kind: Kind, context: FetchContext) -> Key {
+    let mut hash = Sha256::new();
+    hash.update([
+        kind as u8,
+        context as u8,
+        req.proxy.mode as u8,
+        req.insecure as u8,
+    ]);
+    hash.update((req.max as u64).to_le_bytes());
+    let mut field = |bytes: &[u8]| {
+        hash.update((bytes.len() as u64).to_le_bytes());
+        hash.update(bytes);
+    };
+    field(settings.root.as_os_str().as_encoded_bytes());
+    for text in [
+        settings.security_profile.as_str(),
+        req.original.as_str(),
+        req.url.as_str(),
+        &req.proxy.endpoint,
+        &req.proxy.bypass,
+        &req.agent,
+        crate::VERSION,
+    ] {
+        field(text.as_bytes());
+    }
+    for (name, value) in &req.headers {
+        field(name.as_bytes());
+        field(value.as_bytes());
+    }
+    hash.finalize().into()
+}
+
+fn directory(path: &Path, create: bool) -> io::Result<()> {
+    let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    for p in [parent, path] {
+        if create
+            && let Err(err) = fs::create_dir(p)
+            && err.kind() != io::ErrorKind::AlreadyExists
+        {
+            return Err(err);
+        }
+        if !fs::symlink_metadata(p)?.is_dir() {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+    }
+    Ok(())
+}
+
+// Body and metadata are one atomic record. The checksum covers the cache key
+// and lengths as well as the payload. Invalid or incomplete files are misses.
+fn checksum(key: &Key, result: &Fetched) -> Key {
+    let mut hash = Sha256::new();
+    hash.update(key);
+    hash.update((result.userinfo.len() as u64).to_le_bytes());
+    hash.update(result.userinfo.as_bytes());
+    hash.update(&result.bytes);
+    hash.finalize().into()
+}
+
+// One writer per process. Periodic inventory corrects the estimate for
+// replacements, failed commits or entries removed by another instance.
+struct Inventory {
+    root: std::path::PathBuf,
+    next: Instant,
+    remaining: u64,
+}
+static INVENTORY: Mutex<Option<Inventory>> = Mutex::new(None);
+fn inventory(path: &Path, dir: &Path, request: &Request, bytes: u64) -> io::Result<Inventory> {
+    let limit = (fs2::total_space(dir)? / 8).min(256 << 20);
+    if bytes > limit {
+        return Err(io::ErrorKind::StorageFull.into());
+    }
+    let mut items = Vec::new();
+    let mut total = 0_u64;
+    let mut replaced = 0;
+    for file in fs::read_dir(dir)? {
+        let file = file?;
+        let name = file.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if name.len() != 64
+            || !name.bytes().all(|v| v.is_ascii_hexdigit())
+            || !file.file_type()?.is_file()
+        {
+            continue;
+        }
+        let meta = file.metadata()?;
+        let changed = meta.modified()?;
+        if file.path() == path {
+            replaced = meta.len();
+            continue;
+        }
+        if meta.len() > limit
+            || (!request.stale && changed.elapsed().is_ok_and(|age| age > request.max_age))
+        {
+            fs::remove_file(file.path())?;
+            continue;
+        }
+        total = total.saturating_add(meta.len());
+        items.push((changed, meta.len(), file.path()));
+    }
+    if total > limit - bytes {
+        items.sort_unstable_by_key(|v| v.0);
+        let target = (limit - limit / 4).saturating_sub(bytes);
+        for (_, size, candidate) in items {
+            if total <= target {
+                break;
+            }
+            fs::remove_file(candidate)?;
+            total = total.saturating_sub(size);
+        }
+    }
+    Ok(Inventory {
+        root: dir.to_owned(),
+        next: Instant::now() + Duration::from_secs(300),
+        remaining: limit
+            .saturating_sub(total)
+            .saturating_sub(replaced.max(bytes)),
+    })
+}
+fn store(path: &Path, key: &Key, value: &Fetched, request: &Request) -> io::Result<()> {
+    let dir = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    let mut state = INVENTORY.lock().unwrap_or_else(|e| e.into_inner());
+    directory(dir, true)?;
+    let size = 40 + value.userinfo.len() as u64 + value.bytes.len() as u64;
+    match state.as_mut() {
+        Some(info) if info.root == dir && Instant::now() < info.next && size <= info.remaining => {
+            info.remaining -= size
+        }
+        _ => *state = Some(inventory(path, dir, request, size)?),
+    }
+    let mut tmp = NamedTempFile::new_in(dir)?;
+    tmp.write_all(&checksum(key, value))?;
+    tmp.write_all(&(value.userinfo.len() as u64).to_le_bytes())?;
+    tmp.write_all(value.userinfo.as_bytes())?;
+    tmp.write_all(&value.bytes)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(path)?;
+    #[cfg(unix)]
+    File::open(dir)?.sync_all()?;
+    Ok(())
+}
+
+fn load(
+    path: &Path,
+    key: &Key,
+    max: usize,
+    ttl: Option<Duration>,
+    flight: &Flight,
+) -> Option<Fetched> {
+    directory(path.parent()?, false).ok()?;
+    if !fs::symlink_metadata(path).ok()?.is_file() {
+        return None;
+    }
+    let mut file = File::open(path).ok()?;
+    let info = file.metadata().ok()?;
+    if let Some(ttl) = ttl
+        && info.modified().ok()?.elapsed().ok()? > ttl
+    {
+        return None;
+    }
+    let mut expected = [0; 32];
+    file.read_exact(&mut expected).ok()?;
+    let mut length = [0; 8];
+    file.read_exact(&mut length).ok()?;
+    let header_size = usize::try_from(u64::from_le_bytes(length)).ok()?;
+    let body_size = usize::try_from(info.len())
+        .ok()?
+        .checked_sub(40)?
+        .checked_sub(header_size)?;
+    if header_size > 102400 || body_size == 0 || body_size > max {
+        return None;
+    }
+    flight.reserve(body_size.saturating_add(header_size)).ok()?;
+    let mut header = vec![0; header_size];
+    file.read_exact(&mut header).ok()?;
+    let mut result = Fetched {
+        userinfo: String::from_utf8(header).ok()?,
+        bytes: Vec::new(),
+    };
+    result.bytes.try_reserve_exact(body_size).ok()?;
+    result.bytes.resize(body_size, 0);
+    file.read_exact(&mut result.bytes).ok()?;
+    (expected == checksum(key, &result)).then_some(result)
+}
+
+// Disk entries survive reloads. In-flight work has its own generation,
+// expiry and failure policy, and must never outlive all its consumers.
+#[derive(Clone, Copy, Eq, PartialEq, Hash)]
+struct WorkKey {
+    id: Key,
+    generation: u64,
+    ttl: Duration,
+    stale: bool,
+}
+
+#[derive(Default)]
+struct Registry {
+    active: usize,
+    work: HashMap<WorkKey, Arc<Flight>>,
+    current: HashMap<Key, Instant>,
+    previous: HashMap<Key, Instant>,
+}
+
+static REGISTRY: LazyLock<Mutex<Registry>> = LazyLock::new(Default::default);
+
+impl Registry {
+    fn admit(&mut self, id: Key, ttl: Duration, capacity: usize) -> bool {
+        let now = Instant::now();
+        let expiry = now + ttl.clamp(Duration::from_secs(60), Duration::from_secs(3600));
+        for map in [&mut self.current, &mut self.previous] {
+            if let Some(until) = map.get_mut(&id) {
+                if *until > now {
+                    *until = expiry;
+                    return true;
+                }
+                map.remove(&id);
+            }
+        }
+        if self.current.len() >= capacity / 2 {
+            std::mem::swap(&mut self.current, &mut self.previous);
+            self.current.clear();
+        }
+        self.current.insert(id, expiry);
+        false
+    }
+}
+
+pub(super) struct Flight {
+    charge: Mutex<Option<sce_runtime::Fetch>>,
+    deadline: Instant,
+    consumers: AtomicUsize,
+    persist: AtomicBool,
+    result: Mutex<Option<Result<Fetched>>>,
+    changed: Condvar,
+}
+
+impl Flight {
+    pub fn reserve(&self, bytes: usize) -> Result<()> {
+        self.charge
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_mut()
+            .ok_or("finished transfer")?
+            .resize(bytes)
+    }
+    pub fn active(&self) -> bool {
+        self.consumers.load(Ordering::Acquire) != 0 && Instant::now() < self.deadline
+    }
+
+    pub fn remaining(&self) -> Result<Duration> {
+        if !self.active() {
+            return Err("cancelled");
+        }
+        self.deadline
+            .checked_duration_since(Instant::now())
+            .filter(|t| t.as_millis() > 0)
+            .ok_or("deadline")
+    }
+
+    pub fn pause(&self, delay: Duration) -> Result<()> {
+        let guard = self.result.lock().unwrap_or_else(|e| e.into_inner());
+        drop(
+            self.changed
+                .wait_timeout_while(guard, delay, |_| self.active())
+                .unwrap_or_else(|e| e.into_inner()),
+        );
+        self.remaining().map(|_| ())
+    }
+
+    fn wait(&self, deadline: Instant) -> Result<Fetched> {
+        let mut result = self.result.lock().unwrap_or_else(|e| e.into_inner());
+        while result.is_none() && !sce_runtime::cancelled() {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            result = self
+                .changed
+                .wait_timeout(result, remaining.min(Duration::from_millis(20)))
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+        let last = self.consumers.fetch_sub(1, Ordering::AcqRel) == 1;
+        if last {
+            self.changed.notify_all();
+        }
+        if Instant::now() >= deadline || sce_runtime::cancelled() {
+            return Err("deadline");
+        }
+        if let Some(Ok(data)) = result.as_ref() {
+            let bytes = data
+                .bytes
+                .capacity()
+                .saturating_add(data.userinfo.capacity());
+            if last {
+                let mut charge = self
+                    .charge
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take()
+                    .ok_or("missing charge")?;
+                charge.resize(bytes)?;
+                sce_runtime::keep(charge.finish());
+            } else {
+                sce_runtime::keep(
+                    sce_runtime::working(bytes).map_err(|_| "fetch memory exhausted")?,
+                );
+            }
+        }
+        if last { result.take() } else { result.clone() }.unwrap_or(Err("deadline"))
+    }
+
+    fn run(&self, req: Request, path: &Path, key: &Key) -> Result<Fetched> {
+        self.remaining()?;
+        if req.original != req.url {
+            transfer::inspect(&req, &req.original)?;
+        }
+        let ips = transfer::inspect(&req, &req.url)?;
+        self.remaining()?;
+        let cached = !req.ttl.is_zero();
+        if cached && let Some(value) = load(path, key, req.max, Some(req.ttl), self) {
+            return Ok(value);
+        }
+        let result = transfer::fetch(&req, self, &ips);
+        self.remaining()?;
+        match &result {
+            Ok(value) if cached && self.persist.load(Ordering::Acquire) => {
+                // A filesystem failure must not discard a successful download.
+                let _ = store(path, key, value, &req);
+            }
+            Err(err) if cached && req.stale && err.allows_stale() => {
+                if let Some(stale) = load(path, key, req.max, None, self) {
+                    return Ok(stale);
+                }
+            }
+            _ => (),
+        }
+        result.map_err(transfer::Failure::message)
+    }
+}
+
+pub(super) fn fetch(
+    req: Request,
+    s: &Settings,
+    kind: Kind,
+    context: FetchContext,
+    deadline: Instant,
+) -> Result<Fetched> {
+    let id = identity(&req, s, kind, context);
+    let path = req
+        .cache_dir
+        .join(format!("{:x}", sha2::digest::Output::<Sha256>::from(id)));
+    let key = WorkKey {
+        id,
+        generation: s.generation,
+        ttl: req.ttl,
+        stale: req.stale,
+    };
+    let cached = !req.ttl.is_zero();
+    let gated = cached && kind == Kind::Subscription && req.adaptive && !path.is_file();
+    let mut registry = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+    let persist =
+        !gated || registry.admit(id, req.ttl, s.max_pending_connections.clamp(1024, 16384));
+    if cached
+        && let Some(flight) = registry.work.get(&key).cloned()
+        && flight.active()
+        && flight
+            .consumers
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                if n == 0 { None } else { n.checked_add(1) }
+            })
+            .is_ok()
+    {
+        if persist {
+            flight.persist.store(true, Ordering::Release);
+        }
+        drop(registry);
+        return flight.wait(deadline);
+    }
+    let charge = sce_runtime::fetch()?;
+    if !charge.controlled() && registry.active >= s.max_concurrent_threads {
+        return Err("fetch capacity");
+    }
+    let flight = Arc::new(Flight {
+        charge: Mutex::new(Some(charge)),
+        deadline: if cached {
+            Instant::now() + Duration::from_millis(s.request_deadline_ms)
+        } else {
+            deadline
+        },
+        consumers: AtomicUsize::new(1),
+        persist: AtomicBool::new(persist),
+        result: Mutex::new(None),
+        changed: Condvar::new(),
+    });
+    if cached {
+        registry.work.insert(key, flight.clone());
+    }
+    registry.active += 1;
+    // Blocking getaddrinfo can outlive a request. A timed-out consumer leaves
+    // immediately, but its job keeps the slot until the real operation exits.
+    let worker = flight.clone();
+    let started = thread::Builder::new()
+        .name("sce-fetch".into())
+        .spawn(move || {
+            let result = std::panic::catch_unwind(|| worker.run(req, &path, &id))
+                .unwrap_or(Err("fetch aborted"));
+            let mut registry = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+            registry.active -= 1;
+            if registry
+                .work
+                .get(&key)
+                .is_some_and(|active| Arc::ptr_eq(active, &worker))
+            {
+                registry.work.remove(&key);
+            }
+            drop(registry);
+            *worker.result.lock().unwrap_or_else(|e| e.into_inner()) = Some(result);
+            worker.changed.notify_all();
+        });
+    if started.is_err() {
+        registry.active -= 1;
+        if cached {
+            registry.work.remove(&key);
+        }
+        return Err("fetch capacity");
+    }
+    drop(registry);
+    flight.wait(deadline)
+}

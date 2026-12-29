@@ -41,7 +41,7 @@ fn valid_host(host: &str) -> bool {
                 .all(|b| b.is_ascii_hexdigit() || matches!(b, b':' | b'.')))
 }
 
-fn binding(spec: &str, protocol: &str) -> Option<String> {
+pub(super) fn binding(spec: &str, protocol: &str) -> Option<String> {
     if !matches!(protocol, "UDP" | "TCP") {
         return None;
     }
@@ -94,7 +94,7 @@ fn pattern(text: &str) -> Option<()> {
     Some(())
 }
 
-fn validate(mux: &str, handshake: &str, traffic: &str) -> Option<()> {
+pub(super) fn validate(mux: &str, handshake: &str, traffic: &str) -> Option<()> {
     if !matches!(
         mux,
         "MULTIPLEXING_OFF" | "MULTIPLEXING_LOW" | "MULTIPLEXING_MIDDLE" | "MULTIPLEXING_HIGH"

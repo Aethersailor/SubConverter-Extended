@@ -3,6 +3,9 @@
 
 mod ffi;
 
+#[cfg(all(target_os = "linux", target_env = "musl"))]
+use sce_platform as _;
+
 use serde_json::Value;
 use std::fmt;
 use std::sync::Mutex;

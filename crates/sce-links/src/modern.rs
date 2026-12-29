@@ -146,7 +146,7 @@ pub fn parse(scheme: &str, uri: &Uri) -> Option<Value> {
     Some(n)
 }
 
-fn valid_interval(mut value: &str) -> bool {
+pub(super) fn valid_interval(mut value: &str) -> bool {
     while !value.is_empty() {
         if !matches!(value.as_bytes()[0], b'1'..=b'9') {
             return false;
@@ -163,7 +163,7 @@ fn valid_interval(mut value: &str) -> bool {
     true
 }
 
-fn port_range(token: &str) -> Option<(u16, u16)> {
+pub(super) fn port_range(token: &str) -> Option<(u16, u16)> {
     let (start, stop) = token.split_once('-').unwrap_or((token, token));
     let (a, b) = (port(start)?, port(stop)?);
     (a <= b).then_some((a, b))

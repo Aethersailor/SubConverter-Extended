@@ -61,7 +61,7 @@ fn valid_domain(token: &str) -> bool {
         })
 }
 
-pub(crate) fn validate_proxy_bypass(value: &str) -> Result<()> {
+pub fn validate_proxy_bypass(value: &str) -> Result<()> {
     if value.trim().is_empty() {
         return Ok(());
     }

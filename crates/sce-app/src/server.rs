@@ -1,0 +1,381 @@
+use crate::{RuntimeState, convert, pages, rules};
+use http_body_util::{BodyExt, Full, Limited};
+use hyper::{
+    HeaderMap, Method, Request, Response, StatusCode,
+    body::{Bytes, Incoming},
+    header::{self, HeaderName, HeaderValue},
+    server::conn::http1,
+    service::service_fn,
+};
+use hyper_util::rt::{TokioIo, TokioTimer};
+use sce_config::Settings;
+use sce_core::{Query, Target};
+use std::{
+    convert::Infallible,
+    io,
+    net::IpAddr,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
+};
+use tokio::{net::TcpListener, sync::watch, task::JoinSet, time::timeout};
+
+static SERIAL: AtomicU64 = AtomicU64::new(0);
+#[derive(Clone)]
+pub struct Reply {
+    pub rules: u64,
+    pub code: u16,
+    pub body: Bytes,
+    pub headers: HeaderMap,
+}
+impl Reply {
+    pub fn new(code: u16, body: impl Into<Bytes>) -> Self {
+        Self {
+            code,
+            rules: 0,
+            body: body.into(),
+            headers: HeaderMap::new(),
+        }
+    }
+    pub fn text(code: u16, body: impl Into<Bytes>) -> Self {
+        Self::new(code, body).header("content-type", "text/plain;charset=utf-8")
+    }
+    pub fn header(mut self, name: &'static str, val: &str) -> Self {
+        self.set(name, val);
+        self
+    }
+    pub fn set(&mut self, name: &'static str, val: &str) {
+        if let Ok(v) = HeaderValue::from_str(val) {
+            self.headers.insert(HeaderName::from_static(name), v);
+        }
+    }
+    fn finish(mut self, head: bool, peer: IpAddr, health: bool) -> Response<Full<Bytes>> {
+        if self.code >= 400 && !self.headers.contains_key(header::CACHE_CONTROL) {
+            self.set("cache-control", "private, no-store");
+        }
+        let serial = SERIAL.fetch_add(1, Ordering::Relaxed);
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos() as u64;
+        self.set("x-request-id", &format!("{stamp:016x}{serial:016x}"));
+        self.set("access-control-allow-origin", "*");
+        self.set("access-control-expose-headers", "X-Request-ID");
+        self.set(
+            "server",
+            &format!(
+                "SubConverter-Extended/{} cURL/{}",
+                crate::VERSION,
+                curl::Version::get().version()
+            ),
+        );
+        if !health {
+            self.set("x-client-ip", &peer.to_string());
+        }
+        self.headers
+            .insert(header::CONTENT_LENGTH, self.body.len().into());
+        let mut res = Response::new(Full::new(if head { Bytes::new() } else { self.body }));
+        *res.status_mut() =
+            StatusCode::from_u16(self.code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        *res.headers_mut() = self.headers;
+        res
+    }
+}
+pub fn header<'a>(headers: &'a HeaderMap, key: &str) -> &'a str {
+    headers
+        .get(key)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+}
+
+struct App {
+    responses: crate::shared::Responses,
+    statistics: Option<sce_statistics::Statistics>,
+    auth: crate::dashboard::Limiter,
+    settings: Mutex<Arc<Settings>>,
+    cfw: bool,
+    controller: sce_runtime::Controller,
+    deadline: Duration,
+}
+
+impl App {
+    fn snapshot(&self) -> Arc<Settings> {
+        self.settings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn route(
+        &self,
+        method: Method,
+        path: String,
+        query: Query,
+        headers: HeaderMap,
+        peer: IpAddr,
+        deadline: Instant,
+    ) -> Reply {
+        let mut s = self.snapshot();
+        if headers.contains_key("subconverter-request") {
+            return Reply::new(
+                500,
+                "Internal error: loop request detected.\n内部错误：检测到循环请求。\n",
+            )
+            .header("content-type", "text/plain");
+        }
+        if method == Method::OPTIONS {
+            let allowed = match path.as_str() {
+                "/sub" => "GET,HEAD",
+                "/getruleset"
+                | "/version"
+                | "/healthz"
+                | "/inspect"
+                | "/robots.txt"
+                | "/version/favicon-light.svg"
+                | "/version/favicon-dark.svg" => "GET",
+                "/dashboard" | "/dashboard/data" if s.statistics_enabled => "GET",
+                _ => return Reply::new(404, ""),
+            };
+            return Reply::new(200, "")
+                .header("access-control-allow-methods", allowed)
+                .header("access-control-allow-headers", "Content-Type,Authorization");
+        }
+        if !matches!(method, Method::HEAD | Method::GET) {
+            return Reply::new(404, "");
+        }
+        let head = method == Method::HEAD;
+        match path.as_str() {
+            "/sub" => {
+                if self.cfw
+                    && s.reload_conf_on_request
+                    && Target::resolve(&query, header(&headers, "user-agent")).is_some()
+                {
+                    let mut current = self.settings.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Ok(mut next) = current.reload_with(crate::fetch::preference_import)
+                        && self.controller.validate_download(&mut next).is_ok()
+                    {
+                        *current = Arc::new(next);
+                    }
+                    s = current.clone();
+                }
+                convert::subscription(&s, &query, &headers, head, deadline)
+            }
+            "/dashboard" | "/dashboard/data" if s.statistics_enabled => self.auth.handle(
+                &s,
+                &headers,
+                peer,
+                self.statistics.as_ref(),
+                &path,
+                &self.controller,
+            ),
+            "/getruleset" => rules::get(&s, &query, deadline),
+            "/healthz" => Reply::new(200, "ok").header("content-type", "text/plain; charset=utf-8"),
+            _ => pages::get(&s, &path, &query, &headers, head),
+        }
+    }
+}
+
+fn time_limit() -> Reply {
+    Reply::text(
+        504,
+        "Gateway timeout: request deadline exceeded.\n网关超时：请求已超过截止时间。\n",
+    )
+}
+fn busy() -> Reply {
+    Reply::text(503, "Service temporarily unavailable.\n").header("retry-after", "1")
+}
+struct Retained {
+    body: Bytes,
+    _permit: sce_runtime::Permit,
+}
+impl AsRef<[u8]> for Retained {
+    fn as_ref(&self) -> &[u8] {
+        self.body.as_ref()
+    }
+}
+
+async fn request(
+    app: Arc<App>,
+    peer: IpAddr,
+    req: Request<Incoming>,
+) -> Result<Response<Full<Bytes>>, Infallible> {
+    let (parts, body) = req.into_parts();
+    let head = parts.method == Method::HEAD;
+    let raw = parts.uri.path_and_query().map_or("/", |v| v.as_str());
+    let health = (head || parts.method == Method::GET) && raw.split('?').next() == Some("/healthz");
+    let limit = app.deadline;
+    let deadline = Instant::now() + limit;
+    let job = async move {
+        let mut body = Limited::new(body, 100 * 1024 * 1024);
+        while let Some(frame) = body.frame().await {
+            if frame.is_err() {
+                return Reply::text(413, "Payload too large.\n");
+            }
+        }
+        if health {
+            return Reply::new(200, "ok").header("content-type", "text/plain; charset=utf-8");
+        }
+        let request_bytes = raw.len()
+            + parts
+                .headers
+                .iter()
+                .map(|(k, v)| k.as_str().len() + v.len() + 32)
+                .sum::<usize>();
+        let (path, q) = Query::parse(raw);
+        let explain = q.explain();
+        let tracked = path == "/sub" && parts.method == Method::GET;
+        let share = tracked && !app.cfw;
+        let context = share.then(|| (q.clone(), parts.headers.clone()));
+        let stats_headers = (tracked && app.statistics.is_some()).then(|| parts.headers.clone());
+        let worker = app.clone();
+        // Keep ownership of the slot in the worker through Go and native calls,
+        // including after an abandoned request stops awaiting this task.
+        let operation = async move {
+            let cancel = sce_runtime::Cancellation::new(deadline);
+            let _on_drop = cancel.cancel_on_drop();
+            let permit = match worker.controller.admit(request_bytes, &cancel).await {
+                Ok(job) => job,
+                Err(sce_runtime::Error::Deadline) => return time_limit(),
+                Err(_) => return busy(),
+            };
+            tokio::task::spawn_blocking(move || {
+                permit.run(|| {
+                    if sce_runtime::cancelled() {
+                        return time_limit();
+                    }
+                    let mut reply =
+                        worker.route(parts.method, path, q, parts.headers, peer, deadline);
+                    if sce_runtime::cancelled() {
+                        return time_limit();
+                    }
+                    if !reply.body.is_empty() {
+                        let Ok(lease) = worker.controller.retain(reply.body.len()) else {
+                            return busy();
+                        };
+                        reply.body = Bytes::from_owner(Retained {
+                            body: reply.body,
+                            _permit: lease,
+                        });
+                    }
+                    reply
+                })
+            })
+            .await
+            .unwrap_or_else(|_| Reply::text(500, "Internal error.\n"))
+        };
+        let mut reply = if let Some((q, h)) = context {
+            app.responses
+                .subscribe(&app.snapshot(), &q, &h, &app.controller, operation)
+                .await
+        } else {
+            operation.await
+        };
+        if reply.code == 200
+            && let (Some(stats), Some(h)) = (&app.statistics, stats_headers)
+        {
+            stats.record(&h, reply.rules);
+        }
+        if explain {
+            reply.set("cache-control", "private, no-store, max-age=0");
+            reply.set("pragma", "no-cache");
+        }
+        reply
+    };
+    Ok(timeout(limit, job)
+        .await
+        .unwrap_or_else(|_| time_limit())
+        .finish(head, peer, health))
+}
+
+#[cfg(unix)]
+async fn shutdown() -> io::Result<()> {
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut term = signal(SignalKind::terminate())?;
+    let mut hup = signal(SignalKind::hangup())?;
+    let mut quit = signal(SignalKind::quit())?;
+    tokio::select! {result=tokio::signal::ctrl_c()=>return result,_=term.recv()=>{},_=hup.recv()=>{},_=quit.recv()=>{}}
+    Ok(())
+}
+#[cfg(not(unix))]
+async fn shutdown() -> io::Result<()> {
+    tokio::signal::ctrl_c().await
+}
+
+pub async fn serve(
+    settings: Arc<Settings>,
+    cfw: bool,
+    controller: sce_runtime::Controller,
+) -> io::Result<()> {
+    let _monitor = controller.monitor()?;
+    let listener =
+        TcpListener::bind((settings.listen_address.as_str(), settings.listen_port)).await?;
+    let _state = RuntimeState::publish(&settings);
+    let limit = Duration::from_millis(settings.request_deadline_ms);
+    let app = Arc::new(App {
+        responses: Default::default(),
+        statistics: if std::env::var("SUBCONVERTER_UPDATE_VALIDATION").as_deref() == Ok("1") {
+            None
+        } else {
+            sce_statistics::Statistics::start(&settings)
+        },
+        auth: Default::default(),
+        settings: Mutex::new(settings.clone()),
+        cfw,
+        controller,
+        deadline: limit,
+    });
+    crate::log(&app.controller.log_line());
+    let mut tasks = JoinSet::new();
+    let (drain, stop) = watch::channel(false);
+    let signal = shutdown();
+    tokio::pin!(signal);
+    loop {
+        tokio::select! {
+            result=&mut signal=>{result?;break}
+            Some(_)=tasks.join_next()=>{}
+            incoming=listener.accept()=>{
+                let (stream,addr)=match incoming {
+                    Ok(pair)=>pair,
+                    Err(error)=>{
+                        if !matches!(error.kind(),io::ErrorKind::ConnectionAborted |io::ErrorKind::Interrupted) {
+                            crate::log("LISTENER_ACCEPT_FAILED action=retry");
+                            tokio::time::sleep(Duration::from_millis(100)).await;
+                        }
+                        continue;
+                    }
+                };
+                let Ok(slot)=app.controller.connection() else{continue};
+                let app=app.clone();
+                let mut stop=stop.clone();
+                tasks.spawn(async move{
+                    let _slot=slot;
+                    // Hyper's header timer does not bound response writes.
+                    // Reset only on a new request, never on a partial write.
+                    let (started,mut expires)=watch::channel(tokio::time::Instant::now()+limit);
+                    let service=service_fn(move |req|{
+                        started.send_replace(tokio::time::Instant::now()+limit+Duration::from_millis(250));
+                        request(app.clone(),addr.ip(),req)
+                    });
+                    let conn=http1::Builder::new().title_case_headers(true).timer(TokioTimer::new()).header_read_timeout(limit)
+                        .max_buf_size(819200).serve_connection(TokioIo::new(stream),service);
+                    tokio::pin!(conn);
+                    loop {
+                        let deadline=*expires.borrow_and_update();
+                        tokio::select!{
+                            _=&mut conn=>break,
+                            changed=expires.changed()=>{if changed.is_err(){break}},
+                            _=tokio::time::sleep_until(deadline)=>break,
+                            _=stop.changed()=>{conn.as_mut().graceful_shutdown();let _=tokio::time::timeout_at(deadline,conn).await;break}
+                        }
+                    }
+                });
+            }
+        }
+    }
+    drop(listener);
+    let _ = drain.send(true);
+    while tasks.join_next().await.is_some() {}
+    Ok(())
+}

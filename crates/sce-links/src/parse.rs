@@ -93,7 +93,7 @@ fn credentials(raw: &str) -> Option<(String, String)> {
     Some((a.into(), b.into()))
 }
 
-fn add_plugin(n: &mut Value, plugin: &str, options: &str) {
+pub(super) fn add_plugin(n: &mut Value, plugin: &str, options: &str) {
     if plugin.is_empty() {
         return;
     }
@@ -323,6 +323,10 @@ fn proxy(scheme: &str, uri: &Uri) -> Option<Value> {
 
 fn netch(raw: &str) -> Option<Value> {
     let j: Value = serde_json::from_str(&unbase64(raw)?).ok()?;
+    netch_node(&j)
+}
+
+pub(super) fn netch_node(j: &Value) -> Option<Value> {
     let typ = j.s("Type").trim().to_ascii_lowercase();
     let kind = match typ.as_str() {
         "socks" | "socks5" if matches!(j.text("Version").as_str(), "" | "5") => "socks5",
@@ -373,7 +377,7 @@ fn netch(raw: &str) -> Option<Value> {
                 }
             }
         }
-        "vmess" | "vless" | "trojan" => xray::netch(&mut n, &j)?,
+        "vmess" | "vless" | "trojan" => xray::netch(&mut n, j)?,
         "wireguard" => {
             let params = json!({"publickey":j.s("PeerPublicKey"),"address":j.s("LocalAddresses"),
                 "presharedkey":j.s("PreSharedKey"),"mtu":j.text("MTU")});

@@ -80,6 +80,7 @@ fn main() {
         "CGO_LDFLAGS",
         "GOTOOLCHAIN",
         "GOROOT",
+        "OBJCOPY",
     ] {
         println!("cargo::rerun-if-env-changed={key}");
     }
@@ -120,6 +121,15 @@ fn main() {
         .arg("-o")
         .arg(out.join(library))
         .arg("."));
+    if target.contains("-linux-musl") {
+        // The musl loader does not supply argc/argv to archive constructors.
+        // sce-platform calls the Go initializer before entering Rust main.
+        run(
+            Command::new(env::var_os("OBJCOPY").expect("use scripts/rust-openwrt-build.sh"))
+                .args(["--rename-section", ".init_array=sce_go_init"])
+                .arg(out.join(library)),
+        );
+    }
     for lock in ["go.mod", "go.sum"] {
         assert!(
             fs::read(dir.join(lock)).unwrap() == fs::read(root.join("bridge").join(lock)).unwrap(),
