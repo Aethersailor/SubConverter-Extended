@@ -31,10 +31,20 @@ struct Tree {
 
 impl Tree {
     fn put(&mut self, name: &str, value: &str, append: bool) -> Result<(), Error> {
+        self.put_value(name, Json::String(value.to_owned()), value.len(), append)
+    }
+
+    fn put_value(
+        &mut self,
+        name: &str,
+        value: Json,
+        size: usize,
+        append: bool,
+    ) -> Result<(), Error> {
         self.bytes = self
             .bytes
             .checked_sub(name.len())
-            .and_then(|n| n.checked_sub(value.len()))
+            .and_then(|n| n.checked_sub(size))
             .ok_or_else(invalid)?;
         let pointer = pointer(name)?;
         let mut current = &mut self.data;
@@ -78,9 +88,9 @@ impl Tree {
             };
         }
         if append && let Json::String(existing) = current {
-            existing.push_str(value);
+            existing.push_str(value.as_str().ok_or_else(invalid)?);
         } else {
-            *current = Json::String(value.to_owned());
+            *current = value;
         }
         Ok(())
     }
@@ -88,7 +98,7 @@ impl Tree {
 
 // Resolve each root lookup against this render's data, so callback writes
 // are visible to subsequent expressions and included templates.
-pub(super) struct Variables(Mutex<Tree>);
+pub(super) struct Variables(Mutex<Tree>, Mutex<Tree>);
 
 impl std::fmt::Debug for Variables {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -98,6 +108,9 @@ impl std::fmt::Debug for Variables {
 
 impl Object for Variables {
     fn get_value(self: &Arc<Self>, key: &Value) -> Option<Value> {
+        if let Some(value) = self.1.lock().ok()?.data.get(key.as_str()?) {
+            return Some(Value::from_serialize(value));
+        }
         self.0
             .lock()
             .ok()?
@@ -153,10 +166,56 @@ impl Variables {
         if base && matches!(target.name, "clash" | "clashr") {
             tree.put("local.clash.new_field_name", "true", false)?;
         }
-        Ok(Arc::new(Self(Mutex::new(tree))))
+        // Inja's statement assignments shadow the original input. exists()
+        // inspects the input, not the data introduced by a set statement.
+        let assignments = Tree {
+            data: json!({}),
+            nodes: MAX_NODES,
+            bytes: MAX_BYTES,
+        };
+        Ok(Arc::new(Self(Mutex::new(tree), Mutex::new(assignments))))
     }
 
-    pub(super) fn register(self: &Arc<Self>, env: &mut Environment<'_>) {
+    pub(super) fn register(
+        self: &Arc<Self>,
+        env: &mut Environment<'_>,
+        deadline: std::time::Instant,
+    ) {
+        let variables = self.clone();
+        env.add_function("__input", move |name: &str| -> Result<Value, Error> {
+            let path = pointer(name)?;
+            for tree in [&variables.1, &variables.0] {
+                let tree = tree.lock().map_err(|_| invalid())?;
+                if let Some(value) = tree.data.pointer(&path) {
+                    return Ok(Value::from_serialize(value));
+                }
+            }
+            Ok(Value::UNDEFINED)
+        });
+        let variables = self.clone();
+        env.add_function(
+            "__assign",
+            move |name: &str, value: Value| -> Result<(), Error> {
+                if value.is_undefined() {
+                    return Err(invalid());
+                }
+                let mut json = super::Output {
+                    bytes: Vec::new(),
+                    charge: sce_runtime::working(0).map_err(|_| invalid())?,
+                    deadline,
+                };
+                serde_json::to_writer(&mut json, &value).map_err(|_| invalid())?;
+                let value = serde_json::from_slice(&json.bytes).map_err(|_| invalid())?;
+                variables.1.lock().map_err(|_| invalid())?.put_value(
+                    name,
+                    value,
+                    json.bytes.len(),
+                    false,
+                )?;
+                sce_runtime::keep(json.charge);
+                Ok(())
+            },
+        );
         for (function, append) in [("set", false), ("append", true)] {
             let variables = self.clone();
             env.add_function(

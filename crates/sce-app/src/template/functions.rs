@@ -110,7 +110,46 @@ pub(super) fn register(
     builtins(env, deadline);
 }
 
+// Inja reads the numeric prefix with stoi/stod, ignoring a trailing unit.
+fn numeric_prefix(value: &Value, decimal: bool) -> Result<&str, Error> {
+    let input = value.as_str().ok_or_else(invalid)?.trim_ascii_start();
+    let bytes = input.as_bytes();
+    let mut i = usize::from(matches!(bytes.first(), Some(b'+' | b'-')));
+    let digits = |at: usize| {
+        bytes[at..]
+            .iter()
+            .take_while(|c| c.is_ascii_digit())
+            .count()
+    };
+    let mut n = digits(i);
+    i += n;
+    if decimal && bytes.get(i) == Some(&b'.') {
+        i += 1;
+        let fraction = digits(i);
+        n += fraction;
+        i += fraction;
+    }
+    if n == 0 {
+        return Err(invalid());
+    }
+    if decimal && matches!(bytes.get(i), Some(b'e' | b'E')) {
+        let exp = i + 1 + usize::from(matches!(bytes.get(i + 1), Some(b'+' | b'-')));
+        let count = digits(exp);
+        if count != 0 {
+            i = exp + count;
+        }
+    }
+    Ok(&input[..i])
+}
+
 fn builtins(env: &mut Environment<'_>, deadline: Instant) {
+    env.add_function("__exponent", |v: Value| {
+        if let Some(n) = v.as_i64().filter(|n| *n < 0) {
+            Value::from(n as f64)
+        } else {
+            v
+        }
+    });
     env.add_function(
         "__lookup",
         |mut value: Value, path: &str| -> Result<Value, Error> {
@@ -153,14 +192,36 @@ fn builtins(env: &mut Environment<'_>, deadline: Instant) {
     env.add_function("even", |n: i64| n % 2 == 0);
     env.add_function("divisibleBy", |n: i64, d: i64| n.checked_rem(d) == Some(0));
     env.add_function("range", functions::range);
-    env.add_function("upper", filters::upper);
-    env.add_function("lower", filters::lower);
-    env.add_function("capitalize", filters::capitalize);
+    env.add_function("upper", |s: &str| s.to_ascii_uppercase());
+    env.add_function("lower", |s: &str| s.to_ascii_lowercase());
+    env.add_function("capitalize", |s: &str| {
+        let mut text = s.to_ascii_lowercase();
+        if let Some(first) = text.get_mut(..1) {
+            first.make_ascii_uppercase();
+        }
+        text
+    });
     env.add_function("first", filters::first);
     env.add_function("last", filters::last);
-    env.add_function("int", filters::int);
-    env.add_function("float", filters::float);
-    env.add_function("round", filters::round);
+    env.add_function("int", |v: &Value| -> Result<i32, Error> {
+        numeric_prefix(v, false)?.parse().map_err(|_| invalid())
+    });
+    env.add_function("float", |v: &Value| -> Result<f64, Error> {
+        numeric_prefix(v, true)?.parse().map_err(|_| invalid())
+    });
+    env.add_function("round", |n: f64, precision: i32| -> Result<Value, Error> {
+        let factor = 10_f64.powi(precision);
+        let value = (n * factor).round() / factor;
+        if !value.is_finite() {
+            return Err(invalid());
+        }
+        // Inja returns an integer when zero decimal places are requested.
+        Ok(if precision == 0 {
+            Value::from(value as i32)
+        } else {
+            Value::from(value)
+        })
+    });
     env.add_function(
         "join",
         move |values: Value, separator: &str| -> Result<String, Error> {

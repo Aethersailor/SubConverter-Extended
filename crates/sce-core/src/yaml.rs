@@ -26,7 +26,9 @@ fn ambiguous(v: &str) -> bool {
     let number = lower.trim_start_matches(['+', '-']).replace('_', "");
     number.parse::<f64>().is_ok()
         || ["0x", "0b", "0o"].iter().any(|p| number.starts_with(p))
-        || (v.as_bytes().get(4) == Some(&b'-') && v.as_bytes()[..4].iter().all(u8::is_ascii_digit))
+        || (v.as_bytes().get(4) == Some(&b'-')
+            && v.as_bytes()[..4].iter().all(u8::is_ascii_digit)
+            && v[5..].contains('-'))
 }
 
 fn scalar(value: &str, flow: bool, force: bool) -> String {
@@ -42,7 +44,7 @@ fn scalar(value: &str, flow: bool, force: bool) -> String {
         || value.contains(": ")
         || value.contains('#')
         || value.chars().any(|c| c.is_control() || needs_escape(c))
-        || (flow && (value.starts_with('?') || value.contains([',', '[', ']', '{', '}'])))
+        || (flow && value.contains(['?', ',', '[', ']', '{', '}']))
         || ambiguous(value)
     {
         // JSON leaves C1 controls and Unicode line separators unescaped.

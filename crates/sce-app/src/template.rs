@@ -116,7 +116,12 @@ fn run(
     env.set_recursion_limit(64);
     env.set_fuel(Some(2_000_000));
     env.set_formatter(move |out, state, value| {
-        if Instant::now() >= deadline || value.is_undefined() {
+        if Instant::now() >= deadline
+            || value.is_undefined()
+            || (value.is_number()
+                && !value.is_integer()
+                && !f64::try_from(value.clone())?.is_finite())
+        {
             return Err(invalid());
         }
         if value.kind() == ValueKind::Bool {
@@ -143,7 +148,7 @@ fn run(
         minijinja::escape_formatter(out, state, value)
     });
     let variables = variables::Variables::new(s, q, target, ext, base).map_err(|_| FAILED)?;
-    variables.register(&mut env);
+    variables.register(&mut env, deadline);
     functions::register(&mut env, s, ctx, deadline, base);
     let root = syntax::compile(&mut env, text, s, ctx, deadline).map_err(|_| FAILED)?;
     let mut output = Output {

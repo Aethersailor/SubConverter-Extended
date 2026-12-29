@@ -57,16 +57,49 @@ fn rewrite(
     let mut stack = Vec::new();
     // An optional value becomes [value] or []. Inja default(a, b) is lazy:
     // (__optional(a) or [b])[0] evaluates a once, and b only when absent.
-    let boolean = !block
+    let assignment = block && matches!(body.first(), Some((Ident("set"), _)));
+    let boolean = (!block || assignment)
         && body
             .iter()
             .any(|(token, _)| matches!(token, Ident("or" | "and")));
     let mut skip = 0;
+    if assignment {
+        let eq = body
+            .iter()
+            .position(|(t, _)| matches!(t, Assign))
+            .ok_or_else(invalid)?;
+        if eq < 2 || eq % 2 != 0 || eq + 1 >= body.len() {
+            return Err(invalid());
+        }
+        let mut path = Vec::new();
+        for (index, (part, span)) in body[1..eq].iter().enumerate() {
+            if index % 2 == 1 {
+                if !matches!(part, Dot) {
+                    return Err(invalid());
+                }
+            } else if matches!(part, Ident(_) | Int(_)) {
+                path.push(&text[span.start_offset as usize..span.end_offset as usize]);
+            } else {
+                return Err(invalid());
+            }
+        }
+        // Inja stores assignments, including nested keys, in the render's
+        // shared data tree. They remain visible after loops and includes.
+        let name = serde_json::to_string(&path.join(".")).map_err(|_| invalid())?;
+        emit(
+            Span {
+                end_offset: body[eq].1.end_offset,
+                ..body[1].1
+            },
+            &format!("__assigned = __assign({name}, "),
+        );
+        skip = eq + 1;
+    }
     for (index, (token, span)) in body.iter().enumerate() {
         if index < skip {
             continue;
         }
-        if index == 0 && boolean {
+        if boolean && (index == 0 || matches!(body[index - 1].0, Assign)) {
             emit(
                 Span {
                     end_offset: span.start_offset,
@@ -88,9 +121,12 @@ fn rewrite(
                 );
                 skip = 2;
             }
-            // Only default() may traverse absent intermediate variables.
+            // Inja checks a whole path against statement assignments before
+            // falling back to the original request, local or global input.
             Ident(root)
-                if matches!(&body[..index], [.., (Ident("default"), _), (ParenOpen, _)])
+                if (matches!(*root, "request" | "global" | "local")
+                    && !matches!(&body[..index], [.., (Dot, _)])
+                    || matches!(&body[..index], [.., (Ident("default"), _), (ParenOpen, _)]))
                     && matches!(body.get(index + 1), Some((Dot, _))) =>
             {
                 let mut end = index;
@@ -102,13 +138,19 @@ fn rewrite(
                     path.push_str(&text[field.start_offset as usize..field.end_offset as usize]);
                     end += 2;
                 }
-                if end > index && matches!(body.get(end + 1), Some((Comma, _))) {
+                let input = matches!(*root, "request" | "global" | "local");
+                if end > index && (input || matches!(body.get(end + 1), Some((Comma, _)))) {
+                    let lookup = if input {
+                        format!("__input(\"{root}.{path}\")")
+                    } else {
+                        format!("__lookup({root}, \"{path}\")")
+                    };
                     emit(
                         Span {
                             end_offset: body[end].1.end_offset,
                             ..*span
                         },
-                        &format!("__lookup({root}, \"{path}\")"),
+                        &lookup,
                     );
                     skip = end + 1;
                 }
@@ -145,7 +187,7 @@ fn rewrite(
             _ => (),
         }
     }
-    if (pairs || boolean)
+    if (pairs || boolean || assignment)
         && let Some((_, end)) = body.last()
     {
         emit(
@@ -153,13 +195,94 @@ fn rewrite(
                 start_offset: end.end_offset,
                 ..*end
             },
-            ")",
+            if assignment && boolean { "))" } else { ")" },
         );
     }
     Ok(())
 }
 
+// MiniJinja's lexer rejects '^'. A same-width placeholder lets it locate
+// operators without rewriting carets in regexes, comments or literal text.
+fn powers<'a>(text: &'a str, syntax: &SyntaxConfig) -> Result<std::borrow::Cow<'a, str>, Error> {
+    if !text.contains('^') && !text.contains("**") {
+        return Ok(text.into());
+    }
+    let masked = text.replace('^', "+");
+    let mut out = String::new();
+    let mut cursor = 0;
+    let mut depth = 0usize;
+    let mut pending = Vec::new();
+    let mut unary = false;
+    for lexeme in tokenize(&masked, false, syntax.clone(), Default::default()) {
+        use Token::*;
+        let (token, span) = lexeme?;
+        let i = span.start_offset as usize;
+        let power = matches!(token, Plus) && text.as_bytes().get(i) == Some(&b'^');
+        // Inja associates a ^ b ^ c to the right. Close nested exponents
+        // at the first lower-precedence operator at the same nesting depth.
+        if !power
+            && !(unary && matches!(token, Plus | Minus))
+            && matches!(
+                token,
+                Plus | Minus
+                    | Mul
+                    | Div
+                    | FloorDiv
+                    | Mod
+                    | Comma
+                    | Colon
+                    | Tilde
+                    | Eq
+                    | Ne
+                    | Gt
+                    | Gte
+                    | Lt
+                    | Lte
+                    | Pipe
+                    | BracketClose
+                    | ParenClose
+                    | BraceClose
+                    | VariableEnd
+                    | BlockEnd
+                    | Ident("if" | "else" | "and" | "or" | "in" | "is")
+            )
+        {
+            while pending.last() == Some(&depth) {
+                out.push_str(&text[cursor..i]);
+                out.push(')');
+                cursor = i;
+                pending.pop();
+            }
+        }
+        match token {
+            Pow => return Err(invalid()),
+            ParenOpen | BraceOpen | BracketOpen => depth += 1,
+            ParenClose | BraceClose | BracketClose => {
+                depth = depth.checked_sub(1).ok_or_else(invalid)?
+            }
+            Plus if power => {
+                if pending.len() >= 32 {
+                    return Err(invalid());
+                }
+                out.push_str(&text[cursor..i]);
+                out.push_str(" ** __exponent(");
+                cursor = i + 1;
+                pending.push(depth);
+            }
+            _ => (),
+        }
+        unary = power;
+    }
+    if cursor == 0 {
+        return Ok(text.into());
+    }
+    out.push_str(&text[cursor..]);
+    Ok(out.into())
+}
+
 fn prepare(text: &str, syntax: &SyntaxConfig) -> Result<(String, Vec<String>), Error> {
+    let normalized = powers(text, syntax)?;
+    let text = normalized.as_ref();
     let mut includes = Vec::new();
     let mut output = String::new();
     let mut cursor = 0;
