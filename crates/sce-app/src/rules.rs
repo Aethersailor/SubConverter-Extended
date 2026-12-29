@@ -16,6 +16,49 @@ fn decoded(v: &str) -> String {
         .unwrap_or_default()
 }
 
+// Configured providers also allow an empty interval followed by options.
+pub fn split_source(item: &str) -> (&str, &str) {
+    if item.starts_with("[]") {
+        return (item, "");
+    }
+    if !is_data_source(item) {
+        return item.split_once(',').unwrap_or((item, ""));
+    }
+    split_interval(item)
+}
+
+fn is_data_source(item: &str) -> bool {
+    item.starts_with("data:")
+        || item
+            .split_once(':')
+            .is_some_and(|(_, url)| url.starts_with("data:"))
+}
+
+// Legacy links append a decimal interval to the encoded source. Preserve
+// literal commas in a raw rule such as data:text/plain,DEST-PORT,443.
+fn split_interval(item: &str) -> (&str, &str) {
+    if item.starts_with("[]") {
+        return (item, "");
+    }
+    let Some((source, options)) = item.rsplit_once(',') else {
+        return (item, "");
+    };
+    let interval = options.split('|').next().unwrap_or_default().trim();
+    if interval.parse::<u32>().is_err() {
+        return (item, "");
+    }
+    if is_data_source(item) {
+        let Some((meta, body)) = source.split_once(',') else {
+            return (item, "");
+        };
+        let encoded = body.contains("%2C") || body.contains("%2c");
+        if !meta.ends_with(";base64") && (!encoded || body.contains(',')) {
+            return (item, "");
+        }
+    }
+    (source, options)
+}
+
 fn allowed(kind: &str, mode: u8) -> bool {
     if matches!(
         kind,
@@ -293,6 +336,7 @@ pub fn get(s: &Settings, q: &Query, deadline: Instant) -> Reply {
         if s.max_allowed_rulesets > 0 && idx >= s.max_allowed_rulesets {
             return Reply::text(400, BAD);
         }
+        let (addr, _) = split_interval(addr);
         let native = mode == 3 && addr.starts_with("clash-domain:");
         let append = |kind: Option<&str>, line: &str| {
             if native {

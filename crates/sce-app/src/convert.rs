@@ -703,11 +703,7 @@ fn assemble_rules(p: &Plan) -> Result<rules::RulePlan> {
             {
                 continue;
             }
-            let addr = if addr.starts_with("[]") {
-                addr
-            } else {
-                addr.split(',').next().unwrap_or(addr)
-            };
+            let (addr, _) = rules::split_source(addr);
             let lines = match rules::load(s, addr, ctx, p.deadline, false) {
                 Ok(lines) => lines,
                 Err(_) if addr.contains("://") => continue,

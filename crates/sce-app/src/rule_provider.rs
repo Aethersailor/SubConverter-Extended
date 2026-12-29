@@ -133,7 +133,7 @@ pub fn plan(
     if (p.q.yes("expand") && p.target.name != "stash") || entry.starts_with("[]") {
         return Ok(false);
     }
-    let (typed, options) = entry.split_once(',').unwrap_or((entry, ""));
+    let (typed, options) = crate::rules::split_source(entry);
     let mut options = options.split('|');
     let interval = options
         .next()
