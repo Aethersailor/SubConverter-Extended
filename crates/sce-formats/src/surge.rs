@@ -123,11 +123,11 @@ fn vless(x: &Proxy) -> Option<String> {
                 out += ", ws-http-upgrade=true";
             }
             option(&mut out, ", ws-path=", x.path);
-            if !x.host.is_empty() {
-                headers.push(format!("Host:{}", x.host));
-            }
             if !x.edge.is_empty() {
                 headers.push(format!("Edge:{}", x.edge));
+            }
+            if !x.host.is_empty() {
+                headers.push(format!("Host:{}", x.host));
             }
         } else {
             if !matches!(mode, "" | "auto" | "stream-one" | "stream-up" | "packet-up") {

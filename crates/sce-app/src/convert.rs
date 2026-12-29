@@ -289,6 +289,29 @@ impl<'a> Plan<'a> {
         if self.target.mihomo() {
             return true;
         }
+        if self.target.name == "quanx" {
+            let doc = &self.settings.document;
+            let configured = |arg: &str, section: &str, name: &str, default: bool| {
+                self.q
+                    .flag(arg)
+                    .or_else(|| doc.tribool(section, name))
+                    .unwrap_or(default)
+            };
+            if !self.include.is_empty()
+                || !self.exclude.is_empty()
+                || !self.settings.rename.is_empty()
+                || self.ext.as_ref().is_some_and(|ext| !ext.rename.is_empty())
+                || sce_script::enabled(self.settings)
+                || configured("append_type", "common", "append_proxy_type", false)
+                || configured("sort", "node_pref", "sort_flag", false)
+                || configured("fdn", "node_pref", "filter_deprecated_nodes", true)
+                || ["udp", "tfo", "scv", "tls13"]
+                    .iter()
+                    .any(|key| self.flag(key).is_some())
+            {
+                return false;
+            }
+        }
         if ["include", "exclude", "rename", "group"]
             .iter()
             .any(|k| !self.q.get(k).is_empty())
@@ -422,6 +445,8 @@ fn external(
 
 #[derive(Default)]
 pub struct Batch {
+    pub direct_count:usize,
+    pub insert_count:usize,
     pub nodes: Vec<Node>,
     pub providers: Vec<Provider>,
     pub userinfo: String,
@@ -552,7 +577,11 @@ fn sources(p: &Plan) -> Result<Batch> {
             let results = if p.target.mihomo() {
                 sce_native::parse_subscription(&content).ok()
             } else {
-                sce_links::parse_subscription(&content).ok()
+                sce_links::parse_with_target(
+                    &content,
+                    p.target.name == "surge" && p.target.surge_version >= 6,
+                )
+                .ok()
             };
             let Some(items) = results else {
                 if s.skip_failed_links {
@@ -590,10 +619,32 @@ fn sources(p: &Plan) -> Result<Batch> {
         let matches = |r: &pcre2::bytes::Regex| r.is_match(n.name().as_bytes()).unwrap_or(false);
         (include.is_empty() || include.iter().any(matches)) && !exclude.iter().any(matches)
     });
-    crate::transform::preprocess(p, &mut batch.nodes);
     if batch.providers.is_empty() && batch.nodes.is_empty() {
         return Err(Reply::text(400, EMPTY));
     }
+    batch.insert_count=batch.nodes.iter().filter(|n|n.group<0).count();
+    batch.direct_count=batch.nodes.len()-batch.insert_count;
+    if sce_script::enabled(s) && !batch.nodes.is_empty() {
+        match sce_script::filter(
+            s,
+            &mut batch.nodes,
+            p.deadline,
+            fetch::SCRIPT_HOST,
+            p.target.mihomo(),
+        ) {
+            Ok(()) => {}
+            Err(sce_script::Error::Script) => {
+                crate::log("FILTER_SCRIPT_FAILED action=retain-input")
+            }
+            Err(sce_script::Error::Capacity) => {
+                return Err(
+                    Reply::text(503, "Script capacity exhausted.\n").header("retry-after", "1")
+                );
+            }
+            Err(_) => return Err(Reply::text(504, "Script deadline exceeded.\n")),
+        }
+    }
+    crate::transform::preprocess(p, &mut batch.nodes);
     Ok(batch)
 }
 
@@ -628,15 +679,20 @@ fn assemble_rules(p: &Plan) -> Result<rules::RulePlan> {
                 continue;
             };
             let addr = addr.trim();
-            let addr = if addr.starts_with("[]") {
-                addr
-            } else {
-                addr.split(',').next().unwrap_or(addr)
-            };
             let ctx = if custom.is_some() {
                 context
             } else {
                 FetchContext::TrustedConfig
+            };
+            if crate::rule_provider::plan(p, &mut out, group, addr, ctx)
+                .map_err(|e| Reply::text(400, e))?
+            {
+                continue;
+            }
+            let addr = if addr.starts_with("[]") {
+                addr
+            } else {
+                addr.split(',').next().unwrap_or(addr)
             };
             let lines = match rules::load(s, addr, ctx, p.deadline, false) {
                 Ok(lines) => lines,
@@ -761,7 +817,10 @@ fn generate(p: &Plan, batch: &Batch, rules: &rules::RulePlan) -> Result<String> 
         )
     };
     let body = output.map_err(|_| Reply::text(400, "Cannot generate selected output.\n"))?;
-    if batch.providers.is_empty() && (body.is_empty() || name == "sssub" && body == "[]") {
+    if !batch.nodes.is_empty()
+        && batch.providers.is_empty()
+        && (body.is_empty() || name == "sssub" && body == "[]")
+    {
         return Err(Reply::text(
             400,
             "Invalid request: none of the parsed proxy nodes can be represented by the selected output target.\n无效请求：解析到的代理节点均无法由所选输出目标表示。",

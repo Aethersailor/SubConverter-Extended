@@ -1,0 +1,27 @@
+[package]
+name = "sce-update"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "subconverter-update"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tempfile = "3"
+ureq = { version = "3", default-features = false, features = ["rustls"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+flate2 = "1"
+libc = "0.2"
+tar = { version = "0.4", default-features = false }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_Threading", "Win32_System_JobObjects", "Win32_Security"] }
+zip = { version = "8", default-features = false, features = ["deflate-flate2-zlib-rs"] }

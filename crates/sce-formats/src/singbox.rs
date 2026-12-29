@@ -356,7 +356,14 @@ fn outbound(x: &Proxy, options: &Options, udp: Option<bool>) -> Option<Value> {
         {
             out["network"] = "tcp".into();
         }
-        flag(&mut out, "tcp_fast_open", x.tfo);
+        let tfo = x.tfo.or_else(|| {
+            if kind == "vless" {
+                n["_sce"]["singbox-tfo"].as_bool()
+            } else {
+                None
+            }
+        });
+        flag(&mut out, "tcp_fast_open", tfo);
     }
     Some(out)
 }

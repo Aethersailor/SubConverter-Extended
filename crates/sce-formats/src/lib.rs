@@ -114,7 +114,7 @@ pub fn export_with_options(
     let mut local_port = 1080u32;
     for n in nodes {
         let raw = n.name();
-        if raw.is_empty()
+        if (target.name == "quanx" && raw.is_empty())
             || raw.contains(['\n', '\r', '\0'])
             || (target.name == "loon" && raw.contains(['\\', '"']))
             || (n.data.s("type") == "vless"

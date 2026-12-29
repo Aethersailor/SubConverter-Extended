@@ -4,11 +4,51 @@ use serde_json::{Value, json};
 /// Parse a plain or Base64 link list, SSD, or SIP008 document. Invalid entries
 /// are ignored independently. No network I/O or fallback to remote fetching.
 pub fn parse_subscription(input: &str) -> Result<Vec<Value>, String> {
+    parse_with_target(input, false)
+}
+
+pub fn parse_with_target(input: &str, surge_vless: bool) -> Result<Vec<Value>, String> {
     let text = input.trim().trim_start_matches('\u{feff}');
+    let structured = |s: &str| {
+        crate::structured::parse(s, surge_vless).map(|nodes| {
+            if nodes.is_empty() {
+                Err("No valid nodes found".to_owned())
+            } else {
+                Ok(nodes)
+            }
+        })
+    };
+    if let Some(nodes) = structured(text) {
+        return nodes;
+    }
     let decoded;
     let body = if !text.starts_with(['[', '{']) && !text.contains("://") {
         decoded = unbase64(&text.split_ascii_whitespace().collect::<String>())
             .ok_or_else(|| "Invalid subscription encoding".to_owned())?;
+        // Only Surge documents get another structured pass inside a Base64
+        // envelope. YAML and JSON were already considered at the outer level.
+        let ini = decoded.contains("[Proxy]")
+            || decoded.match_indices('=').any(|(pos, _)| {
+                let prefix = decoded[..pos].trim_end();
+                [
+                    "vmess",
+                    "vless",
+                    "shadowsocks",
+                    "hysteria2",
+                    "anytls",
+                    "http",
+                    "trojan",
+                ]
+                .iter()
+                .any(|key| {
+                    prefix
+                        .get(prefix.len().saturating_sub(key.len())..)
+                        .is_some_and(|s| s.eq_ignore_ascii_case(key))
+                })
+            });
+        if ini && let Some(nodes) = structured(decoded.trim()) {
+            return nodes;
+        }
         decoded.trim()
     } else {
         text

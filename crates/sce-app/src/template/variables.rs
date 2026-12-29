@@ -151,15 +151,7 @@ impl Variables {
             }
         }
         if base && matches!(target.name, "clash" | "clashr") {
-            let new = target
-                .new_fields
-                .or_else(|| s.document.tribool("node_pref", "clash_use_new_field_name"))
-                .unwrap_or(false);
-            tree.put(
-                "local.clash.new_field_name",
-                if new { "true" } else { "false" },
-                false,
-            )?;
+            tree.put("local.clash.new_field_name", "true", false)?;
         }
         Ok(Arc::new(Self(Mutex::new(tree))))
     }

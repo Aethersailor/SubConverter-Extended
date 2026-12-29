@@ -379,6 +379,9 @@ impl Job {
 pub fn cancelled() -> bool {
     CURRENT.with_borrow(|ctx| ctx.as_ref().is_some_and(|ctx| ctx.cancel.check().is_err()))
 }
+pub fn cancellation() -> Option<Cancellation> {
+    CURRENT.with_borrow(|ctx| ctx.as_ref().map(|ctx| ctx.cancel.clone()))
+}
 
 /// Keep converted input allocations accounted after ownership passes into a
 /// plain Vec/String. The worker drops these leases even on unwind or timeout.

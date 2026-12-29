@@ -44,14 +44,19 @@ fn proxy(p: &Plan, node: &Node) -> Value {
     v
 }
 
-fn provider(p: &Plan, pr: &Provider) -> Value {
+pub(crate) fn provider_path(pr: &Provider) -> String {
     let source = &pr.source;
-    let path = if let Some(ua) = &source.user_agent {
+    if let Some(ua) = &source.user_agent {
         let id = format!("{}:{}{}:{}", source.link.len(), source.link, ua.len(), ua);
         format!("./providers/{}_ua_{:x}.yaml", pr.name, md5::compute(id))
     } else {
         format!("./providers/{}.yaml", pr.name)
-    };
+    }
+}
+
+fn provider(p: &Plan, pr: &Provider) -> Value {
+    let source=&pr.source;
+    let path=provider_path(pr);
     if p.target.name == "stash" {
         let mut value = json!({"url":source.link,"path":path,"interval":pr.interval});
         if !p.headers.is_empty() {
@@ -161,20 +166,9 @@ pub fn export(
     } else {
         serde_yaml_ng::from_str(base).map_err(|_| "invalid YAML base")?
     };
-    let new = stash
-        || p.target
-            .new_fields
-            .or_else(|| {
-                p.settings
-                    .document
-                    .tribool("node_pref", "clash_use_new_field_name")
-            })
-            .unwrap_or(false);
-    let (pk, gk, rk) = if new {
-        ("proxies", "proxy-groups", "rules")
-    } else {
-        ("Proxy", "Proxy Group", "Rule")
-    };
+    // Both Mihomo targets force the modern schema even when a legacy UA
+    // requested the old field names.
+    let (pk, gk, rk) = ("proxies", "proxy-groups", "rules");
     let mut fallback_groups = root.shift_remove(gk).unwrap_or_default();
     let original_rules = root.shift_remove(rk);
     let mut original_providers = root
@@ -198,7 +192,9 @@ pub fn export(
             root.insert("proxy-providers".into(), original_providers.clone());
         }
     }
-    if !nodes.is_empty() || stash {
+    if nodes.is_empty() && list && !stash {
+        root.insert(pk.into(), Value::Null);
+    } else if !nodes.is_empty() || stash {
         root.insert(
             pk.into(),
             Value::Array(nodes.iter().map(|node| proxy(p, node)).collect()),
@@ -247,7 +243,22 @@ pub fn export(
         } else if !fallback_groups.is_null() {
             root.insert(gk.into(), fallback_groups);
         }
-        if rules.len() == 0 {
+        let script = p.target.mihomo() && p.rule_gen && p.q.yes("script") && !p.q.yes("expand");
+        if p.target.mihomo()
+            && p.rule_gen
+            && !p.q.yes("expand")
+            && (!p.settings.managed_config_prefix.is_empty() || script)
+            && let Some(mode) = root.get_mut("mode")
+        {
+            *mode = json!(if script { "script" } else { "rule" });
+        }
+        crate::rule_provider::apply(&mut root, &rules.references)?;
+        if script {
+            root.insert(
+                "script".into(),
+                json!({"code":crate::rule_provider::script(&rules.generated)}),
+            );
+        } else if rules.len() == 0 {
             if let Some(v) = original_rules {
                 root.insert(rk.into(), v);
             }

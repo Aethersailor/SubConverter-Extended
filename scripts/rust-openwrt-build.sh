@@ -35,5 +35,28 @@ host="${toolchains[0]}/bin/${cpu/armv*/arm}-openwrt-linux"
 export CC="$host-gcc" AR="$host-ar" OBJCOPY="$host-objcopy"
 key=${target^^}
 export "CARGO_TARGET_${key//-/_}_LINKER=$CC"
-export RUSTFLAGS="${RUSTFLAGS:-} -C target-feature=-crt-static -C link-arg=-Wl,--wrap=main,-z,stack-size=2097152"
+export RUSTFLAGS="${RUSTFLAGS:-} -C target-feature=-crt-static -C link-arg=-Wl,-z,stack-size=2097152"
+case " $* " in
+  *" sce-preferences "*) ;;
+  *)
+    export RUSTFLAGS="$RUSTFLAGS -C link-arg=-Wl,--wrap=main"
+    if [[ " $* " == *" sce-app "* ]]; then
+      : "${SCE_CURL_DIR:?set SCE_CURL_DIR to the target lib directory with libsce-curl.so.4 and pkgconfig/libcurl.pc}"
+      export PKG_CONFIG_ALLOW_CROSS=1
+      export PKG_CONFIG_LIBDIR="$SCE_CURL_DIR/pkgconfig"
+      unset PKG_CONFIG_PATH
+      test -f "$SCE_CURL_DIR/libsce-curl.so.4"
+      pkg-config --libs libcurl | grep -q -- '-lsce-curl'
+      if [[ "$target" == arm*-unknown-linux-musl* ]]; then
+        # rquickjs has no checked-in bindings for 32-bit musl. Select the
+        # host clang resource headers and only the target's libc headers.
+        if [[ -z ${CLANG_RESOURCE_DIR:-} ]]; then
+          CLANG_RESOURCE_DIR="$(clang -print-resource-dir)"
+        fi
+        test -d "$CLANG_RESOURCE_DIR/include"
+        export BINDGEN_EXTRA_CLANG_ARGS="-isystem $CLANG_RESOURCE_DIR/include -isystem ${toolchains[0]}/include ${BINDGEN_EXTRA_CLANG_ARGS:-}"
+      fi
+    fi
+    ;;
+esac
 exec cargo build --target "$target" "$@"

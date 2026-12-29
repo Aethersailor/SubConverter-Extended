@@ -16,13 +16,13 @@ use std::{
     net::IpAddr,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
 use tokio::{net::TcpListener, sync::watch, task::JoinSet, time::timeout};
 
-static SERIAL: AtomicU64 = AtomicU64::new(0);
+static SERIAL: AtomicUsize = AtomicUsize::new(0);
 #[derive(Clone)]
 pub struct Reply {
     pub rules: u64,
@@ -155,6 +155,7 @@ impl App {
                     let mut current = self.settings.lock().unwrap_or_else(|e| e.into_inner());
                     if let Ok(mut next) = current.reload_with(crate::fetch::preference_import)
                         && self.controller.validate_download(&mut next).is_ok()
+                        && sce_script::Schedule::validate(&next.tasks)
                     {
                         *current = Arc::new(next);
                     }
@@ -327,6 +328,45 @@ pub async fn serve(
         deadline: limit,
     });
     crate::log(&app.controller.log_line());
+    let (stop_cron, mut cron_shutdown) = watch::channel(false);
+    let cron = if std::env::var("SUBCONVERTER_UPDATE_VALIDATION").as_deref() != Ok("1")
+        && (!settings.tasks.is_empty() || cfw)
+    {
+        let owner = Arc::clone(&app);
+        Some(tokio::spawn(async move {
+            let mut schedule = sce_script::Schedule::default();
+            loop {
+                let current = owner.snapshot();
+                if !current.tasks.is_empty() {
+                    let cancel =
+                        sce_runtime::Cancellation::new(Instant::now() + Duration::from_secs(120));
+                    let _cancel_on_exit = cancel.cancel_on_drop();
+                    let admission = tokio::select! {
+                        biased;
+                        _=cron_shutdown.changed()=>break,
+                        job=owner.controller.admit(0,&cancel)=>job,
+                    };
+                    if let Ok(job) = admission {
+                        let mut task = tokio::task::spawn_blocking(move || {
+                            job.run(|| {
+                                schedule.tick(&current, crate::fetch::SCRIPT_HOST);
+                                schedule
+                            })
+                        });
+                        tokio::select! {
+                            _=cron_shutdown.changed()=>{cancel.cancel();let _=task.await;break},
+                            result=&mut task=>schedule=result.unwrap_or_default(),
+                        }
+                    }
+                } else {
+                    schedule = sce_script::Schedule::default()
+                }
+                tokio::select! {_=cron_shutdown.changed()=>break,_=tokio::time::sleep(Duration::from_secs(1))=>{}}
+            }
+        }))
+    } else {
+        None
+    };
     let mut tasks = JoinSet::new();
     let (drain, stop) = watch::channel(false);
     let signal = shutdown();
@@ -375,7 +415,11 @@ pub async fn serve(
         }
     }
     drop(listener);
+    let _ = stop_cron.send(true);
     let _ = drain.send(true);
     while tasks.join_next().await.is_some() {}
+    if let Some(cron) = cron {
+        let _ = cron.await;
+    }
     Ok(())
 }

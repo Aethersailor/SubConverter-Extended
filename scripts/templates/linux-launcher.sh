@@ -187,6 +187,25 @@ if [ "$CONFIG_MODE" = "openwrt" ]; then
   exec "$ROOT/subconverter" -f "$CONF"
 fi
 
+# Resolve user preferences against the stable installation root first. Only
+# the executable, loader and libraries belong to the selected program.
+CONF="$(resolve_portable_config)"
+if [ -f "$UPDATE_STATE_DIR/active.json" ] && [ "${SUBCONVERTER_UPDATE_VALIDATION:-0}" != "1" ]; then
+  program="$(SUBCONVERTER_PORTABLE_ROOT="$ROOT" "$ROOT/subconverter-update" program-path)"
+  case "$program" in
+    /*) [ -x "$program/subconverter" ] || exit 1 ;;
+    *) echo "Invalid portable program directory." >&2; exit 1 ;;
+  esac
+elif [ -x "$ROOT/SCE-RUNTIME/subconverter" ]; then
+  program="$ROOT/SCE-RUNTIME"
+else
+  program="$ROOT"
+fi
+cd "$ROOT"
+export SUBCONVERTER_PORTABLE_RUNTIME=1
+export SUBCONVERTER_PORTABLE_ROOT="$ROOT"
+export SUBCONVERTER_PROGRAM_DIR="$program"
+ROOT="$program"
 if [ -x "$ROOT/lib64/ld-linux-x86-64.so.2" ]; then
   LOADER="$ROOT/lib64/ld-linux-x86-64.so.2"
   LIB_PATH="$ROOT/lib/x86_64-linux-gnu:$ROOT/usr/lib/x86_64-linux-gnu:$ROOT/lib64:$ROOT/lib:$ROOT/usr/lib"
@@ -219,5 +238,4 @@ else
   exit 1
 fi
 
-CONF="$(resolve_portable_config)"
 exec "$LOADER" --library-path "$LIB_PATH" "$ROOT/subconverter" -f "$CONF"

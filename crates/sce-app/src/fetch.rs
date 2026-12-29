@@ -24,6 +24,36 @@ pub enum Kind {
     Subscription,
     Rules,
 }
+pub const SCRIPT_HOST: sce_script::Host = sce_script::Host {
+    load: |s, path, deadline| {
+        read(
+            s,
+            path,
+            Kind::Config,
+            FetchContext::TrustedConfig,
+            deadline,
+            None,
+        )
+        .and_then(Fetched::text)
+    },
+    route: proxy_route,
+};
+
+pub fn proxy_route(
+    s: &Settings,
+    addr: &str,
+    explicit: Option<&str>,
+) -> Result<(String, String, String)> {
+    let url = policy::http(addr)?;
+    let proxy =
+        policy::Proxy::capture(explicit.unwrap_or(&s.proxy_config), &s.proxy_bypass, false)?;
+    let route = proxy.route(&url, false)?;
+    Ok((
+        route.wire(&url)?.to_string(),
+        route.proxy.to_owned(),
+        route.no_proxy,
+    ))
+}
 
 pub fn preference_import(
     s: &Settings,

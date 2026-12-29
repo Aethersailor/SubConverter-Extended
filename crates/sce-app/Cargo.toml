@@ -9,6 +9,7 @@ path = "src/main.rs"
 
 [dependencies]
 sce-runtime = {path="../sce-runtime"}
+sce-script = {path="../sce-script"}
 sce-statistics = {path="../sce-statistics"}
 subtle = "2"
 ipnet = "2"
@@ -28,12 +29,18 @@ tokio = { version = "1", features = ["rt-multi-thread","macros","net","time","si
 hyper = { version="1", features=["http1","server"] }
 hyper-util = { version="0.1", features=["tokio"] }
 http-body-util = "0.1"
-curl = "0.4"
 url = "2"
 minijinja = { version = "=2.24.0", features = ["loader", "custom_syntax", "fuel", "unstable_machinery"] }
 pcre2 = "0.2"
 serde_yaml_ng = "0.10"
 md5 = "0.8"
 
+# GNU/Linux uses the distribution libcurl, OpenWrt supplies libsce-curl with
+# mbedTLS. No second TLS implementation should be selected by curl-sys.
+[target.'cfg(not(windows))'.dependencies]
+curl = { version = "0.4", default-features = false }
+
 [target.'cfg(windows)'.dependencies]
+sce-platform = {path="../sce-platform"}
+curl = "0.4"
 winreg = "0.56"

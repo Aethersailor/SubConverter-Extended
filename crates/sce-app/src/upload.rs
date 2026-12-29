@@ -73,14 +73,11 @@ pub fn publish(p: &Plan, body: &str) -> Result<()> {
         return Err("invalid upstream".into());
     }
     let mut req = Easy::new();
-    req.url(endpoint.as_str())?;
+    let (wire, proxy, bypass) = crate::fetch::proxy_route(p.settings, endpoint.as_str(), None)?;
+    req.url(&wire)?;
     req.useragent("SubConverter-Extended")?;
-    let proxy = &p.settings.proxy_config;
-    if proxy.is_empty() || proxy.eq_ignore_ascii_case("none") {
-        req.proxy("")?
-    } else if !proxy.eq_ignore_ascii_case("system") {
-        req.proxy(proxy)?
-    }
+    req.proxy(&proxy)?;
+    req.noproxy(&bypass)?;
     let mut headers = List::new();
     headers.append(&format!("Authorization: token {token}"))?;
     headers.append("Content-Type: application/json")?;

@@ -305,6 +305,7 @@ pub fn get(s: &Settings, q: &Query, deadline: Instant) -> Reply {
 
 #[derive(Default)]
 pub struct RulePlan {
+    pub references: Vec<crate::rule_provider::Reference>,
     pub prepend: Vec<String>,
     pub generated: Vec<String>,
     pub append: Vec<String>,

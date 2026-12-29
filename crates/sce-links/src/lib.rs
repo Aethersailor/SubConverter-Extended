@@ -9,12 +9,13 @@ mod mieru;
 mod modern;
 mod parse;
 mod profile;
+mod structured;
 mod xray;
 
 use serde_json::Value;
 
 pub use export::export_with_options;
-pub use parse::parse_subscription;
+pub use parse::{parse_subscription, parse_with_target};
 
 #[derive(Default, Clone)]
 pub struct ExportOptions {

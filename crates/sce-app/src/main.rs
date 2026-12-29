@@ -6,6 +6,8 @@ mod explain;
 mod fetch;
 mod generator;
 mod pages;
+mod portable;
+mod rule_provider;
 mod rules;
 mod server;
 mod shared;
@@ -77,6 +79,10 @@ impl Drop for RuntimeState {
     }
 }
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    portable::select()?;
+    if !curl::Version::get().feature_ssl() {
+        return Err("the selected libcurl has no TLS support".into());
+    }
     let mut args = env::args_os().skip(1);
     let mut pref = None;
     let mut cfw = false;

@@ -72,7 +72,7 @@ fn xray(x: &Proxy) -> Option<String> {
                 return None;
             }
             line = format!("VLESS,{server},{port},\"{id}\",transport={net}");
-            if security == "reality" || !x.key.is_empty() {
+            if security == "reality" {
                 if !x.tls
                     || net != "tcp"
                     || n.s("flow") != "xtls-rprx-vision"
@@ -86,6 +86,7 @@ fn xray(x: &Proxy) -> Option<String> {
                 line += &format!(",flow=xtls-rprx-vision,public-key=\"{}\"", x.key);
                 option(&mut line, ",short-id=", x.sid);
             } else if !matches!(security, "" | "none" | "tls")
+                || !x.key.is_empty()
                 || !n.s("flow").is_empty()
                 || !x.sid.is_empty()
             {

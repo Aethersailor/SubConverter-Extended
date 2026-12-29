@@ -4,10 +4,10 @@ use percent_encoding::percent_decode_str;
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::atomic::{AtomicUsize, Ordering},
 };
 
-static SOURCE_ID: AtomicU64 = AtomicU64::new(1);
+static SOURCE_ID: AtomicUsize = AtomicUsize::new(1);
 
 fn decode_strict(text: &str, form: bool) -> Option<String> {
     for (index, _) in text.match_indices('%') {
