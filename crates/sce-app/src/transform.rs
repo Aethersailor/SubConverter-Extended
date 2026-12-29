@@ -146,13 +146,21 @@ pub fn preprocess(p: &Plan, nodes: &mut [Node]) {
         {
             n.data["name"] = Value::from(format!("{emoji} {}", n.name()));
         }
-        if append {
-            let protocol = n.data["type"].as_str().unwrap_or_default();
+    }
+    if q.flag("sort")
+        .or_else(|| s.document.tribool("node_pref", "sort_flag"))
+        .unwrap_or(false)
+    {
+        nodes.sort_by(|a, b| a.name().cmp(b.name()))
+    }
+    if append && !p.target.simple() {
+        for n in nodes {
+            let protocol = n.protocol();
             let ty = match protocol {
                 "vmess" => "VMess",
                 "ss" => "SS",
                 "ssr" => "SSR",
-                "http" if n.data["tls"] == true => "HTTPS",
+                "https" => "HTTPS",
                 "http" => "HTTP",
                 "vless" => "Vless",
                 "tuic" => "Tuic",
@@ -169,11 +177,5 @@ pub fn preprocess(p: &Plan, nodes: &mut [Node]) {
             };
             n.data["name"] = Value::from(format!("[{ty}] {}", n.name()));
         }
-    }
-    if q.flag("sort")
-        .or_else(|| s.document.tribool("node_pref", "sort_flag"))
-        .unwrap_or(false)
-    {
-        nodes.sort_by(|a, b| a.name().cmp(b.name()))
     }
 }

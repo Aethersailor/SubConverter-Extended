@@ -238,7 +238,7 @@ impl Document {
         if external && !doc.has_section("custom") {
             doc.sections.push("custom".to_owned());
         }
-        if doc.sections.is_empty() && has_content {
+        if mode != IniMode::Generator && doc.sections.is_empty() && has_content {
             return Err(ConfigError::Invalid("INI preferences without a section"));
         }
         Ok(doc)

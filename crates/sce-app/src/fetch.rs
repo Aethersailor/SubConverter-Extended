@@ -1,6 +1,7 @@
 //! All HTTP(S) reads share the same routing, trust, transfer and cache policy.
 //! Local paths and inline data never go through curl or the network cache.
 mod cache;
+pub(crate) use cache::admission_snapshot;
 pub(crate) mod policy;
 mod source;
 mod transfer;
@@ -23,6 +24,24 @@ pub enum Kind {
     Config,
     Subscription,
     Rules,
+    ExternalRules,
+}
+
+/// Reject an unusable template while its external configuration is still
+/// a candidate. The transfer itself will check and pin its own peer again.
+pub fn allowed_base(s: &Settings, address: &str, context: FetchContext) -> bool {
+    if address.starts_with("data:") {
+        return !address.chars().any(char::is_control);
+    }
+    if address.starts_with("http://") || address.starts_with("https://") {
+        return policy::http(address).is_ok_and(|url| {
+            !s.is_public_fetch_restricted(context)
+                || policy::Proxy::capture(&s.proxy_config, &s.proxy_bypass, true).is_ok_and(
+                    |proxy| sce_runtime::wait_for_io(|| proxy.inspect(&url, true).is_ok()),
+                )
+        });
+    }
+    s.is_trusted_local_path(address) && s.resolve_local(address, context).is_ok()
 }
 pub const SCRIPT_HOST: sce_script::Host = sce_script::Host {
     load: |s, path, deadline| {
@@ -192,6 +211,7 @@ pub fn read_with_headers(
         Kind::Config => (&s.proxy_config, s.cache_config),
         Kind::Subscription => (&s.proxy_subscription, s.cache_subscription),
         Kind::Rules => (&s.proxy_ruleset, s.cache_ruleset),
+        Kind::ExternalRules => (&s.proxy_ruleset, 0),
     };
     let original = policy::http(addr)?;
     let url = if s
@@ -240,5 +260,10 @@ pub fn read_with_headers(
         ),
         stale: s.serve_cache_on_fetch_fail,
     };
-    cache::fetch(request, s, kind, context, deadline)
+    let _timer = crate::telemetry::FETCH.start();
+    let result = cache::fetch(request, s, kind, context, deadline);
+    if matches!(result, Err("fetch failed")) {
+        crate::telemetry::upstream_error();
+    }
+    result
 }

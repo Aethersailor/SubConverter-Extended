@@ -12,6 +12,7 @@ mod rule_provider;
 mod rules;
 mod server;
 mod shared;
+mod telemetry;
 mod template;
 mod transform;
 mod upload;
@@ -150,9 +151,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     let controller = sce_runtime::Controller::new(&mut settings)?;
+    rules::preload(&settings, cfw);
     if generate {
         std::process::exit(generator::run(&settings, artifacts.as_deref()))
     }
+    logging::security_posture(&settings);
     let dedicated = settings.resource_control == "force_max";
     let mut builder = if dedicated {
         tokio::runtime::Builder::new_multi_thread()

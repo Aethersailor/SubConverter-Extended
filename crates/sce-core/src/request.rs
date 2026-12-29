@@ -56,6 +56,8 @@ impl Query {
             let (name, val) = raw.split_once('=').unwrap_or((raw, ""));
             pairs.push((value(name), value(val)));
         }
+        // dev uses a multimap. Equal keys preserve their original wire order.
+        pairs.sort_by(|a, b| a.0.cmp(&b.0));
         (path_component(path), Self(pairs))
     }
     pub fn find(&self, name: &str) -> Option<&str> {
@@ -71,7 +73,16 @@ impl Query {
         match self.get(name) {
             "1" | "true" => Some(true),
             "0" | "false" => Some(false),
-            _ => None,
+            text => {
+                let raw = text.trim_ascii_start();
+                let digits = raw.strip_prefix('+').unwrap_or(raw);
+                let len = digits.bytes().take_while(u8::is_ascii_digit).count();
+                digits[..len]
+                    .parse::<i32>()
+                    .ok()
+                    .filter(|n| *n > 1)
+                    .map(|_| true)
+            }
         }
     }
     pub fn yes(&self, name: &str) -> bool {
@@ -148,26 +159,26 @@ impl Target {
         let mut surge_version = query.get("ver").parse().unwrap_or(3);
         if name == "auto" {
             let ua = ua.to_ascii_lowercase();
-            let version = ua.split_once('/').map_or("", |(_, s)| {
-                s.trim_start()
-                    .split(|c: char| !c.is_ascii_digit() && c != '.')
-                    .next()
-                    .unwrap_or_default()
+            let mut versions = ua.match_indices('/').filter_map(|(at, _)| {
+                let suffix = &ua[at + 1..];
+                let n = suffix
+                    .bytes()
+                    .take_while(|b| b.is_ascii_digit() || *b == b'.')
+                    .count();
+                (n > 0).then(|| suffix.split_at(n))
             });
+            let (version, rest) = versions.clone().next().unwrap_or_default();
             let mut parts = version.split('.').map(|x| x.parse::<u32>().unwrap_or(0));
             let major = parts.next().unwrap_or_default();
             let minor = parts.next().unwrap_or_default();
             name = match ua.as_str() {
                 s if s.starts_with("clashforandroid") => {
-                    let is_r = s.split_once('/').is_some_and(|(_, v)| {
-                        let Some(end) = v.strip_prefix(version).and_then(|v| v.strip_prefix('r'))
-                        else {
+                    let is_r = versions.any(|(_, rest)| {
+                        let Some(end) = rest.strip_prefix('r') else {
                             return false;
                         };
-                        !version.is_empty()
-                            && !end
-                                .trim_start_matches(|c: char| c.is_ascii_digit())
-                                .starts_with(|c: char| c.is_ascii_alphanumeric())
+                        !end.trim_start_matches(|c: char| c.is_ascii_digit())
+                            .starts_with(|c: char| c.is_ascii_alphanumeric())
                     });
                     new_fields = Some(!is_r && major >= 2);
                     if is_r { "clashr" } else { "clash" }
@@ -191,7 +202,7 @@ impl Target {
                 }
                 s if s.starts_with("surge") => {
                     new_fields = Some(false);
-                    let (v4, v3) = if s.contains("x86") {
+                    let (v4, v3) = if rest.contains("x86") {
                         (906, 368)
                     } else {
                         (1419, 900)

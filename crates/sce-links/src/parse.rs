@@ -4,9 +4,16 @@ use serde_json::{Value, json};
 /// Parse a plain or Base64 link list, SSD, or SIP008 document. Invalid entries
 /// are ignored independently. No network I/O or fallback to remote fetching.
 pub fn parse_subscription(input: &str) -> Result<Vec<Value>, String> {
-    parse_with_target(input, false)
+    let mut nodes = parse_with_target(input, false)?;
+    nodes.retain(|node| node.get("type").is_some());
+    if nodes.is_empty() {
+        return Err("No valid nodes found".into());
+    }
+    Ok(nodes)
 }
 
+/// Includes untyped placeholders for the application's legacy source stage.
+/// They are discarded before generating any output.
 pub fn parse_with_target(input: &str, surge_vless: bool) -> Result<Vec<Value>, String> {
     let text = input.trim().trim_start_matches('\u{feff}');
     let structured = |s: &str| {
@@ -97,6 +104,9 @@ pub fn parse_with_target(input: &str, surge_vless: bool) -> Result<Vec<Value>, S
 }
 
 fn parse_link(scheme: &str, raw: &str) -> Option<Value> {
+    if matches!(scheme, "http" | "https" | "socks" | "tg") {
+        return proxy(scheme, &Uri::proxy(raw, scheme == "socks")?);
+    }
     let uri = Uri::new(
         raw,
         matches!(
@@ -113,7 +123,6 @@ fn parse_link(scheme: &str, raw: &str) -> Option<Value> {
     match scheme {
         "ss" => shadowsocks(&uri),
         "ssr" => ssr(raw),
-        "http" | "https" | "socks" | "tg" => proxy(scheme, &uri),
         "vmess" | "vmess1" | "trojan" | "trojan-go" | "vless" => xray::parse(scheme, &uri),
         "Netch" => netch(raw),
         _ => modern::parse(scheme, &uri),

@@ -25,7 +25,7 @@ pub fn supports_remote(target: Target, sources: &[Source], groups: &[String]) ->
         if source.link.starts_with("!!import:") || ((loon || surf) && source.interval.is_some()) {
             return false;
         }
-        if !source.remote() {
+        if !source.native_remote() {
             continue;
         }
         if source

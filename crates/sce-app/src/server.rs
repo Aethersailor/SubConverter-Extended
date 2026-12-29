@@ -1,5 +1,5 @@
 use crate::logging::{self, Level};
-use crate::{RuntimeState, convert, pages, rules};
+use crate::{RuntimeState, convert, pages, rules, telemetry};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::{
     HeaderMap, Method, Request, Response, StatusCode,
@@ -26,6 +26,7 @@ use tokio::{net::TcpListener, sync::watch, task::JoinSet, time::timeout};
 static SERIAL: AtomicUsize = AtomicUsize::new(0);
 #[derive(Clone)]
 pub struct Reply {
+    pub outcome: telemetry::Outcome,
     pub rules: u64,
     pub code: u16,
     pub body: Bytes,
@@ -35,6 +36,7 @@ impl Reply {
     pub fn new(code: u16, body: impl Into<Bytes>) -> Self {
         Self {
             code,
+            outcome: Default::default(),
             rules: 0,
             body: body.into(),
             headers: HeaderMap::new(),
@@ -174,6 +176,10 @@ impl App {
         let head = method == Method::HEAD;
         match path.as_str() {
             "/sub" => {
+                let age = match convert::age_request(&query, &headers) {
+                    Ok(recipient) => recipient,
+                    Err(reply) => return reply,
+                };
                 if self.cfw
                     && s.reload_conf_on_request
                     && Target::resolve(&query, header(&headers, "user-agent")).is_some()
@@ -187,12 +193,14 @@ impl App {
                         && sce_script::Schedule::validate(&next.tasks)
                         && !sce_runtime::cancelled()
                     {
+                        rules::on_reload(&current, &next);
                         logging::configure(&next.log_level);
                         *current = Arc::new(next);
                     }
                     s = current.clone();
                 }
-                convert::subscription(&s, &query, &headers, head, deadline)
+                let share = !self.cfw && !head && crate::shared::eligible(&s, &query, &headers);
+                convert::subscription(&s, &query, &headers, head, deadline, age, share)
             }
             "/dashboard" | "/dashboard/data" if s.statistics_enabled => self.auth.handle(
                 &s,
@@ -200,7 +208,12 @@ impl App {
                 peer,
                 self.statistics.as_ref(),
                 &path,
-                &self.controller,
+                |data| {
+                    self.controller.dashboard(data);
+                    telemetry::dashboard(data);
+                    self.responses.dashboard(data);
+                    data["subscription_cache_admission"] = crate::fetch::admission_snapshot(&s);
+                },
             ),
             "/getruleset" => rules::get(&s, &query, deadline),
             "/healthz" => Reply::new(200, "ok").header("content-type", "text/plain; charset=utf-8"),
@@ -216,7 +229,10 @@ fn time_limit() -> Reply {
     )
 }
 fn busy() -> Reply {
-    Reply::text(503, "Service temporarily unavailable.\n").header("retry-after", "1")
+    let mut reply =
+        Reply::text(503, "Service temporarily unavailable.\n").header("retry-after", "1");
+    reply.outcome.capacity = true;
+    reply
 }
 struct Retained {
     body: Bytes,
@@ -238,6 +254,7 @@ async fn request(
     app: Arc<App>,
     peer: IpAddr,
     req: Request<Incoming>,
+    mut trace: telemetry::Request,
 ) -> Result<Response<Full<Bytes>>, Infallible> {
     let (parts, body) = req.into_parts();
     let head = parts.method == Method::HEAD;
@@ -265,6 +282,8 @@ async fn request(
         },
     };
     let deadline = event.start + limit;
+    let admission = &mut trace;
+    let started = event.start;
     let job = async move {
         let mut body = Limited::new(body, 100 * 1024 * 1024);
         while let Some(frame) = body.frame().await {
@@ -273,6 +292,7 @@ async fn request(
             }
         }
         if health {
+            admission.admit(started);
             return Reply::new(200, "ok").header("content-type", "text/plain; charset=utf-8");
         }
         let request_bytes = raw.len()
@@ -284,41 +304,56 @@ async fn request(
         let (path, q) = Query::parse(raw);
         let explain = q.explain();
         let tracked = path == "/sub" && parts.method == Method::GET;
+        let owner = tracked || path == "/sub" && head;
         let share = tracked && !app.cfw;
         let context = share.then(|| (q.clone(), parts.headers.clone()));
         let stats_headers = (tracked && app.statistics.is_some()).then(|| parts.headers.clone());
         let worker = app.clone();
+        admission.admit(started);
         // Keep ownership of the slot in the worker through Go and native calls,
         // including after an abandoned request stops awaiting this task.
         let operation = async move {
             let cancel = sce_runtime::Cancellation::new(deadline);
             let _on_drop = cancel.cancel_on_drop();
-            let permit = match worker.controller.admit(request_bytes, &cancel).await {
+            let queued = telemetry::QUEUE.start();
+            let permit = match worker
+                .controller
+                .admit_request(request_bytes, &cancel, owner)
+                .await
+            {
                 Ok(job) => job,
                 Err(sce_runtime::Error::Deadline) => return time_limit(),
                 Err(_) => return busy(),
             };
+            if owner {
+                telemetry::work_admitted(false);
+            }
             tokio::task::spawn_blocking(move || {
-                permit.run(|| {
-                    if sce_runtime::cancelled() {
-                        return time_limit();
-                    }
-                    let mut reply =
-                        worker.route(parts.method, path, q, parts.headers, peer, deadline);
-                    if sce_runtime::cancelled() {
-                        return time_limit();
-                    }
-                    if !reply.body.is_empty() {
-                        let Ok(lease) = worker.controller.retain(reply.body.len()) else {
-                            return busy();
-                        };
-                        reply.body = Bytes::from_owner(Retained {
-                            body: reply.body,
-                            _permit: lease,
-                        });
-                    }
-                    reply
-                })
+                drop(queued);
+                let mut reply = permit.run(|| {
+                    telemetry::run(|| {
+                        if sce_runtime::cancelled() {
+                            return time_limit();
+                        }
+                        let mut reply =
+                            worker.route(parts.method, path, q, parts.headers, peer, deadline);
+                        if sce_runtime::cancelled() {
+                            return time_limit();
+                        }
+                        if !reply.body.is_empty() {
+                            let Ok(lease) = worker.controller.retain(reply.body.len()) else {
+                                return busy();
+                            };
+                            reply.body = Bytes::from_owner(Retained {
+                                body: reply.body,
+                                _permit: lease,
+                            });
+                        }
+                        reply
+                    })
+                });
+                reply.outcome.admitted = owner;
+                reply
             })
             .await
             .unwrap_or_else(|_| Reply::text(500, "Internal error.\n"))
@@ -341,10 +376,9 @@ async fn request(
         }
         reply
     };
-    Ok(timeout(limit, job)
-        .await
-        .unwrap_or_else(|_| time_limit())
-        .finish(head, peer, health, event))
+    let reply = timeout(limit, job).await.unwrap_or_else(|_| time_limit());
+    trace.send(reply.code, reply.outcome);
+    Ok(reply.finish(head, peer, health, event))
 }
 
 #[cfg(unix)]
@@ -411,6 +445,9 @@ pub async fn serve(
         controller,
         deadline: limit,
     });
+    if app.statistics.is_some() {
+        telemetry::enable();
+    }
     if logging::enabled(Level::Info) {
         logging::write(Level::Info, &app.controller.log_line());
     }
@@ -424,8 +461,7 @@ pub async fn serve(
             loop {
                 let current = owner.snapshot();
                 if !current.tasks.is_empty() {
-                    let cancel =
-                        sce_runtime::Cancellation::new(Instant::now() + Duration::from_secs(120));
+                    let cancel = sce_runtime::Cancellation::new(schedule.deadline());
                     let _cancel_on_exit = cancel.cancel_on_drop();
                     let admission = tokio::select! {
                         biased;
@@ -480,9 +516,10 @@ pub async fn serve(
                     // Hyper's header timer does not bound response writes.
                     // Reset only on a new request, never on a partial write.
                     let (started,mut expires)=watch::channel(tokio::time::Instant::now()+limit);
+                    let (stream, trace) = telemetry::Socket::new(stream);
                     let service=service_fn(move |req|{
                         started.send_replace(tokio::time::Instant::now()+limit+Duration::from_millis(250));
-                        request(app.clone(),addr.ip(),req)
+                        request(app.clone(),addr.ip(),req,trace())
                     });
                     let conn=http1::Builder::new().title_case_headers(true).timer(TokioTimer::new()).header_read_timeout(limit)
                         .max_buf_size(819200).serve_connection(TokioIo::new(stream),service);

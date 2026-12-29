@@ -7,24 +7,29 @@ mod ini;
 mod loon;
 mod quantumult;
 mod rules;
+pub use rules::{SingBoxRules, ini_supported};
 mod singbox;
 mod surge;
 mod wireguard;
 
-use fields::{Fields, Proxy};
+pub use fields::{Fields, Proxy};
 use sce_core::{Node, Provider, Query, Target, group::Group};
 use std::collections::HashSet;
 
+pub type HostResolver<'a> = &'a dyn Fn(&str) -> Option<std::net::IpAddr>;
+
 /// Trusted preferences. In particular, executable paths never come from the subscription.
-pub struct Options {
+pub struct Options<'a> {
     pub wireguard_endpoint: bool,
     pub snell_outbound: bool,
     pub singbox_add_clash_modes: bool,
     pub overwrite_original_rules: bool,
     pub enable_rule_generator: bool,
     pub surge_ssr_path: String,
+    pub surge_resolve: Option<HostResolver<'a>>,
+    pub singbox_rules: Option<&'a SingBoxRules>,
 }
-impl Default for Options {
+impl Default for Options<'_> {
     fn default() -> Self {
         Self {
             wireguard_endpoint: false,
@@ -33,6 +38,8 @@ impl Default for Options {
             overwrite_original_rules: true,
             enable_rule_generator: false,
             surge_ssr_path: String::new(),
+            surge_resolve: None,
+            singbox_rules: None,
         }
     }
 }

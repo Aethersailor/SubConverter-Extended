@@ -76,6 +76,9 @@ impl Ini {
             .map(|(_, items)| items.as_slice())
             .unwrap_or_default()
     }
+    pub fn has_section(&self, name: &str) -> bool {
+        self.0.iter().any(|(s, _)| s.eq_ignore_ascii_case(name))
+    }
     pub fn lines(&self, name: &str) -> impl Iterator<Item = &str> {
         self.items(name).iter().map(|(_, v)| v.as_str())
     }

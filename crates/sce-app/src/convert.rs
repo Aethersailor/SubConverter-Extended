@@ -1,3 +1,6 @@
+mod assembly;
+mod sources;
+
 use crate::{
     clash,
     fetch::{self, Kind},
@@ -22,6 +25,7 @@ pub struct Plan<'a> {
     pub settings: &'a Settings,
     pub q: &'a Query,
     pub target: Target,
+    pub links: Vec<Source>,
     pub ext: Option<ExternalConfig>,
     pub groups: Vec<String>,
     pub include: Vec<String>,
@@ -40,71 +44,105 @@ fn selected_headers(q: &Query, h: &HeaderMap) -> Result<BTreeMap<String, String>
     if arg.is_empty() {
         return Ok(map);
     }
-    let invalid = || {
+    let invalid = |reason: &str| {
         Reply::text(
             400,
-            "Invalid request: invalid provider_headers.\n无效请求：proxy-provider 请求头选择失败。",
+            format!("Invalid request: {reason}.\n无效请求：proxy-provider 请求头选择失败。"),
         )
     };
     if arg.len() > 1024 {
-        return Err(invalid());
+        return Err(invalid("provider_headers is too long"));
+    }
+    let names = arg.split_terminator(',');
+    if names.clone().count() > 16 {
+        return Err(invalid(
+            "provider_headers must select between 1 and 16 headers",
+        ));
     }
     let mut seen = HashSet::new();
-    for name in arg.split(',').map(str::trim) {
+    for name in names.map(str::trim) {
         let k = name.to_ascii_lowercase();
-        if map.len() >= 16
-            || k.len() > 128
-            || hyper::header::HeaderName::from_bytes(k.as_bytes()).is_err()
-            || matches!(
-                k.as_str(),
-                "host"
-                    | "connection"
-                    | "keep-alive"
-                    | "proxy-authenticate"
-                    | "proxy-authorization"
-                    | "te"
-                    | "trailer"
-                    | "transfer-encoding"
-                    | "upgrade"
-                    | "content-length"
-                    | "cookie"
-                    | "forwarded"
-                    | "origin"
-                    | "referer"
-                    | "user-agent"
-                    | "x-age-public-key"
-                    | "if-match"
-                    | "if-none-match"
-                    | "if-modified-since"
-                    | "if-unmodified-since"
-                    | "if-range"
-                    | "range"
-            )
-            || [
-                "cf-",
-                "sec-",
-                "x-forwarded-",
-                "x-real-ip",
-                "x-client-ip",
-                "x-original-",
-                "x-envoy-",
-                "true-client-ip",
-                "fastly-",
-                "fly-",
-                "local_",
-                "remote_",
-            ]
-            .iter()
-            .any(|p| k.starts_with(p))
-            || !seen.insert(k)
+        if k.len() > 128 || hyper::header::HeaderName::from_bytes(k.as_bytes()).is_err() {
+            return Err(invalid("provider_headers contains an invalid header name"));
+        }
+        if matches!(
+            k.as_str(),
+            "host"
+                | "connection"
+                | "keep-alive"
+                | "proxy-authenticate"
+                | "proxy-authorization"
+                | "te"
+                | "trailer"
+                | "transfer-encoding"
+                | "upgrade"
+                | "content-length"
+                | "cookie"
+                | "forwarded"
+                | "origin"
+                | "referer"
+                | "user-agent"
+                | "x-age-public-key"
+                | "if-match"
+                | "if-none-match"
+                | "if-modified-since"
+                | "if-unmodified-since"
+                | "if-range"
+                | "range"
+        ) || [
+            "cf-",
+            "sec-",
+            "x-forwarded-",
+            "x-real-ip",
+            "x-client-ip",
+            "x-original-",
+            "x-envoy-",
+            "true-client-ip",
+            "fastly-",
+            "fly-",
+        ]
+        .iter()
+        .any(|p| k.starts_with(p))
         {
-            return Err(invalid());
+            return Err(invalid(&format!(
+                "provider_headers contains a reserved header name: {name}"
+            )));
+        }
+        if !seen.insert(k.clone()) {
+            return Err(invalid(&format!(
+                "provider_headers contains a duplicate header name: {name}"
+            )));
+        }
+        if matches!(k.as_str(), "accept" | "accept-encoding")
+            || k.starts_with("local_")
+            || k.starts_with("remote_")
+            || !h.contains_key(name)
+        {
+            return Err(invalid(&format!(
+                "provider_headers selected a header that is missing: {name}"
+            )));
         }
         let value = header(h, name);
         if value.is_empty() || value.len() > 8192 {
-            return Err(invalid());
+            return Err(invalid(&format!(
+                "provider_headers selected an invalid header value: {name}"
+            )));
         }
-        map.insert(name.to_owned(), value.to_owned());
+        // Hyper normalizes names. Use conventional HTTP field case for a
+        // lowercase selector while retaining explicitly provided acronyms.
+        let label = if name == k {
+            let mut first = true;
+            name.chars()
+                .map(|ch| {
+                    let c = if first { ch.to_ascii_uppercase() } else { ch };
+                    first = ch == '-';
+                    c
+                })
+                .collect()
+        } else {
+            name.to_owned()
+        };
+        map.insert(label, value.to_owned());
     }
     Ok(map)
 }
@@ -192,19 +230,20 @@ impl<'a> Plan<'a> {
         h: &HeaderMap,
         deadline: Instant,
     ) -> Result<Self> {
-        let headers = selected_headers(q, h)?;
+        let links = sources::parse_request(q, target)?;
+        if !q.get("provider_headers").is_empty() && !matches!(target.name, "clash" | "stash") {
+            return Err(Reply::text(
+                400,
+                "Invalid request: provider_headers is supported only for target=clash or target=stash.\n无效请求：provider_headers 仅支持 target=clash 或 target=stash。",
+            ));
+        }
         if target.name == "stash" && q.flag("provider_proxy_direct").is_some() {
             return Err(Reply::text(
                 400,
                 "Invalid request: provider_proxy_direct is a Mihomo-only option and cannot be applied to Stash proxy-providers.\n无效请求：provider_proxy_direct 是 Mihomo 专用选项，不能应用于 Stash proxy-provider。",
             ));
         }
-        if !headers.is_empty() && !matches!(target.name, "clash" | "stash") {
-            return Err(Reply::text(
-                400,
-                "Invalid request: provider_headers is supported only for target=clash or target=stash.\n无效请求：provider_headers 仅支持 target=clash 或 target=stash。",
-            ));
-        }
+        let headers = selected_headers(q, h)?;
         let ext = external(s, q, target, deadline)?;
         let select = |base: &Vec<String>, get: fn(&ExternalConfig) -> &Vec<String>| {
             ext.as_ref()
@@ -246,6 +285,7 @@ impl<'a> Plan<'a> {
             settings: s,
             q,
             target,
+            links,
             ext,
             groups,
             include,
@@ -279,6 +319,7 @@ impl<'a> Plan<'a> {
         let text = fetch::read(self.settings, addr, Kind::Config, ctx, self.deadline, None)
             .and_then(|v| v.text())
             .map_err(|_| Reply::text(400, "Cannot load base template.\n"))?;
+        let _timer = crate::telemetry::TEMPLATE.start();
         template::render(
             self.settings,
             &text,
@@ -337,7 +378,7 @@ impl<'a> Plan<'a> {
         {
             return false;
         }
-        let count = sources.iter().filter(|s| s.remote()).count();
+        let count = sources.iter().filter(|s| s.native_remote()).count();
         if matches!(self.target.name, "surge" | "surfboard" | "loon" | "quanx")
             && !sce_formats::supports_remote(self.target, sources, &self.groups)
         {
@@ -353,7 +394,8 @@ impl<'a> Plan<'a> {
             "surge" => self.target.surge_version >= 3 && count == 1 && enabled("surge_policy_path"),
             "surfboard" => count == 1 && enabled("surfboard_policy_path"),
             "loon" => enabled("loon_remote_proxy"),
-            "quanx" | "stash" => true,
+            "quanx" => true,
+            "stash" => clash::stash_supports_remote(self, sources),
             _ => false,
         }
     }
@@ -429,31 +471,35 @@ fn external(
                 .document
                 .get("custom", &format!("{name}_rule_base"))
                 .filter(|v| !v.is_empty())
-            && !(path.starts_with("https://")
-                || path.starts_with("http://")
-                || path.starts_with("data:")
-                || (s.is_trusted_local_path(path) && s.root.join(path).is_file()))
+            && !fetch::allowed_base(s, path, ctx)
         {
             return Err("invalid external base");
         }
         Ok(ext)
     };
     if !explicit.is_empty() {
-        match load(explicit, FetchContext::PublicRequest) {
-            Ok(c) => return Ok(Some(c)),
-            Err(_) if !s.fallback_to_default_external_config || explicit == configured => {
-                return Err(Reply::text(
-                    400,
-                    "Invalid request: cannot load external configuration.\n无效请求：无法加载外部配置。",
-                ));
-            }
-            _ => {}
+        if let Ok(c) = load(explicit, FetchContext::PublicRequest) {
+            return Ok(Some(c));
         }
+        if s.fallback_to_default_external_config
+            && !configured.is_empty()
+            && explicit != configured
+            && let Ok(c) = load(configured, FetchContext::TrustedConfig)
+        {
+            return Ok(Some(c));
+        }
+        return Err(Reply::new(400, "Invalid request: selected external configuration could not be loaded or applied.\n无效请求：无法加载或应用用户选择的外部配置。")
+            .header("content-type", "text/plain; charset=utf-8")
+            .header("cache-control", "private, no-store"));
     }
     if configured.is_empty() {
         return Ok(None);
     }
-    load(configured,FetchContext::TrustedConfig).map(Some).map_err(|_|Reply::text(500,"Server configuration error: cannot load or apply default external configuration.\n服务器配置错误：无法加载或应用默认外部配置。"))
+    load(configured, FetchContext::TrustedConfig).map(Some).map_err(|_| {
+        Reply::new(500, "Server configuration error: default external configuration could not be loaded or applied.\n服务器配置错误：无法加载或应用默认外部配置。")
+            .header("content-type", "text/plain; charset=utf-8")
+            .header("cache-control", "private, no-store")
+    })
 }
 
 #[derive(Default)]
@@ -464,304 +510,6 @@ pub struct Batch {
     pub nodes: Vec<Node>,
     pub providers: Vec<Provider>,
     pub userinfo: String,
-}
-
-fn sources(p: &Plan) -> Result<Batch> {
-    let s = p.settings;
-    let parse = |raw: &str| {
-        raw.split('|')
-            .filter(|x| !x.trim().is_empty())
-            .map(|v| {
-                Source::parse(v).map_err(|name| {
-                    Reply::text(
-                        400,
-                        format!("Invalid request: invalid or duplicate {name} prefix.\n"),
-                    )
-                })
-            })
-            .collect::<Result<Vec<_>>>()
-    };
-    let links = parse(p.q.get("url"))?;
-    let insert = if p.q.flag("insert").or(s.enable_insert).unwrap_or(false) {
-        parse(&s.insert_url)?
-    } else {
-        Vec::new()
-    };
-    if links.is_empty() && insert.is_empty() {
-        return Err(Reply::text(400, MISSING));
-    }
-    let native = p.native(&links);
-    let mut batch = Batch::default();
-    let mut names = HashSet::new();
-    let mut inserted = Vec::new();
-    for (insert_mode, items) in [(true, insert), (false, links)] {
-        for (idx, source) in items.into_iter().enumerate() {
-            let id = if insert_mode {
-                -(idx as i32) - 1
-            } else {
-                idx as i32
-            };
-            let remote = source.remote() && native && !insert_mode;
-            if source.interval.is_some()
-                && (!remote
-                    || !matches!(
-                        p.target.name,
-                        "clash" | "clashr" | "quanx" | "surge" | "stash"
-                    ))
-            {
-                let number = idx + 1;
-                return Err(Reply::text(
-                    400,
-                    format!(
-                        "Invalid request: interval: for URL item #{number} is only valid for subscription links that generate Clash/ClashR proxy-providers, Quantumult X server_remote resources, Surge policy-path resources, or Stash proxy-providers.\n无效请求：第 {number} 个 url 项的 interval: 仅适用于会生成 Clash/ClashR proxy-provider、Quantumult X server_remote、Surge policy-path 或 Stash proxy-provider 资源的订阅链接。"
-                    ),
-                ));
-            }
-            if (source.user_agent.is_some() && (!remote || p.target.name != "clash"))
-                || (source.dialer.is_some() && (!remote || !p.target.mihomo()))
-                || (source.node && !p.target.mihomo())
-            {
-                return Err(Reply::text(
-                    400,
-                    "Invalid source option for the selected target or mode.\n",
-                ));
-            }
-            if remote {
-                let base = if p.target.name == "stash" && source.provider.is_empty() {
-                    format!("SubConverter_Provider_{}", batch.providers.len() + 1)
-                } else {
-                    source.provider_name()
-                };
-                let mut name = base.clone();
-                let mut counter = 1;
-                while !names.insert(name.clone()) {
-                    let suffix = format!("_{counter}");
-                    name = format!(
-                        "{}{}",
-                        &base[..base.floor_char_boundary(64 - suffix.len())],
-                        suffix
-                    );
-                    counter += 1;
-                }
-                let interval = source.interval.unwrap_or(s.proxy_provider_interval as u32);
-                let direct = source
-                    .direct
-                    .or(p.q.flag("provider_proxy_direct"))
-                    .unwrap_or(s.proxy_provider_direct);
-                batch.providers.push(Provider {
-                    name,
-                    source,
-                    group: id,
-                    interval,
-                    direct,
-                });
-                continue;
-            }
-            let content = if source.remote() || source.link.starts_with("data:") {
-                let ctx = if insert_mode {
-                    FetchContext::TrustedConfig
-                } else {
-                    FetchContext::PublicRequest
-                };
-                let result = fetch::read_with_headers(
-                    s,
-                    &source.link,
-                    Kind::Subscription,
-                    ctx,
-                    p.deadline,
-                    p.provider_ua.as_deref(),
-                    &p.headers,
-                );
-                let Ok(download) = result else {
-                    if s.skip_failed_links {
-                        continue;
-                    }
-                    return Err(Reply::text(
-                        400,
-                        "Invalid request: unable to download subscription.\n",
-                    ));
-                };
-                if !download.userinfo.is_empty() {
-                    batch.userinfo = download.userinfo.clone()
-                }
-                download.text().map_err(|_| Reply::text(400, FAILED))?
-            } else {
-                source.link
-            };
-            let results = if p.target.mihomo() {
-                sce_native::parse_subscription(&content).ok()
-            } else {
-                sce_links::parse_with_target(
-                    &content,
-                    p.target.name == "surge" && p.target.surge_version >= 6,
-                )
-                .ok()
-            };
-            let Some(items) = results else {
-                if s.skip_failed_links {
-                    continue;
-                }
-                return Err(Reply::text(400, FAILED));
-            };
-            let dest = if insert_mode {
-                &mut inserted
-            } else {
-                &mut batch.nodes
-            };
-            dest.extend(items.into_iter().map(|data| Node {
-                data,
-                group: id,
-                tag: source.tag.clone(),
-            }));
-        }
-    }
-    if !p.headers.is_empty() && batch.providers.is_empty() && !p.q.yes("list") {
-        return Err(Reply::text(
-            400,
-            "Invalid request: provider_headers was selected, but no proxy-provider was generated.\n无效请求：已选择 provider_headers，但没有生成 proxy-provider。",
-        ));
-    }
-    if p.q.flag("prepend").unwrap_or(s.prepend_insert_url) {
-        inserted.append(&mut batch.nodes);
-        batch.nodes = inserted
-    } else {
-        batch.nodes.append(&mut inserted)
-    }
-    let include: Vec<_> = p.include.iter().filter_map(|x| pattern(x)).collect();
-    let exclude: Vec<_> = p.exclude.iter().filter_map(|x| pattern(x)).collect();
-    batch.nodes.retain(|n| {
-        let matches = |r: &pcre2::bytes::Regex| r.is_match(n.name().as_bytes()).unwrap_or(false);
-        (include.is_empty() || include.iter().any(matches)) && !exclude.iter().any(matches)
-    });
-    if batch.providers.is_empty() && batch.nodes.is_empty() {
-        return Err(Reply::text(400, EMPTY));
-    }
-    batch.insert_count = batch.nodes.iter().filter(|n| n.group < 0).count();
-    batch.direct_count = batch.nodes.len() - batch.insert_count;
-    if sce_script::enabled(s) && !batch.nodes.is_empty() {
-        match sce_script::filter(
-            s,
-            &mut batch.nodes,
-            p.deadline,
-            fetch::SCRIPT_HOST,
-            p.target.mihomo(),
-        ) {
-            Ok(()) => {}
-            Err(sce_script::Error::Script) => {
-                crate::log("FILTER_SCRIPT_FAILED action=retain-input")
-            }
-            Err(sce_script::Error::Capacity) => {
-                return Err(
-                    Reply::text(503, "Script capacity exhausted.\n").header("retry-after", "1")
-                );
-            }
-            Err(_) => return Err(Reply::text(504, "Script deadline exceeded.\n")),
-        }
-    }
-    crate::transform::preprocess(p, &mut batch.nodes);
-    Ok(batch)
-}
-
-fn assemble_rules(p: &Plan) -> Result<rules::RulePlan> {
-    let s = p.settings;
-    let ext = p.ext.as_ref();
-    let context = ext.map_or(FetchContext::TrustedConfig, |e| e.context);
-    let custom = ext.filter(|e| !e.rulesets.is_empty());
-    let conf = custom.map_or(&s.rulesets, |e| &e.rulesets);
-    let mut out = rules::RulePlan::default();
-    if let Some(c) = ext
-        && !(c.rule_prepend_sources.is_empty() && c.rule_append_sources.is_empty())
-    {
-        if p.target.name != "clash" || p.q.yes("list") || p.q.yes("script") {
-            return Err(Reply::text(
-                400,
-                "Invalid request: incompatible ruleprepend or ruleappend.\n",
-            ));
-        }
-        if s.max_allowed_rulesets != 0
-            && c.rule_prepend_sources.len() + c.rule_append_sources.len() > s.max_allowed_rulesets
-        {
-            return Err(Reply::text(400, "Too many external rulesets.\n"));
-        }
-        for addr in &c.rule_prepend_sources {
-            out.prepend.extend(external_rules(p, addr, context)?)
-        }
-    }
-    if p.rule_gen && !p.q.yes("list") && !p.target.simple() {
-        for entry in conf {
-            let Some((group, addr)) = entry.split_once(',') else {
-                continue;
-            };
-            let addr = addr.trim();
-            let ctx = if custom.is_some() {
-                context
-            } else {
-                FetchContext::TrustedConfig
-            };
-            if crate::rule_provider::plan(p, &mut out, group, addr, ctx)
-                .map_err(|e| Reply::text(400, e))?
-            {
-                continue;
-            }
-            let (addr, _) = rules::split_source(addr);
-            let lines = match rules::load(s, addr, ctx, p.deadline, false) {
-                Ok(lines) => lines,
-                Err(_) if addr.contains("://") => continue,
-                Err(_) => {
-                    return Err(Reply::text(
-                        if !p.q.get("config").is_empty() {
-                            400
-                        } else {
-                            500
-                        },
-                        "Local ruleset source is missing, unreadable, or outside the allowed local directories.\n",
-                    ));
-                }
-            };
-            for line in lines {
-                let terminal = matches!(line.as_str(), "FINAL" | "MATCH");
-                let value = if terminal {
-                    format!(
-                        "{},{}",
-                        if p.target.mihomo() || p.target.name == "stash" {
-                            "MATCH"
-                        } else {
-                            "FINAL"
-                        },
-                        group
-                    )
-                } else if let Some(v) = line.strip_suffix(",no-resolve") {
-                    format!("{v},{group},no-resolve")
-                } else {
-                    format!("{line},{group}")
-                };
-                out.generated.push(value);
-                if s.max_allowed_rules != 0 && out.len() > s.max_allowed_rules {
-                    return Err(Reply::text(400, "Too many rules.\n"));
-                }
-            }
-        }
-    }
-    if let Some(c) = ext {
-        for addr in &c.rule_append_sources {
-            out.append.extend(external_rules(p, addr, context)?);
-        }
-    }
-    if s.max_allowed_rules != 0 && out.len() > s.max_allowed_rules {
-        return Err(Reply::text(400, "Too many rules.\n"));
-    }
-    Ok(out)
-}
-
-fn external_rules(p: &Plan, addr: &str, ctx: FetchContext) -> Result<Vec<String>> {
-    let invalid = || Reply::text(400, "Invalid external rule source.\n");
-    if !(addr.starts_with("http://") || addr.starts_with("https://")) {
-        return Err(invalid());
-    }
-    let text = fetch::read(p.settings, addr, Kind::Rules, ctx, p.deadline, None)
-        .and_then(|v| v.text())
-        .map_err(|_| invalid())?;
-    rules::external(&text).ok_or_else(invalid)
 }
 
 fn generate(p: &Plan, batch: &mut Batch, rules: &rules::RulePlan) -> Result<String> {
@@ -775,8 +523,16 @@ fn generate(p: &Plan, batch: &mut Batch, rules: &rules::RulePlan) -> Result<Stri
     } else {
         p.base()?
     };
+    let _timer = crate::telemetry::SERIALIZE.start();
     let output = if p.target.mihomo() || name == "stash" {
-        clash::export(p, &base, &mut batch.nodes, &batch.providers, rules)
+        clash::export(
+            p,
+            &base,
+            &mut batch.nodes,
+            &batch.providers,
+            rules,
+            &mut batch.unsupported,
+        )
     } else if p.target.simple() {
         let nodes = batch
             .nodes
@@ -797,6 +553,21 @@ fn generate(p: &Plan, batch: &mut Batch, rules: &rules::RulePlan) -> Result<Stri
             &mut batch.unsupported,
         )
     } else {
+        // Only validated Surge external SSR policies call the resolver. Share
+        // successful and failed lookups within this conversion.
+        let addresses = std::cell::RefCell::new(BTreeMap::new());
+        let resolve = |host: &str| {
+            use std::net::ToSocketAddrs;
+            *addresses
+                .borrow_mut()
+                .entry(host.to_owned())
+                .or_insert_with(|| {
+                    if Instant::now() >= p.deadline || sce_runtime::cancelled() {
+                        return None;
+                    }
+                    Some((host, 0).to_socket_addrs().ok()?.next()?.ip())
+                })
+        };
         let options = sce_formats::Options {
             wireguard_endpoint: s
                 .document
@@ -815,6 +586,12 @@ fn generate(p: &Plan, batch: &mut Batch, rules: &rules::RulePlan) -> Result<Stri
             surge_ssr_path: s
                 .document
                 .string("surge_external_proxy", "surge_ssr_path", ""),
+            surge_resolve: s
+                .document
+                .boolean("surge_external_proxy", "resolve_hostname", true)
+                .unwrap_or(false)
+                .then_some(&resolve),
+            singbox_rules: Some(&rules.singbox),
         };
         let mut options_query = p.q.clone();
         for key in ["udp", "tfo", "tls13", "scv"] {
@@ -843,6 +620,8 @@ fn generate(p: &Plan, batch: &mut Batch, rules: &rules::RulePlan) -> Result<Stri
     let body = output.map_err(|error| {
         if error == clash::STASH_REFERENCE_ERROR {
             Reply::text(400, clash::STASH_REFERENCE_ERROR)
+        } else if matches!(name, "stash" | "clash") && error.starts_with("Invalid request: ") {
+            Reply::text(400, error)
         } else {
             Reply::text(400, "Cannot generate selected output.\n")
         }
@@ -870,7 +649,8 @@ fn process(s: &Settings, q: &Query, h: &HeaderMap, head: bool, deadline: Instant
         return Err(Reply::text(400, MISSING));
     }
     let plan = Plan::new(s, q, target, h, deadline)?;
-    let mut batch = sources(&plan)?;
+    let rules = assembly::prepare_rules(&plan)?;
+    let mut batch = sources::sources(&plan)?;
     let mut response = Reply::text(200, "");
     if !batch.userinfo.is_empty()
         && q.flag("append_info")
@@ -888,7 +668,11 @@ fn process(s: &Settings, q: &Query, h: &HeaderMap, head: bool, deadline: Instant
             "Upload is disabled for the current security profile.\n当前安全档位已禁用公开请求上传。\nUse security.profile=lan for private deployments, or explicitly enable security.allow_public_upload in public profile.\n内网私有部署请使用 security.profile=lan；公网档位如确需上传，请显式开启 security.allow_public_upload。",
         ));
     }
-    let rules = assemble_rules(&plan)?;
+    sources::finish(&plan, &mut batch)?;
+    let rules = {
+        let _timer = crate::telemetry::RULES.start();
+        assembly::assemble_rules(&plan, rules)?
+    };
     response.rules = rules.len() as u64;
     let mut body = generate(&plan, &mut batch, &rules)?;
     if !q.yes("list")
@@ -935,26 +719,22 @@ fn process(s: &Settings, q: &Query, h: &HeaderMap, head: bool, deadline: Instant
         response.body = body.into();
         if !q.get("filename").is_empty() {
             let f = q.get("filename");
-            response.set(
-                "content-disposition",
-                &format!(
-                    "attachment; filename=\"{}\"; filename*=utf-8''{}",
-                    f.replace('"', "_"),
-                    encode(f)
-                ),
+            let disposition = format!(
+                "attachment; filename=\"{}\"; filename*=utf-8''{}",
+                f.replace(['"', '\\'], "_"),
+                encode(f)
             );
+            if let Ok(value) = hyper::header::HeaderValue::from_bytes(disposition.as_bytes()) {
+                response
+                    .headers
+                    .insert(hyper::header::CONTENT_DISPOSITION, value);
+            }
         }
     }
     Ok(response)
 }
 
-pub fn subscription(
-    s: &Settings,
-    q: &Query,
-    h: &HeaderMap,
-    head: bool,
-    deadline: Instant,
-) -> Reply {
+pub fn age_request(q: &Query, h: &HeaderMap) -> Result<Option<sce_native::AgeRecipient>> {
     let age = if let Some(key) = h.get("x-age-public-key") {
         let key = key
             .to_str()
@@ -966,16 +746,46 @@ pub fn subscription(
             } else {
                 "Invalid request: Age response encryption is supported only for target=clash.\n无效请求：Age 响应加密仅支持 target=clash。"
             };
-            return Reply::new(400, message)
+            return Err(Reply::new(400, message)
                 .header("content-type", "text/plain; charset=utf-8")
                 .header("vary", VARY)
-                .header("x-sce-age", "rejected");
+                .header("x-sce-age", "rejected"));
         }
         key
     } else {
         None
     };
-    let mut r = process(s, q, h, head, deadline).unwrap_or_else(|reply| reply);
+    Ok(age)
+}
+
+pub fn subscription(
+    s: &Settings,
+    q: &Query,
+    h: &HeaderMap,
+    head: bool,
+    deadline: Instant,
+    age: Option<sce_native::AgeRecipient>,
+    shared: bool,
+) -> Reply {
+    let convert = || process(s, q, h, head, deadline).unwrap_or_else(|reply| reply);
+    let mut r = convert();
+    // Only the owner retries, once, under the original absolute deadline.
+    // Never replay user code, uploads, imports or an admission failure.
+    if shared
+        && r.code >= 500
+        && !matches!(r.code, 503 | 504)
+        && s.coalesce_retry_on_5xx
+        && !sce_script::enabled(s)
+        && !q.get("url").contains("!!import:")
+        && !s.insert_url.contains("!!import:")
+        && Instant::now() < deadline
+        && !sce_runtime::cancelled()
+    {
+        let second = convert();
+        if second.code < 500 {
+            r = second;
+        }
+    }
     if r.code == 200 && !head && !q.get("provider_headers").is_empty() {
         if let Ok(fields) = selected_headers(q, h) {
             let names = fields.keys().cloned().collect::<Vec<_>>().join(", ");

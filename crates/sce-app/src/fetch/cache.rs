@@ -216,12 +216,29 @@ struct WorkKey {
 #[derive(Default)]
 struct Registry {
     active: usize,
+    bypassed: u64,
+    reused: u64,
     work: HashMap<WorkKey, Arc<Flight>>,
     current: HashMap<Key, Instant>,
     previous: HashMap<Key, Instant>,
 }
 
 static REGISTRY: LazyLock<Mutex<Registry>> = LazyLock::new(Default::default);
+
+fn capacity(s: &Settings) -> usize {
+    s.max_pending_connections.clamp(1024, 16384)
+}
+
+pub(crate) fn admission_snapshot(s: &Settings) -> serde_json::Value {
+    let enabled =
+        s.cache_subscription > 0 && matches!(s.resource_control.as_str(), "adaptive" | "force_max");
+    let state = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+    serde_json::json!({
+        "enabled": enabled, "capacity": if enabled { capacity(s) } else { 0 },
+        "entries": state.current.len() + state.previous.len(),
+        "first_seen_bypassed_total": state.bypassed, "reuse_admitted_total": state.reused
+    })
+}
 
 impl Registry {
     fn admit(&mut self, id: Key, ttl: Duration, capacity: usize) -> bool {
@@ -231,6 +248,7 @@ impl Registry {
             if let Some(until) = map.get_mut(&id) {
                 if *until > now {
                     *until = expiry;
+                    self.reused += 1;
                     return true;
                 }
                 map.remove(&id);
@@ -241,6 +259,7 @@ impl Registry {
             self.current.clear();
         }
         self.current.insert(id, expiry);
+        self.bypassed += 1;
         false
     }
 }
@@ -418,8 +437,7 @@ pub(super) fn fetch(
     let cached = !req.ttl.is_zero();
     let gated = cached && kind == Kind::Subscription && req.adaptive && !path.is_file();
     let mut registry = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
-    let persist =
-        !gated || registry.admit(id, req.ttl, s.max_pending_connections.clamp(1024, 16384));
+    let persist = !gated || registry.admit(id, req.ttl, capacity(s));
     if cached
         && let Some(flight) = registry.work.get(&key).cloned()
         && flight.active()

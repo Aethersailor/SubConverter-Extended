@@ -368,6 +368,18 @@ pub(crate) type GroupOptions =
     std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>;
 
 fn group_options(table: &Table, line: &str, options: &mut GroupOptions) -> Result<()> {
+    if table.get("type").and_then(Value::as_str) == Some("relay") {
+        // TOML relay groups have no trailing timing fields in the group
+        // string. Stash still consumes the separately configured timeout.
+        let timeout = table
+            .get("timeout")
+            .and_then(Value::as_integer)
+            .unwrap_or(5);
+        options
+            .entry(line.to_owned())
+            .or_default()
+            .insert("timeout".into(), timeout.to_string());
+    }
     for key in [
         "strategy",
         "persistent",

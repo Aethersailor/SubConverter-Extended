@@ -2,7 +2,7 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use sce_core::{Query, boolean};
 use serde_json::Value;
 
-pub(crate) trait Fields {
+pub trait Fields {
     fn s(&self, key: &str) -> &str;
     fn first(&self, keys: &[&str]) -> &str;
     fn flag(&self, key: &str) -> Option<bool>;
@@ -82,7 +82,7 @@ pub(crate) fn boolean_option(line: &mut String, key: &str, value: Option<bool>) 
 }
 
 /// A borrowed view of the common Mihomo fields and the original URI metadata.
-pub(crate) struct Proxy<'a> {
+pub struct Proxy<'a> {
     pub n: &'a Value,
     pub meta: &'a Value,
     pub name: &'a str,

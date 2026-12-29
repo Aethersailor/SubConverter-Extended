@@ -221,6 +221,11 @@ pub(crate) struct Proxy {
 }
 
 impl Proxy {
+    pub(super) fn inspect(&self, url: &Url, restricted: bool) -> Result<Vec<IpAddr>> {
+        let route = self.route(url, restricted)?;
+        inspect(url, restricted, route.remote_dns(route.relay.is_some()))
+    }
+
     pub fn capture(configured: &str, bypass: &str, restricted: bool) -> Result<Self> {
         let source = configured.trim();
         let (mode, endpoint, bypass) = if source.is_empty() || source.eq_ignore_ascii_case("none") {

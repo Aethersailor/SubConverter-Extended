@@ -8,6 +8,7 @@ name = "subconverter"
 path = "src/main.rs"
 
 [dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 sce-runtime = {path="../sce-runtime"}
 sce-script = {path="../sce-script"}
 sce-statistics = {path="../sce-statistics"}
@@ -17,7 +18,6 @@ fs2 = "0.4"
 sha2 = "0.10"
 percent-encoding = "2"
 tempfile = "3"
-mime_guess = "2"
 sce-core = {path="../sce-core"}
 sce-native = {path="../sce-native"}
 sce-links = {path="../sce-links"}

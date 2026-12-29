@@ -5,7 +5,25 @@ use crate::{
 };
 use sce_core::Target;
 use serde_json::{Value, json};
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+
+/// True when a rule read from a file can be emitted by this INI target.
+/// Explicit [] rules use the user's spelling and bypass this filter.
+pub fn ini_supported(target: Target, kind: &str) -> bool {
+    let quantumult = matches!(target.name, "quan" | "quanx");
+    match kind {
+        "MATCH" | "FINAL" | "DOMAIN" | "DOMAIN-SUFFIX" | "DOMAIN-KEYWORD" | "IP-CIDR"
+        | "SRC-IP-CIDR" | "GEOIP" => true,
+        "IP-CIDR6" => target.name != "quan",
+        "DOMAIN-WILDCARD" => target.name == "surge" && target.surge_version <= 2,
+        "USER-AGENT" => target.name != "surfboard",
+        "HOST" | "HOST-SUFFIX" | "HOST-KEYWORD" => quantumult,
+        "PROCESS-NAME" | "IN-PORT" | "DEST-PORT" | "SRC-IP" => !quantumult,
+        "URL-REGEX" => !quantumult && target.name != "surfboard",
+        "AND" | "OR" | "NOT" => target.name == "surge" && target.surge_version > 2,
+        _ => false,
+    }
+}
 
 pub(crate) fn ini_rules(ini: &mut Ini, target: Target, rules: &[String], overwrite: bool) {
     let (section, remote) = match target.name {
@@ -23,6 +41,13 @@ pub(crate) fn ini_rules(ini: &mut Ini, target: Target, rules: &[String], overwri
         }
     }
     for line in rules {
+        if line.contains(['\r', '\n', '\0']) {
+            continue;
+        }
+        if let Some(literal) = line.strip_prefix("[]") {
+            ini.line(section, literal);
+            continue;
+        }
         let Some((kind, rest)) = line.split_once(',') else {
             continue;
         };
@@ -38,10 +63,18 @@ pub(crate) fn ini_rules(ini: &mut Ini, target: Target, rules: &[String], overwri
                 match target.name {
                     "surge" if target.surge_version > 2 => ini.line(section, line),
                     "loon" => ini.line("Remote Rule", format!("{url},{group}")),
-                    "quanx" => ini.line(
-                        "filter_remote",
-                        format!("{url}, tag={group}, force-policy={group}, enabled=true"),
-                    ),
+                    "quanx" => {
+                        let policy = if parts.next().is_some_and(|v| v.starts_with("force-policy="))
+                        {
+                            format!(", force-policy={group}")
+                        } else {
+                            String::new()
+                        };
+                        ini.line(
+                            "filter_remote",
+                            format!("{url}, tag={group}{policy}, enabled=true"),
+                        );
+                    }
                     _ => {}
                 }
             }
@@ -51,36 +84,22 @@ pub(crate) fn ini_rules(ini: &mut Ini, target: Target, rules: &[String], overwri
                     ini.line(section, format!("IP6-CIDR,{rest}"));
                 }
             }
-            "FINAL" | "DOMAIN" | "DOMAIN-SUFFIX" | "DOMAIN-KEYWORD" | "IP-CIDR" | "IP-CIDR6"
-            | "SRC-IP-CIDR" | "GEOIP" => ini.line(section, line),
-            "USER-AGENT" if target.name != "surfboard" => ini.line(section, line),
-            "HOST" | "HOST-SUFFIX" | "HOST-KEYWORD" if quantumult => ini.line(section, line),
-            "PROCESS-NAME" | "IN-PORT" | "DEST-PORT" | "SRC-IP" if !quantumult => {
-                ini.line(section, line)
-            }
-            "URL-REGEX" if !quantumult && target.name != "surfboard" => ini.line(section, line),
-            "AND" | "OR" | "NOT" if target.name == "surge" && target.surge_version > 2 => {
-                ini.line(section, line)
-            }
+            _ if ini_supported(target, kind) => ini.line(section, line),
             _ => {}
         }
     }
 }
 
-struct Match<'a> {
+struct Match {
     field: &'static str,
-    value: Value,
-    outbound: &'a str,
+    value: String,
     source: bool,
 }
-fn criterion<'a>(line: &'a str, sets: &mut BTreeSet<(&'static str, String)>) -> Option<Match<'a>> {
-    let (kind, rest) = line.split_once(',')?;
-    let (value, outbound) = rest
-        .strip_suffix(",no-resolve")
-        .unwrap_or(rest)
-        .rsplit_once(',')?;
-    let kind = kind.trim().to_ascii_uppercase();
-    let kind = kind.as_str();
+fn criterion(
+    kind: &str,
+    value: &str,
+    sets: &mut BTreeSet<(&'static str, String)>,
+) -> Option<Match> {
     let mut value = if matches!(
         kind,
         "DOMAIN-REGEX" | "INBOUND" | "PROCESS-NAME" | "PROCESS-PATH" | "PACKAGE-NAME" | "USER"
@@ -135,19 +154,121 @@ fn criterion<'a>(line: &'a str, sets: &mut BTreeSet<(&'static str, String)>) -> 
         }
         _ => return None,
     };
-    let value = match field {
-        "ip_is_private" | "source_ip_is_private" => true.into(),
-        "port" | "source_port" => value.parse::<u16>().ok()?.into(),
-        "user_id" | "ip_version" => value.parse::<u32>().ok()?.into(),
-        _ => value.into(),
-    };
     Some(Match {
         field,
         value,
-        outbound,
         source,
     })
 }
+
+fn rule_value(field: &str, value: String) -> Option<Value> {
+    Some(match field {
+        "ip_is_private" | "source_ip_is_private" => true.into(),
+        "port" | "source_port" | "user_id" if value.starts_with('+') => return None,
+        "port" | "source_port" => value.parse::<u16>().ok()?.into(),
+        "user_id" | "ip_version" => value.parse::<u32>().ok()?.into(),
+        _ => value.into(),
+    })
+}
+
+/// Each source has one outbound. The quota counts distinct matches per
+/// source and the first FINAL. Statistics count all valid input entries.
+#[derive(Default)]
+pub struct SingBoxRules {
+    rules: Vec<Value>,
+    sets: BTreeSet<(&'static str, String)>,
+    final_dest: String,
+    generated: usize,
+    accepted: usize,
+}
+
+impl SingBoxRules {
+    pub fn accepted(&self) -> usize {
+        self.accepted
+    }
+
+    pub fn generated(&self) -> usize {
+        self.generated
+    }
+
+    pub fn append<'a>(
+        &mut self,
+        outbound: &str,
+        lines: impl IntoIterator<Item = &'a str>,
+        limit: usize,
+    ) {
+        let mut groups = BTreeMap::<_, Vec<_>>::new();
+        let mut seen = HashSet::new();
+        for line in lines {
+            if limit != 0 && self.generated >= limit {
+                break;
+            }
+            let mut fields = line.split(',');
+            let kind = fields
+                .next()
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_uppercase();
+            if matches!(kind.as_str(), "MATCH" | "FINAL") {
+                self.generated += usize::from(self.final_dest.is_empty());
+                self.accepted += 1;
+                outbound.clone_into(&mut self.final_dest);
+                continue;
+            }
+            let Some(value) = fields.next() else { continue };
+            let Some(m) = criterion(&kind, value, &mut self.sets) else {
+                continue;
+            };
+            let key = (m.field, m.source);
+            // Compare the normalized spelling before converting to a JSON number.
+            let Some(value) = rule_value(m.field, m.value.clone()) else {
+                continue;
+            };
+            self.accepted += 1;
+            if seen.insert((key, m.value)) {
+                groups.entry(key).or_default().push(value);
+                self.generated += 1;
+            }
+        }
+        // Preserve source order. Within one source sort fields and retain
+        // the original encounter order of distinct values.
+        for ((field, from_source), mut values) in groups {
+            let mut rule = json!({});
+            rule[field] = if values.len() == 1 && !values[0].is_string() {
+                values.remove(0)
+            } else {
+                Value::Array(values)
+            };
+            if from_source {
+                rule["rule_set_ip_cidr_match_source"] = true.into();
+            }
+            rule["action"] = "route".into();
+            rule["outbound"] = outbound.into();
+            self.rules.push(rule);
+        }
+    }
+
+    // The public export helper also accepts preformatted rules without
+    // source metadata. Keep adjacent rules for the same outbound together.
+    fn from_lines(lines: &[String]) -> Self {
+        let mut result = Self::default();
+        let mut items = lines
+            .iter()
+            .filter_map(|line| {
+                line.strip_suffix(",no-resolve")
+                    .unwrap_or(line)
+                    .rsplit_once(',')
+            })
+            .peekable();
+        while let Some(group) = items.peek().map(|(_, group)| *group) {
+            let source =
+                std::iter::from_fn(|| items.next_if(|(_, g)| *g == group).map(|(rule, _)| rule));
+            result.append(group, source, 0);
+        }
+        result
+    }
+}
+
 pub(crate) fn singbox(json: &mut Value, lines: &[String], opt: &Options) {
     let client = json["route"]["default_http_client"]
         .as_str()
@@ -176,48 +297,15 @@ pub(crate) fn singbox(json: &mut Value, lines: &[String], opt: &Options) {
             );
         }
     }
-    let mut sets = BTreeSet::new();
-    let mut final_dest = "";
-    // Inputs are already flattened by the ruleset loader. Combine only
-    // adjacent matches with equal routing semantics to keep first-match order.
-    let mut matches = lines
-        .iter()
-        .filter_map(|line| {
-            if let Some(dest) = line
-                .strip_prefix("MATCH,")
-                .or_else(|| line.strip_prefix("FINAL,"))
-            {
-                final_dest = dest;
-                None
-            } else {
-                criterion(line, &mut sets)
-            }
-        })
-        .peekable();
-    while let Some(m) = matches.next() {
-        let mut seen = HashSet::new();
-        seen.insert(m.value.clone());
-        let mut values = vec![m.value];
-        while let Some(next) = matches.next_if(|item| {
-            item.field == m.field && item.source == m.source && item.outbound == m.outbound
-        }) {
-            if seen.insert(next.value.clone()) {
-                values.push(next.value);
-            }
-        }
-        let mut rule = json!({});
-        rule[m.field] = if values.len() == 1 && !values[0].is_string() {
-            values.remove(0)
-        } else {
-            Value::Array(values)
-        };
-        if m.source {
-            rule["rule_set_ip_cidr_match_source"] = true.into();
-        }
-        rule["action"] = "route".into();
-        rule["outbound"] = m.outbound.into();
-        rules.push(rule);
-    }
+    let fallback;
+    let generated = if let Some(rules) = opt.singbox_rules {
+        rules
+    } else {
+        fallback = SingBoxRules::from_lines(lines);
+        &fallback
+    };
+    rules.extend_from_slice(&generated.rules);
+    let final_dest = generated.final_dest.as_str();
     let mut resources = route["rule_set"]
         .as_array_mut()
         .map(std::mem::take)
@@ -233,7 +321,7 @@ pub(crate) fn singbox(json: &mut Value, lines: &[String], opt: &Options) {
         }
     }
     for family in ["geosite", "geoip"] {
-        for (_, code) in sets.iter().filter(|(f, _)| *f == family) {
+        for (_, code) in generated.sets.iter().filter(|(f, _)| *f == family) {
             let tag = format!("{family}-{code}");
             if !existing.insert(tag.clone()) {
                 continue;

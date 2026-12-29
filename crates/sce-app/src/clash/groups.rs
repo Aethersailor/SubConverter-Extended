@@ -6,6 +6,27 @@ use sce_core::{
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 
+// Invalid INI entries are ignored before deciding whether a custom list
+// overrides the configured defaults.
+pub(super) fn group_lines<'a>(p: &'a Plan) -> impl Iterator<Item = &'a String> {
+    fn valid(line: &str) -> bool {
+        let mut fields = line.split('`');
+        let _ = fields.next();
+        match fields.next() {
+            Some("select" | "relay" | "ssid") => fields.next().is_some(),
+            Some("url-test" | "fallback" | "load-balance" | "smart") => fields.nth(2).is_some(),
+            _ => false,
+        }
+    }
+    let stash = p.target.name == "stash";
+    let groups = if !stash || p.groups.iter().any(|line| valid(line)) {
+        &p.groups
+    } else {
+        &p.settings.custom_proxy_groups
+    };
+    groups.iter().filter(move |line| !stash || valid(line))
+}
+
 fn clash_selection<'a>(group: &Group<'a>, providers: &'a [Provider]) -> (Vec<&'a str>, String) {
     let mut filter = String::new();
     let mut requested = Vec::new();
@@ -99,16 +120,31 @@ fn generate_one(
     let interval = group.times.first().copied().unwrap_or(0);
     let tolerance = group.times.get(2).copied().unwrap_or(0);
     if kind == "load-balance" {
-        v["strategy"] = json!(option("strategy").unwrap_or("consistent-hashing"));
+        let strategy = option("strategy").unwrap_or("consistent-hashing");
+        v["strategy"] = if stash && strategy != "round-robin" {
+            json!("consistent-hashing")
+        } else {
+            json!(strategy)
+        };
     }
     let members = group.members(nodes);
     let (selected, filter) = if stash {
-        if matches!(group.kind, "ssid" | "smart")
-            || ["persistent", "disable-udp", "evaluate-before-use"]
-                .iter()
-                .any(|k| option(k) == Some("true"))
+        if matches!(group.kind, "ssid" | "smart") {
+            return Err("Invalid request: the selected Stash target cannot represent a Smart or SSID custom proxy group without changing its semantics.\n无效请求：Stash 目标无法在不改变语义的前提下表示 Smart 或 SSID 自定义策略组。".into());
+        }
+        if option("disable-udp") == Some("true")
+            || kind == "load-balance" && option("persistent") == Some("true")
+            || matches!(kind, "url-test" | "fallback")
+                && option("evaluate-before-use") == Some("true")
         {
-            return Err("unsupported Stash group option".into());
+            return Err("Invalid request: the selected Stash target cannot represent one or more enabled custom proxy-group options.\n无效请求：Stash 目标无法表示一个或多个已启用的自定义策略组选项。".into());
+        }
+        if group.kind == "relay"
+            && let Some(timeout) = option("timeout")
+                .and_then(|s| s.parse::<u32>().ok())
+                .filter(|n| *n > 0)
+        {
+            v["benchmark-timeout"] = json!(timeout);
         }
         let selected = super::stash::selection(group, providers)?;
         if !members.is_empty() {
@@ -147,7 +183,9 @@ fn generate_one(
         if interval != 0 {
             v["interval"] = json!(interval);
         }
-        if let Some(lazy) = option("lazy") {
+        if kind == "url-test"
+            && let Some(lazy) = option("lazy")
+        {
             v["lazy"] = json!(lazy == "true");
         }
     } else if !members.is_empty() {
@@ -320,7 +358,7 @@ pub(super) fn generate(
             }
         }
     }
-    for line in &p.groups {
+    for line in group_lines(p) {
         let Some(group) = Group::parse(line) else {
             continue;
         };

@@ -14,12 +14,19 @@ use tokio::sync::watch;
 
 type Key = [u8; 32];
 
+pub fn eligible(settings: &Settings, q: &Query, h: &HeaderMap) -> bool {
+    settings.enable_request_coalescing
+        && !q.yes("upload")
+        && !matches!(
+            q.get("upload").trim().to_ascii_lowercase().as_str(),
+            "on" | "yes" | "true" | "1"
+        )
+        && !h.contains_key("x-age-public-key")
+        && !h.contains_key("subconverter-request")
+}
+
 fn key(settings: &Settings, q: &Query, h: &HeaderMap) -> Option<Key> {
-    if !settings.enable_request_coalescing
-        || q.yes("upload")
-        || h.contains_key("x-age-public-key")
-        || h.contains_key("subconverter-request")
-    {
+    if !eligible(settings, q, h) {
         return None;
     }
     let mut hash = Sha256::new();
@@ -64,6 +71,26 @@ struct State {
     inflight: HashMap<Key, Arc<Channel>>,
     cached: HashMap<Key, Entry>,
     used: usize,
+    owners: u64,
+    attached: u64,
+    waiting: u64,
+    cancelled: u64,
+    abandoned: u64,
+    rejected: u64,
+}
+
+// A timeout or a closed client can drop the waiting future at any await.
+struct Follower<'a> {
+    state: &'a Mutex<State>,
+    delivered: bool,
+}
+
+impl Drop for Follower<'_> {
+    fn drop(&mut self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.waiting -= 1;
+        state.cancelled += u64::from(!self.delivered);
+    }
 }
 pub struct Responses {
     state: Arc<Mutex<State>>,
@@ -82,6 +109,19 @@ impl Default for Responses {
     }
 }
 impl Responses {
+    pub fn dashboard(&self, data: &mut serde_json::Value) {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        data["response_microcache"] = serde_json::json!({
+            "entries":state.cached.len(),"bytes":state.used,"max_bytes":self.bytes
+        });
+        data["subscription_singleflight"] = serde_json::json!({
+            "active_owners":state.inflight.len(),"waiting_followers":state.waiting,
+            "owners_created_total":state.owners,"followers_attached_total":state.attached,
+            "followers_cancelled_total":state.cancelled,"owners_cancelled_no_consumers_total":state.abandoned,
+            "owner_flow_rejected_total":state.rejected
+        });
+    }
+
     pub async fn subscribe<F>(&self, settings: &Settings, q: &Query, h: &HeaderMap, job: F) -> Reply
     where
         F: Future<Output = Reply> + Send + 'static,
@@ -99,19 +139,33 @@ impl Responses {
             if let Some(entry) = state.cached.get(&key)
                 && entry.expires > Instant::now()
             {
+                crate::telemetry::work_admitted(true);
                 return entry.reply.clone();
             }
             if let Some(sender) = state.inflight.get(&key)
                 && sender.receiver_count() != 0
             {
-                (sender.subscribe(), None)
+                let receiver = sender.subscribe();
+                if settings.statistics_enabled {
+                    state.attached += 1;
+                    state.waiting += 1;
+                }
+                (receiver, None)
             } else {
                 let (sender, receiver) = watch::channel(None);
                 let sender = Arc::new(sender);
                 state.inflight.insert(key, sender.clone());
+                state.owners += 1;
                 (receiver, Some(sender))
             }
         };
+        let mut follower = (settings.statistics_enabled && owner.is_none()).then(|| {
+            crate::telemetry::work_admitted(true);
+            Follower {
+                state: &self.state,
+                delivered: false,
+            }
+        });
         if let Some(sender) = owner {
             let cache = self.state.clone();
             let max = self.bytes;
@@ -121,6 +175,8 @@ impl Responses {
                     result=job=>Some(result),
                 };
                 let mut state = cache.lock().unwrap_or_else(|e| e.into_inner());
+                state.abandoned += u64::from(response.is_none());
+                state.rejected += u64::from(response.as_ref().is_some_and(|r| r.outcome.capacity));
                 if state
                     .inflight
                     .get(&key)
@@ -175,7 +231,16 @@ impl Responses {
         if receiver.changed().await.is_err() {
             return Reply::text(503, "Conversion interrupted.\n");
         }
-        let result = receiver.borrow_and_update().clone();
+        let mut result = receiver.borrow_and_update().clone();
+        if settings.statistics_enabled
+            && let Some(reply) = &mut result
+        {
+            if let Some(follower) = &mut follower {
+                follower.delivered = true;
+            } else {
+                reply.outcome.owner = true;
+            }
+        }
         result.unwrap_or_else(|| Reply::text(503, "Conversion cancelled.\n"))
     }
 }

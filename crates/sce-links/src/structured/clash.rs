@@ -23,6 +23,11 @@ pub(super) fn proxy(src: &Value, surge_vless: bool) -> Option<Value> {
         port(&src.text("port"))?,
         &src.text("name"),
     )?;
+    if kind == "vmess" && src.s("uuid").len() < 36 {
+        // Legacy Clash import counts the source as parsed. Use the same
+        // untyped placeholder as nullnode, never a usable VMess proxy.
+        return Some(json!({}));
+    }
     if !matches!(kind, "socks5" | "http" | "tuic") {
         n.put_flag("udp", &src.text("udp"));
     }
@@ -223,7 +228,7 @@ fn xray_proxy(n: &mut Value, src: &Value, surge: bool) -> Option<()> {
     let vless = kind == "vless";
     let trojan = kind == "trojan";
     let id = src.s("uuid");
-    if kind == "vmess" && id.len() < 36 || vless && surge && id.is_empty() {
+    if vless && surge && id.is_empty() {
         return None;
     }
     let net = match src.s("network") {

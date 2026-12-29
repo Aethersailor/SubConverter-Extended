@@ -345,6 +345,12 @@ pub(crate) fn policy(
             );
             if server.parse::<std::net::IpAddr>().is_ok() {
                 option(&mut line, ", addresses=", server);
+            } else if let Some(resolve) = options.surge_resolve {
+                // Surge's external policy retains the key if the lookup fails.
+                line.push_str(", addresses=");
+                if let Some(ip) = resolve(server) {
+                    line.push_str(&ip.to_string());
+                }
             }
             *local_port += 1;
             line

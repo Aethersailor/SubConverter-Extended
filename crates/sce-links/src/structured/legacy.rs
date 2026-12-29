@@ -33,6 +33,8 @@ pub(super) fn parse(root: &Value) -> Option<Vec<Value>> {
         );
     }
     if has("uiItem") || has("vnext") {
+        // subItem is subscription metadata. The exported groups depend only
+        // on each node's protocol, including when this metadata is absent.
         return Some(entries(&root["vmess"]).filter_map(vmess_list).collect());
     }
     if has("proxy_apps") {
@@ -99,9 +101,7 @@ fn vmess_list(item: &Value) -> Option<Value> {
         "4" => "socks5",
         _ => return None,
     };
-    if item["id"].is_null() {
-        return None;
-    }
+    let id = item["id"].as_str()?;
     let mut n = endpoint(
         kind,
         item.s("address"),
@@ -111,12 +111,7 @@ fn vmess_list(item: &Value) -> Option<Value> {
     n.put_flag("skip-cert-verify", &item.text("allowInsecure"));
     match kind {
         "vmess" => {
-            xray_id(
-                &mut n,
-                item.s("id"),
-                &item.text("alterId"),
-                item.s("security"),
-            );
+            xray_id(&mut n, id, &item.text("alterId"), item.s("security"));
             xray::transport(
                 &mut n,
                 &xray::network(item.s("network")),
@@ -133,7 +128,7 @@ fn vmess_list(item: &Value) -> Option<Value> {
             );
         }
         "ss" => {
-            n["password"] = item.text("id").into();
+            n["password"] = id.into();
             n["cipher"] = item.text("security").into();
         }
         _ => {}

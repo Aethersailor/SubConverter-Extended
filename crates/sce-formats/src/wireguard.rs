@@ -163,7 +163,7 @@ impl<'a> WireGuard<'a> {
         // Assign a fresh section name in document order without overwriting
         // any existing WireGuard keys from the template.
         let mut idx = 1;
-        while !ini.items(&format!("WireGuard {idx:05}")).is_empty() {
+        while ini.has_section(&format!("WireGuard {idx:05}")) {
             idx += 1;
         }
         let section = format!("WireGuard {idx:05}");

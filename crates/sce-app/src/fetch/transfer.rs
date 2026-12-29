@@ -283,8 +283,7 @@ fn download(req: &Request, flight: &Flight, initial: &Url, ips: &[IpAddr]) -> Tr
 }
 
 pub(super) fn inspect(req: &Request, url: &Url) -> Result<Vec<IpAddr>> {
-    let route = req.proxy.route(url, req.restricted)?;
-    policy::inspect(url, req.restricted, route.remote_dns(route.relay.is_some()))
+    req.proxy.inspect(url, req.restricted)
 }
 
 pub(super) fn fetch(req: &Request, flight: &Flight, ips: &[IpAddr]) -> Transfer<Fetched> {

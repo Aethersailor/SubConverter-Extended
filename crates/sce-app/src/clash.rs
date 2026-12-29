@@ -2,6 +2,8 @@ mod emoji;
 mod groups;
 mod stash;
 
+pub(crate) use stash::{stash_provider_names, stash_rule};
+
 use crate::convert::Plan;
 use sce_core::{
     Node, Provider,
@@ -9,19 +11,19 @@ use sce_core::{
     yaml::{self, Style},
 };
 use serde_json::{Map, Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub(crate) const STASH_REFERENCE_ERROR: &str = "Invalid request: the final Stash configuration contains a dangling or cyclic policy reference.\n无效请求：最终 Stash 配置包含悬空或循环的策略引用。";
+
+pub(crate) fn stash_supports_remote(p: &Plan, sources: &[sce_core::Source]) -> bool {
+    stash::supports_remote(p, sources)
+}
 
 fn proxy(p: &Plan, node: &Node) -> Value {
     let mut v = json!({});
     let data = &node.data;
     let ty = data["type"].as_str().unwrap_or_default();
-    let stash = p.target.name == "stash";
-    for key in ["name", "server", "port", "type"] {
-        if key == "type" && !stash {
-            continue;
-        }
+    for key in ["name", "server", "port"] {
         if let Some(field) = data.get(key) {
             v[key] = if key == "port"
                 && let Some(n) = field.as_str().and_then(|text| text.parse::<u16>().ok())
@@ -214,15 +216,22 @@ fn merge_providers(
     let mut base_paths = HashSet::new();
     let mut names = HashSet::new();
     for (key, item) in map.iter() {
-        if stash && (!item.is_object() || key.is_empty() || !names.insert(key.to_ascii_lowercase()))
-        {
-            return Err("invalid Stash provider".into());
+        if stash {
+            if !item.is_object() {
+                return Err(stash::invalid_entry("proxy-providers"));
+            }
+            if key.is_empty() || !names.insert(key.to_ascii_lowercase()) {
+                return Err(stash::invalid_entry("proxy-providers.name"));
+            }
+            if !item["path"].is_null() && !item["path"].is_string() {
+                return Err(stash::invalid_entry("proxy-providers.path"));
+            }
         }
         if let Some(path) = item["path"].as_str().filter(|s| !s.is_empty())
             && !base_paths.insert(normalized_path(path))
             && stash
         {
-            return Err("duplicate Stash provider path".into());
+            return Err(stash::invalid_entry("proxy-providers.path"));
         }
     }
     let mut used = base_paths.clone();
@@ -237,7 +246,7 @@ fn merge_providers(
         let mut path = provider_path(pr);
         if stash {
             if !names.insert(pr.name.to_ascii_lowercase()) || !used.insert(normalized_path(&path)) {
-                return Err("conflicting Stash provider".into());
+                return Err("Invalid request: a generated Stash proxy-provider name or path conflicts with the selected base template.\n无效请求：生成的 Stash proxy-provider 名称或路径与所选基础模板冲突。".into());
             }
         } else if base_paths.contains(&normalized_path(&path)) {
             let stem = path.trim_end_matches(".yaml");
@@ -301,8 +310,16 @@ fn write_rules(
             }
         }
         let limit = p.settings.max_allowed_rules;
-        if limit != 0 && original.len() + rules.len() > limit {
-            return Err("too many rules".into());
+        if stash && limit != 0 && original.len() > limit {
+            return Err("Invalid request: the selected Stash base exceeds max_allowed_rules.\n无效请求：所选 Stash 基础模板超过 max_allowed_rules 限制。".into());
+        }
+        if (stash || external) && limit != 0 && original.len() + rules.len() > limit {
+            if stash {
+                return Err("Invalid request: the final Stash rule count exceeds max_allowed_rules.\n无效请求：最终 Stash 规则数量超过 max_allowed_rules 限制。".into());
+            }
+            return Err(format!(
+                "Invalid request: the final Clash rule count exceeds max_allowed_rules ({limit}).\n无效请求：最终 Clash 规则数量超过 max_allowed_rules 限制（{limit}）。"
+            ));
         }
         if external {
             original = rules.merge(&original);
@@ -312,27 +329,33 @@ fn write_rules(
             let pos = original
                 .iter()
                 .position(|rule| {
-                    matches!(
-                        rule.split(',').next().map(str::trim),
-                        Some("MATCH" | "FINAL")
-                    )
+                    let kind = rule.split(',').next().unwrap_or_default().trim();
+                    kind.eq_ignore_ascii_case("MATCH") || kind.eq_ignore_ascii_case("FINAL")
                 })
                 .unwrap_or(original.len());
             original.splice(pos..pos, rules.generated.iter().cloned());
         } else {
             original.extend_from_slice(&rules.generated);
             trailing_line = !managed && !original.is_empty();
+            // Expanded Clash output appends the complete sequence at the
+            // end of the document, even if the base supplied rules first.
+            if !managed {
+                root.shift_remove("rules");
+            }
         }
         root.insert("rules".into(), json!(original));
     }
-    if stash && p.rule_gen && root.get("rule-providers").is_none_or(Value::is_null) {
-        root.insert("rule-providers".into(), json!({}));
+    if stash && p.rule_gen {
+        stash::validate_rule_providers(root)?;
+        if root.get("rule-providers").is_none_or(Value::is_null) {
+            root.insert("rule-providers".into(), json!({}));
+        }
     }
     crate::rule_provider::apply(root, &rules.references, stash)?;
     if script {
         root.insert(
             "script".into(),
-            json!({"code":crate::rule_provider::script(&rules.generated)}),
+            json!({"code":crate::rule_provider::script(rules)}),
         );
     }
     Ok(trailing_line)
@@ -344,30 +367,51 @@ pub fn export(
     nodes: &mut [Node],
     providers: &[Provider],
     rules: &crate::rules::RulePlan,
+    unsupported: &mut BTreeMap<String, usize>,
 ) -> Result<String, String> {
     let stash = p.target.name == "stash";
     // Stash list requests expand subscriptions locally but still render
     // their complete template. Only Clash emits a bare proxy list.
     let list = p.q.yes("list") && !stash;
-    let mut root: Map<String, Value> = if list || base.trim().is_empty() {
+    let mut root: Map<String, Value> = if stash {
+        stash::parse_base(base)?
+    } else if list || base.trim().is_empty() {
         Map::new()
     } else {
         serde_yaml_ng::from_str(base).map_err(|_| "invalid YAML base")?
     };
-    let reserved = if stash {
-        stash::reserved(&root, &p.groups)?
+    let had_nodes = !nodes.is_empty();
+    let mut emitted;
+    let nodes = if stash {
+        // Keep the parsed batch intact for explain statistics. Only
+        // representable nodes can reserve names or participate in groups.
+        let reserved = stash::reserved(&root, p)?;
+        root.entry("proxies").or_insert(Value::Null);
+        emitted = stash::proxies(p, nodes, unsupported);
+        prepare_names(&mut emitted, reserved);
+        emitted.as_mut_slice()
     } else {
-        HashSet::new()
-    };
-    prepare_names(nodes, reserved);
-    if stash || !nodes.is_empty() {
-        let mut entries = Vec::new();
-        if stash && let Some(Value::Array(items)) = root.get_mut("proxies") {
-            entries.append(items);
+        // Keep nullnode placeholders in the parsed count for explain, but
+        // group and serialize only real nodes, in their original order.
+        let mut count = 0;
+        for i in 0..nodes.len() {
+            if nodes[i].data.get("type").is_some() {
+                if count != i {
+                    nodes.swap(count, i);
+                }
+                count += 1;
+            }
         }
-        entries.extend(nodes.iter().map(|node| proxy(p, node)));
-        root.insert("proxies".into(), Value::Array(entries));
-    } else if list {
+        let nodes = &mut nodes[..count];
+        prepare_names(nodes, HashSet::new());
+        nodes
+    };
+    if !stash && !nodes.is_empty() {
+        root.insert(
+            "proxies".into(),
+            Value::Array(nodes.iter().map(|n| proxy(p, n)).collect()),
+        );
+    } else if !stash && (list || had_nodes) {
         root.insert("proxies".into(), Value::Null);
     }
     let mut trailing_line = false;
@@ -381,10 +425,27 @@ pub fn export(
             .map(Value::take)
             .unwrap_or_default();
         let groups = groups::generate(p, nodes, providers, base, stash)?;
+        if stash {
+            let mut entries = Vec::new();
+            if let Some(Value::Array(items)) = root.get_mut("proxies") {
+                entries.append(items);
+            }
+            entries.extend(nodes.iter_mut().map(|node| {
+                let mut data = node.data.take();
+                if data["type"] == "https" {
+                    data["type"] = "http".into();
+                }
+                data
+            }));
+            root.insert("proxies".into(), Value::Array(entries));
+        }
         root.insert("proxy-groups".into(), groups);
         trailing_line = write_rules(p, &mut root, rules, stash)?;
         if stash {
-            stash::validate(&root).map_err(|_| STASH_REFERENCE_ERROR)?;
+            stash::validate(&root, providers)?;
+            if had_nodes && nodes.is_empty() && providers.is_empty() {
+                return Err("Invalid request: none of the parsed proxy nodes can be represented by the selected output target.\n无效请求：解析到的代理节点均无法由所选输出目标表示。".into());
+            }
         } else {
             root = order_sources(root);
         }
@@ -398,15 +459,13 @@ pub fn export(
     let proxy_style = doc
         .get("node_pref", "clash_proxies_style")
         .unwrap_or("flow");
-    let group_style = doc
-        .get("node_pref", "clash_proxy_groups_style")
-        .unwrap_or("block");
+    // Legacy readNodePreferences never loads clash_proxy_groups_style.
+    // Even the bundled "flow" example emits block groups. Keep byte counts
+    // stable for explain and clients that compare the generated document.
     let mut body = yaml::emit_styled(&Value::Object(root), |path, item| match path {
         ["proxies"] if stash => Style::Block,
         ["proxies"] if proxy_style == "compact" => Style::Flow,
         ["proxies"] => Style::FlowItems,
-        ["proxy-groups"] if !stash && group_style == "compact" => Style::Flow,
-        ["proxy-groups"] if !stash && group_style == "flow" => Style::FlowItems,
         ["rules"] => Style::Block,
         ["rule-providers"] if stash && p.rule_gen => Style::Block,
         ["rule-providers", _, "url"]

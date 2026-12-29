@@ -118,12 +118,54 @@ fn file(s: &Settings, path: &str) -> Option<Reply> {
     if data.len() as u64 > LIMIT {
         return Some(Reply::new(503, "").header("retry-after", "1"));
     }
-    Some(
-        Reply::new(200, data).header(
-            "content-type",
-            mime_guess::from_path(&real)
-                .first_or_octet_stream()
-                .as_ref(),
-        ),
-    )
+    Some(Reply::new(200, data).header("content-type", static_content_type(&real)))
+}
+
+fn static_content_type(path: &std::path::Path) -> &'static str {
+    let ext = path
+        .extension()
+        .and_then(|v| v.to_str())
+        .unwrap_or_default();
+    match ext.to_ascii_lowercase().as_str() {
+        "7z" => "application/x-7z-compressed",
+        "apng" => "image/apng",
+        "atom" => "application/atom+xml",
+        "avif" => "image/avif",
+        "bmp" => "image/bmp",
+        "css" => "text/css",
+        "csv" => "text/csv",
+        "gif" => "image/gif",
+        "gz" => "application/gzip",
+        "htm" | "html" => "text/html",
+        "ico" => "image/x-icon",
+        "jpeg" | "jpg" => "image/jpeg",
+        "js" | "mjs" => "text/javascript",
+        "json" => "application/json",
+        "mp3" => "audio/mp3",
+        "mp4" => "video/mp4",
+        "mpeg" => "video/mpeg",
+        "mpga" => "audio/mpeg",
+        "otf" => "font/otf",
+        "pdf" => "application/pdf",
+        "png" => "image/png",
+        "rss" => "application/rss+xml",
+        "svg" => "image/svg+xml",
+        "tar" => "application/x-tar",
+        "tif" | "tiff" => "image/tiff",
+        "ttf" => "font/ttf",
+        "txt" => "text/plain",
+        "vtt" => "text/vtt",
+        "wasm" => "application/wasm",
+        "wav" => "audio/wave",
+        "weba" => "audio/webm",
+        "webm" => "video/webm",
+        "webp" => "image/webp",
+        "woff" => "font/woff",
+        "woff2" => "font/woff2",
+        "xht" | "xhtml" => "application/xhtml+xml",
+        "xml" => "application/xml",
+        "xslt" => "application/xslt+xml",
+        "zip" => "application/zip",
+        _ => "application/octet-stream",
+    }
 }

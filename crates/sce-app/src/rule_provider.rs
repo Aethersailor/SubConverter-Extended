@@ -2,10 +2,9 @@
 //! sources are classified from their actual rules before choosing /getruleset.
 use crate::{
     convert::Plan,
-    rules::{self, RulePlan},
+    rules::{Format, RulePlan, Source},
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use sce_config::FetchContext;
 use serde_json::{Map, Value, json};
 use std::{collections::HashSet, fmt::Write};
 
@@ -15,7 +14,7 @@ pub struct Reference {
     url: String,
     behavior: &'static str,
     format: &'static str,
-    interval: u32,
+    interval: i32,
     fingerprint: u64,
 }
 fn filename(stem: &str) -> String {
@@ -113,13 +112,45 @@ pub fn apply(
     Ok(())
 }
 
-fn source(addr: &str) -> (&str, Option<&'static str>) {
-    match addr.split_once(':') {
-        Some(("clash-domain", v)) => (v, Some("domain")),
-        Some(("clash-ipcidr", v)) => (v, Some("ipcidr")),
-        Some(("clash-classic" | "clash-classical", v)) => (v, Some("classical")),
-        Some(("surge" | "quanx", v)) => (v, None),
-        _ => (addr, None),
+// For INI clients expand disables the conversion service, while native
+// remote resources continue to be consumed by the client itself.
+fn ini_reference(p: &Plan, group: &str, source: &Source) -> Option<String> {
+    let remote = source.remote();
+    let prefix = &p.settings.managed_config_prefix;
+    let managed = !p.q.yes("expand") && !prefix.is_empty() && (remote || source.local());
+    let convert = |mode: u8| {
+        format!(
+            "{prefix}/getruleset?type={mode}&url={}",
+            URL_SAFE_NO_PAD.encode(source.typed)
+        )
+    };
+    let addr = source.addr;
+    match p.target.name {
+        "surge" if p.target.surge_version > 2 => {
+            let url = if remote && source.format == Format::Surge {
+                addr.to_owned()
+            } else if managed {
+                convert(1)
+            } else {
+                return None;
+            };
+            let mut rule = format!("RULE-SET,{url},{group}");
+            if source.interval != 0 {
+                let _ = write!(rule, ",update-interval={}", source.interval);
+            }
+            Some(rule)
+        }
+        "quanx" if remote && source.format == Format::QuanX => {
+            Some(format!("RULE-SET,{addr},{group},force-policy={group}"))
+        }
+        "quanx" if managed => Some(format!(
+            "RULE-SET,{}&group={},{group}",
+            convert(2),
+            URL_SAFE_NO_PAD.encode(group)
+        )),
+        "loon" if remote => Some(format!("RULE-SET,{addr},{group}")),
+        "loon" if managed => Some(format!("RULE-SET,{},{group}", convert(1))),
+        _ => None,
     }
 }
 
@@ -127,21 +158,14 @@ pub fn plan(
     p: &Plan,
     out: &mut RulePlan,
     group: &str,
-    entry: &str,
-    ctx: FetchContext,
+    source: &Source,
 ) -> Result<bool, &'static str> {
-    if (p.q.yes("expand") && p.target.name != "stash") || entry.starts_with("[]") {
-        return Ok(false);
-    }
-    let (typed, options) = crate::rules::split_source(entry);
-    let mut options = options.split('|');
-    let interval = options
-        .next()
-        .and_then(|s| s.trim().parse::<u32>().ok())
-        .unwrap_or(86400);
-    let mut no_resolve = options.clone().any(|v| v == "no-resolve");
-    let (addr, native) = source(typed);
-    let remote = addr.starts_with("https://") || addr.starts_with("http://");
+    let addr = source.addr;
+    let typed = source.typed;
+    let remote = source.remote();
+    let native = source.format.behavior();
+    let interval = source.interval;
+    let mut no_resolve = source.no_resolve && source.format == Format::IpCidr;
     if p.target.name == "stash"
         && remote
         && let Some(behavior) = native
@@ -154,7 +178,24 @@ pub fn plan(
             .next()
             .unwrap_or_default();
         let (stem, extension) = leaf.rsplit_once('.').unwrap_or((leaf, ""));
-        let option = options.find_map(|v| v.strip_prefix("format="));
+        let option = source.stash_format.as_deref();
+        if option.is_none()
+            && !matches!(
+                extension.to_ascii_lowercase().as_str(),
+                "mrs" | "yaml" | "yml"
+            )
+        {
+            return Ok(false);
+        }
+        if group.is_empty()
+            || group.trim() != group
+            || group.contains(',')
+            || group.chars().any(char::is_control)
+            || addr.trim() != addr
+            || addr.chars().any(char::is_control)
+        {
+            return Err("Invalid Stash rule-provider name or URL.");
+        }
         let format = match option.unwrap_or(extension).to_ascii_lowercase().as_str() {
             "mrs" if behavior != "classical" => "mrs",
             "yaml" | "yml" => "yaml",
@@ -206,31 +247,17 @@ pub fn plan(
         return Ok(true);
     }
     if !p.target.mihomo() {
-        if remote
-            && native.is_none()
-            && ((p.target.name == "surge" && p.target.surge_version >= 3)
-                || matches!(p.target.name, "loon" | "quanx"))
-        {
-            let opts = if interval > 0 {
-                format!(",update-interval={interval}")
-            } else {
-                String::new()
-            };
-            out.generated.push(format!("RULE-SET,{addr},{group}{opts}"));
+        if let Some(rule) = ini_reference(p, group, source) {
+            out.generated.push(rule);
             return Ok(true);
         }
         return Ok(false);
     }
     let prefix = &p.settings.managed_config_prefix;
-    if prefix.is_empty() && !p.q.yes("script") {
+    if p.q.yes("expand") || prefix.is_empty() && !p.q.yes("script") {
         return Ok(false);
     }
-    if !remote
-        && !p
-            .settings
-            .resolve_local(addr, ctx)
-            .is_ok_and(|f| f.is_file())
-    {
+    if !remote && !source.local() {
         return Ok(false);
     }
     let native = native.filter(|_| remote);
@@ -249,7 +276,10 @@ pub fn plan(
         name = format!("{stem} {suffix}");
         suffix += 1;
     }
+    let limit = p.settings.max_allowed_rules;
+    let limited = !p.q.yes("script") && limit != 0;
     let mut types = Vec::new();
+    let mut keywords = Vec::new();
     if let Some(behavior) = native {
         types.push((behavior, name.clone()))
     } else if p.q.yes("classic") {
@@ -257,7 +287,7 @@ pub fn plan(
     } else {
         let mut domain = false;
         let mut ip = false;
-        let lines = match rules::load(p.settings, typed, ctx, p.deadline, false) {
+        let lines = match source.load(p.settings, p.target, p.deadline) {
             Ok(lines) if lines.is_empty() => return Ok(true),
             Ok(lines) => lines,
             Err("fetch failed" | "failed response" | "empty data URL") if remote => {
@@ -266,16 +296,27 @@ pub fn plan(
             Err(e) => return Err(e),
         };
         for line in lines {
+            if limited && out.generated.len() >= limit {
+                return Ok(true);
+            }
             let mut fields = line.split(',');
             match fields.next() {
                 Some("DOMAIN" | "DOMAIN-SUFFIX") => domain = true,
                 Some("IP-CIDR" | "IP-CIDR6") => {
+                    if !ip {
+                        no_resolve = line.ends_with(",no-resolve")
+                    }
                     ip = true;
-                    no_resolve |= line.ends_with(",no-resolve")
                 }
                 Some("DOMAIN-KEYWORD") => {
                     if let Some(text) = fields.next() {
-                        out.generated.push(format!("DOMAIN-KEYWORD,{text},{group}"))
+                        if p.q.yes("script") {
+                            keywords.push(literal(text.trim()));
+                        } else {
+                            let option = fields.next().map(|s| format!(",{s}")).unwrap_or_default();
+                            out.generated
+                                .push(format!("DOMAIN-KEYWORD,{},{group}{option}", text.trim()))
+                        }
                     }
                 }
                 _ => {}
@@ -308,7 +349,29 @@ pub fn plan(
     let fingerprint = addr.bytes().fold(0xcbf29ce484222325u64, |hash, c| {
         (hash ^ (c as i8 as u64)).wrapping_mul(0x100000001b3)
     });
+    if p.q.yes("script") {
+        let mut script = ScriptGroup {
+            group: group.to_owned(),
+            keywords,
+            ..ScriptGroup::default()
+        };
+        for (behavior, key) in &types {
+            if key == &name {
+                script.name = Some(key.clone())
+            } else if *behavior == "domain" {
+                script.domain = Some(key.clone())
+            } else if *behavior == "ipcidr" {
+                script.ipcidr = Some(key.clone())
+            }
+        }
+        out.script_groups.push(script);
+    }
     for (behavior, key) in types {
+        // A domain and an IP provider each consume one slot. Never install
+        // an extra provider after its reference has been truncated.
+        if limited && out.generated.len() >= limit {
+            break;
+        }
         let mode = match behavior {
             "domain" => 3,
             "ipcidr" => 4,
@@ -342,66 +405,93 @@ pub fn plan(
     Ok(true)
 }
 
-// All supplied strings become quoted literals, including quotes and newlines
-// inside provider and group names. No server-side script is executed here.
-pub fn script(rules: &[String]) -> String {
+// Preserve each converted source as one decision in the script. Its domain
+// provider precedes its keywords, followed by its IP provider.
+#[derive(Default)]
+pub struct ScriptGroup {
+    group: String,
+    name: Option<String>,
+    domain: Option<String>,
+    ipcidr: Option<String>,
+    keywords: Vec<String>,
+}
+
+fn escape(value: &str) -> String {
+    let mut out = String::new();
+    for c in value.chars() {
+        match c {
+            '\\' | '\'' | '"' => {
+                out.push('\\');
+                out.push(c)
+            }
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c < ' ' => {
+                let _ = write!(out, "\\x{:02x}", c as u32);
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+fn literal(value: &str) -> String {
+    format!("\"{}\"", escape(value))
+}
+
+pub fn script(plan: &RulePlan) -> String {
     let mut text = String::from("def main(ctx, md):\n  host = md[\"host\"]\n");
-    let mut fallback = "";
+    for source in &plan.script_groups {
+        let group = escape(&source.group);
+        let provider = |text: &mut String, key: &str, kind: &str| {
+            let _ = write!(
+                text,
+                "  if ctx.rule_providers[{}].match(md):\n    ctx.log('[Script] matched {group}{kind} rule')\n    return \"{group}\"",
+                literal(key)
+            );
+        };
+        text.push('\n');
+        if let Some(name) = &source.name {
+            provider(&mut text, name, "");
+        } else {
+            if let Some(key) = &source.domain {
+                provider(&mut text, key, " DOMAIN")
+            }
+            text.push('\n');
+            if !source.keywords.is_empty() {
+                let _ = write!(
+                    text,
+                    "  keywords = [{}]\n  for keyword in keywords:\n    if keyword in host:\n      ctx.log('[Script] matched {group} DOMAIN-KEYWORD rule')\n      return \"{group}\"",
+                    source.keywords.join(",")
+                );
+            }
+            text.push('\n');
+            if let Some(key) = &source.ipcidr {
+                provider(&mut text, key, " IP")
+            }
+        }
+        text.push('\n');
+    }
+    let mut fallback = String::new();
     let mut geo = Vec::new();
-    for rule in rules {
+    for rule in &plan.generated {
         let mut fields = rule.split(',');
-        let key = fields.next().unwrap_or_default();
-        let value = fields.next().unwrap_or_default();
-        let group = fields.next().unwrap_or_default();
-        match key {
-            "RULE-SET" => {
-                let kind = if value.ends_with(" (Domain)") {
-                    " DOMAIN"
-                } else if value.ends_with(" (IP-CIDR)") {
-                    " IP"
-                } else {
-                    ""
-                };
-                let label = group
-                    .replace('\\', "\\\\")
-                    .replace('\'', "\\'")
-                    .replace('\n', "\\n")
-                    .replace('\r', "\\r");
-                let _ = writeln!(
-                    text,
-                    "\n  if ctx.rule_providers[{}].match(md):\n    ctx.log('[Script] matched {label}{kind} rule')\n    return {}",
-                    json!(value),
-                    json!(group)
-                );
-                if !kind.is_empty() {
-                    text.push_str("\n\n");
-                }
+        match (fields.next(), fields.next(), fields.next()) {
+            (Some("GEOIP"), Some(cc), Some(group)) => {
+                geo.push(format!("{}: {}", literal(cc), literal(group)))
             }
-            "DOMAIN-KEYWORD" => {
-                let _ = writeln!(
-                    text,
-                    "  if {} in host:\n    return {}",
-                    json!(value),
-                    json!(group)
-                );
-            }
-            "GEOIP" => geo.push((value, group)),
-            "MATCH" | "FINAL" => fallback = value,
+            (Some("MATCH" | "FINAL"), Some(group), _) => fallback = escape(group),
             _ => {}
         }
     }
-    text.push_str("\n\n\n");
+    text.push_str("\n\n");
     if !geo.is_empty() {
-        text.push_str("  ip = md[\"dst_ip\"]\n  if ip == \"\":\n    ip = ctx.resolve_ip(host)\n");
-        for (cc, g) in geo {
-            let _ = writeln!(
-                text,
-                "  if ip != \"\" and ctx.geoip(ip) == {}:\n    return {}",
-                json!(cc),
-                json!(g)
-            );
-        }
+        let _ = write!(
+            text,
+            "  geoips = {{ {} }}\n  ip = md[\"dst_ip\"]\n  if ip == \"\":\n    ip = ctx.resolve_ip(host)\n    if ip == \"\":\n      ctx.log('[Script] dns lookup error use {fallback}')\n      return \"{fallback}\"\n  for key in geoips:\n    if ctx.geoip(ip) == key:\n      return geoips[key]",
+            geo.join(",")
+        );
     }
-    let _ = write!(text, "  return {}", json!(fallback));
+    let _ = write!(text, "\n  return \"{fallback}\"");
     text
 }

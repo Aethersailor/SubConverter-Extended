@@ -195,11 +195,30 @@ pub struct Uri<'a> {
 }
 
 impl<'a> Uri<'a> {
+    // SOCKS only splits off a fragment. HTTP(S) and Telegram only split
+    // off the query: a '#' in the Base64 authority must fail decoding.
+    pub fn proxy(raw: &'a str, socks: bool) -> Option<Self> {
+        if !socks {
+            return Self::parse(raw, "", false);
+        }
+        let (body, fragment) = raw.split_once('#').unwrap_or((raw, ""));
+        Some(Self {
+            body,
+            query: "",
+            name: decode(fragment, false)?,
+            args: Value::Null,
+        })
+    }
+
     pub fn new(raw: &'a str, xray: bool) -> Option<Self> {
         let (address, mut fragment) = raw.split_once('#').unwrap_or((raw, ""));
         if xray {
             fragment = fragment.rsplit('#').next().unwrap_or_default()
         }
+        Self::parse(address, fragment, xray)
+    }
+
+    fn parse(address: &'a str, fragment: &str, xray: bool) -> Option<Self> {
         let (body, query) = address.split_once('?').unwrap_or((address, ""));
         let mut args = json!({});
         for part in query.split('&').filter(|v| !v.is_empty()) {

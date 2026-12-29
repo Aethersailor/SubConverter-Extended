@@ -147,7 +147,7 @@ impl Limiter {
         peer: IpAddr,
         stats: Option<&Statistics>,
         path: &str,
-        controller: &sce_runtime::Controller,
+        add_runtime: impl FnOnce(&mut serde_json::Value),
     ) -> Reply {
         let reply = if let Some(r) = self.reject(s, h, peer) {
             r
@@ -156,7 +156,7 @@ impl Limiter {
                 .header("content-type", "text/html; charset=utf-8")
         } else if let Some(stats) = stats {
             let mut data = stats.dashboard();
-            data["resource_control"] = controller.snapshot();
+            add_runtime(&mut data);
             Reply::new(200, data.to_string())
                 .header("content-type", "application/json; charset=utf-8")
         } else {

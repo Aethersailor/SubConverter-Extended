@@ -40,6 +40,61 @@ pub(crate) fn enabled(level: Level) -> bool {
     level as u8 <= THRESHOLD.load(Ordering::Relaxed)
 }
 
+pub(crate) fn security_posture(settings: &sce_config::Settings) {
+    use sce_config::{Format, SecurityProfile};
+    let profile = settings.security_profile.as_str();
+    if enabled(Level::Info) {
+        let file = settings
+            .document
+            .get("security", "allow_public_upload")
+            .map(|_| match settings.document.format {
+                Format::Ini => "file:ini",
+                Format::Toml => "file:toml",
+                Format::Yaml => "file:yaml",
+            });
+        let from_environment =
+            std::env::var("SUBCONVERTER_ALLOW_PUBLIC_UPLOAD").is_ok_and(|v| !v.is_empty());
+        let source = match (from_environment, file) {
+            (true, Some(file)) => format!("environment file_candidate={file}"),
+            (true, None) => "environment".to_owned(),
+            (false, file) => file.unwrap_or("builtin-default").to_owned(),
+        };
+        let effective = if settings.is_public_upload_allowed() {
+            "allowed"
+        } else {
+            "blocked"
+        };
+        let reason = match settings.security_profile {
+            SecurityProfile::Lan => "lan-compatibility",
+            SecurityProfile::Strict => "strict-policy",
+            SecurityProfile::Public => "public-upload-setting",
+        };
+        write(
+            Level::Info,
+            &format!(
+                "SECURITY_UPLOAD_EFFECTIVE profile={profile} configured_allow_public_upload={} source={source} effective={effective} reason={reason}",
+                settings.allow_public_upload
+            ),
+        );
+    }
+    if settings.security_profile == SecurityProfile::Lan
+        && matches!(settings.listen_address.as_str(), "0.0.0.0" | "::" | "[::]")
+    {
+        let address = if settings.listen_address == "::" {
+            "[::]"
+        } else {
+            &settings.listen_address
+        };
+        write(
+            Level::Warn,
+            &format!(
+                "SECURITY_EXPOSURE_POSSIBLE profile=lan bind={address}:{} public_reachability=unknown 请核实端口发布、防火墙与反向代理。公网部署请显式使用 public 或 strict。",
+                settings.listen_port
+            ),
+        );
+    }
+}
+
 enum Message {
     Response(Level, String),
     Drain(oneshot::Sender<()>),

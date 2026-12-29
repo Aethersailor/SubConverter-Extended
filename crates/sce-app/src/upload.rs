@@ -45,7 +45,10 @@ pub fn publish(p: &Plan, body: &str) -> Result<()> {
     let file =
         p.q.find("upload_path")
             .filter(|s| !s.is_empty())
-            .or_else(|| doc.get(&name, "path"))
+            .or_else(|| {
+                doc.get("common", "path")
+                    .and_then(|_| doc.get(&name, "path"))
+            })
             .unwrap_or(&name);
     if file.is_empty()
         || file.eq_ignore_ascii_case("common")
