@@ -219,8 +219,21 @@ impl Controller {
         let task = thread::Builder::new()
             .name("sce-resource".into())
             .spawn(move || {
+                #[cfg(all(target_os = "linux", target_env = "gnu"))]
+                let mut busy = false;
                 while let Err(mpsc::RecvTimeoutError::Timeout) = rx.recv_timeout(interval) {
-                    rt.sample(probe());
+                    let active = rt.sample(probe());
+                    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+                    {
+                        // Do this once after a full quiet sample, off the
+                        // request path and without the controller mutex.
+                        if busy && !active {
+                            crate::probe::release_idle_pages();
+                        }
+                        busy = active;
+                    }
+                    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+                    let _ = active;
                 }
                 rt.state().monitoring = false;
             })?;
@@ -228,7 +241,7 @@ impl Controller {
         Ok(Monitor(Some((tx, task))))
     }
 
-    fn sample(&self, e: Envelope) {
+    fn sample(&self, e: Envelope) -> bool {
         let mut s = self.state();
         let full = self.0.full;
         let used = e.memory_current_bytes;
@@ -241,10 +254,10 @@ impl Controller {
         };
         let valid =
             used != 0 && boundary != 0 && (!e.memory_events_supported || e.events.is_some());
+        let active = s.usage.active > 0
+            || !s.usage.queue.is_empty()
+            || s.usage.accepted != s.previous_accepted;
         if self.0.mode == Mode::Adaptive {
-            let active = s.usage.active > 0
-                || !s.usage.queue.is_empty()
-                || s.usage.accepted != s.previous_accepted;
             let reason = if !valid {
                 Some("telemetry_unavailable")
             } else if event.is_some() {
@@ -265,6 +278,7 @@ impl Controller {
         s.samples += 1;
         self.0.resume.notify_all();
         s.usage.wake_next();
+        active || s.usage.fetches > 0
     }
 
     pub fn snapshot(&self) -> Value {

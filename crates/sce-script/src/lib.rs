@@ -141,20 +141,23 @@ fn execute(
     input: Option<(&[Node], bool)>,
 ) -> Result<Vec<bool>, Error> {
     limits.check()?;
-    let threads = thread::available_parallelism()
-        .map(usize::from)
-        .unwrap_or(1);
-    let slots = threads.min(s.max_concurrent_threads.max(1));
-    if source.len() > limits.max_io
-        || ACTIVE
+    if source.len() > limits.max_io {
+        return Err(Error::Capacity);
+    }
+    let _slot = if s.resource_control == "force_max" {
+        None
+    } else {
+        let slots = thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1)
+            .min(s.max_concurrent_threads.max(1));
+        ACTIVE
             .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
                 (n < slots).then_some(n + 1)
             })
-            .is_err()
-    {
-        return Err(Error::Capacity);
-    }
-    let _slot = Slot;
+            .map_err(|_| Error::Capacity)?;
+        Some(Slot)
+    };
     let _lease = sce_runtime::working(HEAP + THREAD_STACK + limits.max_io * 2)
         .map_err(|_| Error::Capacity)?;
     // Service synchronous fetches on the caller. It owns the request-local

@@ -5,6 +5,15 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
+#[cfg(target_env = "gnu")]
+pub(crate) fn release_idle_pages() {
+    // SAFETY: glibc's malloc_trim is thread-safe, takes no pointers and
+    // releases only unused pages. Never tune global allocator limits here.
+    unsafe {
+        libc::malloc_trim(0);
+    }
+}
+
 fn stack_size() -> u64 {
     let mut attr = std::mem::MaybeUninit::<libc::pthread_attr_t>::uninit();
     let mut bytes = 0;

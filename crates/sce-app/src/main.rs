@@ -37,7 +37,11 @@ const BUILD_ID: &str = match option_env!("SCE_BUILD_ID") {
 struct RuntimeState(Option<PathBuf>);
 
 fn log(text: &str) {
-    logging::write(Level::Warn, text);
+    if logging::enabled(Level::Warn) && sce_runtime::cancellation().is_some() {
+        logging::response(Level::Warn, text.to_owned());
+    } else {
+        logging::write(Level::Warn, text);
+    }
 }
 
 impl RuntimeState {

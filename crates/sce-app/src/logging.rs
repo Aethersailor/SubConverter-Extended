@@ -2,8 +2,12 @@ use std::{
     fs,
     io::{self, Write},
     path::Path,
-    sync::atomic::{AtomicU8, Ordering},
+    sync::{
+        OnceLock,
+        atomic::{AtomicU8, AtomicUsize, Ordering},
+    },
 };
+use tokio::sync::{mpsc, oneshot};
 
 // The CLI can redirect stderr before preferences have been read.
 static THRESHOLD: AtomicU8 = AtomicU8::new(Level::Info as u8);
@@ -36,11 +40,74 @@ pub(crate) fn enabled(level: Level) -> bool {
     level as u8 <= THRESHOLD.load(Ordering::Relaxed)
 }
 
-/// Callers supply only safe event fields. Check enabled before computing them.
-pub(crate) fn write(level: Level, text: &str) {
+enum Message {
+    Response(Level, String),
+    Drain(oneshot::Sender<()>),
+}
+
+static WRITER: OnceLock<mpsc::Sender<Message>> = OnceLock::new();
+static DROPPED: AtomicUsize = AtomicUsize::new(0);
+
+/// A stalled stderr reader must never occupy a Tokio worker or a conversion
+/// permit. Only service events use this queue. Startup and CLI logs stay synchronous.
+pub(crate) fn response(level: Level, text: String) {
     if !enabled(level) {
         return;
     }
+    let writer = WRITER.get_or_init(|| {
+        let (tx, rx) = mpsc::channel(1024);
+        // If the OS cannot create the thread, the channel closes. Never fall
+        // back to a blocking write on the request thread.
+        let _ = std::thread::Builder::new()
+            .name("response-log".into())
+            .spawn(move || consume(rx));
+        tx
+    });
+    if writer.try_send(Message::Response(level, text)).is_err() {
+        DROPPED.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+fn consume(mut rx: mpsc::Receiver<Message>) {
+    while let Some(message) = rx.blocking_recv() {
+        // Keep the level in effect at enqueue time across configuration reloads.
+        if let Message::Response(level, ref text) = message {
+            emit(level, text);
+        }
+        if rx.is_empty() || matches!(message, Message::Drain(_)) {
+            let lost = DROPPED.swap(0, Ordering::Relaxed);
+            if lost != 0 && enabled(Level::Warn) {
+                emit(
+                    Level::Warn,
+                    &format!("HTTP_RESPONSE_LOG_DROPPED count={lost}"),
+                );
+            }
+        }
+        if let Message::Drain(done) = message {
+            let _ = done.send(());
+        }
+    }
+}
+
+/// The caller applies the service's remaining shutdown deadline to both
+/// waiting for a queue slot and waiting for previously queued writes.
+pub(crate) async fn drain() {
+    if let Some(writer) = WRITER.get() {
+        let (done, pending) = oneshot::channel();
+        if writer.send(Message::Drain(done)).await.is_ok() {
+            let _ = pending.await;
+        }
+    }
+}
+
+/// Callers supply only safe event fields. Check enabled before computing them.
+pub(crate) fn write(level: Level, text: &str) {
+    if enabled(level) {
+        emit(level, text);
+    }
+}
+
+fn emit(level: Level, text: &str) {
     let label = match level {
         Level::Fatal => "FATL",
         Level::Error => "ERRO",

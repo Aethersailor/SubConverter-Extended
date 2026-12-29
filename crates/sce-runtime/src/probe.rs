@@ -3,6 +3,8 @@ use crate::Envelope;
 #[cfg(target_os = "linux")]
 #[allow(unsafe_code)]
 mod linux;
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub(crate) use linux::release_idle_pages;
 #[cfg(windows)]
 #[allow(unsafe_code)]
 mod windows;

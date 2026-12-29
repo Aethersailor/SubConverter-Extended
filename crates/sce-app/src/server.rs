@@ -75,9 +75,9 @@ impl Reply {
             Level::Info
         };
         if logging::enabled(level) {
-            logging::write(
+            logging::response(
                 level,
-                &format!(
+                format!(
                     "request_id={id} HTTP_RESPONSE_PREPARED method={} path={} status={} duration_ms={} response_bytes={} response_bytes_known=true",
                     event.method,
                     event.path,
@@ -466,7 +466,7 @@ pub async fn serve(
                     Ok(pair)=>pair,
                     Err(error)=>{
                         if !matches!(error.kind(),io::ErrorKind::ConnectionAborted |io::ErrorKind::Interrupted) {
-                            logging::write(Level::Error, "LISTENER_ACCEPT_FAILED action=retry");
+                            logging::response(Level::Error, "LISTENER_ACCEPT_FAILED action=retry".into());
                             tokio::time::sleep(Duration::from_millis(100)).await;
                         }
                         continue;
@@ -515,9 +515,10 @@ pub async fn serve(
         if let Some(cron) = cron {
             let _ = cron.await;
         }
+        logging::drain().await;
     };
     if timeout(grace, drain).await.is_err() {
-        crate::log("SHUTDOWN_DEADLINE_EXCEEDED");
+        logging::response(Level::Warn, "SHUTDOWN_DEADLINE_EXCEEDED".into());
     }
     Ok(until.saturating_duration_since(Instant::now()))
 }
