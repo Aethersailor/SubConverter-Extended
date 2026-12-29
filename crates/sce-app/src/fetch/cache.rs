@@ -264,7 +264,9 @@ impl Flight {
             .resize(bytes)
     }
     pub fn active(&self) -> bool {
-        self.consumers.load(Ordering::Acquire) != 0 && Instant::now() < self.deadline
+        self.consumers.load(Ordering::Acquire) != 0
+            && Instant::now() < self.deadline
+            && !sce_runtime::cancelled()
     }
 
     pub fn remaining(&self) -> Result<Duration> {
@@ -435,6 +437,7 @@ pub(super) fn fetch(
         return flight.wait(deadline);
     }
     let charge = sce_runtime::fetch()?;
+    let inline = !cached && charge.controlled() && s.resource_control == "force_max";
     if !charge.controlled()
         && s.resource_control != "force_max"
         && registry.active >= s.max_concurrent_threads
@@ -453,6 +456,15 @@ pub(super) fn fetch(
         result: Mutex::new(None),
         changed: Condvar::new(),
     });
+    if inline {
+        // An unshared download already runs in a blocking conversion job.
+        // It has no other consumers to outlive and needs no second thread.
+        drop(registry);
+        let result = std::panic::catch_unwind(|| flight.run(req, &path, &id))
+            .unwrap_or(Err("fetch aborted"));
+        *flight.result.lock().unwrap_or_else(|e| e.into_inner()) = Some(result);
+        return flight.wait_result(deadline);
+    }
     if cached {
         registry.work.insert(key, flight.clone());
     }

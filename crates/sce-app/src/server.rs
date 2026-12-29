@@ -361,14 +361,41 @@ async fn shutdown() -> io::Result<()> {
     tokio::signal::ctrl_c().await
 }
 
+async fn listen(settings: &Settings) -> io::Result<TcpListener> {
+    let endpoint = (settings.listen_address.as_str(), settings.listen_port);
+    if settings.resource_control != "force_max" {
+        return TcpListener::bind(endpoint).await;
+    }
+    // TcpListener::bind uses a small fixed backlog. Let the kernel select
+    // its maximum for bursts, retaining DNS fallback and IPv4/IPv6 support.
+    let mut last = None;
+    for address in tokio::net::lookup_host(endpoint).await? {
+        let bind = || {
+            let socket = if address.is_ipv4() {
+                tokio::net::TcpSocket::new_v4()?
+            } else {
+                tokio::net::TcpSocket::new_v6()?
+            };
+            #[cfg(unix)]
+            socket.set_reuseaddr(true)?;
+            socket.bind(address)?;
+            socket.listen(i32::MAX as u32)
+        };
+        match bind() {
+            Ok(listener) => return Ok(listener),
+            Err(error) => last = Some(error),
+        }
+    }
+    Err(last.unwrap_or_else(|| io::Error::from(io::ErrorKind::AddrNotAvailable)))
+}
+
 pub async fn serve(
     settings: Arc<Settings>,
     cfw: bool,
     controller: sce_runtime::Controller,
 ) -> io::Result<Duration> {
     let _monitor = controller.monitor()?;
-    let listener =
-        TcpListener::bind((settings.listen_address.as_str(), settings.listen_port)).await?;
+    let listener = listen(&settings).await?;
     let _state = RuntimeState::publish(&settings);
     let limit = Duration::from_millis(settings.request_deadline_ms);
     let app = Arc::new(App {
