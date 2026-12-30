@@ -58,11 +58,29 @@ impl RuntimeState {
                     tempfile::NamedTempFile::new_in(p.parent().unwrap_or(Path::new(".")))?;
                 serde_json::to_writer(file.as_file_mut(), &record)?;
                 file.as_file().sync_all()?;
+                // On Windows a reader of the previous process's runtime.json
+                // can briefly prevent replacement. Reuse the synced file and
+                // leave the old record intact until the atomic rename succeeds.
+                #[cfg(windows)]
+                for delay in [5, 10, 20, 40, 80, 100] {
+                    file = match file.persist(p) {
+                        Ok(_) => return Ok(()),
+                        // ERROR_ACCESS_DENIED or ERROR_SHARING_VIOLATION
+                        Err(e) if matches!(e.error.raw_os_error(), Some(5 | 32)) && p.is_file() => {
+                            e.file
+                        }
+                        Err(e) => return Err(e.error),
+                    };
+                    std::thread::sleep(std::time::Duration::from_millis(delay));
+                }
                 file.persist(p)?;
                 Ok(())
             })();
-            if result.is_err() {
-                log("RUNTIME_STATE_WRITE_FAILED action=continue-without-state");
+            if let Err(err) = result {
+                log(&format!(
+                    "RUNTIME_STATE_WRITE_FAILED action=continue-without-state errno={}",
+                    err.raw_os_error().unwrap_or_default()
+                ));
                 return Self(None);
             }
         }
