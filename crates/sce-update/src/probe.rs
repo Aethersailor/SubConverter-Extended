@@ -18,6 +18,21 @@ use std::{
 #[cfg(windows)]
 use windows::Probe;
 
+pub(crate) const INPUTS: [(&str, &str); 2] = [
+    (
+        "pref.ini",
+        "[common]\ndefault_external_config=local.ini\n[advanced]\nenable_cache=false\n",
+    ),
+    ("local.ini", "[custom]\nenable_rule_generator=false\n"),
+];
+
+pub(crate) fn write_inputs(dir: &Path) -> Result<()> {
+    for (name, content) in INPUTS {
+        fs::write(dir.join(name), content)?;
+    }
+    Ok(())
+}
+
 #[cfg(windows)]
 pub(crate) fn native_path(path: &Path) -> Result<&Path> {
     // Keep the normal Win32 spelling for the C++ launchers. MinGW's path
@@ -142,6 +157,7 @@ impl Store {
             .prefix("validation-")
             .tempdir_in(&self.dir)?;
         let work = scratch.path();
+        #[cfg(unix)]
         let pref = work.join("pref.ini");
         let state = work.join("runtime.json");
         // Legacy Windows builds decode both argv and the environment using
@@ -151,14 +167,7 @@ impl Store {
         #[cfg(unix)]
         let (pref_arg, state_arg) = (pref.as_path(), state.as_path());
         write(&work.join("BUILD-INFO.json"), expected)?;
-        fs::write(
-            &pref,
-            "[common]\ndefault_external_config=local.ini\n[advanced]\nenable_cache=false\n",
-        )?;
-        fs::write(
-            work.join("local.ini"),
-            "[custom]\nenable_rule_generator=false\n",
-        )?;
+        write_inputs(work)?;
         let port = TcpListener::bind(("127.0.0.1", 0))?.local_addr()?.port();
         let mut command = program(dir, service, Some(work))?;
         #[cfg(unix)]

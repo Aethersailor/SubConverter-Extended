@@ -11,6 +11,80 @@ const HANDOFF: &str = "handoff.json";
 const PACKAGE: &str = "SubConverter-Extended";
 const RETAINED: &str = "first-update-copy";
 
+#[cfg(windows)]
+fn probe_dir(name: &str, prefix: &str) -> bool {
+    name.strip_prefix(prefix).is_some_and(|suffix| {
+        suffix.len() == 6 && suffix.bytes().all(|b| b.is_ascii_alphanumeric())
+    })
+}
+
+#[cfg(windows)]
+fn remove_probe_images(staging: &Path, runtime: &Path) -> Result<()> {
+    // Old apply normally removes staging. Its recover path can leave private
+    // probe images. Remove only verified copies, never the staging tree.
+    if !exists(staging)? {
+        return Ok(());
+    }
+    directory(staging)?;
+    'probes: for entry in fs::read_dir(staging)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let image = if probe_dir(name, "probe-worker-") {
+            UPDATER
+        } else if probe_dir(name, "probe-") {
+            SERVICE
+        } else {
+            continue;
+        };
+        let dir = entry.path();
+        if directory(&dir).is_err() {
+            continue;
+        }
+        let mut verified = Vec::new();
+        for item in fs::read_dir(&dir)? {
+            let path = item?.path();
+            let name = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or_default();
+            let Ok(size) = regular(&path, false) else {
+                continue 'probes;
+            };
+            if name == image
+                || (image == SERVICE
+                    && path
+                        .extension()
+                        .is_some_and(|e| e.eq_ignore_ascii_case("dll")))
+            {
+                let original = runtime.join(name);
+                if regular(&original, false).ok() != Some(size)
+                    || digest(&path)? != digest(&original)?
+                {
+                    continue 'probes;
+                }
+            } else if image != SERVICE
+                || !crate::probe::INPUTS.iter().any(|(input, text)| {
+                    name == *input
+                        && text.len() as u64 == size
+                        && fs::read(&path).is_ok_and(|data| data == text.as_bytes())
+                })
+            {
+                continue 'probes;
+            }
+            verified.push(path);
+        }
+        if verified.is_empty() {
+            continue;
+        }
+        for path in verified {
+            fs::remove_file(path)?;
+        }
+        let _ = fs::remove_dir(dir);
+    }
+    Ok(())
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct LegacyTransaction {
@@ -295,6 +369,24 @@ impl Store {
         let staging = store.dir.join("staging");
         directory(&staging)?;
         let package = package.canonicalize()?;
+        #[cfg(windows)]
+        let package = if package.parent() == Some(&staging)
+            && package
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| probe_dir(name, "probe-worker-"))
+        {
+            let candidate = staging.join(PACKAGE);
+            directory(&candidate)?;
+            regular(&candidate.join(UPDATER), true)?;
+            ensure!(
+                digest(&candidate.join(UPDATER))? == digest(&env::current_exe()?)?,
+                "unexpected validation worker"
+            );
+            candidate
+        } else {
+            package
+        };
         ensure!(
             env::current_dir()?.canonicalize()? == package
                 && !exists(&store.dir.join("active.json"))?
@@ -459,6 +551,10 @@ impl Store {
         }
         fs::remove_file(journal)?;
         sync_dir(&self.dir)?;
+        #[cfg(windows)]
+        if remove_probe_images(&self.dir.join("staging"), &dir).is_err() {
+            self.log("A temporary validation image is still in staging.");
+        }
         self.log("Restored the original data directory. Edits to the temporary copy between apply and first launch are preserved under first-update-copy.");
         Ok(true)
     }

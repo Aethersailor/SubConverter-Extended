@@ -77,9 +77,12 @@ impl RuntimeState {
                 Ok(())
             })();
             if let Err(err) = result {
+                let reason = match err.raw_os_error() {
+                    Some(code) => format!("errno={code}"),
+                    None => format!("kind={:?}", err.kind()),
+                };
                 log(&format!(
-                    "RUNTIME_STATE_WRITE_FAILED action=continue-without-state errno={}",
-                    err.raw_os_error().unwrap_or_default()
+                    "RUNTIME_STATE_WRITE_FAILED action=continue-without-state {reason}"
                 ));
                 return Self(None);
             }

@@ -92,14 +92,33 @@ pub fn run(args: &[OsString]) -> Result<()> {
         let scratch = tempfile::Builder::new()
             .prefix("probe-")
             .tempdir_in(staging)?;
-        fs::write(
-            scratch.path().join("pref.ini"),
-            "[common]\ndefault_external_config=local.ini\n[advanced]\nenable_cache=false\n",
-        )?;
-        fs::write(
-            scratch.path().join("local.ini"),
-            "[custom]\nenable_rule_generator=false\n",
-        )?;
+        probe::write_inputs(scratch.path())?;
+        #[cfg(windows)]
+        let runtime = if runtime.parent() != Some(root.canonicalize()?.as_path()) {
+            // The authenticated first probe uses a sibling worker. Keep the
+            // service and any packaged runtime DLLs in its private scratch
+            // directory so v1 can rename the candidate immediately.
+            for entry in fs::read_dir(&runtime)? {
+                let entry = entry?;
+                let path = entry.path();
+                if entry.file_name() == SERVICE
+                    || path
+                        .extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("dll"))
+                {
+                    crate::state::regular(&path, false)?;
+                    let copy = scratch.path().join(entry.file_name());
+                    fs::copy(&path, &copy)?;
+                    ensure!(
+                        crate::archive::digest(&path)? == crate::archive::digest(&copy)?,
+                        "validation copy changed"
+                    );
+                }
+            }
+            scratch.path().to_owned()
+        } else {
+            runtime
+        };
         let mut child = probe::program(&runtime, SERVICE, None)?;
         child
             .env_clear()
