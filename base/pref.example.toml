@@ -20,11 +20,10 @@ prepend_insert_url = true
 
 # 是否启用 JavaScript 节点过滤器；关闭时 filter_script 不会读取或执行。
 enable_filter = false
-# 过滤脚本可为多行内联 JavaScript 或 path:/path/to/script.js；须定义 filter(node) 并返回真值以保留节点。
+# 过滤脚本可为多行内联 JavaScript 或 path:/path/to/script.js；filter(node) 返回真值会移除该节点。
 #filter_script = '''
 #function filter(node) {
-#    const info = JSON.parse(node.ProxyInfo);
-#    if(info.EncryptMethod.includes('chacha20'))
+#    if((node.EncryptMethod || "").includes('chacha20'))
 #	    return true;
 #    return false;
 #}
@@ -119,7 +118,7 @@ match = '^过期时间：(\d+)-(\d+)-(\d+) (\d+):(\d+):(\d+)$'
 replace = '$1:$2:$3:$4:$5:$6'
 
 [[userinfo.time_rule]]
-match = '^到期时间:(\d+)-(\d+)-(\d+)$'
+match = '^到期时间[:：](\d+)-(\d+)-(\d+)$'
 replace = '$1:$2:$3:0:0:0'
 
 [[userinfo.time_rule]]
@@ -135,10 +134,10 @@ replace = '$1:$2:$3:0:0:0'
 
 # 是否按名称排序节点；启用后使用 sort_script（如已配置），否则使用内置排序行为。
 sort_flag = false
-# 排序脚本可为多行内联 JavaScript 或 path:/path/to/script.js；定义 compare(node_a, node_b) 作为节点比较器。
+# 排序脚本可为多行内联 JavaScript 或 path:/path/to/script.js；compare(a, b) 返回 true 或负数表示 a 排在 b 前面。脚本仅可使用纯 JavaScript。
 #sort_script = '''
 #function compare(node_a, node_b) {
-#   return info_a.Remark > info_b.Remark;
+#   return node_a.Remark > node_b.Remark;
 #}
 #'''
 
@@ -146,18 +145,18 @@ sort_flag = false
 filter_deprecated_nodes = false
 # 是否把上游 Subscription-UserInfo 流量/到期信息附加到生成响应头。
 append_sub_userinfo = true
-# Clash 输出是否使用新字段名（如 proxy-groups、rules）；关闭时兼容旧字段名。
+# 保留旧配置键。Clash 和 ClashR 始终输出 proxy-groups、rules 等新字段。
 clash_use_new_field_name = true
 
 # Clash 节点列表的 YAML 样式：block（多行块）、flow（每节点行内映射）或 compact（整个列表紧凑行内）。
 clash_proxies_style = "flow"
-# 当前版本保留的兼容字段；偏好设置读取器尚未应用它，策略组样式仍使用程序内置值。
+# 为兼容旧配置，flow 和 block 均沿用原有策略组布局。compact 将整个列表写在一行。
 clash_proxy_groups_style = "flow"
 
 # 是否为 sing-box 规则加入 Clash 模式，并在 outbounds 末尾添加 GLOBAL 出站组。
 singbox_add_clash_modes = true
 
-# 节点重命名规则按数组顺序执行；match/replace 为正则替换，也可改用 script 或 import 表项。
+# 节点重命名规则按数组顺序执行；match/replace 为正则替换，也可用 import 导入规则。此处不执行脚本。
 #[[node_pref.rename_node]]
 #match = '\(?((x|X)?(\d+)(\.?\d+)?)((\s?倍率?)|(x|X))\)?'
 #replace = "$1x"
@@ -166,7 +165,7 @@ singbox_add_clash_modes = true
 # 是否在 Surge 与 Surfboard 输出中写入 #!MANAGED-CONFIG 元信息。
 write_managed_config = true
 
-# MANAGED-CONFIG 与 /getruleset、/qx-rewrite、/qx-script 生成地址的服务前缀，不含末尾斜杠。
+# MANAGED-CONFIG 与 /getruleset 生成地址的服务前缀，不含末尾斜杠。
 managed_config_prefix = "http://127.0.0.1:25500"
 
 # 托管配置建议更新间隔，单位秒；Surfboard 要求至少 900 秒。
@@ -175,7 +174,7 @@ config_update_interval = 86400
 # true 时 Surge 在超过更新间隔后要求强制更新；false 仅按普通托管配置更新。
 config_update_strict = false
 
-# 写入部分 Quantumult X 重写脚本的设备 ID；不需要时留空。
+# 保留 Quantumult X 设备 ID 的兼容设置，供 dev_id 参数诊断使用。当前不生成重写脚本。
 quanx_device_id = ""
 
 [surge_external_proxy]
@@ -220,6 +219,8 @@ flush_interval = 5
 provider = "header"
 # 按顺序查找国家代码的请求头名称；只应信任由反向代理/CDN 清洗并覆盖的请求头。
 country_headers = ["CF-IPCountry", "X-Geo-Country", "X-Vercel-IP-Country", "CloudFront-Viewer-Country"]
+# 国家为 CN 时，按顺序读取省级行政区代码。
+china_region_headers = ["CF-Region-Code", "cf-region-code", "X-Geo-Subdivision"]
 
 [statistics.dashboard_auth]
 # 是否为 /dashboard 与 /dashboard/data 启用 HTTP Basic 认证；仅在 statistics.enabled=true 时有意义。
@@ -250,7 +251,7 @@ add_emoji = false
 # 添加新 Emoji 前是否移除节点名称中已有的 Emoji；启用节点预处理时，Quantumult X 远程订阅会保留 Legacy 路径。
 remove_old_emoji = false
 
-# Emoji 规则按数组顺序处理：match/emoji 为正则映射，也可使用 script 或 import 表项。
+# Emoji 规则按数组顺序处理：match/emoji 为正则映射，也可用 import 导入规则。此处不执行脚本。
 [[emojis.emoji]]
 #match = '(流量|时间|应急)'
 #emoji = '🏳️‍🌈'
@@ -448,7 +449,7 @@ cache_config = 300
 cache_ruleset = 21600
 # 下载失败时允许使用仍保留的旧缓存，可能返回过期的节点或规则。
 serve_cache_on_fetch_fail = false
-# 每次执行后是否清理脚本上下文；更隔离但可能失去跨请求脚本状态。
+# compat 和 adaptive 需显式设为 true 才运行启用的节点过滤脚本。force_max 不受此开关影响。每次执行均使用独立上下文。
 script_clean_context = true
 # 是否并行抓取多个规则集；可降低生成延迟，但会增加瞬时连接与资源占用。
 async_fetch_ruleset = true
