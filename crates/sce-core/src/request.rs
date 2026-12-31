@@ -69,6 +69,18 @@ impl Query {
     pub fn get(&self, name: &str) -> &str {
         self.find(name).unwrap_or_default()
     }
+    /// Legacy ver and interval use the leading signed decimal, with the
+    /// configured default only when the argument is missing or empty.
+    pub fn integer(&self, name: &str, default: i32) -> i32 {
+        let text = self.get(name);
+        if text.is_empty() {
+            return default;
+        }
+        let raw = text.trim_ascii_start();
+        let digits = raw.strip_prefix(['+', '-']).unwrap_or(raw);
+        let count = digits.bytes().take_while(u8::is_ascii_digit).count();
+        raw[..raw.len() - digits.len() + count].parse().unwrap_or(0)
+    }
     pub fn flag(&self, name: &str) -> Option<bool> {
         match self.get(name) {
             "1" | "true" => Some(true),
@@ -156,7 +168,7 @@ impl Target {
     pub fn resolve(query: &Query, ua: &str) -> Option<Self> {
         let mut name = query.get("target");
         let mut new_fields = query.flag("new_name");
-        let mut surge_version = query.get("ver").parse().unwrap_or(3);
+        let mut surge_version = query.integer("ver", 3);
         if name == "auto" {
             let ua = ua.to_ascii_lowercase();
             let mut versions = ua.match_indices('/').filter_map(|(at, _)| {

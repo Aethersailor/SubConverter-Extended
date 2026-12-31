@@ -200,6 +200,19 @@ fn read_section(doc: &mut Document, section: &str, table: &Table, prefix: &str) 
             ("custom", "rename_node", Value::Array(items)) => {
                 records(doc, items, section, "rename")?
             }
+            ("userinfo", "stream_rule" | "time_rule", Value::Array(items))
+                if doc.format == Format::Toml =>
+            {
+                // The legacy TOML reader binds this array directly with an
+                // empty-list fallback. It does not expand import directives.
+                let rules = items
+                    .iter()
+                    .map(|item| record(item.as_table()?, key, Format::Toml).ok().flatten())
+                    .collect::<Option<Vec<_>>>();
+                for line in rules.unwrap_or_default() {
+                    doc.push(section, key, line);
+                }
+            }
             ("node_pref", "rename_node", Value::Array(items))
             | ("userinfo", "stream_rule" | "time_rule", Value::Array(items)) => {
                 records(doc, items, section, key)?
@@ -211,6 +224,11 @@ fn read_section(doc: &mut Document, section: &str, table: &Table, prefix: &str) 
 }
 
 fn field(doc: &mut Document, section: &str, key: &str, value: &Value) -> Result<()> {
+    if crate::document::is_boolean_switch(section, key)
+        && !(value.is_bool() || doc.format == Format::Yaml && value.is_str())
+    {
+        return Err(BAD_TYPE);
+    }
     let list = matches!(
         (section, key),
         ("common", "default_url" | "insert_url")
@@ -325,6 +343,16 @@ fn scalar(value: &Value) -> Result<String> {
     }
 }
 
+/// Legacy strings split at their last delimiter. TOML supplies separate
+/// fields, so use a length prefix when flattening would lose that boundary.
+pub fn split_replacement(line: &str, delimiter: char) -> Option<(&str, &str)> {
+    if let Some(encoded) = line.strip_prefix('\0') {
+        let (len, pair) = encoded.split_once(':')?;
+        return pair.split_at_checked(len.parse().ok()?);
+    }
+    line.rsplit_once(delimiter)
+}
+
 fn pairs(
     doc: &mut Document,
     entries: &[Value],
@@ -367,36 +395,49 @@ fn records(doc: &mut Document, items: &[Value], section: &str, key: &str) -> Res
 pub(crate) type GroupOptions =
     std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>;
 
+fn health_url(value: &str) -> bool {
+    value.split_once("://").is_some_and(|(scheme, _)| {
+        scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
+    })
+}
+
 fn group_options(table: &Table, line: &str, options: &mut GroupOptions) -> Result<()> {
-    if table.get("type").and_then(Value::as_str) == Some("relay") {
+    let kind = table.get("type").and_then(Value::as_str).ok_or(BAD_TYPE)?;
+    let mut values = std::collections::BTreeMap::new();
+    if kind == "relay" {
         // TOML relay groups have no trailing timing fields in the group
         // string. Stash still consumes the separately configured timeout.
         let timeout = table
             .get("timeout")
             .and_then(Value::as_integer)
             .unwrap_or(5);
-        options
-            .entry(line.to_owned())
-            .or_default()
-            .insert("timeout".into(), timeout.to_string());
+        values.insert("timeout".into(), timeout.to_string());
     }
-    for key in [
-        "strategy",
-        "persistent",
-        "lazy",
-        "evaluate-before-use",
-        "disable-udp",
-    ] {
-        if let Some(v) = table.get(key) {
-            if (key == "strategy" && !v.is_str()) || (key != "strategy" && !v.is_bool()) {
-                return Err(BAD_TYPE);
-            }
-            options
-                .entry(line.to_owned())
-                .or_default()
-                .insert(key.to_owned(), scalar(v)?);
+    if kind == "select"
+        && let Some(url) = table.get("url").and_then(Value::as_str)
+        && !url.is_empty()
+        && !health_url(url)
+    {
+        values.insert("url".into(), url.to_owned());
+    }
+    if kind == "load-balance"
+        && table.get("strategy").and_then(Value::as_str) == Some("round-robin")
+    {
+        values.insert("strategy".into(), "round-robin".into());
+    }
+    let keys: &[&str] = match kind {
+        "url-test" | "smart" => &["lazy", "evaluate-before-use"],
+        "fallback" => &["evaluate-before-use"],
+        "load-balance" => &["persistent"],
+        _ => &[],
+    };
+    for key in keys.iter().copied().chain(["disable-udp"]) {
+        if let Some(value) = table.get(key) {
+            values.insert(key.to_owned(), value.as_bool().unwrap_or(false).to_string());
         }
     }
+    // Equal serialized groups are emitted once, using the first definition.
+    options.entry(line.to_owned()).or_insert(values);
     Ok(())
 }
 
@@ -436,7 +477,7 @@ fn record(table: &Table, key: &str, format: Format) -> Result<Option<String>> {
     let string = |k: &str| table.get(k).and_then(Value::as_str).unwrap_or_default();
     let number = |k: &str, default: &str| -> Result<String> {
         match table.get(k) {
-            Some(v) if toml && !v.is_integer() => Err(BAD_TYPE),
+            Some(v) if toml && !v.is_integer() => Ok(default.to_owned()),
             Some(v) => scalar(v),
             None => Ok(default.to_owned()),
         }
@@ -445,6 +486,17 @@ fn record(table: &Table, key: &str, format: Format) -> Result<Option<String>> {
         let Some(values) = table.get(k) else {
             return Ok(Vec::new());
         };
+        if toml {
+            return Ok(values
+                .as_array()
+                .and_then(|items| {
+                    items
+                        .iter()
+                        .map(|item| item.as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default());
+        }
         values
             .as_array()
             .ok_or(BAD_TYPE)?
@@ -456,10 +508,21 @@ fn record(table: &Table, key: &str, format: Format) -> Result<Option<String>> {
         "custom_proxy_group" => {
             let name = string("name");
             let kind = string("type");
+            if toml && !table.get("name").is_some_and(Value::is_str) {
+                return Err(BAD_TYPE);
+            }
             let mut group = vec![name.to_owned(), kind.to_owned()];
             group.extend(list("rule")?);
             if toml {
                 let providers = list("use")?;
+                if kind == "select"
+                    && string("url").is_empty()
+                    && group.len() == 3
+                    && health_url(&group[2])
+                    && providers.is_empty()
+                {
+                    return Err(BAD_TYPE);
+                }
                 if !providers.is_empty() {
                     group.push(format!("!!PROVIDER={}", providers.join(",")));
                 }
@@ -471,18 +534,21 @@ fn record(table: &Table, key: &str, format: Format) -> Result<Option<String>> {
                 return Ok(None);
             }
             match kind {
-                "select" if toml && !string("url").is_empty() => {
+                "select" if toml && health_url(string("url")) => {
                     group.push(string("url").to_owned())
                 }
                 "select" | "ssid" => {}
                 "relay" if toml => {}
                 "url-test" | "load-balance" | "fallback" | "smart" | "relay" => {
                     let url = string("url");
-                    if toml && (url.is_empty() || !table.contains_key("interval")) {
+                    if toml
+                        && (!table.get("url").is_some_and(Value::is_str)
+                            || !table.get("interval").is_some_and(Value::is_integer))
+                    {
                         return Err(BAD_TYPE);
                     }
                     group.push(
-                        if url.is_empty() {
+                        if !toml && url.is_empty() {
                             "https://www.gstatic.com/generate_204"
                         } else {
                             url
@@ -493,7 +559,11 @@ fn record(table: &Table, key: &str, format: Format) -> Result<Option<String>> {
                         "{},{},{}",
                         number("interval", "300")?,
                         number("timeout", if toml { "5" } else { "" })?,
-                        number("tolerance", "")?
+                        if !toml || matches!(kind, "url-test" | "smart") {
+                            number("tolerance", "")?
+                        } else {
+                            String::new()
+                        }
                     ));
                 }
                 _ if toml => return Err(BAD_TYPE),
@@ -504,7 +574,10 @@ fn record(table: &Table, key: &str, format: Format) -> Result<Option<String>> {
         "ruleset" => {
             let group = string("group");
             let ruleset = string("ruleset");
-            if toml && (!table.contains_key("group") || !table.contains_key("ruleset")) {
+            if toml
+                && (!table.get("group").is_some_and(Value::is_str)
+                    || !table.get("ruleset").is_some_and(Value::is_str))
+            {
                 return Err(BAD_TYPE);
             }
             if ruleset.is_empty() {
@@ -545,25 +618,49 @@ fn record(table: &Table, key: &str, format: Format) -> Result<Option<String>> {
             }
             line
         }
-        "task" => [
-            string("name"),
-            string("cronexp"),
-            string("path"),
-            &number("timeout", "0")?,
-        ]
-        .join("\u{60}"),
-        _ if table.contains_key("script") => format!("script:{}", string("script")),
-        _ => {
-            let delimiter = match key {
-                "rule" | "emoji" => ",",
-                "stream_rule" | "time_rule" => "|",
-                _ => "@",
-            };
-            let replace = if delimiter == "," { "emoji" } else { "replace" };
-            if toml && (!table.contains_key("match") || !table.contains_key(replace)) {
+        "task" => {
+            if toml
+                && ["name", "cronexp", "path"]
+                    .iter()
+                    .any(|key| !table.get(*key).is_some_and(Value::is_str))
+            {
                 return Err(BAD_TYPE);
             }
-            if !toml && (string("match").is_empty() || string(replace).is_empty()) {
+            [
+                string("name"),
+                string("cronexp"),
+                string("path"),
+                &number("timeout", "0")?,
+            ]
+            .join("\u{60}")
+        }
+        _ if table.contains_key("script") => {
+            format!("script:{}", table["script"].as_str().ok_or(BAD_TYPE)?)
+        }
+        _ => {
+            let delimiter = match key {
+                "rule" | "emoji" => ',',
+                "stream_rule" | "time_rule" => '|',
+                _ => '@',
+            };
+            if toml {
+                let expr = table.get("match").and_then(Value::as_str).ok_or(BAD_TYPE)?;
+                let value = table
+                    .get("emoji")
+                    .or_else(|| table.get("replace"))
+                    .and_then(Value::as_str)
+                    .ok_or(BAD_TYPE)?;
+                if value.contains(delimiter)
+                    || expr.starts_with('\0')
+                    || expr.starts_with("script:")
+                    || expr.starts_with("!!import:")
+                {
+                    return Ok(Some(format!("\0{}:{expr}{value}", expr.len())));
+                }
+                return Ok(Some(format!("{expr}{delimiter}{value}")));
+            }
+            let replace = if delimiter == ',' { "emoji" } else { "replace" };
+            if string("match").is_empty() || string(replace).is_empty() {
                 return Ok(None);
             }
             format!("{}{}{}", string("match"), delimiter, string(replace))

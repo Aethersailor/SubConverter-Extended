@@ -15,6 +15,7 @@ use std::path::PathBuf;
 
 pub use document::{Document, Entry, Format};
 pub use settings::prepare_default_preference;
+pub use structured::split_replacement;
 pub use validation::validate_proxy_bypass;
 
 type Result<T> = std::result::Result<T, ConfigError>;

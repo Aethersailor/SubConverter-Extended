@@ -2,21 +2,23 @@ use crate::{
     convert,
     fetch::{self, Kind},
     logging::{Level, write},
+    output_file::Destination,
 };
 use sce_config::{Document, FetchContext, Settings};
 use sce_core::Query;
 use std::{
     fs,
-    io::Write,
     time::{Duration, Instant},
 };
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-fn arguments(doc: &Document, name: &str) -> Query {
+fn arguments(doc: &Document, name: &str, profile: bool) -> Query {
     Query(
         doc.entries
             .iter()
-            .filter(|item| item.section == name && item.key != "path" && item.key != "token")
+            .filter(|item| {
+                item.section == name && (profile || item.key != "path") && item.key != "token"
+            })
             .map(|item| (item.key.clone(), item.value.clone()))
             .collect(),
     )
@@ -41,7 +43,7 @@ fn profiles(settings: &Settings, input: &str) -> Result<Query> {
             continue;
         };
         if index == 0 {
-            args = arguments(&doc, "Profile");
+            args = arguments(&doc, "Profile", true);
             if args.0.is_empty() {
                 return Err("首个配置档为空".into());
             }
@@ -118,8 +120,6 @@ fn generate(settings: &Settings, doc: &Document, name: &str) -> Result<Option<St
     );
     let deadline = Instant::now() + Duration::from_millis(settings.request_deadline_ms);
     let profile = doc.get(name, "profile");
-    let mut file =
-        tempfile::NamedTempFile::new_in(path.parent().ok_or("invalid output location")?)?;
     if profile.is_none() && doc.boolean(name, "direct", false)? {
         let address = doc.get(name, "url").ok_or("缺少下载地址")?;
         let data = fetch::read(
@@ -133,15 +133,15 @@ fn generate(settings: &Settings, doc: &Document, name: &str) -> Result<Option<St
         if data.bytes.is_empty() {
             return Err("下载失败，保留原文件".into());
         }
-        file.write_all(b"\xef\xbb\xbf")?;
-        file.write_all(&data.bytes)?;
+        Destination::capture(&path)?.write(&data.bytes, true)?;
     } else {
         let mut args = if let Some(paths) = profile {
             profiles(settings, paths)?
         } else {
-            arguments(doc, name)
+            arguments(doc, name, false)
         };
         args.0.push(("expand".to_owned(), "true".to_owned()));
+        args.0.sort_by(|a, b| a.0.cmp(&b.0));
         let response = convert::subscription(
             settings,
             &args,
@@ -159,16 +159,7 @@ fn generate(settings: &Settings, doc: &Document, name: &str) -> Result<Option<St
             .get("subscription-userinfo")
             .and_then(|h| h.to_str().ok())
             .map(userinfo);
-        file.write_all(&response.body)?;
-    }
-    file.as_file().sync_all()?;
-    file.persist(&path)?;
-    #[cfg(unix)]
-    if fs::File::open(path.parent().unwrap())
-        .and_then(|d| d.sync_all())
-        .is_err()
-    {
-        crate::log("ARTIFACT_WRITE_VISIBLE durability=unconfirmed");
+        Destination::capture(&path)?.write(&response.body, false)?;
     }
     Ok(info)
 }
@@ -186,7 +177,7 @@ pub fn run(settings: &Settings, selection: Option<&str>) -> i32 {
     };
     let mut names = Vec::new();
     if let Some(selection) = selection.filter(|s| !s.is_empty()) {
-        for name in selection.split(',').map(str::trim) {
+        for name in selection.split_terminator(',').map(str::trim) {
             if !doc.has_section(name) {
                 write(Level::Error, &format!("生成器设置中未找到生成项 {name:?}"));
                 return -3;

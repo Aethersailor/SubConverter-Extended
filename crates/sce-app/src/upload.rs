@@ -5,7 +5,6 @@ use sce_config::Document;
 use serde_json::{Value, json};
 use std::{
     fs,
-    io::Write,
     sync::Mutex,
     time::{Duration, Instant},
 };
@@ -33,7 +32,9 @@ fn component(s: &str) -> bool {
 pub fn publish(p: &Plan, body: &str) -> Result<()> {
     let _lock = UPLOAD.lock().unwrap_or_else(|e| e.into_inner());
     let path = p.settings.root.join("gistconf.ini");
-    let original = fs::read_to_string(&path)?;
+    let resolved = path.canonicalize()?;
+    let destination_file = crate::output_file::Destination::capture(&resolved)?;
+    let original = fs::read_to_string(&resolved)?;
     let doc = Document::parse_preference(&path, &original)?;
     let token = doc
         .get("common", "token")
@@ -126,27 +127,50 @@ pub fn publish(p: &Plan, body: &str) -> Result<()> {
     }
     // Keep unrelated user sections. Fail closed if edited while the upload ran.
     let mut updated = String::new();
+    let mut common = Some(format!(
+        "[common]\nid={new_id}\ntoken={token}\nusername={username}\n\n"
+    ));
+    let mut target = Some(format!(
+        "[{file}]\ntype={name}\nurl=https://gist.githubusercontent.com/{username}/{new_id}/raw/{file}\n\n"
+    ));
     let mut skip = false;
-    for line in original.lines() {
+    let text = original.trim_start_matches('\u{feff}');
+    let separator = if text.contains('\n') { '\n' } else { '\r' };
+    for raw in text.split_terminator(separator) {
+        let line = raw.trim_end_matches('\r');
         if let Some(section) = line
-            .trim()
+            .trim_ascii_end()
             .strip_prefix('[')
             .and_then(|s| s.strip_suffix(']'))
         {
-            skip = matches!(section, "common") || section == file;
+            skip = section == "common" || section == file;
+            if skip {
+                let replacement = if section == "common" {
+                    common.take()
+                } else {
+                    target.take()
+                };
+                if let Some(text) = replacement {
+                    if !updated.is_empty() && !updated.ends_with("\n\n") {
+                        updated.push('\n');
+                    }
+                    updated.push_str(&text);
+                }
+            }
         }
         if !skip {
             updated.push_str(line);
             updated.push('\n')
         }
     }
-    updated.push_str(&format!("[common]\ntoken={token}\nid={new_id}\nusername={username}\n\n[{file}]\ntype={name}\nurl=https://gist.githubusercontent.com/{username}/{new_id}/raw/{file}\n"));
-    let mut tmp = tempfile::NamedTempFile::new_in(&p.settings.root)?;
-    tmp.write_all(updated.as_bytes())?;
-    tmp.as_file().sync_all()?;
-    if fs::read_to_string(&path)? != original {
+    if let Some(text) = target {
+        if !updated.ends_with("\n\n") {
+            updated.push('\n');
+        }
+        updated.push_str(&text);
+    }
+    if path.canonicalize()? != resolved || fs::read_to_string(&resolved)? != original {
         return Err("local state changed".into());
     }
-    tmp.persist(path)?;
-    Ok(())
+    destination_file.write(updated.as_bytes(), false)
 }

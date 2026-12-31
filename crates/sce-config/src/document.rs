@@ -157,18 +157,39 @@ impl Document {
         let Some(value) = self.get(section, key) else {
             return Ok(default);
         };
-        if self.format == Format::Ini {
+        Self::parse_boolean(self.format, value, default)
+    }
+
+    fn parse_boolean(format: Format, value: &str, default: bool) -> Result<bool> {
+        if format == Format::Ini {
             return Ok(if value.is_empty() {
                 default
             } else {
                 value == "true"
             });
         }
-        match value.to_ascii_lowercase().as_str() {
-            "true" | "yes" | "on" | "y" => Ok(true),
-            "false" | "no" | "off" | "n" => Ok(false),
+        match value {
+            "true" | "True" | "TRUE" | "yes" | "Yes" | "YES" | "on" | "On" | "ON" | "y" | "Y" => {
+                Ok(true)
+            }
+            "false" | "False" | "FALSE" | "no" | "No" | "NO" | "off" | "Off" | "OFF" | "n"
+            | "N" => Ok(false),
             _ => Err(ConfigError::Invalid("boolean setting")),
         }
+    }
+
+    /// Request switches accept tri-state overrides, but their configured
+    /// defaults are ordinary booleans. Bind those once for conversion and
+    /// diagnostics. Preserve empty INI entries as unspecified.
+    pub(crate) fn bind_switches(&mut self) -> Result<()> {
+        for entry in &mut self.entries {
+            if is_boolean_switch(&entry.section, &entry.key)
+                && !(self.format == Format::Ini && entry.value.is_empty())
+            {
+                entry.value = Self::parse_boolean(self.format, &entry.value, false)?.to_string();
+            }
+        }
+        Ok(())
     }
 
     pub fn tribool(&self, section: &str, key: &str) -> Option<bool> {
@@ -243,6 +264,28 @@ impl Document {
         }
         Ok(doc)
     }
+}
+
+pub(crate) fn is_boolean_switch(section: &str, key: &str) -> bool {
+    matches!(
+        (section, key),
+        ("common", "append_proxy_type" | "enable_filter")
+            | (
+                "node_pref",
+                "sort_flag"
+                    | "filter_deprecated_nodes"
+                    | "append_sub_userinfo"
+                    | "clash_use_new_field_name"
+                    | "singbox_add_clash_modes"
+            )
+            | ("emojis", "enabled" | "add_emoji" | "remove_old_emoji")
+            | (
+                "remote_subscription",
+                "surge_policy_path" | "surfboard_policy_path" | "loon_remote_proxy"
+            )
+            | ("singbox", "wireguard_endpoint" | "snell_outbound")
+            | ("surge_external_proxy", "resolve_hostname")
+    )
 }
 
 pub(crate) fn is_comment(line: &str) -> bool {

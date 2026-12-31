@@ -84,12 +84,7 @@ impl Settings {
     ) -> Result<Self> {
         let dir = dir.as_ref();
         let default = prepare_default_preference(dir);
-        let override_path = explicit.map(PathBuf::from).or_else(|| {
-            env::var_os("PREF_PATH")
-                .filter(|s| !s.is_empty())
-                .map(PathBuf::from)
-        });
-        match override_path {
+        match explicit {
             Some(path) => Self::read(&dir.join(path), None, fetch),
             None => Self::read(&default?, None, fetch),
         }
@@ -127,7 +122,8 @@ impl Settings {
             .parent()
             .ok_or(ConfigError::Invalid("preference path"))?
             .canonicalize()?;
-        let doc = Document::parse_preference(&pref_path, &fs::read_to_string(&pref_path)?)?;
+        let mut doc = Document::parse_preference(&pref_path, &fs::read_to_string(&pref_path)?)?;
+        doc.bind_switches()?;
         if previous.is_some() && doc.sections.is_empty() {
             return Err(ConfigError::Invalid("empty preferences during reload"));
         }

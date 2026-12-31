@@ -182,7 +182,7 @@ impl Settings {
             }
             let mut result = Vec::new();
             for item in items {
-                let lines = expand(vec![item], key, doc.format, limit, &mut options, |path| {
+                let lines = expand(vec![item], key, &doc, limit, &mut options, |path| {
                     if let Some(text) = imports.get(path) {
                         return Ok(text.clone());
                     }
@@ -251,24 +251,42 @@ impl Settings {
         let mut options = structured::GroupOptions::new();
         let mut load = |section: &str, key: &str| {
             let items = doc.list(section, key);
-            if !items.iter().any(|s| s.contains("!!import:")) {
+            if !items.iter().any(|s| is_import(s, doc.format)) {
                 return Ok(items);
             }
             let mut output = Vec::new();
-            for item in items {
-                let expanded = expand(vec![item], key, doc.format, limit, &mut options, |path| {
-                    if is_remote(path) {
-                        fetch(&policy, path)
-                    } else {
-                        // The administrator may explicitly reference resources
-                        // outside the application root in local preferences.
-                        let local = policy.local_path(Path::new(path))?;
-                        read_file(&policy.factory_copy(&local).unwrap_or(local), limit)
+            let mut read = |path: &str| {
+                if is_remote(path) {
+                    fetch(&policy, path)
+                } else {
+                    // The administrator may explicitly reference resources
+                    // outside the application root in local preferences.
+                    let local = policy.local_path(Path::new(path))?;
+                    read_file(&policy.factory_copy(&local).unwrap_or(local), limit)
+                }
+            };
+            // INI and YAML only replace the original list on complete success.
+            // TOML imports are independent tables and can fail individually
+            // on first startup. A reload always requires a complete snapshot.
+            if doc.format != Format::Toml {
+                return match expand(items, key, doc, limit, &mut options, read) {
+                    Err(_) if self.generation == 1 => {
+                        self.warnings.push("preference import failed");
+                        Ok(doc.list(section, key))
                     }
+                    result => result,
+                };
+            }
+            for item in items {
+                // A missing/unreadable import or an unparseable TOML document
+                // is optional on startup. Once the requested array is found,
+                // its records are bound just like inline entries.
+                let expanded = expand(vec![item], key, doc, limit, &mut options, |path| {
+                    read(path).map_err(|_| ConfigError::ImportFailed)
                 });
                 match expanded {
                     Ok(lines) => output.extend(lines),
-                    Err(_) if self.generation == 1 => {
+                    Err(ConfigError::ImportFailed) if self.generation == 1 => {
                         self.warnings.push("preference import failed")
                     }
                     Err(e) => return Err(e),
@@ -325,6 +343,14 @@ fn check_size(length: usize, limit: usize) -> Result<()> {
     Ok(())
 }
 
+fn is_import(item: &str, format: Format) -> bool {
+    if format == Format::Toml {
+        item.starts_with("!!import:")
+    } else {
+        item.contains("!!import:")
+    }
+}
+
 fn read_file(path: &Path, limit: usize) -> Result<String> {
     if !fs::metadata(path)?.is_file() {
         return Err(ConfigError::Invalid("local file"));
@@ -343,14 +369,21 @@ fn read_file(path: &Path, limit: usize) -> Result<String> {
 fn expand(
     items: Vec<String>,
     key: &str,
-    format: Format,
+    doc: &Document,
     limit: usize,
     options: &mut structured::GroupOptions,
     mut read: impl FnMut(&str) -> Result<String>,
 ) -> Result<Vec<String>> {
     let mut lines = Vec::new();
     for item in items {
-        if !item.contains("!!import:") {
+        if !is_import(&item, doc.format) {
+            if key == "custom_proxy_group"
+                && let Some(inline) = doc.group_options.get(&item)
+            {
+                options
+                    .entry(item.clone())
+                    .or_insert_with(|| inline.clone());
+            }
             lines.push(item);
             continue;
         }
@@ -361,7 +394,7 @@ fn expand(
             return Err(ConfigError::ImportFailed);
         }
         check_size(content.len(), limit)?;
-        if format == Format::Toml {
+        if doc.format == Format::Toml {
             lines.extend(structured::toml_import(&content, key, options)?);
         } else {
             let separator = if content.contains('\n') { '\n' } else { '\r' };

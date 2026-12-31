@@ -6,6 +6,7 @@ mod explain;
 mod fetch;
 mod generator;
 mod logging;
+mod output_file;
 mod pages;
 mod portable;
 mod rule_provider;
@@ -126,7 +127,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             .to_owned()
     };
     let mut args = env::args_os().skip(1);
-    let mut pref = None;
+    // PREF_PATH belongs to the launchers. The packaged binary selector can
+    // pass it through to its child, whereas a bare invocation uses discovery.
+    let mut pref = env::var_os("SUBCONVERTER_PORTABLE_ROOT")
+        .filter(|root| !root.is_empty())
+        .and_then(|_| env::var_os("PREF_PATH"))
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from);
     let mut cfw = false;
     let mut generate = false;
     let mut artifacts = None;

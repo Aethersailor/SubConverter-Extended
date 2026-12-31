@@ -1,6 +1,18 @@
-use std::{fs::File, io, os::windows::io::AsRawHandle, sync::Mutex};
+use std::{
+    fs::File,
+    io,
+    os::windows::{ffi::OsStrExt, fs::OpenOptionsExt, io::AsRawHandle},
+    path::Path,
+    ptr,
+    sync::Mutex,
+};
 use windows_sys::Win32::{
-    Foundation::CloseHandle,
+    Foundation::{
+        CloseHandle, ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION, ERROR_UNABLE_TO_REMOVE_REPLACED,
+    },
+    Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, FILE_READ_ATTRIBUTES, GetFileInformationByHandle, ReplaceFileW,
+    },
     System::{
         Console::{
             CTRL_BREAK_EVENT, CTRL_C_EVENT, STD_ERROR_HANDLE, SetConsoleCtrlHandler, SetStdHandle,
@@ -9,6 +21,92 @@ use windows_sys::Win32::{
         Threading::GetCurrentProcess,
     },
 };
+
+/// Snapshot a single-link output so a concurrent replacement or edit can
+/// be detected before publishing the newly generated file.
+#[derive(PartialEq, Eq)]
+pub struct FileIdentity {
+    volume: u32,
+    index: (u32, u32),
+    size: (u32, u32),
+    modified: (u32, u32),
+}
+
+impl FileIdentity {
+    pub fn read(path: &Path) -> io::Result<Self> {
+        let file = File::options()
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .open(path)?;
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        // SAFETY: file holds the open handle and info is writable for the call.
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if info.nNumberOfLinks != 1 {
+            return Err(io::Error::other("output has multiple links"));
+        }
+        Ok(Self {
+            volume: info.dwVolumeSerialNumber,
+            index: (info.nFileIndexHigh, info.nFileIndexLow),
+            size: (info.nFileSizeHigh, info.nFileSizeLow),
+            modified: (
+                info.ftLastWriteTime.dwHighDateTime,
+                info.ftLastWriteTime.dwLowDateTime,
+            ),
+        })
+    }
+
+    /// ReplaceFileW retains the previous target's ACL and named streams.
+    pub fn replace(self, path: &Path, temporary: &Path) -> io::Result<()> {
+        let wide = |path: &Path| -> io::Result<Vec<u16>> {
+            let mut name: Vec<_> = path.as_os_str().encode_wide().collect();
+            if name.contains(&0) {
+                return Err(io::Error::other("invalid output path"));
+            }
+            name.push(0);
+            Ok(name)
+        };
+        let target = wide(path)?;
+        let source = wide(temporary)?;
+        let mut retries = 19;
+        loop {
+            if Self::read(path)? != self {
+                return Err(io::Error::other("output changed"));
+            }
+            // SAFETY: both names are NUL-terminated and remain alive. No
+            // optional backup, exclusion list or reserved data is supplied.
+            if unsafe {
+                ReplaceFileW(
+                    target.as_ptr(),
+                    source.as_ptr(),
+                    ptr::null(),
+                    0,
+                    ptr::null(),
+                    ptr::null(),
+                )
+            } != 0
+            {
+                return Ok(());
+            }
+            let err = io::Error::last_os_error();
+            // Only retry failures that leave both names intact.
+            if retries == 0
+                || !matches!(
+                    err.raw_os_error().map(|code| code as u32),
+                    Some(
+                        ERROR_SHARING_VIOLATION
+                            | ERROR_ACCESS_DENIED
+                            | ERROR_UNABLE_TO_REMOVE_REPLACED
+                    )
+                )
+            {
+                return Err(err);
+            }
+            retries -= 1;
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+}
 
 /// Keep the selected handle alive while it is installed as process stderr.
 pub fn redirect_stderr(file: File) -> io::Result<()> {

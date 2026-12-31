@@ -412,13 +412,16 @@ fn external(
     let load = |path: &str, ctx| {
         let text = fetch::read(s, path, Kind::Config, ctx, deadline, None)?.text()?;
         let rendered = template::render_external(s, &text, q, target, ctx, deadline)?;
-        let ext = s
+        let mut ext = s
             .parse_external_with(&rendered, ctx, |path, context| {
                 fetch::read(s, path, Kind::Config, context, deadline, None)
                     .and_then(|d| d.text())
                     .map_err(|_| ConfigError::ImportFailed)
             })
             .map_err(|_| "invalid external config")?;
+        // Invalid records never constituted an override in the INI binding.
+        ext.custom_proxy_groups
+            .retain(|line| sce_core::group::Group::parse(line).is_some());
         let has_base = [
             "clash",
             "surge",
@@ -653,9 +656,11 @@ fn process(s: &Settings, q: &Query, h: &HeaderMap, head: bool, deadline: Instant
     let mut batch = sources::sources(&plan)?;
     let mut response = Reply::text(200, "");
     if !batch.userinfo.is_empty()
-        && q.flag("append_info")
-            .or_else(|| s.document.tribool("node_pref", "append_sub_userinfo"))
-            .unwrap_or(true)
+        && q.flag("append_info").unwrap_or_else(|| {
+            s.document
+                .boolean("node_pref", "append_sub_userinfo", true)
+                .unwrap_or(false)
+        })
     {
         response.set("subscription-userinfo", &batch.userinfo);
     }
@@ -684,10 +689,7 @@ fn process(s: &Settings, q: &Query, h: &HeaderMap, head: bool, deadline: Instant
             .and_then(|bytes| String::from_utf8(bytes).ok())
             .filter(|u| !u.is_empty() && !u.contains(char::is_control))
             .unwrap_or_else(|| format!("{}/sub?{}", s.managed_config_prefix, q.encoded()));
-        let seconds = q
-            .get("interval")
-            .parse()
-            .unwrap_or(s.config_update_interval);
+        let seconds = q.integer("interval", s.config_update_interval);
         let interval = if seconds > 0 || (target.name == "surge" && seconds != 0) {
             format!(" interval={seconds}")
         } else {
@@ -706,10 +708,7 @@ fn process(s: &Settings, q: &Query, h: &HeaderMap, head: bool, deadline: Instant
         crate::log("GIST_OPTIONAL_UPLOAD_FAILED action=return-conversion-result");
     }
     if target.mihomo() {
-        let interval = q
-            .get("interval")
-            .parse()
-            .unwrap_or(s.config_update_interval);
+        let interval = q.integer("interval", s.config_update_interval);
         response.set("profile-update-interval", &(interval / 3600).to_string())
     }
     if q.explain() {

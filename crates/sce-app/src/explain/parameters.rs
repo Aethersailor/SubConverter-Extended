@@ -278,10 +278,7 @@ pub(super) fn describe(p: &Plan, cfg: &Config, input: &Inputs, total: usize) -> 
             "Content-Disposition is not emitted for explain JSON.",
         ),
     );
-    let interval = q
-        .get("interval")
-        .parse()
-        .unwrap_or(s.config_update_interval);
+    let interval = q.integer("interval", s.config_update_interval);
     let strict = q
         .find("strict")
         .filter(|v| !v.is_empty())
