@@ -673,13 +673,11 @@ async fn shutdown() -> io::Result<()> {
     tokio::signal::ctrl_c().await
 }
 
-async fn listen(settings: &Settings) -> io::Result<TcpListener> {
+async fn listen(settings: &Settings, capacity: usize) -> io::Result<TcpListener> {
     let endpoint = (settings.listen_address.as_str(), settings.listen_port);
-    if settings.resource_control != "force_max" {
-        return TcpListener::bind(endpoint).await;
-    }
-    // TcpListener::bind uses a small fixed backlog. Let the kernel select
-    // its maximum for bursts, retaining DNS fallback and IPv4/IPv6 support.
+    // Match v1's socket capacity instead of TcpListener::bind's fixed
+    // backlog. The kernel still applies its own limit, including in force_max.
+    let backlog = capacity.min(i32::MAX as usize) as u32;
     let mut last = None;
     for address in tokio::net::lookup_host(endpoint).await? {
         let bind = || {
@@ -691,7 +689,7 @@ async fn listen(settings: &Settings) -> io::Result<TcpListener> {
             #[cfg(unix)]
             socket.set_reuseaddr(true)?;
             socket.bind(address)?;
-            socket.listen(i32::MAX as u32)
+            socket.listen(backlog)
         };
         match bind() {
             Ok(listener) => return Ok(listener),
@@ -707,7 +705,8 @@ pub async fn serve(
     controller: sce_runtime::Controller,
 ) -> io::Result<Duration> {
     let _monitor = controller.monitor()?;
-    let listener = listen(&settings).await?;
+    let capacity = controller.accepted_connections().unwrap_or(usize::MAX);
+    let listener = listen(&settings, capacity).await?;
     let _state = RuntimeState::publish(&settings);
     let limit = Duration::from_millis(settings.request_deadline_ms);
     let app = Arc::new(App {
@@ -775,9 +774,6 @@ pub async fn serve(
     let mut tasks = JoinSet::new();
     let static_files =
         !settings.serve_file_root.is_empty() || (cfw && settings.reload_conf_on_request);
-    // Allow one extra socket to answer health checks or send a terminal 503.
-    // At that point leave later arrivals in the kernel's listen backlog.
-    let capacity = app.controller.accepted_connections().unwrap_or(usize::MAX);
     let (drain, stop) = watch::channel(false);
     let signal = shutdown();
     tokio::pin!(signal);
@@ -785,6 +781,8 @@ pub async fn serve(
         tokio::select! {
             result=&mut signal=>{result?;break}
             Some(_)=tasks.join_next()=>{}
+            // One extra socket can answer a health check or send a terminal
+            // 503. Later arrivals stay in the kernel's listen backlog.
             incoming=listener.accept(), if tasks.len() <= capacity => {
                 let (stream,addr)=match incoming {
                     Ok(pair)=>pair,
