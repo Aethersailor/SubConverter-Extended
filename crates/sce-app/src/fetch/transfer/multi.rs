@@ -131,13 +131,9 @@ pub(in crate::fetch) fn start(
         Ok(append(&mut data.bytes, &charge, left, chunk))
     })?;
     let headers = output.clone();
-    easy.header_function(move |line| {
-        userinfo(
-            &mut headers.lock().unwrap_or_else(|e| e.into_inner()).userinfo,
-            line,
-        );
-        true
-    })?;
+    easy.header_function(userinfo(move |value| {
+        value.clone_into(&mut headers.lock().unwrap_or_else(|e| e.into_inner()).userinfo);
+    }))?;
     lane.tx
         .send((
             easy,

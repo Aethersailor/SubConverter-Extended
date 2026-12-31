@@ -583,7 +583,13 @@ pub(super) fn fetch(
         stale: req.stale,
     };
     let cached = !req.ttl.is_zero();
-    let gated = cached && kind == Kind::Subscription && req.adaptive && !path.is_file();
+    // Only caller-supplied subscriptions require a second hit. Configured
+    // inserts and direct generator downloads must survive a process restart.
+    let gated = cached
+        && kind == Kind::Subscription
+        && context == FetchContext::PublicRequest
+        && req.adaptive
+        && !path.is_file();
     let mut registry = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
     let persist = !gated || registry.admit(id, req.ttl, capacity(s));
     if cached

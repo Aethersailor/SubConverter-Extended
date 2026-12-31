@@ -218,14 +218,28 @@ fn append(body: &mut Vec<u8>, flight: &Flight, left: usize, chunk: &[u8]) -> usi
     chunk.len()
 }
 
-fn userinfo(info: &mut String, line: &[u8]) {
-    if line.starts_with(b"HTTP/") {
-        info.clear();
-    } else if let Ok(line) = std::str::from_utf8(line)
-        && let Some((name, value)) = line.split_once(':')
-        && name.eq_ignore_ascii_case("subscription-userinfo")
-    {
-        *info = value.trim().to_string();
+// libcurl also reports interim responses and trailers. As in v1, only
+// the first field in the final response's header block supplies usage.
+fn userinfo(mut set: impl FnMut(&str)) -> impl FnMut(&[u8]) -> bool {
+    let mut done = false;
+    move |line| {
+        if line.starts_with(b"HTTP/") {
+            done = false;
+            set("");
+        } else if !done {
+            if matches!(line, b"\r\n" | b"\n") {
+                done = true;
+            } else if let Some((name, value)) =
+                line.split_at_checked(b"subscription-userinfo:".len())
+                && name.eq_ignore_ascii_case(b"subscription-userinfo:")
+            {
+                done = true;
+                if let Ok(value) = std::str::from_utf8(value) {
+                    set(value.trim_ascii());
+                }
+            }
+        }
+        true
     }
 }
 
@@ -236,10 +250,7 @@ fn perform(easy: &mut Easy, flight: &Flight, left: usize) -> Transfer<Fetched> {
     transfer
         .progress_function(|_, downloaded, _, _| downloaded <= left as f64 && flight.active())?;
     transfer.write_function(|chunk| Ok(append(&mut response.bytes, flight, left, chunk)))?;
-    transfer.header_function(|line| {
-        userinfo(&mut response.userinfo, line);
-        true
-    })?;
+    transfer.header_function(userinfo(|value| value.clone_into(&mut response.userinfo)))?;
     transfer.perform()?;
     drop(transfer);
     Ok(response)

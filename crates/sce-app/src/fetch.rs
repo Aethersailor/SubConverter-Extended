@@ -311,7 +311,7 @@ fn remote(
     for (name, value) in headers {
         let name = hyper::header::HeaderName::from_bytes(name.as_bytes())
             .map_err(|_| "invalid header name")?;
-        if hyper::header::HeaderValue::from_str(value).is_err()
+        if hyper::header::HeaderValue::from_bytes(value.as_bytes()).is_err()
             || selected.insert(name.to_string(), value.clone()).is_some()
         {
             return Err("invalid header");

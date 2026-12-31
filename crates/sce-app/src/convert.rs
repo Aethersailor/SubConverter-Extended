@@ -124,16 +124,17 @@ fn selected_headers(q: &Query, h: &HeaderMap) -> Result<BTreeMap<String, String>
                 "provider_headers contains a duplicate header name: {name}"
             )));
         }
-        if matches!(k.as_str(), "accept" | "accept-encoding")
-            || k.starts_with("local_")
-            || k.starts_with("remote_")
-            || !h.contains_key(name)
-        {
+        let Some(raw) = h.get(name).filter(|_| {
+            !matches!(k.as_str(), "accept" | "accept-encoding")
+                && !k.starts_with("local_")
+                && !k.starts_with("remote_")
+        }) else {
             return Err(invalid(&format!(
                 "provider_headers selected a header that is missing: {name}"
             )));
-        }
-        let value = header(h, name);
+        };
+        // Device names in explicitly selected provider headers can be UTF-8.
+        let value = std::str::from_utf8(raw.as_bytes()).unwrap_or_default();
         if value.is_empty() || value.len() > 8192 {
             return Err(invalid(&format!(
                 "provider_headers selected an invalid header value: {name}"
