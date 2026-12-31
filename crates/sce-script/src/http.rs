@@ -50,7 +50,14 @@ pub(super) fn fetch<'js>(ctx: Ctx<'js>, obj: Object<'js>, tx: &Sender) -> JsResu
     }
     headers.set("headers", fields)?;
     result.set("headers", headers)?;
-    result.set("data", String::from_utf8_lossy(&resp.data).as_ref())?;
+    // v1 exposes the HTTP status but only returns a body for exactly 200,
+    // including for POST and PATCH. Legacy scripts test data for success.
+    let data = if resp.status_code == 200 {
+        resp.data.as_slice()
+    } else {
+        &[]
+    };
+    result.set("data", String::from_utf8_lossy(data).as_ref())?;
     result.set("cookies", resp.cookies)?;
     Ok(result)
 }

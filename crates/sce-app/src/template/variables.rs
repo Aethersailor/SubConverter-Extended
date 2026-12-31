@@ -30,6 +30,12 @@ struct Tree {
     bytes: usize,
 }
 
+enum Binding {
+    Input,
+    Append,
+    Assignment,
+}
+
 // Only changed values need to survive until an include returns. An
 // assignment saves the first container change or the old leaf, never
 // a snapshot of the entire render context.
@@ -73,7 +79,12 @@ impl Tree {
     }
 
     fn put(&mut self, name: &str, value: &str, append: bool) -> Result<(), Error> {
-        self.put_value(name, Json::String(value.to_owned()), value.len(), append)
+        let binding = if append {
+            Binding::Append
+        } else {
+            Binding::Input
+        };
+        self.put_value(name, Json::String(value.to_owned()), value.len(), binding)
     }
 
     fn put_value(
@@ -81,7 +92,7 @@ impl Tree {
         name: &str,
         value: Json,
         size: usize,
-        append: bool,
+        binding: Binding,
     ) -> Result<(), Error> {
         self.bytes = self
             .bytes
@@ -89,6 +100,19 @@ impl Tree {
             .and_then(|n| n.checked_sub(size))
             .ok_or_else(invalid)?;
         let pointer = pointer(name)?;
+        // v1 ignores broken input pointers (including set/split callbacks).
+        // Statement assignments and append report the same conflicts as errors.
+        let conflict = || match binding {
+            Binding::Input => Ok(()),
+            _ => Err(invalid()),
+        };
+        if pointer
+            .split('~')
+            .skip(1)
+            .any(|s| !s.starts_with(['0', '1']))
+        {
+            return conflict();
+        }
         let mut current = &mut self.data;
         let mut scope = self.scopes.last_mut();
         let mut offset = 0;
@@ -98,12 +122,12 @@ impl Tree {
                 if let Some(log) = scope.take() {
                     log.push(Undo::Replace(pointer[..offset].to_owned(), Json::Null));
                 }
-                *current =
-                    if key == "-" || (!key.is_empty() && key.bytes().all(|b| b.is_ascii_digit())) {
-                        Json::Array(Vec::new())
-                    } else {
-                        json!({})
-                    };
+                // nlohmann::json creates an array even for an empty segment.
+                *current = if key == "-" || key.bytes().all(|b| b.is_ascii_digit()) {
+                    Json::Array(Vec::new())
+                } else {
+                    json!({})
+                };
             }
             current = match current {
                 Json::Object(map) => {
@@ -118,8 +142,11 @@ impl Tree {
                 Json::Array(items) => {
                     let index = if key == "-" {
                         items.len()
-                    } else if key.len() > 1 && key.starts_with('0') {
-                        return Ok(());
+                    } else if key.is_empty()
+                        || key.len() > 1 && key.starts_with('0')
+                        || !key.bytes().all(|b| b.is_ascii_digit())
+                    {
+                        return conflict();
                     } else {
                         key.parse::<usize>().map_err(|_| invalid())?
                     };
@@ -136,15 +163,16 @@ impl Tree {
                     }
                     &mut items[index]
                 }
-                // A scalar already present at an intermediate key wins.
-                _ => return Ok(()),
+                _ => return conflict(),
             };
             offset += part.len() + 1;
         }
         if let Some(log) = scope {
             log.push(Undo::Replace(pointer, current.take()));
         }
-        if append && let Json::String(existing) = current {
+        if matches!(binding, Binding::Append)
+            && let Json::String(existing) = current
+        {
             existing.push_str(value.as_str().ok_or_else(invalid)?);
         } else {
             *current = value;
@@ -284,7 +312,7 @@ impl Variables {
                     name,
                     value,
                     json.bytes.len(),
-                    false,
+                    Binding::Assignment,
                 )?;
                 sce_runtime::keep(json.charge);
                 Ok(())
