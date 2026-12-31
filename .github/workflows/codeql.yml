@@ -36,6 +36,9 @@ jobs:
           build-mode: none
         - language: c-cpp
           build-mode: none
+        - language: c-cpp
+          build-mode: none
+          os: windows-2025
         - language: go
           build-mode: manual
         - language: javascript-typescript
