@@ -115,6 +115,12 @@ pub(super) fn assemble_rules(p: &Plan, prepared: PreparedRules) -> Result<rules:
                     continue;
                 }
             }
+            Err("no supported Stash rules") => {
+                return Err(Reply::text(
+                    400,
+                    "Invalid request: a Stash ruleset did not contain any supported rules.\n无效请求：Stash 规则集不包含任何受支持的规则。",
+                ));
+            }
             Err("cannot read source" | "local file outside scope") => {
                 return Err(local_error(p, number));
             }
@@ -143,7 +149,7 @@ pub(super) fn assemble_rules(p: &Plan, prepared: PreparedRules) -> Result<rules:
             if !script && !stash && limit != 0 && out.generated.len() >= limit {
                 break;
             }
-            if !inline && line.starts_with("[]") {
+            if !inline && !stash && line.starts_with("[]") {
                 continue;
             }
             let rule = if stash {
@@ -151,7 +157,7 @@ pub(super) fn assemble_rules(p: &Plan, prepared: PreparedRules) -> Result<rules:
                     .map_err(|e| Reply::text(400, e))?
             } else if p.target.mihomo() {
                 let kind = line.split(',').next().unwrap_or_default();
-                if !inline && !rules::allowed(kind, 6) {
+                if !inline && !rules::exportable(kind, 6) {
                     continue;
                 }
                 if script && inline && !matches!(kind, "MATCH" | "FINAL" | "GEOIP") {
@@ -164,7 +170,13 @@ pub(super) fn assemble_rules(p: &Plan, prepared: PreparedRules) -> Result<rules:
                 )
             } else {
                 let kind = line.split(',').next().unwrap_or_default();
-                if !inline && !sce_formats::ini_supported(p.target, kind) {
+                if !inline
+                    && !sce_formats::ini_source_supported(
+                        p.target,
+                        kind,
+                        source.format == rules::Format::Classical,
+                    )
+                {
                     continue;
                 }
                 ini_rule(&line, group, p.target, inline, source.format)
@@ -237,7 +249,7 @@ fn local_error(p: &Plan, index: usize) -> Reply {
 // rules have exactly one operand, then the inserted policy and optional flag.
 fn clash_rule(line: &str, group: &str, no_resolve: bool) -> String {
     let line = line.trim();
-    let mut fields = line.split(',');
+    let mut fields = line.split_terminator(',');
     let kind = fields.next().unwrap_or_default();
     let key = kind.trim().to_ascii_uppercase();
     match key.as_str() {
@@ -269,7 +281,7 @@ fn ini_rule(
     let mut fields = line.split(',');
     let kind = fields.next().unwrap_or_default();
     let quantumult = matches!(target.name, "quan" | "quanx");
-    let rule = if line == "MATCH" || line == "FINAL" {
+    let rule = if inline && line == "MATCH" {
         format!("FINAL,{group}")
     } else if target.name == "surge"
         && target.surge_version > 2

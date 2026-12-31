@@ -1,7 +1,7 @@
 use super::{allowed, strip_comment};
 use crate::fetch::{self, Kind};
 use sce_config::{FetchContext, Settings};
-use sce_core::Target;
+use sce_core::{Target, group::pattern};
 use std::{borrow::Cow, fmt::Write, net::IpAddr, sync::OnceLock, time::Instant};
 
 #[derive(Clone, Copy, PartialEq)]
@@ -112,12 +112,15 @@ impl<'a> Source<'a> {
         deadline: Instant,
     ) -> Result<Vec<String>, &'static str> {
         let mut out = Vec::new();
-        self.visit(s, deadline, Output::Client(target), |key, line| {
+        let parsed = self.visit(s, deadline, Output::Client(target), |key, line| {
             out.push(match key {
                 Some(key) => format!("{key},{line}"),
                 None => line.to_owned(),
             })
         })?;
+        if target.name == "stash" && out.is_empty() && matches!(parsed, Parsed::Lines(true)) {
+            return Err("no supported Stash rules");
+        }
         Ok(out)
     }
 
@@ -168,21 +171,23 @@ impl<'a> Source<'a> {
         {
             return Ok(Parsed::Verbatim(text.into_owned()));
         }
+        if !mrs && ((!domain && !ip) || text.starts_with("[]")) {
+            // v1 also accepts the inline marker at the very start of a
+            // downloaded rule file. Keep distinct physical lines separate.
+            if let Output::Client(t) = output
+                && (t.mihomo() || matches!(t.name, "stash" | "singbox"))
+                && let Some(rest) = text.strip_prefix("[]")
+            {
+                return text_rules(rest, Format::Surge, output, emit);
+            }
+            return text_rules(&text, self.format, output, emit);
+        }
         let text = text.trim_start_matches('\u{feff}');
         let mut count = 0usize;
         let mut append = |value: &str| -> Result<(), &'static str> {
             if value.is_empty() || value.contains(['\r', '\n', '\0']) {
                 return Err("A rule entry must contain one nonempty value.");
             }
-            let value = if self.format == Format::Classical {
-                let line = strip_comment(value.trim(), false);
-                if line.is_empty() || line.starts_with(['#', ';']) || line.starts_with("//") {
-                    return Ok(());
-                }
-                line
-            } else {
-                value
-            };
             count += 1;
             match self.format {
                 Format::Domain => domain_rule(value, mrs, output, &mut emit)?,
@@ -196,24 +201,7 @@ impl<'a> Source<'a> {
                     }
                     emit(Some(if ipv6 { "IP-CIDR6" } else { "IP-CIDR" }), value)
                 }
-                Format::QuanX => {
-                    let mut parts = value.split(',').map(str::trim);
-                    let key = parts.next().unwrap_or_default().to_ascii_uppercase();
-                    let key = match key.as_str() {
-                        "IP6-CIDR" => "IP-CIDR6",
-                        "HOST" => "DOMAIN",
-                        "HOST-SUFFIX" => "DOMAIN-SUFFIX",
-                        "HOST-KEYWORD" => "DOMAIN-KEYWORD",
-                        key => key,
-                    };
-                    let val = parts.next().unwrap_or_default();
-                    if parts.any(|p| p == "no-resolve") {
-                        emit(Some(key), &format!("{val},no-resolve"));
-                    } else {
-                        emit(Some(key), val);
-                    }
-                }
-                _ => emit(None, value),
+                _ => unreachable!("untyped sources handled by text_rules"),
             }
             Ok(())
         };
@@ -224,9 +212,7 @@ impl<'a> Source<'a> {
             for line in text.lines().filter(|v| !v.is_empty()) {
                 append(line)?
             }
-        } else if (domain || ip || self.format == Format::Classical)
-            && lines.clone().next().is_some_and(yaml_header)
-        {
+        } else if lines.clone().next().is_some_and(yaml_header) {
             let document = serde_yaml_ng::from_str::<serde_yaml_ng::Value>(text)
                 .map_err(|_| "Invalid YAML ruleset payload.")?;
             let payload = document["payload"]
@@ -243,15 +229,84 @@ impl<'a> Source<'a> {
             }
         } else {
             for line in lines {
-                append(if self.format == Format::Classical {
-                    line
-                } else {
-                    strip_comment(line, domain || ip)
-                })?;
+                append(strip_comment(line, true))?;
             }
         }
         Ok(Parsed::Lines(count > 0))
     }
+}
+
+// The v1 text API filters by prefix before trimming. Client generation
+// trims first. Only the typed domain and IP sources use a YAML parser.
+fn text_rules(
+    text: &str,
+    format: Format,
+    output: Output,
+    mut emit: impl FnMut(Option<&str>, &str),
+) -> Result<Parsed, &'static str> {
+    let convert = format != Format::Surge && !text.starts_with("[]");
+    let payload = convert
+        && text
+            .split_inclusive('\n')
+            .any(|line| matches!(line, "payload:\n" | "payload:\r\n"));
+    let qx = (convert && !payload).then(|| pattern(
+        r"^((?i:DOMAIN(?:-(?:SUFFIX|KEYWORD))?|IP-CIDR6?|USER-AGENT),)\s*?(\S*?)(?:,(?!no-resolve).*?)(,no-resolve)?$"
+    )).flatten();
+    let mut present = false;
+    let delimiter = if text.contains('\n') { '\n' } else { '\r' };
+    for line in text.split_terminator(delimiter) {
+        if payload && matches!(line, "payload:" | "payload:\r") {
+            continue;
+        }
+        present = true;
+        let line = if payload {
+            if let Some(item) = line.trim_ascii_start().strip_prefix('-')
+                && item.starts_with(|c: char| c.is_ascii_whitespace())
+            {
+                let item = item.trim_ascii_start();
+                let value = match item.as_bytes().first() {
+                    Some(b'\'' | b'"')
+                        if item.len() >= 2 && item.as_bytes().first() == item.as_bytes().last() =>
+                    {
+                        &item[1..item.len() - 1]
+                    }
+                    _ => item,
+                };
+                Cow::Borrowed(value)
+            } else {
+                Cow::Borrowed(line)
+            }
+        } else if let Some(policy) = &qx {
+            let mut line = Cow::Borrowed(line);
+            for (prefix, name) in [("host", "DOMAIN"), ("ip6-cidr", "IP-CIDR6")] {
+                if line
+                    .get(..prefix.len())
+                    .is_some_and(|k| k.eq_ignore_ascii_case(prefix))
+                {
+                    line.to_mut().replace_range(..prefix.len(), name);
+                    break;
+                }
+            }
+            if let Some(value) = policy.replace(&line, r"\U$1\E$2${3:-}") {
+                line = Cow::Owned(value);
+            }
+            line
+        } else {
+            Cow::Borrowed(line)
+        };
+        let line = match output {
+            Output::Client(_) => line.trim_ascii(),
+            Output::Get(_) => line.strip_suffix('\r').unwrap_or(&line),
+        };
+        if line.is_empty() || line.starts_with(['#', ';']) || line.starts_with("//") {
+            continue;
+        }
+        if line.contains('\0') || matches!(output, Output::Client(_)) && line.contains('\r') {
+            return Err("A rule entry must contain one nonempty value.");
+        }
+        emit(None, strip_comment(line, false));
+    }
+    Ok(Parsed::Lines(present))
 }
 
 #[derive(Clone, Copy)]

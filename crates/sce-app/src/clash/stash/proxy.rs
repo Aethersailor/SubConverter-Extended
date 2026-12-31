@@ -71,7 +71,13 @@ fn tls(out: &mut Value, pr: &Proxy, insecure: Option<bool>) -> Option<()> {
         },
         pr.sni,
     );
-    if !pr.alpn.is_empty() {
+    // Hysteria2 and TUIC share URIs supply one opaque ALPN value. A
+    // structured subscription can instead carry a list of distinct values.
+    if matches!(pr.kind, "hysteria2" | "tuic") && !pr.meta.s("alpn").is_empty() {
+        out["alpn"] = json!([pr.meta.s("alpn")]);
+    } else if let Some(items) = pr.n["alpn"].as_array().filter(|a| !a.is_empty()) {
+        out["alpn"] = Value::Array(items.clone());
+    } else if !pr.alpn.is_empty() {
         out["alpn"] = json!(pr.alpn);
     }
     Some(())
@@ -106,7 +112,9 @@ fn render(p: &Plan, pr: &Proxy) -> Option<Value> {
                 "spx",
             ])
             .is_empty()
-        || pr.alpn.contains(&"")
+        || n["alpn"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|s| s == ""))
     {
         return None;
     }
@@ -173,10 +181,12 @@ fn render(p: &Plan, pr: &Proxy) -> Option<Value> {
         }
         "snell" => {
             let version = n.number("version")?;
+            let opts = &n["obfs-opts"];
             if pr.pass.is_empty()
                 || !(1..=5).contains(&version)
                 || n.get("reuse").is_some()
                 || !n.first(&["userkey", "network", "mode", "path"]).is_empty()
+                || !opts.s("uri").is_empty()
                 || n.number("udp-port").unwrap_or(0) != 0
                 || version < 3 && udp == Some(true)
             {
@@ -185,7 +195,6 @@ fn render(p: &Plan, pr: &Proxy) -> Option<Value> {
             out["type"] = "snell".into();
             out["psk"] = pr.pass.into();
             out["version"] = version.into();
-            let opts = &n["obfs-opts"];
             match opts.s("mode") {
                 "" | "none" => {}
                 mode @ ("http" | "tls") => {

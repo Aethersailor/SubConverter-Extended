@@ -45,6 +45,41 @@ fn normalized(v: &str) -> String {
         .to_ascii_lowercase()
 }
 
+// Only the exact template resource may inherit credentials. Another path
+// on the same origin can still need the same client identity or encoding.
+fn retain_provider_settings(value: &mut Value, url: &str) {
+    let Some(fields) = value.as_object_mut() else {
+        *value = json!({});
+        return;
+    };
+    let previous = fields.get("url").and_then(Value::as_str);
+    if fields.is_empty() || previous == Some(url) {
+        return;
+    }
+    let same_origin = previous
+        .and_then(|s| url::Url::parse(s).ok())
+        .zip(url::Url::parse(url).ok())
+        .is_some_and(|(a, b)| matches!(a.scheme(), "http" | "https") && a.origin() == b.origin());
+    fields.retain(|key, item| match key.as_str() {
+        "proxy" | "interval" | "format" => true,
+        "header" if same_origin => item.as_object_mut().is_some_and(|headers| {
+            headers.retain(|name, _| {
+                matches!(
+                    name.to_ascii_lowercase().as_str(),
+                    "accept"
+                        | "accept-encoding"
+                        | "accept-language"
+                        | "cache-control"
+                        | "pragma"
+                        | "user-agent"
+                )
+            });
+            !headers.is_empty()
+        }),
+        _ => false,
+    });
+}
+
 pub fn apply(
     root: &mut Map<String, Value>,
     items: &[Reference],
@@ -100,14 +135,18 @@ pub fn apply(
             }
             num += 1;
         };
-        let mut value = json!({"type":"http","behavior":pr.behavior,"url":pr.url,"path":path});
+        let value = map.entry(&pr.name).or_insert_with(|| json!({}));
+        retain_provider_settings(value, &pr.url);
+        value["type"] = json!("http");
+        value["behavior"] = json!(pr.behavior);
+        value["url"] = json!(pr.url);
+        value["path"] = json!(path);
         if !pr.format.is_empty() {
             value["format"] = json!(pr.format)
         }
         if pr.interval != 0 {
             value["interval"] = json!(pr.interval)
         }
-        map.insert(pr.name.clone(), value);
     }
     Ok(())
 }
@@ -260,14 +299,17 @@ pub fn plan(
     if !remote && !source.local() {
         return Ok(false);
     }
-    let native = native.filter(|_| remote);
-    if native.is_none() && prefix.is_empty() {
+    // A local rule file cannot be fetched as a native HTTP provider.
+    // Keep its behavior and name, serving the converted YAML via /getruleset.
+    let direct = remote && native.is_some();
+    if !direct && prefix.is_empty() {
         return Err("Clash script mode requires a managed_config_prefix for converted rulesets.");
     }
     let basename = addr.rsplit(['\\', '/']).next().unwrap_or_default();
     let raw = basename.rsplit_once('.').map_or(basename, |(s, _)| s);
-    let stem = sce_core::decode(&raw.replace('+', " "));
-    if stem.contains([',', '\n', '\r', '\0']) {
+    // A decoded comma would split a RULE-SET reference into extra fields.
+    let stem = sce_core::decode(&raw.replace('+', " ")).replace(',', "%2C");
+    if stem.contains(['\n', '\r', '\0']) {
         return Err("invalid provider name");
     }
     let mut name = stem.clone();
@@ -337,7 +379,7 @@ pub fn plan(
         .next()
         .unwrap_or_default()
         .to_ascii_lowercase();
-    let format = if native.is_none() || path.ends_with(".yaml") || path.ends_with(".yml") {
+    let format = if !direct || path.ends_with(".yaml") || path.ends_with(".yml") {
         "yaml"
     } else if path.ends_with(".mrs") {
         "mrs"
@@ -377,7 +419,7 @@ pub fn plan(
             "ipcidr" => 4,
             _ => 6,
         };
-        let url = if native.is_some() {
+        let url = if direct {
             addr.to_owned()
         } else {
             format!(

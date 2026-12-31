@@ -6,34 +6,13 @@ use sce_core::{
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 
-// Invalid INI entries are ignored before deciding whether a custom list
-// overrides the configured defaults.
-pub(super) fn group_lines<'a>(p: &'a Plan) -> impl Iterator<Item = &'a String> {
-    fn valid(line: &str) -> bool {
-        let mut fields = line.split('`');
-        let _ = fields.next();
-        match fields.next() {
-            Some("select" | "relay" | "ssid") => fields.next().is_some(),
-            Some("url-test" | "fallback" | "load-balance" | "smart") => fields.nth(2).is_some(),
-            _ => false,
-        }
-    }
-    let stash = p.target.name == "stash";
-    let groups = if !stash || p.groups.iter().any(|line| valid(line)) {
-        &p.groups
-    } else {
-        &p.settings.custom_proxy_groups
-    };
-    groups.iter().filter(move |line| !stash || valid(line))
-}
-
 fn clash_selection<'a>(group: &Group<'a>, providers: &'a [Provider]) -> (Vec<&'a str>, String) {
     let mut filter = String::new();
     let mut requested = Vec::new();
     let mut selected = Vec::new();
     for &rule in &group.selectors {
         if let Some(names) = rule.strip_prefix("!!PROVIDER=") {
-            requested.extend(names.split(',').filter(|v| !v.is_empty()));
+            requested.extend(names.split_terminator(','));
         }
     }
     for &rule in &group.selectors {
@@ -58,6 +37,10 @@ fn clash_selection<'a>(group: &Group<'a>, providers: &'a [Provider]) -> (Vec<&'a
         }
         if rule.starts_with("!!GROUPID=") || rule.starts_with("!!GROUP=") {
             let sel = Selector::new(rule);
+            if (sel.kind == "GROUPID" && !sel.valid_range()) || sel.value.is_empty() {
+                filter.push_str(rule);
+                break;
+            }
             selected.extend(
                 providers
                     .iter()
@@ -114,7 +97,7 @@ fn generate_one(
     let doc = p
         .ext
         .as_ref()
-        .filter(|e| !e.custom_proxy_groups.is_empty())
+        .filter(|e| !p.q.yes("list") && !e.custom_proxy_groups.is_empty())
         .map_or(&p.settings.document, |e| &e.document);
     let option = |k: &str| doc.group_options.get(line)?.get(k).map(String::as_str);
     let interval = group.times.first().copied().unwrap_or(0);
@@ -159,7 +142,7 @@ fn generate_one(
         {
             v["lazy"] = json!(lazy == "true");
         }
-        if let Some(url) = group.url {
+        if let Some(url) = option("url").or(group.url) {
             v["url"] = json!(url);
         }
         if interval > 0 {
@@ -286,6 +269,45 @@ fn health_fields(base: &Value) -> Option<Value> {
     Some(fields)
 }
 
+// Mihomo accepts Go's base-zero integers, including legacy leading-zero
+// octal. Quoted timeouts require digit separators in valid positions.
+fn integer(text: &str) -> Option<Value> {
+    let digits = text.strip_prefix(['+', '-']).unwrap_or(text);
+    let (base, digits, explicit) = match digits.as_bytes() {
+        [b'0', b'x' | b'X', ..] => (16, &digits[2..], true),
+        [b'0', b'o' | b'O', ..] => (8, &digits[2..], true),
+        [b'0', b'b' | b'B', ..] => (2, &digits[2..], true),
+        [b'0', _, ..] => (8, digits, false),
+        _ => (10, digits, false),
+    };
+    if digits.starts_with(['+', '-'])
+        || (!explicit && digits.starts_with('_'))
+        || digits.ends_with('_')
+        || digits.contains("__")
+    {
+        return None;
+    }
+    let n = u64::from_str_radix(&digits.replace('_', ""), base).ok()?;
+    if text.starts_with('-') {
+        Some(Value::from(i64::try_from(-i128::from(n)).ok()?))
+    } else if text.starts_with('+') {
+        Some(Value::from(i64::try_from(n).ok()?))
+    } else {
+        Some(Value::from(n))
+    }
+}
+
+pub(super) fn health_number(text: &str) -> Option<Value> {
+    if !matches!(
+        text.as_bytes().first(),
+        Some(b'0'..=b'9' | b'+' | b'-' | b'.')
+    ) {
+        return None;
+    }
+    let text = text.replace('_', "");
+    integer(&text).or_else(|| text.parse::<f64>().ok().map(Value::from))
+}
+
 fn valid_status(text: &str) -> bool {
     let text = text.trim();
     if text == "*" {
@@ -306,6 +328,29 @@ fn valid_status(text: &str) -> bool {
     })
 }
 
+fn expected_status(text: &str) -> Value {
+    let trimmed = text.trim();
+    if let Ok(code) = trimmed.parse::<u64>() {
+        return code.into();
+    }
+    if text.bytes().all(|b| (0x20..0x7f).contains(&b)) {
+        return text.into();
+    }
+    // Keep a whitespace-only term distinct from a genuinely empty term,
+    // while removing line separators ignored by the client's range parser.
+    let mut normalized = String::new();
+    for item in trimmed.split_inclusive([',', '/']) {
+        let term = item.strip_suffix([',', '/']).unwrap_or(item);
+        normalized.push_str(if !term.is_empty() && term.trim().is_empty() {
+            " "
+        } else {
+            term.trim()
+        });
+        normalized.push_str(&item[term.len()..]);
+    }
+    Value::String(normalized)
+}
+
 fn inherit_health(group: &mut Value, base: &Value) {
     if base["type"] != group["type"] {
         return;
@@ -316,23 +361,23 @@ fn inherit_health(group: &mut Value, base: &Value) {
     } else if let Some(text) = status.as_str()
         && valid_status(text)
     {
-        group["expected-status"] = text
-            .trim()
-            .parse::<u64>()
-            .map_or_else(|_| json!(text), Value::from);
+        group["expected-status"] = expected_status(text);
     }
     let timeout = &base["timeout"];
     if let Some(n) = timeout
         .as_f64()
         .map(f64::trunc)
-        .or_else(|| timeout.as_str()?.parse::<i32>().ok().map(f64::from))
+        .or_else(|| integer(timeout.as_str()?)?.as_f64())
         && (0.0..=f64::from(i32::MAX)).contains(&n)
     {
         group["timeout"] = json!(n as i32);
     }
     let lazy = &base["lazy"];
     if group.get("lazy").is_none()
-        && let Some(flag) = lazy.as_bool().or_else(|| lazy.as_i64().map(|n| n != 0))
+        && let Some(flag) = lazy
+            .as_bool()
+            .or_else(|| lazy.as_i64().map(|n| n != 0))
+            .or_else(|| lazy.as_u64().map(|n| n != 0))
     {
         group["lazy"] = json!(flag);
     }
@@ -350,25 +395,22 @@ pub(super) fn generate(
     let mut defaults = HashMap::new();
     if !stash && let Some(items) = base.as_array() {
         for item in items.iter().filter_map(health_fields) {
-            if let Some(name) = item["name"].as_str() {
-                defaults
-                    .entry(name.to_owned())
-                    .and_modify(|v| *v = None)
-                    .or_insert(Some(item));
-            }
+            let name = match &item["name"] {
+                Value::String(name) => name.clone(),
+                value @ (Value::Number(_) | Value::Bool(_)) => value.to_string(),
+                _ => continue,
+            };
+            defaults
+                .entry(name)
+                .and_modify(|v| *v = None)
+                .or_insert(Some(item));
         }
     }
-    for line in group_lines(p) {
+    for line in &p.groups {
         let Some(group) = Group::parse(line) else {
             continue;
         };
-        if !seen.insert(group.name)
-            || (!stash
-                && !matches!(
-                    group.kind,
-                    "select" | "relay" | "load-balance" | "smart" | "url-test" | "fallback"
-                ))
-        {
+        if (!stash && group.kind == "ssid") || !seen.insert(group.name) {
             continue;
         }
         let mut entry = generate_one(p, line, &group, nodes, providers, stash)?;
@@ -378,7 +420,7 @@ pub(super) fn generate(
         groups.push(entry);
     }
     if stash {
-        return super::stash::attach(groups, base, nodes, providers);
+        return super::stash::attach(groups, base, nodes, providers, &p.groups);
     }
     if groups.is_empty() {
         return Ok(Value::Null);

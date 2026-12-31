@@ -124,9 +124,9 @@ pub fn allowed(kind: &str, mode: u8) -> bool {
     BASIC.contains(&kind) || types(mode).contains(&kind)
 }
 
-// /getruleset forwards client extensions by prefix. Rules embedded in a
-// generated configuration instead use the target's exact type catalog.
-fn exportable(kind: &str, mode: u8) -> bool {
+// /getruleset and expanded Clash rules preserve extensions of known
+// prefixes. Explicit ruleprepend/ruleappend validation remains exact.
+pub(crate) fn exportable(kind: &str, mode: u8) -> bool {
     if !matches!(mode, 1 | 2 | 6) {
         return allowed(kind, mode);
     }
@@ -269,7 +269,7 @@ pub fn get(s: &Settings, q: &Query, deadline: Instant) -> Reply {
                         content,
                         "{},{val},{group}{}",
                         if key == "IP-CIDR6" { "IP6-CIDR" } else { key },
-                        if parts.any(|v| v == "no-resolve") {
+                        if parts.next() == Some("no-resolve") && parts.next().is_none() {
                             ",no-resolve"
                         } else {
                             ""

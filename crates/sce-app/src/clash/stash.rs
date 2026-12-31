@@ -1,7 +1,6 @@
 mod proxy;
 pub(super) use proxy::proxies;
 
-use super::groups::group_lines;
 use crate::convert::Plan;
 use sce_core::{
     Node, Provider, Source,
@@ -71,12 +70,7 @@ impl<'a> RemoteSelection<'a> {
             let sel = Selector::new(rule);
             match sel.kind {
                 "" if !rule.starts_with("!!") => {}
-                "GROUPID"
-                    if !sel.value.is_empty()
-                        && sel
-                            .value
-                            .bytes()
-                            .all(|b| b.is_ascii_digit() || b"-+!,".contains(&b)) => {}
+                "GROUPID" if sel.valid_range() => {}
                 "GROUP" if !sel.value.is_empty() && pattern(sel.value).is_some() => {}
                 _ => return None,
             }
@@ -120,7 +114,7 @@ pub(super) fn supports_remote(p: &Plan, sources: &[Source]) -> bool {
     let names = stash_provider_names(sources);
     let mut selected = false;
     let mut custom = false;
-    for group in group_lines(p).filter_map(|s| Group::parse(s)) {
+    for group in p.groups.iter().filter_map(|s| Group::parse(s)) {
         custom = true;
         let Some(selection) = RemoteSelection::parse(&group) else {
             return false;
@@ -220,7 +214,7 @@ pub(super) fn validate_rule_providers(root: &Map<String, Value>) -> Result<(), S
 }
 
 pub(super) fn parse_base(base: &str) -> Result<Map<String, Value>, String> {
-    let value: Value = serde_yaml_ng::from_str(base).map_err(|_| "Invalid request: the selected Stash base template is not valid YAML.\n无效请求：所选 Stash 基础模板不是有效的 YAML。")?;
+    let value = super::base::parse(base, true).map_err(|_| "Invalid request: the selected Stash base template is not valid YAML.\n无效请求：所选 Stash 基础模板不是有效的 YAML。")?;
     let Value::Object(root) = value else {
         return Err("Invalid request: the selected Stash base template must be a YAML mapping.\n无效请求：所选 Stash 基础模板必须是 YAML 映射。".into());
     };
@@ -289,8 +283,8 @@ pub(super) fn reserved(root: &Map<String, Value>, p: &Plan) -> Result<HashSet<St
             return Err(invalid_entry("proxy-groups.name"));
         }
     }
-    for group in group_lines(p).filter_map(|s| Group::parse(s)) {
-        if !used.insert(group.name.to_owned()) {
+    for group in p.groups.iter().filter_map(|s| Group::parse(s)) {
+        if group.name.is_empty() || !used.insert(group.name.to_owned()) {
             return Err(invalid_entry("custom proxy-group name"));
         }
     }
@@ -344,6 +338,7 @@ pub(super) fn attach(
     base: Value,
     nodes: &[Node],
     providers: &[Provider],
+    definitions: &[String],
 ) -> Result<Value, String> {
     if groups.is_empty() {
         if let Value::Array(items) = base {
@@ -366,11 +361,13 @@ pub(super) fn attach(
         extend(entry, "proxies", nodes.iter().map(Node::name));
         extend(entry, "use", providers.iter().map(|pr| pr.name.as_str()));
     } else if !groups.iter().any(|g| g["name"] == "Proxy") {
-        if groups.iter().any(|g| {
-            g["proxies"]
-                .as_array()
-                .is_some_and(|a| a.iter().any(|v| v == "Proxy"))
-        }) {
+        // A regex may match a node named Proxy. Only an explicit policy
+        // reference creates this cycle; name collisions are validated later.
+        if definitions
+            .iter()
+            .filter_map(|s| Group::parse(s))
+            .any(|g| g.selectors.contains(&"[]Proxy"))
+        {
             return Err("Invalid request: adding the required Stash 'Proxy' entry group would create a proxy-group cycle.\n无效请求：补充必需的 Stash 'Proxy' 入口策略组会形成循环引用。".into());
         }
         let entry = groups

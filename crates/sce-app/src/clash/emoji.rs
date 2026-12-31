@@ -213,7 +213,7 @@ pub(super) fn append(items: &mut Vec<Value>, provider: &Provider, lines: &[Strin
         if line.starts_with("script:") {
             return None;
         }
-        let Some((expr, emoji)) = line.rsplit_once(',') else {
+        let Some((expr, emoji)) = sce_config::split_replacement(line, ',') else {
             continue;
         };
         if expr.is_empty() || emoji.is_empty() {

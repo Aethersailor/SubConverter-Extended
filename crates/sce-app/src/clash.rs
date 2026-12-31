@@ -1,3 +1,4 @@
+mod base;
 mod emoji;
 mod groups;
 mod stash;
@@ -64,8 +65,11 @@ pub(crate) fn provider_path(pr: &Provider) -> String {
 
 fn name_overrides(p: &Plan, pr: &Provider) -> Vec<Value> {
     let mut items = Vec::new();
-    let enabled =
-        p.q.yes("emoji") && p.settings.document.tribool("emojis", "enabled") == Some(true);
+    let enabled = p.q.yes("emoji")
+        && p.settings
+            .document
+            .boolean("emojis", "enabled", false)
+            .unwrap_or(false);
     if enabled {
         items.push(
             json!({"pattern":r"\A[\x{1F000}-\x{1FFFF}]+(?=[^\x{1F000}-\x{1FFFF}])","target":""}),
@@ -83,9 +87,7 @@ fn name_overrides(p: &Plan, pr: &Provider) -> Vec<Value> {
         request.split('`').collect()
     };
     for line in lines {
-        let Some((expr, target)) = line.rsplit_once('@') else {
-            continue;
-        };
+        let (expr, target) = sce_config::split_replacement(line, '@').unwrap_or((line, ""));
         if expr.is_empty() || expr.starts_with("script:") {
             continue;
         }
@@ -296,7 +298,7 @@ fn write_rules(
     }
     let external = !rules.prepend.is_empty() || !rules.append.is_empty();
     let mut trailing_line = false;
-    if !script && (rules.len() > 0 || managed || stash && p.rule_gen) {
+    if !script && (p.rule_gen || external) {
         let mut original = Vec::new();
         if !p.overwrite
             && let Some(Value::Array(items)) = root.get_mut("rules")
@@ -336,14 +338,19 @@ fn write_rules(
             original.splice(pos..pos, rules.generated.iter().cloned());
         } else {
             original.extend_from_slice(&rules.generated);
-            trailing_line = !managed && !original.is_empty();
+            trailing_line = !managed;
             // Expanded Clash output appends the complete sequence at the
             // end of the document, even if the base supplied rules first.
             if !managed {
                 root.shift_remove("rules");
             }
         }
-        root.insert("rules".into(), json!(original));
+        let rules = if trailing_line && original.is_empty() {
+            Value::Null
+        } else {
+            json!(original)
+        };
+        root.insert("rules".into(), rules);
     }
     if stash && p.rule_gen {
         stash::validate_rule_providers(root)?;
@@ -353,10 +360,11 @@ fn write_rules(
     }
     crate::rule_provider::apply(root, &rules.references, stash)?;
     if script {
-        root.insert(
-            "script".into(),
-            json!({"code":crate::rule_provider::script(rules)}),
-        );
+        let script = root.entry("script").or_insert(Value::Null);
+        if !script.is_object() {
+            *script = json!({});
+        }
+        script["code"] = json!(crate::rule_provider::script(rules));
     }
     Ok(trailing_line)
 }
@@ -378,7 +386,10 @@ pub fn export(
     } else if list || base.trim().is_empty() {
         Map::new()
     } else {
-        serde_yaml_ng::from_str(base).map_err(|_| "invalid YAML base")?
+        let Value::Object(root) = base::parse(base, false).map_err(|_| "invalid YAML base")? else {
+            return Err("invalid YAML base".into());
+        };
+        root
     };
     let had_nodes = !nodes.is_empty();
     let mut emitted;
@@ -481,7 +492,7 @@ pub fn export(
         ["proxy-providers", _, "override", "dialer-proxy"] => Style::Quoted,
         _ => Style::Default,
     });
-    if trailing_line {
+    if trailing_line && p.settings.resource_control != "force_max" {
         body.push('\n');
     }
     Ok(body)

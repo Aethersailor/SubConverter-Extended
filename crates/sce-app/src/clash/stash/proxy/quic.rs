@@ -41,8 +41,8 @@ fn seconds(mut text: &str) -> Option<i32> {
 }
 
 fn speed(text: &str) -> Option<i32> {
-    let text = text.trim();
-    let number = text.strip_suffix("Mbps").unwrap_or(text).trim();
+    let text = text.trim_matches(' ');
+    let number = text.strip_suffix("Mbps").unwrap_or(text).trim_matches(' ');
     number
         .parse()
         .ok()
@@ -154,12 +154,15 @@ pub(super) fn render(out: &mut Value, pr: &Proxy, insecure: Option<bool>) -> Opt
         _ => return None,
     }
     tls(out, pr, insecure)?;
-    if pr.kind == "tuic" && pr.alpn.is_empty() {
+    if pr.kind == "tuic" && out.get("alpn").is_none() {
         out["alpn"] = json!(["h3"]);
     }
     let ports = pr.n.s("ports");
     if !ports.is_empty() {
-        if !ports.split(',').map(str::trim).all(port_range) {
+        if !ports
+            .split_terminator(',')
+            .all(|s| port_range(s.trim_matches(' ')))
+        {
             return None;
         }
         out["ports"] = ports.into();

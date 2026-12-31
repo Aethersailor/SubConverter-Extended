@@ -34,8 +34,15 @@ fn transport(out: &mut Value, pr: &Proxy) -> Option<()> {
             }
         }
         "grpc" if matches!(mode, "" | "gun") => {
-            if !pr.path.is_empty() {
-                out["grpc-opts"]["grpc-service-name"] = pr.path.into();
+            // The generic transport path is not a gRPC service name in
+            // legacy VMess and Trojan inputs. Only certain importers set it.
+            let service = if pr.kind == "vless" {
+                pr.path
+            } else {
+                pr.meta.s("grpc-service-name")
+            };
+            if !service.is_empty() {
+                out["grpc-opts"]["grpc-service-name"] = service.into();
             }
         }
         "xhttp"
