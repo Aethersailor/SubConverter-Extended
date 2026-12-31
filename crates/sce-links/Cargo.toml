@@ -1,0 +1,11 @@
+[package]
+name = "sce-links"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+serde_yaml_ng = "0.10"
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+percent-encoding = "2"
+serde_json = { version = "1", features = ["preserve_order"] }

@@ -24,8 +24,12 @@ esac
 
 sed -i 's/^Types: deb$/Types: deb deb-src/' /etc/apt/sources.list.d/debian.sources
 apt-get update
+extra_packages=()
+if [[ "$OPENWRT_ARCH" == armv* || "$OPENWRT_ARCH" == armel ]]; then
+  extra_packages=(clang libclang-dev)
+fi
 apt-get install -y --no-install-recommends build-essential cmake ninja-build \
-  pkg-config python3 git ca-certificates curl zstd libboost-dev rapidjson-dev publicsuffix
+  pkg-config python3 git ca-certificates curl zstd publicsuffix "${extra_packages[@]}"
 
 fetch_archive() {
   local url="$1" sha="$2" dir="$3"
@@ -51,7 +55,7 @@ mkdir sources
 cd sources
 # Use the patched Debian sources for the network stack. GNU release tarballs
 # include configure and do not need gnulib or a bootstrap checkout.
-apt-get source --only-source curl mbedtls nghttp2 zlib pcre2 &
+apt-get source --only-source curl mbedtls nghttp2 zlib &
 pids+=("$!")
 fetch_archive https://ftp.gnu.org/gnu/libunistring/libunistring-1.3.tar.xz \
   f245786c831d25150f3dfb4317cda1acc5e3f79a5da4ad073ddca58886569527 unistring &
@@ -63,15 +67,6 @@ fetch_archive https://github.com/rockdaboot/libpsl/releases/download/0.21.5/libp
   1dcc9ceae8b128f3c0b3f654decd0e1e891afc6ff81098f227ef260449dae208 psl &
 pids+=("$!")
 
-checkout() {
-  git init "$1"
-  git -C "$1" fetch --depth=1 "https://github.com/$2.git" "$3"
-  git -C "$1" checkout --detach FETCH_HEAD
-}
-checkout quickjspp ftk/quickjspp "$QUICKJSPP_REF" &
-pids+=("$!")
-checkout libcron PerMalmberg/libcron "$LIBCRON_REF"
-git -C libcron submodule update --init --depth=1 libcron/externals/date
 for pid in "${pids[@]}"; do
   wait "$pid"
 done

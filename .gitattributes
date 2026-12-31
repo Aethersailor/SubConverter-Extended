@@ -1,4 +1,11 @@
 *.sh text eol=lf
+Cargo.lock text eol=lf
+Cargo.toml text eol=lf
+crates/**/*.rs text eol=lf
+crates/**/*.js text eol=lf
+crates/**/*.toml text eol=lf
+crates/sce-app/vendor/** text eol=lf
+crates/**/*.c text eol=lf
 resources/**/*.html text eol=lf
 resources/version/*.svg text eol=lf
 openwrt/apk-scripts/* text eol=lf

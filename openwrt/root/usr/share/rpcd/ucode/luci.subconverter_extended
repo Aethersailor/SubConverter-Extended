@@ -65,18 +65,30 @@ function update_in_progress() {
 	return !match(pid, /^[1-9][0-9]*$/) || !!access('/proc/' + pid);
 }
 
+// Computing idle status verifies the retained APK. Avoid hashing it on every
+// LuCI poll, without leaving the installed version on disk across downgrades.
+let idle_status = null;
+
 function updater_status() {
 	if (manual_updates()) {
 		const identity = parse_json(readfile(build_info)) || {};
 		return { ok: true, state: 'manual', current_version: identity.version || null, available: false, locked: false };
 	}
-	let result = null;
+	const trusted = trusted_runtime_dir();
+	let result = trusted ? parse_json(readfile(update_state)) : null;
+	const build = trusted && !result && !update_in_progress() ? readfile(build_info) : null;
+	if (!build || idle_status?.build != build)
+		idle_status = null;
 
-	if (trusted_runtime_dir())
-		result = parse_json(readfile(update_state));
-
-	if (!result && access(updater))
-		result = parse_json(read_command(`${updater} status 2>/dev/null`));
+	if (!result && access(updater)) {
+		if (idle_status)
+			result = { ...idle_status.status };
+		else {
+			result = parse_json(read_command(`${updater} status 2>/dev/null`));
+			if (build && result?.ok && result.state == 'idle')
+				idle_status = { build, status: { ...result } };
+		}
+	}
 
 	if (!result) {
 		return {
@@ -92,6 +104,8 @@ function updater_status() {
 		result.ok = true;
 
 	result.locked = update_in_progress();
+	if (result.rollback_available && parse_json(readfile(build_info))?.version == 'dev')
+		result.rollback_available = false;
 	if (result.rollback_available)
 		result.rollback_version = parse_json(readfile(rollback_info))?.version;
 	return result;
@@ -296,6 +310,9 @@ const methods = {
 
 			if (!access(updater))
 				return { ok: false, error_code: 'updater_missing', error: 'The SubConverter-Extended updater is unavailable' };
+
+			if (parse_json(readfile(build_info))?.version == 'dev')
+				return { ok: false, error_code: 'manual_update', error: 'Development builds must be updated manually.' };
 
 			// The command contains only a fixed absolute path and an allowlisted token.
 			// Background execution keeps the RPC request alive while its own package,

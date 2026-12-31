@@ -5,6 +5,9 @@ if [ "${PKG_UPGRADE:-}" = 1 ] && [ -z "${IPKG_INSTROOT:-}" ] && [ "${IPKG_NO_SCR
 	ipk_snapshot=/tmp/subconverter-extended/ipk-upgrade
 	ipk_state=/var/run/subconverter-extended-ipk-upgrade
 	if [ "$ipk_hook" = prerm ]; then
+		# The target may be an older version whose preinst does not know
+		# this package. Protect edits before stopping the active service.
+		/usr/libexec/subconverter-extended-update preserve-resources
 		/usr/libexec/subconverter-extended-runtime-dir
 		ipk_running=false
 		if "$ipk_service" running >/dev/null 2>&1; then

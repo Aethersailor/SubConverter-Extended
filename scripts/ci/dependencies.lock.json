@@ -1,40 +1,9 @@
 {
   "git": {
-    "inja": {
-      "ref": "HEAD",
-      "repository": "https://github.com/pantor/inja.git",
-      "revision": "381a5accaa58bac0633873097674d924142a726c"
-    },
-    "jpcre2": {
-      "ref": "HEAD",
-      "repository": "https://github.com/jpcre2/jpcre2.git",
-      "revision": "867af2d36413cf5f69c2e224f4f96f56f876d889"
-    },
-    "libcron": {
-      "ref": "HEAD",
-      "repository": "https://github.com/PerMalmberg/libcron.git",
-      "revision": "ee34810b11bd23c8be637345532f91059b68b2d7"
-    },
     "mihomo": {
       "ref": "refs/heads/Alpha",
       "repository": "https://github.com/MetaCubeX/mihomo.git",
       "revision": "1014944feda7d78a1fb37bac6ace5e79a443cfb2"
-    },
-    "nlohmann_json": {
-      "ref": "latest-semver-tag",
-      "repository": "https://github.com/nlohmann/json.git",
-      "revision": "55f93686c01528224f448c19128836e7df245f72",
-      "selected_ref": "refs/tags/v3.12.0"
-    },
-    "quickjspp": {
-      "ref": "HEAD",
-      "repository": "https://github.com/ftk/quickjspp.git",
-      "revision": "01cdd3047ced48265b127790848a0ca88204f2c7"
-    },
-    "toml11": {
-      "ref": "HEAD",
-      "repository": "https://github.com/ToruNiina/toml11.git",
-      "revision": "b32a2fff0d27e1f7522f26a125101500ddb47156"
     }
   },
   "images": {
@@ -42,21 +11,13 @@
       "pinned": "mirror.gcr.io/library/alpine@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e",
       "source": "mirror.gcr.io/library/alpine:latest"
     },
-    "debian_builder": {
-      "pinned": "mirror.gcr.io/library/debian@sha256:db311a288aef4e4e0a3c2c1de9a948150774c7a16ac449fc117c899faff8902c",
-      "source": "mirror.gcr.io/library/debian:latest"
-    },
-    "debian_trixie": {
-      "pinned": "mirror.gcr.io/library/debian@sha256:db311a288aef4e4e0a3c2c1de9a948150774c7a16ac449fc117c899faff8902c",
-      "source": "mirror.gcr.io/library/debian:trixie"
-    },
-    "debian_trixie_slim": {
-      "pinned": "mirror.gcr.io/library/debian@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979",
-      "source": "mirror.gcr.io/library/debian:trixie-slim"
-    },
     "golang": {
       "pinned": "mirror.gcr.io/library/golang@sha256:3e9fdd830830e9c6005d172aefd8a14aa1fd193c9975c6cb244b7810173f6d1a",
       "source": "mirror.gcr.io/library/golang:latest"
+    },
+    "rust": {
+      "pinned": "mirror.gcr.io/library/rust@sha256:80ef3a39857119e38e07dec5b547e64e0834a0454a94786fd3b4addf82d18f97",
+      "source": "mirror.gcr.io/library/rust:1-slim-trixie"
     }
   },
   "schema": 1

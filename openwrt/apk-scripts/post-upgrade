@@ -80,6 +80,10 @@ if [ -z "$root" ]; then
 		false:true:true|false:true:false|false:false:true|false:false:false) ;;
 		*) exit 1 ;;
 	esac
+	# A package-manager upgrade changes the installed build behind the
+	# updater. Discard only its cached status before restarting services.
+	/usr/libexec/subconverter-extended-runtime-dir
+	rm -f /tmp/subconverter-extended/update-state.json
 fi
 
 result=0

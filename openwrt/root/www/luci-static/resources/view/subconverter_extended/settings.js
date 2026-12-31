@@ -135,7 +135,7 @@ function addAdvanced(s, data, redacted) {
 	let o = s.taboption('advanced', ServiceList, 'resource_control', _('Resource control'));
 	o.value('compat', _('Compatibility'));
 	o.value('adaptive', _('Adaptive'));
-	o.value('force_max', _('Hardware-aware maximum'));
+	o.value('force_max', _('Dedicated server (no application quotas)'));
 
 	o = s.taboption('advanced', form.Value, 'request_deadline_ms', _('Request deadline (seconds)'),
 		_('Enter 0.1 to 300 seconds, with up to three decimal places.'));

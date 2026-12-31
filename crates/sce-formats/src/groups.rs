@@ -1,0 +1,532 @@
+use crate::{
+    fields::{is_url, or},
+    ini::{Entries, Ini},
+};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use sce_core::{
+    Node, Provider, Source, Target,
+    group::{Group, Selector, pattern},
+};
+use std::collections::HashSet;
+
+/// Decide before downloading a source whether every selector can be
+/// represented natively. The caller applies request and preference overrides.
+pub fn supports_remote(target: Target, sources: &[Source], groups: &[String]) -> bool {
+    let loon = target.name == "loon";
+    let quanx = target.name == "quanx";
+    let surf = target.name == "surfboard";
+    if !loon && !quanx && !surf && (target.name != "surge" || target.surge_version < 3) {
+        return false;
+    }
+    let mut remotes = Vec::new();
+    let mut next = 0;
+    let mut used = HashSet::new();
+    for (i, source) in sources.iter().enumerate() {
+        if source.link.starts_with("!!import:") || ((loon || surf) && source.interval.is_some()) {
+            return false;
+        }
+        if !source.native_remote() {
+            continue;
+        }
+        if source
+            .link
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace())
+        {
+            return false;
+        }
+        let name = if loon && source.provider.trim().is_empty() {
+            next += 1;
+            format!("SubConverter_Remote_{next}")
+        } else {
+            source.provider_name().replace([',', '='], "_")
+        };
+        remotes.push((i as i32, source, alias(&mut used, &name)));
+    }
+    if remotes.is_empty() || !loon && !quanx && remotes.len() != 1 {
+        return false;
+    }
+    let mut referenced = quanx;
+    for g in groups.iter().filter_map(|s| Group::parse(s)) {
+        let unsupported = matches!(g.kind, "smart" | "ssid" | "relay");
+        if quanx && unsupported {
+            continue;
+        }
+        let mut dynamic = 0;
+        for rule in g.selectors.iter().filter(|s| regex_rule(s)) {
+            dynamic += 1;
+            if !loon && dynamic > 1 || rule.starts_with("script:") {
+                return false;
+            }
+            let s = Selector::new(rule);
+            if !matches!(s.kind, "" | "GROUP" | "GROUPID")
+                || s.kind == "GROUP" && pattern(s.value).is_none()
+                || s.filter.contains(if quanx { ',' } else { '"' })
+                || s.filter.chars().any(char::is_control)
+                || pattern(s.filter).is_none()
+            {
+                return false;
+            }
+            if remotes
+                .iter()
+                .any(|(i, r, _)| (s.kind != "GROUP" || !r.tag.is_empty()) && s.source(*i, &r.tag))
+            {
+                referenced = true;
+            }
+        }
+        let named = selected(&g).next().is_some();
+        if !loon && named && dynamic > 0 || unsupported && (dynamic > 0 || named) {
+            return false;
+        }
+        if selected(&g).any(|p| {
+            remotes.iter().any(|(_, r, alias)| {
+                (!r.provider.is_empty() && p == r.provider) || loon && p == alias
+            })
+        }) {
+            referenced = true;
+        }
+    }
+    referenced
+}
+
+struct Remote<'a> {
+    provider: &'a Provider,
+    alias: String,
+}
+pub(crate) struct Remotes<'a> {
+    resources: Vec<Remote<'a>>,
+    used: HashSet<String>,
+}
+
+fn alias(used: &mut HashSet<String>, name: &str) -> String {
+    let mut candidate = name[..name.floor_char_boundary(64)].to_owned();
+    let mut i = 1;
+    while !used.insert(candidate.clone()) {
+        let suffix = format!("_{i}");
+        candidate = format!(
+            "{}{suffix}",
+            &name[..name.floor_char_boundary(64 - suffix.len())]
+        );
+        i += 1;
+    }
+    candidate
+}
+fn escape_regex(value: &str) -> String {
+    let mut result = String::new();
+    for c in value.chars() {
+        if r"\.^$|()[]{}*+?".contains(c) {
+            result.push('\\')
+        }
+        result.push(c);
+    }
+    result
+}
+fn regex_rule(rule: &str) -> bool {
+    !rule.starts_with("[]")
+        && !rule.starts_with("!!PROVIDER=")
+        && !matches!(rule, "DIRECT" | "REJECT")
+        && !is_url(rule)
+}
+fn selected<'a>(group: &'a Group<'a>) -> impl Iterator<Item = &'a str> {
+    group
+        .selectors
+        .iter()
+        .filter_map(|s| s.strip_prefix("!!PROVIDER="))
+        .flat_map(|s| s.split(','))
+}
+
+impl Remote<'_> {
+    fn named(&self, name: &str) -> bool {
+        self.alias == name || self.provider.source.provider == name || self.provider.name == name
+    }
+    fn matches(&self, filter: &Selector) -> bool {
+        matches!(filter.kind, "" | "GROUP" | "GROUPID")
+            && (filter.kind != "GROUP" || !self.provider.source.tag.is_empty())
+            && filter.source(self.provider.group, &self.provider.source.tag)
+    }
+}
+impl<'a> Remotes<'a> {
+    pub fn new(
+        ini: &mut Ini,
+        target: &str,
+        providers: &'a [Provider],
+        nodes: &[Node],
+        groups: &[Group],
+    ) -> Self {
+        let mut used = HashSet::new();
+        if target == "loon" {
+            for section in ["Remote Proxy", "Remote Filter", "Proxy", "Proxy Group"] {
+                used.extend(ini.items(section).iter().map(|(key, _)| key.clone()));
+            }
+            used.extend(nodes.iter().map(|n| n.name().into()));
+            used.extend(groups.iter().map(|g| g.name.into()));
+        } else if target == "quanx" {
+            for line in ini
+                .lines("server_remote")
+                .filter(|line| !line.starts_with([';', '#']) && !line.starts_with("//"))
+            {
+                for (k, v) in line.split(',').filter_map(|part| part.split_once('=')) {
+                    if k.trim().eq_ignore_ascii_case("tag") {
+                        used.insert(v.trim().to_owned());
+                    }
+                }
+            }
+        }
+        let mut next = 0;
+        let mut resources = Vec::new();
+        for provider in providers {
+            let source = &provider.source;
+            if !source.is_http()
+                || source
+                    .link
+                    .chars()
+                    .any(|c| c.is_control() || c.is_whitespace())
+            {
+                continue;
+            }
+            let name = if target == "loon" && source.provider.trim().is_empty() {
+                next += 1;
+                format!("SubConverter_Remote_{next}")
+            } else {
+                provider.name.replace([',', '='], "_")
+            };
+            if name.chars().any(char::is_control) {
+                continue;
+            }
+            let alias = alias(&mut used, &name);
+            let url = source.link.replace(',', "%2C");
+            if target == "loon" {
+                ini.set("Remote Proxy", &alias, url);
+            } else if target == "quanx" {
+                let mut line = format!("{url}, tag={alias}");
+                if let Some(n) = source.interval {
+                    line += &format!(", update-interval={}", if n == 0 { -1 } else { n as i64 })
+                }
+                line += ", enabled=true";
+                ini.line("server_remote", line);
+            }
+            resources.push(Remote { provider, alias });
+        }
+        Self { resources, used }
+    }
+
+    fn selection<'b>(&self, g: &'b Group, surge: bool) -> (Vec<&Remote<'a>>, &'b str) {
+        let mut found: Vec<_> = self.resources.iter().collect();
+        if found.is_empty() {
+            return (found, "");
+        }
+        let mut pattern = "";
+        if selected(g).next().is_some() {
+            found.retain(|r| selected(g).any(|name| r.named(name)));
+            pattern = ".*";
+            if surge {
+                return (found, pattern);
+            }
+        }
+        if let Some(rule) = g.selectors.iter().find(|s| regex_rule(s))
+            && !rule.starts_with("script:")
+        {
+            let selector = Selector::new(rule);
+            found.retain(|r| r.matches(&selector));
+            pattern = or(selector.filter, ".*");
+        }
+        if pattern.is_empty()
+            || pattern.chars().any(char::is_control)
+            || pattern.contains(if surge { '"' } else { ',' })
+        {
+            found.clear()
+        }
+        (found, pattern)
+    }
+
+    fn loon_members(&mut self, g: &Group, idx: usize, ini: &mut Ini, names: &mut Vec<String>) {
+        let mut add = |name: &str| {
+            if !names.iter().any(|n| n == name) {
+                names.push(name.into());
+            }
+        };
+        for name in selected(g) {
+            for res in &self.resources {
+                if res.named(name) {
+                    add(&res.alias)
+                }
+            }
+        }
+        let mut index = 0;
+        for rule in g
+            .selectors
+            .iter()
+            .filter(|s| regex_rule(s) && !s.starts_with("script:"))
+        {
+            let selector = Selector::new(rule);
+            let found: Vec<_> = self
+                .resources
+                .iter()
+                .filter(|r| r.matches(&selector))
+                .map(|r| r.alias.as_str())
+                .collect();
+            if found.is_empty() || selector.filter.contains('"') {
+                continue;
+            }
+            if matches!(selector.filter, "" | ".*") {
+                for name in found {
+                    add(name)
+                }
+            } else {
+                index += 1;
+                let name = alias(
+                    &mut self.used,
+                    &format!("SubConverter_Filter_{idx}_{index}"),
+                );
+                ini.set(
+                    "Remote Filter",
+                    &name,
+                    format!(
+                        "NameRegex,{},FilterKey=\"{}\"",
+                        found.join(","),
+                        selector.filter
+                    ),
+                );
+                add(&name);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn group(
+        &mut self,
+        ini: &mut Ini,
+        section: &str,
+        target: Target,
+        g: &Group,
+        index: usize,
+        nodes: &[Node],
+        old: &Entries,
+    ) {
+        let name = g.name;
+        let kind = g.kind;
+        let surf = target.name == "surfboard";
+        if kind == "ssid" {
+            ssid(ini, section, g, target.name);
+            return;
+        }
+        if kind == "smart" && !matches!(target.name, "surge" | "surfboard") {
+            return;
+        }
+        let interval = g.times.first().copied().unwrap_or_default();
+        let timeout = g.times.get(1).copied().unwrap_or_default();
+        let tolerance = g.times.get(2).copied().unwrap_or_default();
+        let mut url = g.url.unwrap_or_default();
+        let mut names = if target.name == "mellow" {
+            let local = Group {
+                name,
+                kind,
+                selectors: g
+                    .selectors
+                    .iter()
+                    .copied()
+                    .filter(|s| !s.starts_with("[]"))
+                    .collect(),
+                url: g.url,
+                times: vec![],
+            };
+            local.members(nodes)
+        } else {
+            g.members(nodes)
+        };
+        let icon = || {
+            old.iter()
+                .find(|(k, v)| {
+                    if target.name == "quanx" {
+                        v.split(',').next().is_some_and(|s| s.trim() == name)
+                    } else {
+                        k.trim() == name
+                    }
+                })
+                .and_then(|(_, v)| v.rsplit_once(','))
+                .map(|(_, v)| v.trim())
+                .filter(|v| v.starts_with("img-url"))
+        };
+        match target.name {
+            "mellow" => {
+                if names.is_empty() {
+                    names.extend(nodes.iter().map(|n| n.name().to_owned()))
+                }
+                if names.is_empty() {
+                    names.push("DIRECT".into())
+                }
+                ini.line(
+                    section,
+                    format!(
+                        "{name}, {}, latency, interval=300, timeout=6",
+                        names.join(":")
+                    ),
+                );
+            }
+            "quan" => {
+                if names.is_empty() {
+                    names.push("direct".into())
+                }
+                let mode = match kind {
+                    "url-test" if names.len() > 1 => "auto".into(),
+                    "load-balance" if names.len() > 1 => "balance, round-robin".into(),
+                    _ => format!("static, {}", names[0]),
+                };
+                ini.line(
+                    section,
+                    STANDARD.encode(format!("{name} : {mode}\n{}\n", names.join("\n"))),
+                );
+            }
+            "quanx" => {
+                let (found, pattern) = self.selection(g, false);
+                let tags: Vec<_> = found.iter().map(|r| escape_regex(&r.alias)).collect();
+                if !tags.is_empty() {
+                    let expression = if tags.len() == 1 {
+                        format!("^{}$", tags[0])
+                    } else {
+                        format!("^(?:{})$", tags.join("|"))
+                    };
+                    names.push(format!("resource-tag-regex={expression}"));
+                    names.push(format!("server-tag-regex={pattern}"));
+                }
+                if names.is_empty() {
+                    names.push("direct".into())
+                }
+                let mode = if names.len() < 2 {
+                    "static"
+                } else {
+                    match kind {
+                        "url-test" => "url-latency-benchmark",
+                        "fallback" => "available",
+                        "load-balance" => "round-robin",
+                        _ => "static",
+                    }
+                };
+                if let Some(img) = icon() {
+                    names.push(img.into())
+                }
+                let mut line = format!("{mode}={name}, {}", names.join(", "));
+                if kind != "select" {
+                    line += &format!(", check-interval={interval}");
+                    if tolerance > 0 {
+                        line += &format!(", tolerance={tolerance}")
+                    }
+                }
+                ini.line(section, line)
+            }
+            "loon" => {
+                self.loon_members(g, index, ini, &mut names);
+                if names.is_empty() {
+                    names.push("DIRECT".into())
+                }
+                if let Some(img) = icon() {
+                    names.push(img.into())
+                }
+                let mut line = format!("{name} = {kind},{}", names.join(","));
+                if kind != "select" {
+                    line += &format!(",url={url},interval={interval}");
+                    if kind == "load-balance" {
+                        line += ",algorithm=pcc"
+                    }
+                    if kind == "url-test" && tolerance > 0 {
+                        line += &format!(",tolerance={tolerance}")
+                    }
+                    if kind == "fallback" || kind == "load-balance" && timeout > 0 {
+                        line += &format!(",max-timeout={timeout}")
+                    }
+                }
+                ini.line(section, line);
+            }
+            _ => {
+                let (found, pattern) = self.selection(g, true);
+                let resource = if self.resources.len() == 1 {
+                    found.first()
+                } else {
+                    None
+                };
+                if resource.is_none() {
+                    if names.is_empty() {
+                        names.push("DIRECT".into())
+                    }
+                    if names.len() == 1 {
+                        let single = names[0].to_ascii_lowercase();
+                        if matches!(single.as_str(), "direct" | "reject" | "reject-tinygif") {
+                            ini.line("Proxy", format!("{name} = {single}"));
+                            return;
+                        }
+                    }
+                }
+                let mut line = format!("{name} = {kind}");
+                if !names.is_empty() {
+                    line.push(',');
+                    line += &names.join(",");
+                }
+                if let Some(r) = resource {
+                    let src = &r.provider.source;
+                    line += &format!(",policy-path={}", src.link.replace(',', "%2C"));
+                    if !surf && let Some(n) = src.interval {
+                        line += &format!(",update-interval={n}")
+                    }
+                    let pat = if surf && pattern != ".*" {
+                        format!(".*(?:{pattern}).*")
+                    } else {
+                        pattern.into()
+                    };
+                    line += &format!(",policy-regex-filter=\"{pat}\"");
+                }
+                if matches!(kind, "url-test" | "fallback") || (!surf && kind == "load-balance") {
+                    if surf && !url.is_empty() && !url.to_ascii_lowercase().starts_with("http://") {
+                        url = "http://www.gstatic.com/generate_204";
+                    }
+                    if !surf || !url.is_empty() {
+                        line += &format!(",url={url}")
+                    }
+                    line += &format!(",interval={interval}");
+                    if tolerance > 0 && (!surf || kind == "url-test") {
+                        line += &format!(",tolerance={tolerance}")
+                    }
+                    if timeout > 0 {
+                        line += &format!(",timeout={timeout}")
+                    }
+                }
+                ini.line(section, line);
+            }
+        }
+    }
+}
+
+fn ssid(ini: &mut Ini, section: &str, g: &Group, target: &str) {
+    let Some((first, rest)) = g.selectors.split_first() else {
+        return;
+    };
+    let name = g.name;
+    match target {
+        "quanx" => ini.line(
+            section,
+            format!("ssid={name}, {}", g.selectors.join(", ").replace('=', ":")),
+        ),
+        "quan" => {
+            let mut line = format!("{name} : wifi = {first}");
+            let mut body = Vec::new();
+            for field in rest.iter().flat_map(|s| s.split(',')) {
+                if let Some((key, val)) = field.split_once('=')
+                    && key.trim() == "celluar"
+                {
+                    line += &format!(", celluar = {}", val.trim())
+                } else {
+                    body.push(field)
+                }
+            }
+            ini.line(
+                section,
+                STANDARD.encode(format!("{line}\n{}\n", body.join("\n"))),
+            );
+        }
+        "mellow" => {}
+        "loon" if rest.is_empty() => {}
+        _ => ini.line(
+            section,
+            format!("{name} = ssid,default={first},{}", rest.join(",")),
+        ),
+    }
+}

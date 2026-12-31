@@ -1,0 +1,14 @@
+[workspace]
+members = ["crates/*"]
+exclude = ["crates/sce-app/vendor/http", "crates/sce-app/vendor/hyper"]
+resolver = "3"
+
+# Both libraries must accept the same request-target length. See
+# crates/sce-app/vendor/README.md for upstream versions and checksums.
+[patch.crates-io]
+http = { path = "crates/sce-app/vendor/http" }
+hyper = { path = "crates/sce-app/vendor/hyper" }
+
+[profile.release]
+strip = "debuginfo"
+lto = "thin"

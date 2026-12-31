@@ -35,12 +35,20 @@ Set-Content -LiteralPath (Join-Path $StateRoot "recover.ps1") -Value $RecoverySc
 
 $PreviousRoot = $env:SUBCONVERTER_PORTABLE_ROOT
 $PreviousLocation = Get-Location
+$PreviousDirectory = [Environment]::CurrentDirectory
 try {
   $env:SUBCONVERTER_PORTABLE_ROOT = $Root
-  Set-Location -LiteralPath (Split-Path -Parent $Root)
+  $Parent = Split-Path -Parent $Root
+  Set-Location -LiteralPath $Parent
+  if ($env:SUBCONVERTER_UPDATE_VALIDATION -ne "1") {
+    [Environment]::CurrentDirectory = $Parent
+  }
   & $Worker @args
   $Result = $LASTEXITCODE
 } finally {
+  if ([IO.Directory]::Exists($PreviousDirectory)) {
+    [Environment]::CurrentDirectory = $PreviousDirectory
+  }
   if (Test-Path -LiteralPath $PreviousLocation.Path) {
     Set-Location -LiteralPath $PreviousLocation.Path
   }

@@ -14,6 +14,11 @@ if [ "$CONFIG_DIR" = "__ROOT_BASE__" ]; then
 fi
 
 if [ "$CONFIG_MODE" = "portable" ]; then
+  # The legacy installer probes the staging tree and then the exchanged
+  # root. Neither probe should discover or initialize a user preference.
+  case "${SUBCONVERTER_UPDATE_VALIDATION:-0}:${SUBCONVERTER_RUNTIME_STATE_FILE:-}" in
+    1:*/validation-runtime-*.json) exec "$ROOT/subconverter" "$@" ;;
+  esac
   UPDATE_STATE_DIR="${ROOT}.update"
   umask 077
   mkdir -p "$UPDATE_STATE_DIR"
@@ -25,7 +30,7 @@ if [ "$CONFIG_MODE" = "portable" ]; then
   if [ "${SUBCONVERTER_UPDATE_VALIDATION:-0}" != "1" ] && \
      [ -x "$ROOT/subconverter-update" ]; then
     recover_update() {
-      if "$ROOT/subconverter-update" recover; then
+      if "$ROOT/update.sh" recover; then
         return 0
       else
         recovery_result=$?
@@ -40,7 +45,7 @@ if [ "$CONFIG_MODE" = "portable" ]; then
     recover_update "$@"
 
     if [ "${SUBCONVERTER_SKIP_AUTO_UPDATE:-0}" != "1" ]; then
-      if "$ROOT/subconverter-update" auto; then
+      if "$ROOT/update.sh" auto; then
         automatic_result=0
       else
         automatic_result=$?
@@ -187,6 +192,29 @@ if [ "$CONFIG_MODE" = "openwrt" ]; then
   exec "$ROOT/subconverter" -f "$CONF"
 fi
 
+# Resolve user preferences against the stable installation root first. Only
+# the executable, loader and libraries belong to the selected program.
+CONF="$(resolve_portable_config)"
+if [ -f "$UPDATE_STATE_DIR/active.json" ]; then
+  program="$("$ROOT/update.sh" program-path)"
+  case "$program" in
+    /*) [ -x "$program/subconverter" ] || exit 1 ;;
+    *) echo "Invalid portable program directory." >&2; exit 1 ;;
+  esac
+elif [ -x "$ROOT/SCE-RUNTIME/subconverter" ]; then
+  program="$ROOT/SCE-RUNTIME"
+else
+  program="$ROOT"
+fi
+cd "$ROOT"
+export SUBCONVERTER_PORTABLE_RUNTIME=1
+export SUBCONVERTER_PORTABLE_ROOT="$ROOT"
+export SUBCONVERTER_PROGRAM_DIR="$program"
+service="$program/subconverter"
+if [ "$program" = "$ROOT" ] && [ -x "$ROOT/sce-origin" ]; then
+  service="$ROOT/sce-origin"
+fi
+ROOT="$program"
 if [ -x "$ROOT/lib64/ld-linux-x86-64.so.2" ]; then
   LOADER="$ROOT/lib64/ld-linux-x86-64.so.2"
   LIB_PATH="$ROOT/lib/x86_64-linux-gnu:$ROOT/usr/lib/x86_64-linux-gnu:$ROOT/lib64:$ROOT/lib:$ROOT/usr/lib"
@@ -219,5 +247,4 @@ else
   exit 1
 fi
 
-CONF="$(resolve_portable_config)"
-exec "$LOADER" --library-path "$LIB_PATH" "$ROOT/subconverter" -f "$CONF"
+exec "$LOADER" --library-path "$LIB_PATH" "$service" -f "$CONF"
