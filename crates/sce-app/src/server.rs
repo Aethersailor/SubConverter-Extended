@@ -23,6 +23,9 @@ use std::{
 };
 use tokio::{net::TcpListener, sync::watch, task::JoinSet, time::timeout};
 
+// The v1 limit covers the request line, all fields, and the final CRLF.
+// The HTTP/1 parser also checks the actual head size after a read completes.
+const MAX_REQUEST_HEAD: usize = hyper::http::uri::MAX_LEN;
 static SERIAL: AtomicUsize = AtomicUsize::new(0);
 #[derive(Clone)]
 pub struct Reply {
@@ -522,7 +525,8 @@ pub async fn serve(
                         request(app.clone(),addr.ip(),req,trace())
                     });
                     let conn=http1::Builder::new().title_case_headers(true).timer(TokioTimer::new()).header_read_timeout(limit)
-                        .max_buf_size(819200).serve_connection(TokioIo::new(stream),service);
+                        .max_buf_size(MAX_REQUEST_HEAD)
+                        .serve_connection(TokioIo::new(stream),service);
                     tokio::pin!(conn);
                     loop {
                         let deadline=*expires.borrow_and_update();

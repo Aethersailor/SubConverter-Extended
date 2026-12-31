@@ -11,10 +11,12 @@ use crate::byte_str::ByteStr;
 #[derive(Clone)]
 pub struct PathAndQuery {
     pub(super) data: ByteStr,
-    pub(super) query: u16,
+    pub(super) query: u32,
 }
 
-const NONE: u16 = u16::MAX;
+// Both offsets must cover the entire URI, even when '?' or '#' occurs late.
+const NONE: u32 = u32::MAX;
+const _: () = assert!(MAX_LEN < NONE as usize);
 
 impl PathAndQuery {
     // Not public while `bytes` is unstable.
@@ -403,8 +405,8 @@ impl PartialOrd<PathAndQuery> for String {
 // =====
 
 struct Scanned {
-    query: u16,
-    fragment: Option<u16>,
+    query: u32,
+    fragment: Option<u32>,
     is_maybe_not_utf8: bool,
 }
 
@@ -496,12 +498,12 @@ const fn scan_path_and_query(bytes: &[u8]) -> Result<Scanned, ErrorKind> {
             CLASS_VALID => {}
             CLASS_QUERY => {
                 debug_assert!(query == NONE);
-                query = i as u16;
+                query = i as u32;
                 i += 1;
                 break;
             }
             CLASS_FRAGMENT => {
-                fragment = Some(i as u16);
+                fragment = Some(i as u32);
                 break;
             }
             CLASS_HIGH => {
@@ -521,7 +523,7 @@ const fn scan_path_and_query(bytes: &[u8]) -> Result<Scanned, ErrorKind> {
                     is_maybe_not_utf8 = true;
                 }
                 CLASS_FRAGMENT => {
-                    fragment = Some(i as u16);
+                    fragment = Some(i as u32);
                     break;
                 }
                 _ => return Err(ErrorKind::InvalidUriChar),

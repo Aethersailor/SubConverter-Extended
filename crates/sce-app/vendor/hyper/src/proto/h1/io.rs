@@ -211,6 +211,12 @@ where
                 let max = self.read_buf_strategy.max();
                 if curr_len >= max {
                     debug!("max_buf_size ({}) reached, closing", max);
+                    // A split request that fills the v1 budget before the
+                    // final CRLF must fail just like a complete oversized head.
+                    #[cfg(feature = "server")]
+                    if S::is_server() && curr_len >= http::uri::MAX_LEN {
+                        return Poll::Ready(Err(crate::error::Parse::UriTooLong.into()));
+                    }
                     return Poll::Ready(Err(crate::Error::new_too_large()));
                 }
                 if curr_len > 0 {

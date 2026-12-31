@@ -21,6 +21,11 @@ The development refresh updates Go modules and image pins. Review Cargo
 dependency updates separately and commit the resulting lockfile with the
 affected workspace manifests.
 
+Keep the [local HTTP libraries](crates/sce-app/vendor/README.md) in the
+build context. Their version pins preserve the v1 HTTP/1 request head limit
+of 819,200 bytes, including the request line and all header fields. Reverse
+proxies and clients may impose smaller limits.
+
 ## Local service
 
 For local development, use a disposable directory. The following Linux example

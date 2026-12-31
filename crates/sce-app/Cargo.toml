@@ -26,7 +26,7 @@ sce-config = {path="../sce-config"}
 base64 = "0.22"
 serde_json = { version = "1", features = ["preserve_order"] }
 tokio = { version = "1", features = ["rt-multi-thread","macros","net","time","signal","sync","fs"] }
-hyper = { version="1", features=["http1","server"] }
+hyper = { version="=1.13.1", features=["http1","server"] }
 hyper-util = { version="0.1", features=["tokio"] }
 http-body-util = "0.1"
 url = "2"

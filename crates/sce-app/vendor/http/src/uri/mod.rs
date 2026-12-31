@@ -139,8 +139,8 @@ enum ErrorKind {
     SchemeTooLong,
 }
 
-// u16::MAX is reserved for None
-const MAX_LEN: usize = (u16::MAX - 1) as usize;
+/// SCE allows the legacy 800 KiB HTTP/1 request head, including its target.
+pub const MAX_LEN: usize = 800 * 1024;
 
 // URI_CHARS is a table of valid characters in a URI. An entry in the table is
 // 0 for invalid characters. For valid characters the entry is itself (i.e.

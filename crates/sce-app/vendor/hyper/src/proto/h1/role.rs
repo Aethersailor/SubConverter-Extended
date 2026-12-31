@@ -31,7 +31,7 @@ use crate::proto::{BodyLength, MessageHead, RequestLine};
 pub(crate) const DEFAULT_MAX_HEADERS: usize = 100;
 const AVERAGE_HEADER_SIZE: usize = 30; // totally scientific
 #[cfg(feature = "server")]
-const MAX_URI_LEN: usize = (u16::MAX - 1) as usize;
+const MAX_REQUEST_HEAD: usize = http::uri::MAX_LEN;
 
 macro_rules! header_name {
     ($bytes:expr) => {{
@@ -187,7 +187,9 @@ impl Http1Transaction for Server {
                     }
                     len = parsed_len;
                     let uri = req.path.expect("httparse completed");
-                    if uri.len() > MAX_URI_LEN {
+                    // The v1 budget is shared by the request line and fields.
+                    // Count this head only, excluding any pipelined data.
+                    if parsed_len > MAX_REQUEST_HEAD {
                         return Err(Parse::UriTooLong);
                     }
                     method =
@@ -497,7 +499,8 @@ impl Http1Transaction for Server {
                 StatusCode::BAD_REQUEST
             }
             Kind::Parse(Parse::TooLarge) => StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE,
-            Kind::Parse(Parse::UriTooLong) => StatusCode::URI_TOO_LONG,
+            // Match the v1 response when the request head exceeds its budget.
+            Kind::Parse(Parse::UriTooLong) => StatusCode::BAD_REQUEST,
             _ => return None,
         };
 

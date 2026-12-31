@@ -135,7 +135,7 @@ version = "0.4.16"
 optional = true
 
 [dependencies.http]
-version = "1"
+version = "=1.6.0"
 
 [dependencies.http-body]
 version = "1"
