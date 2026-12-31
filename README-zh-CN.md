@@ -179,7 +179,7 @@ subconverter 的节点解析器需要人工跟进协议、传输方式和参数�
 | 运行可靠性 | 增加请求合并、响应微缓存、有界规则任务、连接复用、优雅停机、敏感日志脱敏和可配置资源限制。 |
 
 > [!TIP]
-> 路由器等低配置设备建议用 `compat`。它一次执行一个转换计算，等待下载时可处理其他请求。需要根据负载调整并行度时选 `adaptive`。独占服务器上的公共服务可用 `force_max`，按可用 CPU 并行调度转换，慢下载会让出计算位置。此模式忽略普通模式的连接和线程数配置，在 Linux 上尝试将本进程的文件描述符软限制提高到硬限制。实际容量取决于主机资源、订阅规模和上游响应时间。在 `force_max` 下，无请求体的 `/sub` GET 和 HEAD 请求可单独排队最多 300 秒，余下处理时间受 `request_deadline_ms` 限制。客户端和反向代理的超时设置需要考虑两段时间。其他请求的时限包含排队。
+> SubConverter-Extended 针对高并发负载，提供有界准入、协作式异步转换、请求合并、连接复用、响应微缓存和执行资源隔离等优化。高并发部署还可启用 `force_max` 模式，在程序探测到的资源边界内尽量提高吞吐；该模式也可能显著提高 CPU、内存、线程和连接占用。个人私有部署通常不建议开启。用途、配置方法、运行效果和部署要求见 Wiki 的 [`force_max` 性能模式](https://github.com/Aethersailor/SubConverter-Extended/wiki/Force-Max-Mode)。
 
 完整差异、限制和兼容语义见[上游关系与支持边界](https://github.com/Aethersailor/SubConverter-Extended/wiki/Support-and-License)。
 
@@ -213,8 +213,6 @@ proxy_direct:false,https://example.com/sub
 <a id="快速开始"></a>
 
 ## 🚀 快速开始
-
-`rust` 开发分支使用 Cargo 构建服务和便携更新器，继续使用 Mihomo Go 模块。[源码构建说明](BUILDING.md)包含工具链要求、本地示例和打包方法。下方正式版入口仍按原发布周期更新。
 
 先按下方 Docker 示例启动服务，或参考[原生部署](https://github.com/Aethersailor/SubConverter-Extended/wiki/Native-Deployment)。在自己的实例上打开 `/version` 确认版本，再按[快速开始](https://github.com/Aethersailor/SubConverter-Extended/wiki/Getting-Started)生成第一份配置。
 

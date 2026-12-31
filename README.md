@@ -179,7 +179,7 @@ The `proxy-providers` path reduces access problems that arise when the conversio
 | Runtime reliability | Adds request coalescing, response microcaching, bounded rule processing tasks, connection reuse, graceful shutdown, redaction of sensitive log fields, and configurable resource limits. |
 
 > [!TIP]
-> Choose `compat` for small devices. It runs one conversion at a time and can start another while waiting for downloads. Choose `adaptive` to adjust parallelism with load. On dedicated public servers, `force_max` schedules conversions across available CPUs and lets slow downloads yield their slots. It ignores the ordinary connection and thread settings and tries to raise the process file descriptor soft limit to the hard limit on Linux. Capacity depends on hardware, subscription size and upstream latency. In `force_max`, bodyless GET and HEAD requests to `/sub` can queue for up to 300 seconds separately from `request_deadline_ms`. Account for both intervals when setting client and proxy timeouts. Other requests include queue time in their deadline.
+> SubConverter-Extended handles high concurrency with bounded admission, cooperative asynchronous conversion, request coalescing, connection reuse, response microcaching, and execution resource isolation. For high-traffic deployments, you can also enable `force_max` to maximize throughput within the resource limits detected by the application. This mode can substantially increase CPU, memory, thread, and connection usage. It is generally discouraged for personal deployments. See [`force_max` Performance Mode](https://github.com/Aethersailor/SubConverter-Extended/wiki/Force-Max-Mode) in the Wiki for use cases, configuration, runtime effects, and deployment requirements.
 
 See [Upstream Relationship and Support Scope](https://github.com/Aethersailor/SubConverter-Extended/wiki/Support-and-License) for the full list of differences, limitations, and compatibility behavior.
 
@@ -213,8 +213,6 @@ Rules and external configurations also support the following options.
 <a id="quick-start"></a>
 
 ## 🚀 Quick Start
-
-The `rust` development branch builds the service and portable updater with Cargo and retains the Mihomo Go module. See [Building from source](BUILDING.md) for prerequisites, a local example and packaging instructions. The published releases below follow their own release cycle.
 
 Start the service with the Docker example below or follow [Native Deployment](https://github.com/Aethersailor/SubConverter-Extended/wiki/Native-Deployment). Open `/version` on your instance to verify the version, then follow [Getting Started](https://github.com/Aethersailor/SubConverter-Extended/wiki/Getting-Started) to generate your first configuration.
 

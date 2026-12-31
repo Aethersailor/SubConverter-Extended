@@ -1,8 +1,8 @@
 # Build SubConverter-Extended
 
-The `rust` branch is a development line. The default binary is `subconverter`.
-Build it with Cargo from the repository root. The workspace also contains the
-portable updater and the OpenWrt preference editor.
+The Rust development build uses Cargo for the `subconverter` service, the
+portable updater and the OpenWrt preference editor. It retains the Mihomo
+Go module. Run the build commands from the repository root.
 
 ## Prerequisites
 
@@ -51,6 +51,33 @@ curl --get 'http://127.0.0.1:25500/sub' \
 For a normal installation use a complete set of factory resources. The
 example preferences can reference remote templates. Configuration and
 relative resource paths follow the selected preference file.
+
+## Resource modes in the Rust build
+
+Choose `compat` for small devices. It runs one conversion at a time and can
+start another while waiting for downloads. Choose `adaptive` to adjust
+parallelism with load. On dedicated public servers, `force_max` schedules
+conversions across available CPUs and lets slow downloads yield their slots.
+It ignores the ordinary connection and thread settings and tries to raise the
+process file descriptor soft limit to the hard limit on Linux. Capacity
+depends on hardware, subscription size and upstream latency.
+
+In `force_max`, bodyless GET and HEAD requests to `/sub` can queue for up to
+300 seconds separately from `request_deadline_ms`. Account for both intervals
+when setting client and proxy timeouts. Other requests include queue time in
+their deadline.
+
+### Rust 开发版的资源模式
+
+路由器等低配置设备建议用 `compat`。它一次执行一个转换计算，等待下载时可处理其他请求。
+需要根据负载调整并行度时选 `adaptive`。独占服务器上的公共服务可用 `force_max`，
+按可用 CPU 并行调度转换，慢下载会让出计算位置。此模式忽略普通模式的连接和线程数配置，
+在 Linux 上尝试将本进程的文件描述符软限制提高到硬限制。实际容量取决于主机资源、
+订阅规模和上游响应时间。
+
+在 `force_max` 下，无请求体的 `/sub` GET 和 HEAD 请求可单独排队最多 300 秒，
+余下处理时间受 `request_deadline_ms` 限制。客户端和反向代理的超时设置需要考虑两段时间。
+其他请求的时限包含排队。
 
 ## Portable staging
 
