@@ -130,6 +130,11 @@ pub(super) fn transport(
         host.trim()
     }
     .to_owned();
+    if net == "grpc" && !vless {
+        // Stash needs the actual service name. The legacy VMess path
+        // below defaults to "/" even when no service was supplied.
+        n["_sce"].put("grpc-service-name", path);
+    }
     let path = if trojan {
         path
     } else if vless {

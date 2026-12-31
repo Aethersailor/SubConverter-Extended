@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net"
 	"net/netip"
 	"reflect"
 	"strconv"
@@ -30,10 +31,12 @@ func parseSubscriptionWithMihomo(subscription string) ([]map[string]any, error) 
 		// Decode the subscription envelope before processing individual links.
 		// Native YAML and Base64 data must never undergo URL query decoding.
 		links := expandMieruStandardSubscription(string(decodeSubscriptionEnvelope(buf)))
-		proxies, convertErr := convert.ConvertsV2Ray([]byte(preprocessSubscription(links)))
+		prepared := preprocessSubscription(links)
+		proxies, convertErr := convert.ConvertsV2Ray([]byte(prepared))
 		if convertErr != nil {
 			return nil, fmt.Errorf("%w, %w", err, convertErr)
 		}
+		restoreEmptyNames(prepared, proxies)
 		schema.Proxies = proxies
 		fromURI = true
 	}
@@ -46,7 +49,7 @@ func parseSubscriptionWithMihomo(subscription string) ([]map[string]any, error) 
 	names := make(map[string]struct{}, len(schema.Proxies))
 	for index, mapping := range schema.Proxies {
 		name, ok := mapping["name"].(string)
-		if !ok || name == "" {
+		if !ok || name == "" && !fromURI {
 			if fromURI {
 				continue
 			}
@@ -66,7 +69,19 @@ func parseSubscriptionWithMihomo(subscription string) ([]map[string]any, error) 
 			return nil, fmt.Errorf("proxy %d error: %w", index, err)
 		}
 
-		names[name] = struct{}{}
+		// Only this bridge may set private metadata. The exporter reserves
+		// explicit names across all sources before assigning generated ones.
+		delete(mapping, "_sce")
+		if name == "" {
+			generated, ok := defaultURIName(mapping)
+			if !ok {
+				continue
+			}
+			mapping["name"] = generated
+			mapping["_sce"] = map[string]bool{"generated_name": true}
+		} else {
+			names[name] = struct{}{}
+		}
 		proxies = append(proxies, mapping)
 	}
 
@@ -74,6 +89,66 @@ func parseSubscriptionWithMihomo(subscription string) ([]map[string]any, error) 
 		return nil, errors.New("file doesn't have any proxy")
 	}
 	return proxies, nil
+}
+
+// Mihomo shares one name counter across protocols and changes repeated empty
+// names to "-01", "-02", etc. These can also be explicit labels. Only for
+// ambiguous batches, ask the same parser for the names before deduplication.
+func restoreEmptyNames(links string, proxies []map[string]any) {
+	if !strings.Contains(links, "\n") {
+		return
+	}
+	last := -1
+	for i, proxy := range proxies {
+		name, _ := proxy["name"].(string)
+		if len(name) >= 3 && name[0] == '-' && strings.Trim(name[1:], "0123456789") == "" {
+			last = i
+		}
+	}
+	index := 0
+	for line := range strings.SplitSeq(links, "\n") {
+		if index > last {
+			break
+		}
+		if !strings.Contains(line, "://") {
+			continue
+		}
+		items, _ := convert.ConvertsV2Ray([]byte(line))
+		for _, item := range items {
+			if index > last {
+				return
+			}
+			if item["name"] == "" {
+				proxies[index]["name"] = ""
+			}
+			index++
+		}
+	}
+}
+
+func defaultURIName(proxy map[string]any) (string, bool) {
+	server, ok := proxy["server"].(string)
+	if !ok || isEmptyRequiredValue(proxy["port"]) {
+		return "", false
+	}
+	present := func(key string) bool { return !isEmptyRequiredValue(proxy[key]) }
+	var valid bool
+	switch proxy["type"] {
+	case "vmess", "vless":
+		valid = present("uuid")
+	case "ss", "ssr":
+		valid = present("cipher") && present("password")
+	case "trojan":
+		valid = present("password")
+	case "hysteria2":
+		realm, _ := proxy["realm-opts"].(map[string]any)
+		valid = present("password") || !isEmptyRequiredValue(realm["token"])
+	case "tuic":
+		valid = present("token") || present("uuid") && present("password")
+	case "hysteria":
+		valid = true
+	}
+	return net.JoinHostPort(server, fmt.Sprint(proxy["port"])), valid
 }
 
 func decodeSubscriptionEnvelope(buf []byte) []byte {

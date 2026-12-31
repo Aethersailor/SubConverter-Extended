@@ -125,6 +125,6 @@ impl Task {
             return Err(Error::Script);
         }
         let limits = Limits::new(s, Instant::now() + self.timeout);
-        execute(s, host, limits, &source, None).map(|_| ())
+        execute(s, Some(host), limits, &source, |_, _| Ok(()))
     }
 }

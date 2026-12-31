@@ -1,4 +1,4 @@
-use rquickjs::{Ctx, Object, Result};
+use rquickjs::{Ctx, Function, Object, Result};
 use sce_core::Node;
 use serde_json::Value;
 
@@ -58,6 +58,38 @@ fn tri<'js>(ctx: &Ctx<'js>, v: &Value) -> Result<Object<'js>> {
     o.set("value", value.unwrap_or_default())?;
     o.set("isDefined", value.is_some())?;
     Ok(o)
+}
+
+pub(super) fn visit<'js>(
+    ctx: &Ctx<'js>,
+    nodes: &[Node],
+    mihomo: bool,
+    limits: &super::Limits,
+    mut apply: impl FnMut(usize, Object<'js>) -> Result<()>,
+) -> Result<()> {
+    // Legacy examples parse node.ProxyInfo. Keep it lazy and non-enumerable
+    // so JSON.stringify(node) and Object.keys(node) retain their existing ABI.
+    let decorate: Function = ctx.eval(
+        r#"(node) => Object.defineProperty(node, "ProxyInfo", {
+            get() { return JSON.stringify(this); }
+        })"#,
+    )?;
+    let mut previous = None;
+    let mut id = 0;
+    for (i, n) in nodes.iter().enumerate() {
+        if limits.check().is_err() {
+            return Err(rquickjs::Error::Unknown);
+        }
+        if previous != Some(n.group) {
+            previous = Some(n.group);
+            id = 0;
+        }
+        let value = project(ctx, n, id, mihomo)?;
+        decorate.call::<_, ()>((value.clone(),))?;
+        apply(i, value)?;
+        id += 1;
+    }
+    Ok(())
 }
 
 /// Construct a detached, null-prototype object with the same field names,

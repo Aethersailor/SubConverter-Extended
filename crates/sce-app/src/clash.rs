@@ -177,7 +177,7 @@ fn provider(p: &Plan, pr: &Provider, path: String) -> Value {
 
 fn prepare_names(nodes: &mut [Node], mut used: HashSet<String>) {
     let mut suffixes = HashMap::new();
-    for node in nodes {
+    let mut assign = |node: &mut Node| {
         let mut unique = node.name().replace('=', "-");
         if !used.insert(unique.clone()) {
             let name = unique;
@@ -191,6 +191,19 @@ fn prepare_names(nodes: &mut [Node], mut used: HashSet<String>) {
             }
         }
         node.data["name"] = Value::String(unique);
+    };
+    // Reserve user-provided names first, including those from later URLs.
+    // Deferring the assignment keeps the original node and group order.
+    let mut generated = Vec::new();
+    for node in nodes {
+        if node.data["_sce"]["generated_name"] == true {
+            generated.push(node);
+        } else {
+            assign(node);
+        }
+    }
+    for node in generated {
+        assign(node);
     }
 }
 
@@ -470,13 +483,15 @@ pub fn export(
     let proxy_style = doc
         .get("node_pref", "clash_proxies_style")
         .unwrap_or("flow");
-    // Legacy readNodePreferences never loads clash_proxy_groups_style.
-    // Even the bundled "flow" example emits block groups. Keep byte counts
-    // stable for explain and clients that compare the generated document.
+    // The bundled "flow" preference historically emitted block groups.
+    // Only an explicit compact preference changes their layout.
+    let compact_groups =
+        !stash && doc.get("node_pref", "clash_proxy_groups_style") == Some("compact");
     let mut body = yaml::emit_styled(&Value::Object(root), |path, item| match path {
-        ["proxies"] if stash => Style::Block,
+        ["proxies"] if stash || proxy_style == "block" => Style::Block,
         ["proxies"] if proxy_style == "compact" => Style::Flow,
         ["proxies"] => Style::FlowItems,
+        ["proxy-groups"] if compact_groups => Style::Flow,
         ["rules"] => Style::Block,
         ["rule-providers"] if stash && p.rule_gen => Style::Block,
         ["rule-providers", _, "url"]

@@ -25,7 +25,6 @@ struct Inputs {
 }
 
 fn fallback_reason(p: &Plan, http: usize) -> &'static str {
-    let q = p.q;
     let name = p.target.name;
     let quanx = name == "quanx";
     let key = match name {
@@ -47,58 +46,8 @@ fn fallback_reason(p: &Plan, http: usize) -> &'static str {
     if http > 1 && matches!(name, "surge" | "surfboard") {
         return "multiple-remote-subscriptions";
     }
-    let ext = p
-        .ext
-        .as_ref()
-        .filter(|e| e.context == FetchContext::PublicRequest);
-    if !q.get("include").is_empty()
-        || !q.get("exclude").is_empty()
-        || quanx && (!p.include.is_empty() || !p.exclude.is_empty())
-        || ext.is_some_and(|e| !e.include_remarks.is_empty() || !e.exclude_remarks.is_empty())
-    {
-        return "node-filters";
-    }
-    if !q.get("rename").is_empty()
-        || ext.is_some_and(|e| !e.rename.is_empty())
-        || quanx && rename_count(p) > 0
-    {
-        return "provider-rename";
-    }
-    if !q.get("group").is_empty() {
-        return "group-override";
-    }
-    if ["sort", "fdn", "append_type", "add_emoji", "remove_emoji"]
-        .iter()
-        .any(|k| q.yes(k))
-        || doc.tribool("emojis", "enabled") == Some(true)
-            && (q.flag("emoji").is_some()
-                || quanx
-                    && (parameters::add_emoji(p)
-                        || q.flag("remove_emoji")
-                            .or_else(|| p.ext.as_ref()?.remove_old_emoji)
-                            .or_else(|| doc.tribool("emojis", "remove_old_emoji"))
-                            .unwrap_or(false)))
-        || quanx
-            && (sce_script::enabled(p.settings)
-                || [
-                    ("sort", "node_pref", "sort_flag", false),
-                    ("fdn", "node_pref", "filter_deprecated_nodes", true),
-                    ("append_type", "common", "append_proxy_type", false),
-                ]
-                .iter()
-                .any(|&(arg, section, key, default)| {
-                    q.flag(arg)
-                        .or_else(|| doc.tribool(section, key))
-                        .unwrap_or(default)
-                }))
-    {
-        return "node-transform";
-    }
-    if ["udp", "tfo", "scv", "tls13"]
-        .iter()
-        .any(|k| if quanx { p.flag(k) } else { q.flag(k) }.is_some())
-    {
-        return "node-option-override";
+    if let Some(reason) = p.node_fallback() {
+        return reason;
     }
     if http == 0 {
         "no-remote-subscription"

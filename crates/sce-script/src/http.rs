@@ -56,7 +56,7 @@ pub(super) fn fetch<'js>(ctx: Ctx<'js>, obj: Object<'js>, tx: &Sender) -> JsResu
 }
 
 pub(super) fn perform(s: &Settings, host: Host, limits: &Limits, req: Request) -> Response {
-    if limits.check().is_err() || req.data.len() > limits.max_io {
+    if limits.check().is_err() || req.data.len() > limits.max_transfer {
         return Response::default();
     }
     if !matches!(req.method.as_str(), "GET" | "POST" | "PATCH" | "HEAD") {
@@ -68,7 +68,7 @@ pub(super) fn perform(s: &Settings, host: Host, limits: &Limits, req: Request) -
     if req.url.starts_with("data:") {
         return (host.load)(s, &req.url, limits.deadline)
             .ok()
-            .filter(|text| text.len() <= limits.max_io)
+            .filter(|text| text.len() <= limits.max_transfer)
             .map(|text| Response {
                 status_code: 200,
                 data: text.into_bytes(),
@@ -93,7 +93,7 @@ fn download(
         "GET" if !req.data.is_empty() => "POST",
         m => m,
     };
-    let mut remaining = limits.max_io;
+    let mut remaining = limits.max_transfer;
     let mut cookies = req.cookies;
     for _ in 0..=20 {
         if !matches!(url.scheme(), "http" | "https") || limits.check().is_err() {

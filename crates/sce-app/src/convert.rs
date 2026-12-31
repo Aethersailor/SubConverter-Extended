@@ -332,6 +332,75 @@ impl<'a> Plan<'a> {
         .map_err(|_| Reply::text(400, "Invalid template: rendering failed.\n无效模板：模板渲染失败。\nPlease check the template syntax and configured resources.\n请检查模板语法和已配置资源。"))
     }
 
+    // QuanX applies configured transformations to remote subscriptions.
+    // Other native clients only expand them for explicit request settings,
+    // including those supplied by a user-selected external configuration.
+    pub(crate) fn node_fallback(&self) -> Option<&'static str> {
+        let q = self.q;
+        let doc = &self.settings.document;
+        let quanx = self.target.name == "quanx";
+        let ext = self
+            .ext
+            .as_ref()
+            .filter(|e| e.context == FetchContext::PublicRequest);
+        let filters = if quanx {
+            !self.include.is_empty() || !self.exclude.is_empty()
+        } else {
+            !q.get("include").is_empty()
+                || !q.get("exclude").is_empty()
+                || ext
+                    .is_some_and(|e| !e.include_remarks.is_empty() || !e.exclude_remarks.is_empty())
+        };
+        if filters {
+            return Some("node-filters");
+        }
+        if !q.get("rename").is_empty()
+            || ext.is_some_and(|e| !e.rename.is_empty())
+            || quanx
+                && (!self.settings.rename.is_empty()
+                    || self.ext.as_ref().is_some_and(|e| !e.rename.is_empty()))
+        {
+            return Some("provider-rename");
+        }
+        if !q.get("group").is_empty() {
+            return Some("group-override");
+        }
+        let emoji = if quanx {
+            let (add, remove) = crate::transform::emoji_options(self);
+            add || remove
+        } else {
+            doc.tribool("emojis", "enabled") == Some(true)
+                && (q.flag("emoji").is_some()
+                    || q.yes("add_emoji")
+                    || q.yes("remove_emoji")
+                    || ext.is_some_and(|e| {
+                        e.add_emoji == Some(true) || e.remove_old_emoji == Some(true)
+                    }))
+        };
+        if emoji
+            || quanx && sce_script::enabled(self.settings)
+            || [
+                ("append_type", "common", "append_proxy_type", false),
+                ("sort", "node_pref", "sort_flag", false),
+                ("fdn", "node_pref", "filter_deprecated_nodes", true),
+            ]
+            .iter()
+            .any(|&(arg, section, key, default)| {
+                q.flag(arg)
+                    .unwrap_or_else(|| quanx && doc.tribool(section, key).unwrap_or(default))
+            })
+        {
+            return Some("node-transform");
+        }
+        if ["udp", "tfo", "scv", "tls13"]
+            .iter()
+            .any(|key| if quanx { self.flag(key) } else { q.flag(key) }.is_some())
+        {
+            return Some("node-option-override");
+        }
+        None
+    }
+
     fn native(&self, sources: &[Source]) -> bool {
         if self.q.yes("list") {
             return false;
@@ -339,43 +408,7 @@ impl<'a> Plan<'a> {
         if self.target.mihomo() {
             return true;
         }
-        if self.target.name == "quanx" {
-            let doc = &self.settings.document;
-            let configured = |arg: &str, section: &str, name: &str, default: bool| {
-                self.q
-                    .flag(arg)
-                    .or_else(|| doc.tribool(section, name))
-                    .unwrap_or(default)
-            };
-            if !self.include.is_empty()
-                || !self.exclude.is_empty()
-                || !self.settings.rename.is_empty()
-                || self.ext.as_ref().is_some_and(|ext| !ext.rename.is_empty())
-                || sce_script::enabled(self.settings)
-                || (doc.tribool("emojis", "enabled") == Some(true)
-                    && (self.q.flag("emoji").is_some()
-                        || configured("add_emoji", "emojis", "add_emoji", false)
-                        || configured("remove_emoji", "emojis", "remove_old_emoji", false)))
-                || configured("append_type", "common", "append_proxy_type", false)
-                || configured("sort", "node_pref", "sort_flag", false)
-                || configured("fdn", "node_pref", "filter_deprecated_nodes", true)
-                || ["udp", "tfo", "scv", "tls13"]
-                    .iter()
-                    .any(|key| self.flag(key).is_some())
-            {
-                return false;
-            }
-        }
-        if ["include", "exclude", "rename", "group"]
-            .iter()
-            .any(|k| !self.q.get(k).is_empty())
-            || ["sort", "append_type", "add_emoji", "remove_emoji", "fdn"]
-                .iter()
-                .any(|k| self.q.yes(k))
-            || ["udp", "tfo", "scv", "tls13"]
-                .iter()
-                .any(|k| self.q.flag(k).is_some())
-        {
+        if self.node_fallback().is_some() {
             return false;
         }
         let count = sources.iter().filter(|s| s.native_remote()).count();

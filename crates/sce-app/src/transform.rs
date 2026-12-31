@@ -12,7 +12,55 @@ fn transformations(lines: &[String], delimiter: char) -> Vec<(Selector<'_>, &str
         })
         .collect()
 }
-pub fn preprocess(p: &Plan, nodes: &mut [Node]) {
+pub(crate) fn emoji_options(p: &Plan) -> (bool, bool) {
+    let doc = &p.settings.document;
+    if doc.tribool("emojis", "enabled") != Some(true) {
+        return (false, false);
+    }
+    if let Some(add) = p.q.flag("emoji") {
+        return (add, true);
+    }
+    let add =
+        p.q.flag("add_emoji")
+            .or_else(|| p.ext.as_ref()?.add_emoji)
+            .or_else(|| doc.tribool("emojis", "add_emoji"))
+            .unwrap_or(false);
+    let remove =
+        p.q.flag("remove_emoji")
+            .or_else(|| p.ext.as_ref()?.remove_old_emoji)
+            .or_else(|| doc.tribool("emojis", "remove_old_emoji"))
+            .unwrap_or(false);
+    (add, remove)
+}
+
+#[derive(PartialEq, Eq)]
+pub(crate) enum Sort {
+    Disabled,
+    Name,
+    Script,
+}
+
+pub(crate) fn sorting(p: &Plan) -> Sort {
+    let doc = &p.settings.document;
+    if !p
+        .q
+        .flag("sort")
+        .or_else(|| doc.tribool("node_pref", "sort_flag"))
+        .unwrap_or(false)
+    {
+        Sort::Disabled
+    } else if p.q.flag("sort_script") != Some(false)
+        && doc
+            .get("node_pref", "sort_script")
+            .is_some_and(|v| !v.is_empty())
+    {
+        Sort::Script
+    } else {
+        Sort::Name
+    }
+}
+
+pub fn preprocess(p: &Plan, nodes: &mut [Node]) -> Result<(), sce_script::Error> {
     let s = p.settings;
     let ext = p.ext.as_ref();
     let q = p.q;
@@ -30,19 +78,7 @@ pub fn preprocess(p: &Plan, nodes: &mut [Node]) {
             .unwrap_or(&s.rename)
     };
     let renames = transformations(entries, '@');
-    let enabled = s.document.tribool("emojis", "enabled").unwrap_or(false);
-    let add = enabled
-        && q.flag("emoji")
-            .or(q.flag("add_emoji"))
-            .or_else(|| ext.and_then(|e| e.add_emoji))
-            .or_else(|| s.document.tribool("emojis", "add_emoji"))
-            .unwrap_or(false);
-    let remove = enabled
-        && (q.flag("emoji").is_some()
-            || q.flag("remove_emoji")
-                .or_else(|| ext.and_then(|e| e.remove_old_emoji))
-                .or_else(|| s.document.tribool("emojis", "remove_old_emoji"))
-                .unwrap_or(false));
+    let (add, remove) = emoji_options(p);
     let emojis = if add {
         transformations(
             ext.map(|e| &e.emoji)
@@ -88,11 +124,20 @@ pub fn preprocess(p: &Plan, nodes: &mut [Node]) {
             n.data["name"] = Value::from(format!("{emoji} {}", n.name()));
         }
     }
-    if q.flag("sort")
-        .or_else(|| s.document.tribool("node_pref", "sort_flag"))
-        .unwrap_or(false)
-    {
-        nodes.sort_by(|a, b| a.name().cmp(b.name()))
+    let sort_by_name = match sorting(p) {
+        Sort::Disabled => false,
+        Sort::Name => true,
+        Sort::Script => match sce_script::sort(s, nodes, p.deadline, p.target.mihomo()) {
+            Ok(()) => false,
+            Err(sce_script::Error::Script) => {
+                crate::log("SORT_SCRIPT_FAILED action=sort-by-name");
+                true
+            }
+            Err(error) => return Err(error),
+        },
+    };
+    if sort_by_name {
+        nodes.sort_by(|a, b| a.name().cmp(b.name()));
     }
     if append && !p.target.simple() {
         for n in nodes {
@@ -119,4 +164,5 @@ pub fn preprocess(p: &Plan, nodes: &mut [Node]) {
             n.data["name"] = Value::from(format!("[{ty}] {}", n.name()));
         }
     }
+    Ok(())
 }

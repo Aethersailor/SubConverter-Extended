@@ -1,6 +1,6 @@
 //! The stdio facade has no native file descriptors. Open files live in
 //! QuickJS-owned buffers and flush through the same atomic writer as fileWrite.
-use super::Limits;
+use super::{HEAP, Limits};
 use rquickjs::{Array, ArrayBuffer, Ctx, Function, Object, Result, prelude::List};
 use std::{
     fs::{self, File},
@@ -49,7 +49,7 @@ fn write(
     let _guard = WRITES
         .lock()
         .map_err(|_| io::Error::other("script write lock"))?;
-    if limits.check().is_err() || content.len() > limits.max_io {
+    if limits.check().is_err() || content.len() > HEAP {
         return Ok(-1);
     }
     let existing = match path.symlink_metadata() {
@@ -164,7 +164,7 @@ fn open(root: &Path, name: &str, mode: &str, limits: &Limits) -> io::Result<Vec<
         }
         return Ok(Vec::new());
     }
-    read_bytes(&path, limits.max_io)
+    read_bytes(&path, HEAP)
 }
 
 fn stat<'js>(ctx: &Ctx<'js>, m: fs::Metadata) -> Result<Object<'js>> {
@@ -237,10 +237,10 @@ pub(super) fn install<'js>(
         "read",
         Function::new(ctx.clone(), move |name: String, confined: bool| {
             stop.check().ok()?;
-            read(&dir, &name, confined, stop.max_io)
+            read(&dir, &name, confined, HEAP)
         })?,
     )?;
-    host.set("maxIO", limits.max_io)?;
+    host.set("maxIO", HEAP)?;
     let dir = root.to_owned();
     let stop = limits.clone();
     host.set(
@@ -327,7 +327,7 @@ pub(super) fn install<'js>(
                 };
                 names.set(0, ".")?;
                 names.set(1, "..")?;
-                let mut remaining = stop.max_io;
+                let mut remaining = HEAP;
                 for entry in entries {
                     let entry = match entry {
                         Ok(entry) => entry,

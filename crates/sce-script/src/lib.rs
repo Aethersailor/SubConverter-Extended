@@ -8,11 +8,12 @@ mod host;
 mod http;
 mod node;
 
-use rquickjs::{Coerced, Context, Function, Runtime, context::EvalOptions};
+use rquickjs::{Array, Coerced, Context, Ctx, Function, Runtime, Value, context::EvalOptions};
 use sce_config::Settings;
 use sce_core::Node;
 use sce_runtime::Cancellation;
 use std::{
+    borrow::Cow,
     sync::{
         atomic::{AtomicUsize, Ordering},
         mpsc,
@@ -49,7 +50,7 @@ const MAX_RUN: Duration = Duration::from_secs(60);
 struct Limits {
     deadline: Instant,
     cancel: Option<Cancellation>,
-    max_io: usize,
+    max_transfer: usize,
 }
 
 impl Limits {
@@ -57,7 +58,7 @@ impl Limits {
         Self {
             deadline,
             cancel: sce_runtime::cancellation(),
-            max_io: match s.max_allowed_download_size {
+            max_transfer: match s.max_allowed_download_size {
                 0 => HEAP,
                 n => n.min(HEAP),
             },
@@ -87,6 +88,23 @@ pub fn enabled(s: &Settings) -> bool {
             .is_some_and(|v| !v.is_empty())
 }
 
+fn configured<'a>(
+    s: &'a Settings,
+    section: &str,
+    key: &str,
+    limits: &Limits,
+) -> Result<Cow<'a, str>, Error> {
+    limits.check()?;
+    let value = s.document.get(section, key).ok_or(Error::Script)?;
+    if let Some(path) = value.strip_prefix("path:") {
+        files::read(&s.root, path, false, HEAP)
+            .map(Cow::Owned)
+            .ok_or(Error::Script)
+    } else {
+        Ok(Cow::Borrowed(value))
+    }
+}
+
 pub fn filter(
     s: &Settings,
     nodes: &mut Vec<Node>,
@@ -94,35 +112,76 @@ pub fn filter(
     host: Host,
     mihomo: bool,
 ) -> Result<(), Error> {
-    // Only force_max lends the converter a context. Legacy compat/adaptive
-    // configurations must opt in to creating a clean one.
-    if !enabled(s)
-        || (s.resource_control != "force_max"
-            && !s
-                .document
-                .boolean("advanced", "script_clean_context", false)
-                .unwrap_or(false))
-    {
+    // Preserve v1's opt-in for compat/adaptive, including when the setting
+    // is absent. Waking dormant filters on upgrade can silently remove nodes.
+    let active = s.resource_control == "force_max"
+        || s.document
+            .boolean("advanced", "script_clean_context", false)
+            .unwrap_or(false);
+    if !enabled(s) || !active {
         return Ok(());
     }
     let limits = Limits::new(s, deadline.min(Instant::now() + MAX_RUN));
-    limits.check()?;
-    let configured = s
-        .document
-        .get("common", "filter_script")
-        .ok_or(Error::Script)?;
-    let loaded;
-    let source = if let Some(path) = configured.strip_prefix("path:") {
-        loaded = files::read(&s.root, path, false, limits.max_io).ok_or(Error::Script)?;
-        loaded.as_str()
-    } else {
-        configured
-    };
-    let removed = execute(s, host, limits, source, Some((nodes, mihomo)))?;
+    let source = configured(s, "common", "filter_script", &limits)?;
+    let removed = execute(s, Some(host), limits, &source, |ctx, limits| {
+        let filter: Function = ctx.eval("filter")?;
+        let mut removed = Vec::<bool>::with_capacity(nodes.len());
+        node::visit(ctx, nodes, mihomo, limits, |_, value| {
+            let Coerced(drop) = filter.call((value,))?;
+            removed.push(drop);
+            Ok(())
+        })?;
+        Ok(removed)
+    })?;
     // dev uses remove_if: truthy removes the node. Commit only if the entire
     // pass succeeded, so cancellation cannot leave a partially filtered list.
     let mut matches = removed.into_iter();
     nodes.retain(|_| !matches.next().unwrap_or_default());
+    Ok(())
+}
+
+/// Compute an entire permutation in a fresh engine without installing host APIs.
+/// Neither a failed comparison nor a script modifying its arguments touches the input.
+pub fn sort(
+    s: &Settings,
+    nodes: &mut [Node],
+    deadline: Instant,
+    mihomo: bool,
+) -> Result<(), Error> {
+    if nodes.len() < 2 {
+        return Ok(());
+    }
+    let limits = Limits::new(s, deadline.min(Instant::now() + MAX_RUN));
+    let source = configured(s, "node_pref", "sort_script", &limits)?;
+    let mut destinations = execute(s, None, limits, &source, |ctx, limits| {
+        let compare: Function = ctx.eval("compare")?;
+        let sort: Function = ctx.eval(include_str!("sort.js"))?;
+        let values = Array::new(ctx.clone())?;
+        node::visit(ctx, nodes, mihomo, limits, |i, value| values.set(i, value))?;
+        let order: Array = sort.call((values, compare))?;
+        // Trust neither the length nor the contents of a JS-supplied array.
+        let invalid = || rquickjs::Error::new_from_js("array", "permutation");
+        let len = nodes.len();
+        if order.as_object().get::<_, Value>("length")?.as_int() != Some(len as i32) {
+            return Err(invalid());
+        }
+        let mut destinations = vec![usize::MAX; len];
+        for to in 0..len {
+            let from = order.get::<Value>(to)?.as_int().ok_or_else(invalid)? as usize;
+            if from >= len || destinations[from] != usize::MAX {
+                return Err(invalid());
+            }
+            destinations[from] = to;
+        }
+        Ok(destinations)
+    })?;
+    for i in 0..nodes.len() {
+        while destinations[i] != i {
+            let to = destinations[i];
+            nodes.swap(i, to);
+            destinations.swap(i, to);
+        }
+    }
     Ok(())
 }
 
@@ -134,15 +193,15 @@ impl Drop for Slot {
     }
 }
 
-fn execute(
+fn execute<T: Send>(
     s: &Settings,
-    host: Host,
+    host: Option<Host>,
     limits: Limits,
     source: &str,
-    input: Option<(&[Node], bool)>,
-) -> Result<Vec<bool>, Error> {
+    callback: impl FnOnce(&Ctx<'_>, &Limits) -> rquickjs::Result<T> + Send,
+) -> Result<T, Error> {
     limits.check()?;
-    if source.len() > limits.max_io {
+    if source.len() > HEAP {
         return Err(Error::Capacity);
     }
     let _slot = if s.resource_control == "force_max" {
@@ -159,8 +218,7 @@ fn execute(
             .map_err(|_| Error::Capacity)?;
         Some(Slot)
     };
-    let _lease = sce_runtime::working(HEAP + THREAD_STACK + limits.max_io * 2)
-        .map_err(|_| Error::Capacity)?;
+    let _lease = sce_runtime::working(THREAD_STACK + 3 * HEAP).map_err(|_| Error::Capacity)?;
     // Service synchronous fetches on the caller. It owns the request-local
     // transfer ledger and the immutable settings snapshot. Zero queue capacity
     // prevents a script from enqueuing background work after cancellation.
@@ -169,10 +227,14 @@ fn execute(
         let worker = thread::Builder::new()
             .name("sce-quickjs".into())
             .stack_size(THREAD_STACK)
-            .spawn_scoped(scope, || run(source, input, &limits, &s.root, tx))
+            .spawn_scoped(scope, || {
+                run(source, callback, &limits, &s.root, host.map(|_| tx))
+            })
             .map_err(|_| Error::Capacity)?;
-        for (req, reply) in rx {
-            let _ = reply.send(http::perform(s, host, &limits, req));
+        if let Some(host) = host {
+            for (req, reply) in rx {
+                let _ = reply.send(http::perform(s, host, &limits, req));
+            }
         }
         let result = worker.join().map_err(|_| Error::Script)?;
         limits.check()?;
@@ -180,13 +242,13 @@ fn execute(
     })
 }
 
-fn run(
+fn run<T>(
     source: &str,
-    input: Option<(&[Node], bool)>,
+    callback: impl FnOnce(&Ctx<'_>, &Limits) -> rquickjs::Result<T>,
     limits: &Limits,
     root: &std::path::Path,
-    tx: http::Sender,
-) -> Result<Vec<bool>, Error> {
+    tx: Option<http::Sender>,
+) -> Result<T, Error> {
     limits.check()?;
     let rt = Runtime::new().map_err(|_| Error::Capacity)?;
     rt.set_memory_limit(HEAP);
@@ -194,7 +256,6 @@ fn run(
     let guard = limits.clone();
     rt.set_interrupt_handler(Some(Box::new(move || guard.check().is_err())));
     let context = Context::full(&rt).map_err(|_| Error::Capacity)?;
-    let mut removed = Vec::new();
     context.with(|ctx| {
         let script_error = |err: rquickjs::Error| {
             if matches!(err, rquickjs::Error::Allocation)
@@ -210,35 +271,22 @@ fn run(
                 Error::Script
             }
         };
-        let timers = host::install(&ctx, root, limits, tx).map_err(script_error)?;
-        let result = (|| -> rquickjs::Result<()> {
+        let timers = tx
+            .map(|tx| host::install(&ctx, root, limits, tx))
+            .transpose()
+            .map_err(script_error)?;
+        let result = (|| {
             let mut options = EvalOptions::default();
             options.strict = false;
             ctx.eval_with_options::<(), _>(source, options)?;
-            if let Some((nodes, mihomo)) = input {
-                let function: Function = ctx.eval("filter")?;
-                let mut previous = None;
-                let mut id = 0;
-                for n in nodes {
-                    if limits.check().is_err() {
-                        return Ok(());
-                    }
-                    if previous != Some(n.group) {
-                        previous = Some(n.group);
-                        id = 0;
-                    }
-                    let value = node::project(&ctx, n, id, mihomo)?;
-                    let Coerced(drop) = function.call((value,))?;
-                    removed.push(drop);
-                    id += 1;
-                }
-            }
-            Ok(())
+            callback(&ctx, limits)
         })()
         .map_err(script_error);
         // The old runtime drains queued work during cleanup even after a
         // filter exception. A failed timer cannot undo a successful filter.
-        if result != Err(Error::Capacity) {
+        if let Some(timers) = timers
+            && !matches!(result, Err(Error::Capacity))
+        {
             while limits.check().is_ok() {
                 if ctx.execute_pending_job() {
                     continue;
@@ -252,6 +300,5 @@ fn run(
         }
         limits.check()?;
         result
-    })?;
-    Ok(removed)
+    })
 }

@@ -34,8 +34,8 @@ fn transport(out: &mut Value, pr: &Proxy) -> Option<()> {
             }
         }
         "grpc" if matches!(mode, "" | "gun") => {
-            // The generic transport path is not a gRPC service name in
-            // legacy VMess and Trojan inputs. Only certain importers set it.
+            // VMess and Trojan preserve the original service separately
+            // from the path defaults used by legacy exporters.
             let service = if pr.kind == "vless" {
                 pr.path
             } else {

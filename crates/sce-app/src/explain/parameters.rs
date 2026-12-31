@@ -1,4 +1,5 @@
 use super::{Config, Inputs, Plan, privacy::preview, rename_count};
+use crate::transform::{Sort, sorting};
 use sce_core::{Query, decode_base64, group::pattern};
 use serde_json::{Value, json};
 
@@ -408,24 +409,25 @@ pub(super) fn describe(p: &Plan, cfg: &Config, input: &Inputs, total: usize) -> 
         _ => "Clash-compatible output defaults to provider mode.",
     };
     add("list", Parameter::new(q.yes("list"), "applied", list_note));
+    let sort = sorting(p);
     add(
         "sort",
-        switch(
-            "sort",
-            doc.tribool("node_pref", "sort_flag").unwrap_or(false),
-        ),
+        Parameter::switch(sort != Sort::Disabled, q.flag("sort").is_some()),
     );
-    let script = q.flag("sort_script").unwrap_or_else(|| {
-        doc.get("node_pref", "sort_script")
-            .is_some_and(|v| !v.is_empty())
-    });
+    let script = sort == Sort::Script;
+    let requested = q.flag("sort_script");
+    let comparator = Parameter::new(
+        if script { "enabled" } else { "disabled" },
+        used(sort != Sort::Disabled && requested == Some(script)),
+        "Only preferences can supply a comparator. Sorting must be enabled.",
+    );
     add(
         "sort_script",
-        Parameter::new(
-            if script { "enabled" } else { "disabled" },
-            used(script),
-            "Uses configured sort script when sorting is enabled.",
-        ),
+        if requested.is_some() {
+            comparator
+        } else {
+            comparator.sensitive()
+        },
     );
     add(
         "script",

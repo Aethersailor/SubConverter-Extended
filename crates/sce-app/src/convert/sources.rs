@@ -199,9 +199,12 @@ fn parse_nodes(
     };
     if mihomo {
         for data in &mut nodes {
-            // _sce belongs to our legacy adapter. A subscription cannot set
-            // the explicit-node flag through a custom YAML or JSON field.
-            data.as_object_mut()?.shift_remove("_sce");
+            // The bridge strips user metadata and may mark generated URI
+            // names. Only the explicit HTTP request can set explicit_http.
+            let metadata = data.as_object_mut()?.shift_remove("_sce");
+            if metadata.is_some_and(|m| m["generated_name"] == true) {
+                data["_sce"] = json!({"generated_name":true});
+            }
             if source.node {
                 if data["type"] != "http" {
                     return None;
@@ -418,6 +421,15 @@ pub(super) fn sources(p: &Plan) -> Result<Batch> {
     Ok(batch)
 }
 
+fn script_failure(error: sce_script::Error) -> Reply {
+    match error {
+        sce_script::Error::Capacity => {
+            Reply::text(503, "Script capacity exhausted.\n").header("retry-after", "1")
+        }
+        _ => Reply::text(504, "Script deadline exceeded.\n"),
+    }
+}
+
 pub(super) fn finish(p: &Plan, batch: &mut Batch) -> Result<()> {
     let s = p.settings;
     if sce_script::enabled(s) && !batch.nodes.is_empty() {
@@ -432,12 +444,7 @@ pub(super) fn finish(p: &Plan, batch: &mut Batch) -> Result<()> {
             Err(sce_script::Error::Script) => {
                 crate::log("FILTER_SCRIPT_FAILED action=retain-input")
             }
-            Err(sce_script::Error::Capacity) => {
-                return Err(
-                    Reply::text(503, "Script capacity exhausted.\n").header("retry-after", "1")
-                );
-            }
-            Err(_) => return Err(Reply::text(504, "Script deadline exceeded.\n")),
+            Err(error) => return Err(script_failure(error)),
         }
     }
     let group = p.q.get("group");
@@ -458,6 +465,5 @@ pub(super) fn finish(p: &Plan, batch: &mut Batch) -> Result<()> {
             ));
         }
     }
-    crate::transform::preprocess(p, &mut batch.nodes);
-    Ok(())
+    crate::transform::preprocess(p, &mut batch.nodes).map_err(script_failure)
 }
