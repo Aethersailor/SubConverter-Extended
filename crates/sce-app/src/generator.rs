@@ -111,7 +111,11 @@ fn userinfo(header: &str) -> String {
     )
 }
 
-fn generate(settings: &Settings, doc: &Document, name: &str) -> Result<Option<String>> {
+fn generate(
+    settings: &std::sync::Arc<Settings>,
+    doc: &Document,
+    name: &str,
+) -> Result<Option<String>> {
     let mut info = None;
     let path = settings.root.join(
         doc.get(name, "path")
@@ -147,7 +151,10 @@ fn generate(settings: &Settings, doc: &Document, name: &str) -> Result<Option<St
             &args,
             &Default::default(),
             false,
-            deadline,
+            convert::Execution {
+                deadline,
+                download: None,
+            },
             None,
             false,
         );
@@ -164,7 +171,7 @@ fn generate(settings: &Settings, doc: &Document, name: &str) -> Result<Option<St
     Ok(info)
 }
 
-pub fn run(settings: &Settings, selection: Option<&str>) -> i32 {
+pub fn run(settings: &std::sync::Arc<Settings>, selection: Option<&str>) -> i32 {
     let path = settings.root.join("generate.ini");
     write(Level::Info, "正在读取生成器配置...");
     let Some(data) = fs::read_to_string(&path).ok().filter(|s| !s.is_empty()) else {

@@ -1,5 +1,5 @@
 use crate::Node;
-use sce_regex::Regex;
+pub use sce_regex::Regex;
 
 pub fn pattern(expr: &str) -> Option<Regex> {
     Regex::search(expr)
@@ -223,13 +223,20 @@ impl<'a> Group<'a> {
             if let Some(literal) = select.strip_prefix("[]") {
                 // A literal is an explicit position, including a repeated
                 // relay hop. Only regex matches deduplicate against it.
-                seen.insert(literal);
+                if !nodes.is_empty() {
+                    seen.insert(literal);
+                }
                 names.push(literal.to_string());
-            } else {
-                let selector = Selector::new(select);
+            } else if !nodes.is_empty() {
+                // The common catch-all needs no PCRE2 scan. This shortcut
+                // applies only to member selection, never to substitution.
+                let selector = (*select != ".*").then(|| Selector::new(select));
                 for node in nodes {
-                    if selector.matches(node) && seen.insert(node.name()) {
-                        names.push(node.name().to_string())
+                    if selector.as_ref().is_none_or(|s| s.matches(node)) {
+                        let name = node.name();
+                        if seen.insert(name) {
+                            names.push(name.to_owned());
+                        }
                     }
                 }
             }

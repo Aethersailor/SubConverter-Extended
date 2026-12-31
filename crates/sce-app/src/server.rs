@@ -243,6 +243,7 @@ struct App {
     cfw: bool,
     controller: sce_runtime::Controller,
     deadline: Duration,
+    queue_allowance: Duration,
 }
 
 impl App {
@@ -260,8 +261,9 @@ impl App {
         query: Query,
         headers: HeaderMap,
         peer: IpAddr,
-        deadline: Instant,
+        execution: convert::Execution,
     ) -> Reply {
+        let deadline = execution.deadline;
         let mut s = self.snapshot();
         if headers.contains_key("subconverter-request") {
             return Reply::new(
@@ -322,7 +324,7 @@ impl App {
                     s = current.clone();
                 }
                 let share = !self.cfw && !head && crate::shared::eligible(&s, &query, &headers);
-                convert::subscription(&s, &query, &headers, head, deadline, age, share)
+                convert::subscription(&s, &query, &headers, head, execution, age, share)
             }
             "/dashboard" | "/dashboard/data" if s.statistics_enabled => self.auth.handle(
                 &s,
@@ -382,6 +384,7 @@ async fn request(
     req: Request<Incoming>,
     mut trace: telemetry::Request,
     overloaded: bool,
+    queue_allowance: Duration,
 ) -> Result<Response<ResponseBody>, Infallible> {
     let (parts, body) = req.into_parts();
     let head = parts.method == Method::HEAD;
@@ -451,7 +454,7 @@ async fn request(
         admission.admit(started);
         // Compute the identity while the request is still borrowed. The worker
         // then owns the only copy of the decoded subscription query.
-        let context = if tracked && !app.cfw {
+        let context = if tracked && !app.cfw && queue_allowance == app.queue_allowance {
             crate::shared::prepare(&app.snapshot(), &q, &parts.headers)
         } else {
             None
@@ -459,10 +462,16 @@ async fn request(
         // Keep ownership of the slot in the worker through Go and native calls,
         // including after an abandoned request stops awaiting this task.
         let operation = async move {
-            let cancel = sce_runtime::Cancellation::new(deadline);
+            let queue_deadline = if queue_allowance.is_zero() {
+                deadline
+            } else {
+                // Include time waiting for the shared owner to be polled.
+                started + queue_allowance
+            };
+            let cancel = sce_runtime::Cancellation::new(queue_deadline);
             let _on_drop = cancel.cancel_on_drop();
             let queued = telemetry::QUEUE.start();
-            let permit = match worker
+            let mut permit = match worker
                 .controller
                 .admit_request(request_bytes, &cancel, owner)
                 .await
@@ -474,15 +483,90 @@ async fn request(
             if owner {
                 telemetry::work_admitted(false);
             }
-            tokio::task::spawn_blocking(move || {
+            #[cfg(target_os = "linux")]
+            let download = if tracked
+                && !queue_allowance.is_zero()
+                && !worker.cfw
+                && !parts.headers.contains_key("x-age-public-key")
+                && !parts.headers.contains_key("subconverter-request")
+                && q.yes("list")
+            {
+                convert::begin_list(
+                    &worker.snapshot(),
+                    &q,
+                    &parts.headers,
+                    Instant::now() + limit,
+                    &worker.controller,
+                )
+            } else {
+                None
+            };
+            #[cfg(not(target_os = "linux"))]
+            let download: Option<Box<convert::Download>> = None;
+            let mut start_by = queue_deadline;
+            let mut remaining = limit;
+            let completion = if let Some(download) = &download {
+                let until = download.deadline();
+                let _suspended = permit.suspend_download();
+                if permit.begin_execution(until).is_err()
+                    || tokio::time::timeout_at(until.into(), download.pending.ready())
+                        .await
+                        .is_err()
+                {
+                    return time_limit();
+                }
+                // Charge the transfer to execution, then resume the original
+                // queue clock while waiting for the post-download CPU stage.
+                remaining = until.saturating_duration_since(Instant::now());
+                start_by += limit - remaining;
+                if permit.begin_execution(start_by).is_err() {
+                    return time_limit();
+                }
+                match tokio::time::timeout_at(start_by.into(), permit.resume_download()).await {
+                    Ok(slot) => Some(slot),
+                    Err(_) => return time_limit(),
+                }
+            } else {
+                None
+            };
+            // A worker waiting on a slow download can lend a dispatch slot
+            // while still occupying an OS thread. Include the executor's own
+            // queue and start the conversion clock on that thread.
+            let (begin, started) = if queue_allowance.is_zero() {
+                (None, None)
+            } else {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                (Some(tx), Some(rx))
+            };
+            let task = tokio::task::spawn_blocking(move || {
+                let _completion = completion;
+                let mut download = download;
                 drop(queued);
+                let deadline = if let Some(begin) = begin {
+                    let until = Instant::now() + remaining;
+                    if permit.begin_execution(until).is_err() || begin.send(until).is_err() {
+                        return time_limit();
+                    }
+                    if let Some(download) = &mut download {
+                        download.resume(until);
+                    }
+                    until
+                } else {
+                    deadline
+                };
                 let mut reply = permit.run(|| {
                     telemetry::run(|| {
                         if sce_runtime::cancelled() {
                             return time_limit();
                         }
-                        let mut reply =
-                            worker.route(parts.method, path, q, parts.headers, peer, deadline);
+                        let mut reply = worker.route(
+                            parts.method,
+                            path,
+                            q,
+                            parts.headers,
+                            peer,
+                            convert::Execution { deadline, download },
+                        );
                         if sce_runtime::cancelled() {
                             return time_limit();
                         }
@@ -500,9 +584,23 @@ async fn request(
                 });
                 reply.outcome.admitted = owner;
                 reply
-            })
-            .await
-            .unwrap_or_else(|_| Reply::text(500, "Internal error.\n"))
+            });
+            let deadline = if let Some(started) = started {
+                match tokio::time::timeout_at(start_by.into(), started).await {
+                    Ok(Ok(until)) => until,
+                    _ => {
+                        task.abort();
+                        return time_limit();
+                    }
+                }
+            } else {
+                deadline
+            };
+            match tokio::time::timeout_at(deadline.into(), task).await {
+                Ok(Ok(reply)) => reply,
+                Ok(Err(_)) => Reply::text(500, "Internal error.\n"),
+                Err(_) => time_limit(),
+            }
         };
         let mut reply = if let Some(context) = context {
             app.responses.subscribe(context, operation).await
@@ -520,7 +618,9 @@ async fn request(
         }
         reply
     };
-    let reply = timeout(limit, job).await.unwrap_or_else(|_| time_limit());
+    let reply = timeout(limit + queue_allowance, job)
+        .await
+        .unwrap_or_else(|_| time_limit());
     let file = reply.file.as_ref().map(|body| body.0.transfer.clone());
     trace.send(reply.code, reply.outcome, file);
     Ok(reply.finish(head, peer, health, event))
@@ -589,6 +689,11 @@ pub async fn serve(
         cfw,
         controller,
         deadline: limit,
+        queue_allowance: if settings.resource_control == "force_max" {
+            Duration::from_secs(300)
+        } else {
+            Duration::ZERO
+        },
     });
     if app.statistics.is_some() {
         telemetry::enable();
@@ -668,12 +773,32 @@ pub async fn serve(
                     // Reset only on a new request, never on a partial write.
                     let (started,mut expires)=watch::channel(tokio::time::Instant::now()+limit);
                     let (stream, trace) = telemetry::Socket::new(stream, static_files);
-                    let service=service_fn(move |req|{
-                        started.send_replace(tokio::time::Instant::now()+limit+Duration::from_millis(250));
-                        request(app.clone(),addr.ip(),req,trace(),overloaded)
+                    let dedicated = !app.queue_allowance.is_zero();
+                    let service=service_fn(move |req: Request<Incoming>|{
+                        let extra = if req.uri().path() == "/sub"
+                            && matches!(*req.method(), Method::GET | Method::HEAD)
+                            && req.body().size_hint().exact() == Some(0)
+                        {
+                            app.queue_allowance
+                        } else {
+                            Duration::ZERO
+                        };
+                        let write_limit = limit + Duration::from_millis(250);
+                        started.send_replace(tokio::time::Instant::now()+write_limit+extra);
+                        let reset = (!extra.is_zero()).then(|| started.clone());
+                        let response = request(app.clone(),addr.ip(),req,trace(),overloaded,extra);
+                        async move {
+                            let result = response.await;
+                            if let Some(reset) = reset {
+                                // A slow reader cannot spend the unused queue allowance.
+                                reset.send_replace(tokio::time::Instant::now()+write_limit);
+                            }
+                            result
+                        }
                     });
                     let conn=http1::Builder::new().title_case_headers(true).timer(TokioTimer::new()).header_read_timeout(limit)
                         .keep_alive(!overloaded)
+                        .small_initial_buffers(dedicated)
                         .max_buf_size(MAX_REQUEST_HEAD)
                         .serve_connection(TokioIo::new(stream),service);
                     tokio::pin!(conn);
@@ -682,7 +807,9 @@ pub async fn serve(
                         tokio::select!{
                             _=&mut conn=>break,
                             changed=expires.changed()=>{if changed.is_err(){break}},
-                            _=tokio::time::sleep_until(deadline)=>break,
+                            _=tokio::time::sleep_until(deadline)=>{
+                                if *expires.borrow() <= tokio::time::Instant::now(){break}
+                            },
                             _=stop.changed()=>{conn.as_mut().graceful_shutdown();let _=tokio::time::timeout_at(deadline,conn).await;break}
                         }
                     }

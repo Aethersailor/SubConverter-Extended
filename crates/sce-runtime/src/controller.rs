@@ -53,10 +53,16 @@ impl Limits {
         let compat = mode == Mode::Compat;
         let hardware = (e.effective_cpu_millis / 1000).max(1);
         let threads = s.max_concurrent_threads.max(1) as u64;
-        let cpu = hardware.min(threads);
+        // Small musl systems spend more CPU competing for the allocator than
+        // they save by running parallel conversions. I/O can still overlap.
+        let cpu = if compat { 1 } else { hardware.min(threads) };
         let connections = s.max_pending_connections.max(1) as u64;
         let pending = if compat { 2048 } else { connections.min(2048) };
-        let mut outbound = if compat { cpu } else { hardware } * 16;
+        let mut outbound = if compat {
+            hardware.min(threads)
+        } else {
+            hardware
+        } * 16;
         if e.nofile_soft != 0 {
             outbound = outbound.min((e.nofile_soft / 4).max(1))
         }
@@ -89,6 +95,7 @@ impl Limits {
 }
 
 pub(crate) struct State {
+    pub dispatch_width: u64,
     pub limits: Limits,
     pub usage: Usage,
     current: Envelope,
@@ -105,6 +112,7 @@ pub(crate) struct State {
 
 pub(crate) struct Inner {
     pub mode: Mode,
+    pub completions: Option<Arc<tokio::sync::Semaphore>>,
     pub resume: Condvar,
     source: &'static str,
     initial: Envelope,
@@ -169,6 +177,11 @@ impl Controller {
         };
         Ok(Self(Arc::new(Inner {
             mode,
+            completions: (mode == Mode::ForceMax).then(|| {
+                Arc::new(tokio::sync::Semaphore::new(
+                    e.effective_cpu_millis.div_ceil(1000).max(1) as usize,
+                ))
+            }),
             resume: Condvar::new(),
             source,
             initial: e,
@@ -179,6 +192,7 @@ impl Controller {
             fingerprint,
             download: s.max_allowed_download_size,
             state: Mutex::new(State {
+                dispatch_width: e.effective_cpu_millis.div_ceil(1000).max(1) * 4,
                 limits,
                 usage: Usage::default(),
                 current: e,
@@ -303,6 +317,7 @@ impl Controller {
             "hardware_detected": i.initial.complete, "startup_budget_applied": false,
             "formula_revision": FORMULA_REVISION, "configured_cpu_cap":i.configured_cpu_cap,
             "sample_count":s.samples,"sample_age_ms":s.sampled_at.elapsed().as_millis() as u64,
+            "dispatch_width":if s.limits.unrestricted {s.dispatch_width} else {s.limits.cpu},
             "controller_state":s.phase,"controller_reason":s.reason,
             "pressure_guarded":false, "pressure_guard_activations":0,
             "pressure_guard_recoveries":0,

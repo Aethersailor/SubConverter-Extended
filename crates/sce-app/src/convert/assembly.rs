@@ -5,6 +5,16 @@ pub(super) struct PreparedRules<'a> {
     sources: Vec<(usize, &'a str, rules::Source<'a>)>,
 }
 
+impl PreparedRules<'_> {
+    // Only inline rules and native client resources are independent of
+    // downloads, local file contents and the preload snapshot.
+    pub(super) fn native_clash(&self) -> bool {
+        self.sources.iter().all(|(_, _, source)| {
+            source.typed.starts_with("[]") || source.remote() && source.format.behavior().is_some()
+        })
+    }
+}
+
 // Validate external insertions and configured local paths before processing
 // subscriptions. Ordinary providers still defer downloading until needed.
 pub(super) fn prepare_rules<'a>(p: &'a Plan) -> Result<PreparedRules<'a>> {
@@ -55,6 +65,7 @@ pub(super) fn prepare_rules<'a>(p: &'a Plan) -> Result<PreparedRules<'a>> {
         let (conf, ctx) = custom.map_or((&s.rulesets, FetchContext::TrustedConfig), |e| {
             (&e.rulesets, e.context)
         });
+        sources.reserve(conf.len());
         let cached = rules::preloaded(s, conf, ctx);
         for (index, entry) in conf.iter().enumerate() {
             let Some((group, item)) = entry.split_once(',') else {

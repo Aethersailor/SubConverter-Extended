@@ -1,4 +1,10 @@
 #![forbid(unsafe_code)]
+
+// Network tasks and conversion workers frequently free each other's buffers.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 mod clash;
 mod convert;
 mod dashboard;
@@ -178,17 +184,31 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             log(&format!("PREFERENCE_WARNING {warning}"))
         }
     }
+    let dedicated = settings.resource_control == "force_max";
+    #[cfg(target_os = "linux")]
+    if !generate && dedicated {
+        use rustix::process::{Resource, getrlimit, setrlimit};
+        let mut files = getrlimit(Resource::Nofile);
+        if files.current != files.maximum {
+            files.current = files.maximum;
+            if setrlimit(Resource::Nofile, files).is_err() {
+                log("NOFILE_RAISE_FAILED action=keep-current-limit");
+            }
+        }
+    }
     let controller = sce_runtime::Controller::new(&mut settings)?;
+    if dedicated || settings.resource_control == "compat" {
+        sce_native::configure_conversion_runtime(dedicated);
+    }
     rules::preload(&settings, cfw);
     if generate {
-        std::process::exit(generator::run(&settings, artifacts.as_deref()))
+        std::process::exit(generator::run(&Arc::new(settings), artifacts.as_deref()))
     }
     logging::security_posture(&settings);
-    let dedicated = settings.resource_control == "force_max";
     let mut builder = if dedicated {
         tokio::runtime::Builder::new_multi_thread()
-    } else if settings.resource_control == "compat" && controller.worker_threads() == 1 {
-        // A single-core deployment can run socket I/O on the main thread.
+    } else if settings.resource_control == "compat" {
+        // Socket I/O runs on main. Conversion and curl remain on blocking workers.
         tokio::runtime::Builder::new_current_thread()
     } else {
         let mut builder = tokio::runtime::Builder::new_multi_thread();
@@ -202,7 +222,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         .enable_all()
         // Retire idle workers after bursts, before a subsequent serial
         // conversion can populate a separate heap on every parked thread.
-        .thread_keep_alive(std::time::Duration::from_millis(100))
+        .thread_keep_alive(std::time::Duration::from_millis(if dedicated {
+            5000
+        } else {
+            100
+        }))
         .build()?;
     let remaining = runtime.block_on(server::serve(Arc::new(settings), cfw, controller))?;
     runtime.shutdown_timeout(remaining);

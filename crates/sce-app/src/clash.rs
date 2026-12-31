@@ -1,6 +1,7 @@
 mod base;
 mod emoji;
 mod groups;
+pub(crate) mod sections;
 mod stash;
 
 pub(crate) use stash::{stash_provider_names, stash_rule};
@@ -20,37 +21,37 @@ pub(crate) fn stash_supports_remote(p: &Plan, sources: &[sce_core::Source]) -> b
     stash::supports_remote(p, sources)
 }
 
-fn proxy(p: &Plan, node: &Node) -> Value {
-    let mut v = json!({});
-    let data = &node.data;
-    let ty = data["type"].as_str().unwrap_or_default();
+fn strings(items: Vec<String>) -> Value {
+    Value::Array(items.into_iter().map(Value::String).collect())
+}
+
+fn proxy(node: &mut Node, flags: &[(&str, Option<bool>)]) -> Value {
+    // Only typed mappings reach this point. Keep name/server/port first
+    // without cloning the remaining fields or their nested options.
+    let data = node.data.as_object_mut().expect("typed proxy");
+    data.shift_remove("_sce");
+    let mut fields = Map::with_capacity(data.len());
     for key in ["name", "server", "port"] {
-        if let Some(field) = data.get(key) {
-            v[key] = if key == "port"
+        if let Some((key, mut field)) = data.shift_remove_entry(key) {
+            if key == "port"
                 && let Some(n) = field.as_str().and_then(|text| text.parse::<u16>().ok())
             {
-                json!(n)
-            } else {
-                field.clone()
-            };
-        }
-    }
-    if let Some(fields) = data.as_object() {
-        for (key, val) in fields {
-            if key != "_sce" && v.get(key).is_none() {
-                v[key] = val.clone()
+                field = Value::from(n);
             }
+            fields.insert(key, field);
         }
     }
-    for (arg, key) in [("udp", "udp"), ("scv", "skip-cert-verify"), ("tfo", "tfo")] {
-        if let Some(x) = p.flag(arg)
-            && sce_native::is_param_supported(ty, key)
-            && !sce_native::is_param_hardcoded(ty, key)
+    fields.append(data);
+    let mut proxy = Value::Object(fields);
+    for &(key, flag) in flags {
+        if let Some(x) = flag
+            && sce_native::param_info(proxy["type"].as_str().unwrap_or_default(), key)
+                .is_some_and(|info| !info.hardcoded)
         {
-            v[key] = json!(x);
+            proxy[key] = Value::Bool(x);
         }
     }
-    v
+    proxy
 }
 
 pub(crate) fn provider_path(pr: &Provider) -> String {
@@ -120,7 +121,20 @@ fn name_overrides(p: &Plan, pr: &Provider) -> Vec<Value> {
     items
 }
 
-fn provider(p: &Plan, pr: &Provider, path: String) -> Value {
+fn provider_filter(lines: &[String]) -> Option<String> {
+    let valid: Vec<_> = lines
+        .iter()
+        .map(String::as_str)
+        .filter(|s| !s.is_empty() && pattern(s).is_some())
+        .collect();
+    match valid.as_slice() {
+        [] => None,
+        [one] => Some((*one).to_owned()),
+        _ => Some(format!("({})", valid.join(")|("))),
+    }
+}
+
+fn provider(p: &Plan, pr: &Provider, path: String, filters: &[(&str, Option<String>)]) -> Value {
     let source = &pr.source;
     if p.target.name == "stash" {
         let mut value = json!({"url":source.link,"path":path,"interval":pr.interval});
@@ -133,17 +147,10 @@ fn provider(p: &Plan, pr: &Provider, path: String) -> Value {
     if pr.direct {
         val["proxy"] = json!("DIRECT")
     }
-    val["path"] = json!(path);
-    for (key, filters) in [("filter", &p.include), ("exclude-filter", &p.exclude)] {
-        let valid: Vec<_> = filters
-            .iter()
-            .map(String::as_str)
-            .filter(|s| !s.is_empty() && pattern(s).is_some())
-            .collect();
-        match valid.as_slice() {
-            [] => {}
-            [one] => val[key] = json!(one),
-            _ => val[key] = json!(format!("({})", valid.join(")|("))),
+    val["path"] = Value::String(path);
+    for (key, filter) in filters {
+        if let Some(filter) = filter {
+            val[*key] = Value::String(filter.clone());
         }
     }
     let inherited = p.provider_ua.as_ref().filter(|_| p.target.name == "clash");
@@ -178,7 +185,11 @@ fn provider(p: &Plan, pr: &Provider, path: String) -> Value {
 fn prepare_names(nodes: &mut [Node], mut used: HashSet<String>) {
     let mut suffixes = HashMap::new();
     let mut assign = |node: &mut Node| {
-        let mut unique = node.name().replace('=', "-");
+        let mut unique = match node.data["name"].take() {
+            Value::String(name) if name.contains('=') => name.replace('=', "-"),
+            Value::String(name) => name,
+            _ => String::new(),
+        };
         if !used.insert(unique.clone()) {
             let name = unique;
             let next = suffixes.entry(name.clone()).or_insert(2);
@@ -257,6 +268,8 @@ fn merge_providers(
                 .map(|pr| normalized_path(&provider_path(pr))),
         );
     }
+    let filters = [("filter", &p.include), ("exclude-filter", &p.exclude)]
+        .map(|(key, lines)| (key, if stash { None } else { provider_filter(lines) }));
     for pr in providers {
         let mut path = provider_path(pr);
         if stash {
@@ -270,7 +283,7 @@ fn merge_providers(
                 .find(|candidate| used.insert(normalized_path(candidate)))
                 .expect("finite set of provider paths");
         }
-        map.insert(pr.name.clone(), provider(p, pr, path));
+        map.insert(pr.name.clone(), provider(p, pr, path, &filters));
     }
     Ok(())
 }
@@ -298,7 +311,7 @@ fn order_sources(mut root: Map<String, Value>) -> Map<String, Value> {
 fn write_rules(
     p: &Plan,
     root: &mut Map<String, Value>,
-    rules: &crate::rules::RulePlan,
+    rules: &mut crate::rules::RulePlan,
     stash: bool,
 ) -> Result<bool, String> {
     let script = p.target.mihomo() && p.rule_gen && p.q.yes("script") && !p.q.yes("expand");
@@ -338,6 +351,8 @@ fn write_rules(
         }
         if external {
             original = rules.merge(&original);
+        } else if original.is_empty() {
+            original = std::mem::take(&mut rules.generated);
         } else if stash {
             // Only the template's terminal tail is deferred. A generated
             // MATCH must precede that tail, like every other generated rule.
@@ -348,9 +363,11 @@ fn write_rules(
                     kind.eq_ignore_ascii_case("MATCH") || kind.eq_ignore_ascii_case("FINAL")
                 })
                 .unwrap_or(original.len());
-            original.splice(pos..pos, rules.generated.iter().cloned());
+            original.splice(pos..pos, std::mem::take(&mut rules.generated));
         } else {
-            original.extend_from_slice(&rules.generated);
+            original.extend(std::mem::take(&mut rules.generated));
+        }
+        if !external && !stash {
             trailing_line = !managed;
             // Expanded Clash output appends the complete sequence at the
             // end of the document, even if the base supplied rules first.
@@ -361,7 +378,7 @@ fn write_rules(
         let rules = if trailing_line && original.is_empty() {
             Value::Null
         } else {
-            json!(original)
+            strings(original)
         };
         root.insert("rules".into(), rules);
     }
@@ -387,7 +404,7 @@ pub fn export(
     base: &str,
     nodes: &mut [Node],
     providers: &[Provider],
-    rules: &crate::rules::RulePlan,
+    rules: &mut crate::rules::RulePlan,
     unsupported: &mut BTreeMap<String, usize>,
 ) -> Result<String, String> {
     let stash = p.target.name == "stash";
@@ -430,14 +447,6 @@ pub fn export(
         prepare_names(nodes, HashSet::new());
         nodes
     };
-    if !stash && !nodes.is_empty() {
-        root.insert(
-            "proxies".into(),
-            Value::Array(nodes.iter().map(|n| proxy(p, n)).collect()),
-        );
-    } else if !stash && (list || had_nodes) {
-        root.insert("proxies".into(), Value::Null);
-    }
     let mut trailing_line = false;
     if !list {
         if stash || !providers.is_empty() {
@@ -470,10 +479,42 @@ pub fn export(
             if had_nodes && nodes.is_empty() && providers.is_empty() {
                 return Err("Invalid request: none of the parsed proxy nodes can be represented by the selected output target.\n无效请求：解析到的代理节点均无法由所选输出目标表示。".into());
             }
-        } else {
+        }
+    }
+    if !stash {
+        // Selectors need the original data. After group generation only
+        // the batch length is used by diagnostics.
+        if !nodes.is_empty() {
+            let flags = [
+                ("udp", p.flag("udp")),
+                ("skip-cert-verify", p.flag("scv")),
+                ("tfo", p.flag("tfo")),
+            ];
+            root.insert(
+                "proxies".into(),
+                Value::Array(nodes.iter_mut().map(|n| proxy(n, &flags)).collect()),
+            );
+        } else if list || had_nodes {
+            root.insert("proxies".into(), Value::Null);
+        }
+        if !list {
             root = order_sources(root);
         }
     }
+    let mut body = emit(p, root, providers, |_, _, _| false);
+    if trailing_line && p.settings.resource_control != "force_max" {
+        body.push('\n');
+    }
+    Ok(body)
+}
+
+fn emit(
+    p: &Plan,
+    root: Map<String, Value>,
+    providers: &[Provider],
+    hook: impl FnMut(&mut String, &[&str], &Value) -> bool,
+) -> String {
+    let stash = p.target.name == "stash";
     let explicit_ua: HashSet<_> = providers
         .iter()
         .filter(|pr| pr.source.user_agent.is_some())
@@ -487,28 +528,28 @@ pub fn export(
     // Only an explicit compact preference changes their layout.
     let compact_groups =
         !stash && doc.get("node_pref", "clash_proxy_groups_style") == Some("compact");
-    let mut body = yaml::emit_styled(&Value::Object(root), |path, item| match path {
-        ["proxies"] if stash || proxy_style == "block" => Style::Block,
-        ["proxies"] if proxy_style == "compact" => Style::Flow,
-        ["proxies"] => Style::FlowItems,
-        ["proxy-groups"] if compact_groups => Style::Flow,
-        ["rules"] => Style::Block,
-        ["rule-providers"] if stash && p.rule_gen => Style::Block,
-        ["rule-providers", _, "url"]
-            if item
-                .as_str()
-                .is_some_and(|url| url.contains("/getruleset?")) =>
-        {
-            Style::Quoted
-        }
-        ["proxy-providers", name, "header", "User-Agent"] if explicit_ua.contains(name) => {
-            Style::StringTag
-        }
-        ["proxy-providers", _, "override", "dialer-proxy"] => Style::Quoted,
-        _ => Style::Default,
-    });
-    if trailing_line && p.settings.resource_control != "force_max" {
-        body.push('\n');
-    }
-    Ok(body)
+    yaml::emit_with(
+        &Value::Object(root),
+        |path, item| match path {
+            ["proxies"] if stash || proxy_style == "block" => Style::Block,
+            ["proxies"] if proxy_style == "compact" => Style::Flow,
+            ["proxies"] => Style::FlowItems,
+            ["proxy-groups"] if compact_groups => Style::Flow,
+            ["rules"] => Style::Block,
+            ["rule-providers"] if stash && p.rule_gen => Style::Block,
+            ["rule-providers", _, "url"]
+                if item
+                    .as_str()
+                    .is_some_and(|url| url.contains("/getruleset?")) =>
+            {
+                Style::Quoted
+            }
+            ["proxy-providers", name, "header", "User-Agent"] if explicit_ua.contains(name) => {
+                Style::StringTag
+            }
+            ["proxy-providers", _, "override", "dialer-proxy"] => Style::Quoted,
+            _ => Style::Default,
+        },
+        hook,
+    )
 }

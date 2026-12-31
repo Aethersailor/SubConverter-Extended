@@ -31,13 +31,8 @@ fn replace(text: &str, needle: &str, replacement: &str) -> Result<String, Error>
     Ok(text.replace(needle, replacement))
 }
 
-pub(super) fn register(
-    env: &mut Environment<'_>,
-    s: &Settings,
-    ctx: FetchContext,
-    deadline: Instant,
-    base: bool,
-) {
+// These functions capture neither settings nor request state.
+pub(super) fn register_static(env: &mut Environment<'_>) {
     env.add_function("UrlEncode", encode);
     env.add_function("UrlDecode", |s: &str| {
         decode(&s.replace('+', " ")).replace(['\r', '\n'], "")
@@ -48,8 +43,6 @@ pub(super) fn register(
         pattern(expr).is_some_and(|re| re.is_match(s.as_bytes()).unwrap_or(false))
     });
     env.add_function("replace", replace);
-    let prefix = s.managed_config_prefix.clone();
-    env.add_function("getLink", move |v: &str| format!("{prefix}{v}"));
     env.add_function("startsWith", |s: &str, prefix: &str| s.starts_with(prefix));
     env.add_function("endsWith", |s: &str, suffix: &str| s.ends_with(suffix));
     // The two remaining callback names, and/or, are reserved by the Inja
@@ -65,6 +58,18 @@ pub(super) fn register(
         Ok::<_, Error>(number.to_string())
     });
 
+    builtins(env);
+}
+
+pub(super) fn register(
+    env: &mut Environment<'_>,
+    s: &std::sync::Arc<Settings>,
+    ctx: FetchContext,
+    deadline: Instant,
+    base: bool,
+) {
+    let prefix = s.managed_config_prefix.clone();
+    env.add_function("getLink", move |v: &str| format!("{prefix}{v}"));
     let s = s.clone();
     let strict = !base || s.resource_control == "force_max";
     // The fetch layer owns HTTP caching. Only the async flow resolves each
@@ -118,7 +123,29 @@ pub(super) fn register(
         );
         Ok(content)
     });
-    builtins(env, deadline);
+    env.add_function(
+        "join",
+        move |items: Value, separator: &str| -> Result<String, Error> {
+            let mut joined = Output {
+                bytes: Vec::new(),
+                charge: sce_runtime::working(0).map_err(|_| invalid())?,
+                deadline,
+            };
+            for (index, value) in values(&items)?.enumerate() {
+                if index > 0 {
+                    joined
+                        .write_all(separator.as_bytes())
+                        .map_err(|_| invalid())?;
+                }
+                if let Some(s) = value.as_str() {
+                    joined.write_all(s.as_bytes()).map_err(|_| invalid())?;
+                } else {
+                    serde_json::to_writer(&mut joined, &value).map_err(|_| invalid())?;
+                }
+            }
+            String::from_utf8(joined.bytes).map_err(|_| invalid())
+        },
+    );
 }
 
 // Inja reads the numeric prefix with stoi/stod, ignoring a trailing unit.
@@ -322,7 +349,7 @@ fn binary(op: &str, a: Value, b: Value) -> Result<Value, Error> {
         .ok_or_else(invalid)
 }
 
-fn builtins(env: &mut Environment<'_>, deadline: Instant) {
+fn builtins(env: &mut Environment<'_>) {
     env.add_function("__required", |v: Value| {
         if v.is_undefined() {
             Err(invalid())
@@ -435,29 +462,6 @@ fn builtins(env: &mut Environment<'_>, deadline: Instant) {
             Value::from(value)
         })
     });
-    env.add_function(
-        "join",
-        move |items: Value, separator: &str| -> Result<String, Error> {
-            let mut joined = Output {
-                bytes: Vec::new(),
-                charge: sce_runtime::working(0).map_err(|_| invalid())?,
-                deadline,
-            };
-            for (index, value) in values(&items)?.enumerate() {
-                if index > 0 {
-                    joined
-                        .write_all(separator.as_bytes())
-                        .map_err(|_| invalid())?;
-                }
-                if let Some(s) = value.as_str() {
-                    joined.write_all(s.as_bytes()).map_err(|_| invalid())?;
-                } else {
-                    serde_json::to_writer(&mut joined, &value).map_err(|_| invalid())?;
-                }
-            }
-            String::from_utf8(joined.bytes).map_err(|_| invalid())
-        },
-    );
     env.add_function("min", |v: &Value| values(v)?.min().ok_or_else(invalid));
     env.add_function("max", |v: &Value| values(v)?.max().ok_or_else(invalid));
     env.add_function("sort", |v: Value| {

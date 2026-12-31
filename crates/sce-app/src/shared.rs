@@ -6,7 +6,7 @@ use sce_config::Settings;
 use sce_core::Query;
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -29,6 +29,7 @@ pub struct Subscription {
     key: Key,
     ttl: u64,
     statistics: bool,
+    dedicated: bool,
 }
 
 pub fn prepare(settings: &Settings, q: &Query, h: &HeaderMap) -> Option<Subscription> {
@@ -71,10 +72,26 @@ pub fn prepare(settings: &Settings, q: &Query, h: &HeaderMap) -> Option<Subscrip
             settings.response_cache_ttl.min(5)
         },
         statistics: settings.statistics_enabled,
+        dedicated: settings.resource_control == "force_max",
     })
 }
 
 type Channel = watch::Sender<Option<Reply>>;
+
+// In a burst of unique subscriptions the original HTTP task can usually
+// drive the whole conversion. If it leaves first, keep polling the *same*
+// job until remaining subscribers receive the result or all leave.
+struct Owner<F: Future<Output = ()> + Send + 'static>(Option<std::pin::Pin<Box<F>>>);
+impl<F: Future<Output = ()> + Send + 'static> Drop for Owner<F> {
+    fn drop(&mut self) {
+        if let Some(task) = self.0.take()
+            && !std::thread::panicking()
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            runtime.spawn(task);
+        }
+    }
+}
 struct Entry {
     reply: Reply,
     expires: Instant,
@@ -84,6 +101,7 @@ struct Entry {
 struct State {
     inflight: HashMap<Key, Arc<Channel>>,
     cached: HashMap<Key, Entry>,
+    expiry: BTreeSet<(Instant, Key)>,
     used: usize,
     owners: u64,
     attached: u64,
@@ -144,6 +162,7 @@ impl Responses {
             key,
             ttl,
             statistics,
+            dedicated,
         } = context;
         let (mut receiver, owner) = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -180,7 +199,7 @@ impl Responses {
         if let Some(sender) = owner {
             let cache = self.state.clone();
             let max = self.bytes;
-            tokio::spawn(async move {
+            let run = async move {
                 let response = tokio::select! {
                     _=sender.closed()=>None,
                     result=job=>Some(result),
@@ -210,14 +229,10 @@ impl Responses {
                         if size <= max {
                             if let Some(old) = state.cached.remove(&key) {
                                 state.used -= old.size;
+                                state.expiry.remove(&(old.expires, key));
                             }
                             while state.cached.len() >= 2048 || state.used > max - size {
-                                let Some(old) = state
-                                    .cached
-                                    .iter()
-                                    .min_by_key(|(_, e)| e.expires)
-                                    .map(|(k, _)| *k)
-                                else {
+                                let Some((_, old)) = state.expiry.pop_first() else {
                                     break;
                                 };
                                 if let Some(entry) = state.cached.remove(&old) {
@@ -225,19 +240,29 @@ impl Responses {
                                 }
                             }
                             state.used += size;
+                            let expires = Instant::now() + Duration::from_secs(ttl);
+                            state.expiry.insert((expires, key));
                             state.cached.insert(
                                 key,
                                 Entry {
                                     reply: reply.clone(),
-                                    expires: Instant::now() + Duration::from_secs(ttl),
+                                    expires,
                                     size,
                                 },
                             );
                         }
                     }
                 }
+                drop(state);
                 sender.send_replace(response);
-            });
+            };
+            if dedicated {
+                let mut owner = Owner(Some(Box::pin(run)));
+                owner.0.as_mut().expect("pending conversion").await;
+                owner.0 = None;
+            } else {
+                tokio::spawn(run);
+            }
         }
         if receiver.changed().await.is_err() {
             return Reply::text(503, "Conversion interrupted.\n");

@@ -114,6 +114,8 @@ pub fn parallelism(s: &Settings, count: usize) -> usize {
         1
     } else if s.resource_control == "force_max" {
         count
+    } else if s.resource_control == "compat" {
+        count.min(s.max_concurrent_threads).min(4)
     } else {
         count.min(s.max_concurrent_threads)
     }

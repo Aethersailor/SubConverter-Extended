@@ -7,9 +7,29 @@ enum { MRS_OK, MRS_INVALID, MRS_OUTPUT_LIMIT, MRS_DECODE_LIMIT };
 import "C"
 import (
 	"encoding/json"
+	"os"
+	"runtime"
 	"runtime/debug"
 	"unsafe"
 )
+
+// ConfigureConversionRuntime runs once before preload. Allow the Go heap
+// to grow between collections during dedicated-server bursts. Match the
+// single conversion lane on routers. Preserve explicit runtime settings.
+//
+//export ConfigureConversionRuntime
+func ConfigureConversionRuntime(dedicated C.int) {
+	if dedicated == 0 && os.Getenv("GOMAXPROCS") == "" {
+		runtime.GOMAXPROCS(1)
+	}
+	if os.Getenv("GOGC") == "" {
+		if dedicated != 0 {
+			debug.SetGCPercent(500)
+		} else {
+			debug.SetGCPercent(50)
+		}
+	}
+}
 
 // ReleaseUnusedMemory forces the embedded Go runtime to return unused heap
 // pages after an unusually large subscription parse.

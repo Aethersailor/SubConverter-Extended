@@ -5,6 +5,7 @@ use std::{ptr, slice, str};
 
 // abi.c checks the target's freshly generated cgo declarations and statuses.
 unsafe extern "C" {
+    fn ConfigureConversionRuntime(dedicated: c_int);
     fn ReleaseUnusedMemory();
     fn ResolveAgeRecipient(key: *mut c_char) -> *mut c_char;
     fn EncryptAgeArmored(data: *mut c_char, recipient: *mut c_char) -> *mut c_char;
@@ -56,6 +57,11 @@ impl Buffer {
 
 fn input(text: &str) -> Result<CString, Error> {
     CString::new(text).map_err(|_| Error::InteriorNul)
+}
+
+pub fn configure_conversion_runtime(dedicated: bool) {
+    // SAFETY: Only a C int is passed by value, once at startup.
+    unsafe { ConfigureConversionRuntime(dedicated.into()) }
 }
 
 pub fn release_unused_memory() {

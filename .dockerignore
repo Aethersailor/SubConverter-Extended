@@ -52,5 +52,6 @@ resources/package-defaults/**
 !base/snippets/rulesets_remote.txt
 !base/third-party-licenses/yaml-cpp-0.8.LICENSE
 !base/third-party-licenses/yaml-cpp-0.9.LICENSE
+!base/third-party-licenses/mimalloc.LICENSE
 !resources/package-defaults/generate.ini
 !resources/package-defaults/gistconf.ini

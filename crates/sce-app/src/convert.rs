@@ -13,6 +13,7 @@ use sce_config::{ConfigError, ExternalConfig, FetchContext, Settings};
 use sce_core::{Node, Provider, Query, Source, Target, encode, group::pattern, unsupported_target};
 use std::{
     collections::{BTreeMap, HashSet},
+    sync::{Arc, RwLock},
     time::Instant,
 };
 
@@ -22,12 +23,22 @@ const MISSING: &str = "Invalid request: missing required target or url parameter
 const VARY: &str = "User-Agent, X-Age-Public-Key";
 
 pub struct Plan<'a> {
-    pub settings: &'a Settings,
+    pub settings: &'a Arc<Settings>,
     pub q: &'a Query,
+    parts: PlanParts,
+}
+
+impl std::ops::Deref for Plan<'_> {
+    type Target = PlanParts;
+    fn deref(&self) -> &Self::Target {
+        &self.parts
+    }
+}
+
+pub struct PlanParts {
     pub target: Target,
     pub links: Vec<Source>,
-    pub ext: Option<ExternalConfig>,
-    pub groups: Vec<String>,
+    pub ext: Option<Arc<ExternalConfig>>,
     pub include: Vec<String>,
     pub exclude: Vec<String>,
     pub provider_ua: Option<String>,
@@ -209,6 +220,17 @@ fn provider_ua(ua: &str) -> Option<String> {
 }
 
 impl<'a> Plan<'a> {
+    pub fn groups(&self) -> &[String] {
+        self.ext
+            .as_ref()
+            .filter(|e| {
+                !e.custom_proxy_groups.is_empty() && !self.q.yes("list") && !self.target.simple()
+            })
+            .map_or(&self.settings.custom_proxy_groups, |e| {
+                &e.custom_proxy_groups
+            })
+    }
+
     pub fn flag(&self, name: &str) -> Option<bool> {
         self.q.flag(name).or_else(|| {
             self.settings.document.tribool(
@@ -224,11 +246,12 @@ impl<'a> Plan<'a> {
         })
     }
     fn new(
-        s: &'a Settings,
+        s: &'a Arc<Settings>,
         q: &'a Query,
         target: Target,
         h: &HeaderMap,
         deadline: Instant,
+        validated: Option<Arc<ExternalConfig>>,
     ) -> Result<Self> {
         let links = sources::parse_request(q, target)?;
         if !q.get("provider_headers").is_empty() && !matches!(target.name, "clash" | "stash") {
@@ -244,20 +267,19 @@ impl<'a> Plan<'a> {
             ));
         }
         let headers = selected_headers(q, h)?;
-        let ext = external(s, q, target, deadline)?;
+        let ext = if validated.is_some() {
+            validated
+        } else {
+            external(s, q, target, deadline)?
+        };
         let select = |base: &Vec<String>, get: fn(&ExternalConfig) -> &Vec<String>| {
-            ext.as_ref()
+            ext.as_deref()
                 .map(get)
                 .filter(|xs| !xs.is_empty())
                 .unwrap_or(base)
                 .clone()
         };
         let full = !q.yes("list") && !target.simple();
-        let groups = if full {
-            select(&s.custom_proxy_groups, |e| &e.custom_proxy_groups)
-        } else {
-            s.custom_proxy_groups.clone()
-        };
         let mut include = select(&s.include_remarks, |e| &e.include_remarks);
         let mut exclude = select(&s.exclude_remarks, |e| &e.exclude_remarks);
         for (key, dest) in [("include", &mut include), ("exclude", &mut exclude)] {
@@ -284,20 +306,21 @@ impl<'a> Plan<'a> {
         Ok(Self {
             settings: s,
             q,
-            target,
-            links,
-            ext,
-            groups,
-            include,
-            exclude,
-            provider_ua,
-            headers,
-            overwrite,
-            rule_gen,
-            deadline,
+            parts: PlanParts {
+                target,
+                links,
+                ext,
+                include,
+                exclude,
+                provider_ua,
+                headers,
+                overwrite,
+                rule_gen,
+                deadline,
+            },
         })
     }
-    fn base(&self) -> Result<String> {
+    fn base(&self, cache: Option<&template::BaseCache>) -> Result<String> {
         let name = if self.target.name == "clashr" {
             "clash"
         } else {
@@ -320,15 +343,7 @@ impl<'a> Plan<'a> {
             .and_then(|v| v.text())
             .map_err(|_| Reply::text(400, "Cannot load base template.\n"))?;
         let _timer = crate::telemetry::TEMPLATE.start();
-        template::render(
-            self.settings,
-            &text,
-            self.q,
-            self.target,
-            self.ext.as_ref(),
-            ctx,
-            self.deadline,
-        )
+        template::render(self, &text, ctx, cache)
         .map_err(|_| Reply::text(400, "Invalid template: rendering failed.\n无效模板：模板渲染失败。\nPlease check the template syntax and configured resources.\n请检查模板语法和已配置资源。"))
     }
 
@@ -413,7 +428,7 @@ impl<'a> Plan<'a> {
         }
         let count = sources.iter().filter(|s| s.native_remote()).count();
         if matches!(self.target.name, "surge" | "surfboard" | "loon" | "quanx")
-            && !sce_formats::supports_remote(self.target, sources, &self.groups)
+            && !sce_formats::supports_remote(self.target, sources, self.groups())
         {
             return false;
         }
@@ -434,84 +449,194 @@ impl<'a> Plan<'a> {
     }
 }
 
-fn external(
-    s: &Settings,
+// A static default comes from the operator's settings. Never retain rendered
+// request variables or expand an import fewer times than the source requires.
+struct ParsedDefault {
+    settings: std::sync::Weak<Settings>,
+    source: String,
+    fresh_until: Option<Instant>,
+    config: Arc<ExternalConfig>,
+}
+
+static DEFAULT: RwLock<Option<ParsedDefault>> = RwLock::new(None);
+
+fn reusable_clash(p: &Plan) -> bool {
+    p.settings.resource_control == "force_max"
+        && p.target.name == "clash"
+        && p.rule_gen
+        && !p.settings.managed_config_prefix.is_empty()
+        && !p.q.yes("list")
+        && !p.q.yes("script")
+        && !p.q.yes("expand")
+        && !p.q.explain()
+        && p.q.get("config").is_empty()
+        && p.ext.as_ref().is_none_or(|ext| {
+            ext.rule_prepend_sources.is_empty()
+                && ext.rule_append_sources.is_empty()
+                && DEFAULT
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
+                    .is_some_and(|entry| Arc::ptr_eq(&entry.config, ext))
+        })
+}
+
+fn parse_external(
+    s: &Arc<Settings>,
+    path: &str,
+    ctx: FetchContext,
     q: &Query,
     target: Target,
     deadline: Instant,
-) -> Result<Option<ExternalConfig>> {
+) -> std::result::Result<Arc<ExternalConfig>, &'static str> {
+    if Instant::now() >= deadline || sce_runtime::cancelled() {
+        return Err("deadline");
+    }
+    let trusted = ctx == FetchContext::TrustedConfig && path == s.default_external_config;
+    let current = |v: &&ParsedDefault| v.settings.as_ptr() == Arc::as_ptr(s);
+    if trusted
+        && let Some(hit) = DEFAULT
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .filter(current)
+        && hit.fresh_until.is_some_and(|until| Instant::now() < until)
+    {
+        return Ok(hit.config.clone());
+    }
+    let fetched = fetch::read(s, path, Kind::Config, ctx, deadline, None)?;
+    if Instant::now() >= deadline || sce_runtime::cancelled() {
+        return Err("deadline");
+    }
+    // A verified disk hit may share only the remaining HTTP cache lifetime.
+    // Local files, stale responses and system proxy changes require a new read.
+    let fresh_until = if s.proxy_config.trim().eq_ignore_ascii_case("system") {
+        None
+    } else {
+        fetched.fresh_until
+    };
+    let text = fetched.text()?;
+    let reusable = trusted && text.len() <= 256 * 1024 && !template::dynamic(&text);
+    if reusable
+        && let Some(hit) = DEFAULT
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .filter(current)
+            .filter(|v| v.source == text && v.fresh_until == fresh_until)
+    {
+        return Ok(hit.config.clone());
+    }
+    let rendered = if reusable {
+        text
+    } else {
+        template::render_external(s, &text, q, target, ctx, deadline)?
+    };
+    let mut ext = s
+        .parse_external_with(&rendered, ctx, |path, context| {
+            fetch::read(s, path, Kind::Config, context, deadline, None)
+                .and_then(|d| d.text())
+                .map_err(|_| ConfigError::ImportFailed)
+        })
+        .map_err(|_| "invalid external config")?;
+    // Invalid records never constituted an override in the INI binding.
+    ext.custom_proxy_groups
+        .retain(|line| sce_core::group::Group::parse(line).is_some());
+    let config = Arc::new(ext);
+    if reusable
+        && !config
+            .document
+            .entries
+            .iter()
+            .any(|entry| entry.value.contains("!!import:"))
+    {
+        *DEFAULT.write().unwrap_or_else(|e| e.into_inner()) = Some(ParsedDefault {
+            settings: Arc::downgrade(s),
+            source: rendered,
+            fresh_until,
+            config: config.clone(),
+        });
+    }
+    Ok(config)
+}
+
+fn validate_external(
+    s: &Settings,
+    q: &Query,
+    target: Target,
+    ctx: FetchContext,
+    ext: Arc<ExternalConfig>,
+) -> std::result::Result<Arc<ExternalConfig>, &'static str> {
+    let has_base = [
+        "clash",
+        "surge",
+        "surfboard",
+        "quan",
+        "quanx",
+        "loon",
+        "mellow",
+        "sssub",
+        "singbox",
+        "stash",
+    ]
+    .iter()
+    .any(|t| {
+        (*t != "stash" || target.name == "stash")
+            && ext
+                .document
+                .get("custom", &format!("{t}_rule_base"))
+                .is_some_and(|v| !v.is_empty())
+    });
+    if !has_base
+        && ext.template_vars.is_empty()
+        && ext.add_emoji.is_none()
+        && ext.remove_old_emoji.is_none()
+        && ext.enable_rule_generator
+        && !ext.overwrite_original_rules
+        && [
+            &ext.rulesets,
+            &ext.custom_proxy_groups,
+            &ext.rule_prepend_sources,
+            &ext.rule_append_sources,
+            &ext.rename,
+            &ext.emoji,
+            &ext.include_remarks,
+            &ext.exclude_remarks,
+        ]
+        .iter()
+        .all(|v| v.is_empty())
+    {
+        return Err("no effective external configuration");
+    }
+    let name = if target.mihomo() {
+        "clash"
+    } else {
+        target.name
+    };
+    if !q.yes("list")
+        && (!target.simple() || name == "sssub")
+        && let Some(path) = ext
+            .document
+            .get("custom", &format!("{name}_rule_base"))
+            .filter(|v| !v.is_empty())
+        && !fetch::allowed_base(s, path, ctx)
+    {
+        return Err("invalid external base");
+    }
+    Ok(ext)
+}
+
+fn external(
+    s: &Arc<Settings>,
+    q: &Query,
+    target: Target,
+    deadline: Instant,
+) -> Result<Option<Arc<ExternalConfig>>> {
     let explicit = q.get("config");
     let configured = &s.default_external_config;
     let load = |path: &str, ctx| {
-        let text = fetch::read(s, path, Kind::Config, ctx, deadline, None)?.text()?;
-        let rendered = template::render_external(s, &text, q, target, ctx, deadline)?;
-        let mut ext = s
-            .parse_external_with(&rendered, ctx, |path, context| {
-                fetch::read(s, path, Kind::Config, context, deadline, None)
-                    .and_then(|d| d.text())
-                    .map_err(|_| ConfigError::ImportFailed)
-            })
-            .map_err(|_| "invalid external config")?;
-        // Invalid records never constituted an override in the INI binding.
-        ext.custom_proxy_groups
-            .retain(|line| sce_core::group::Group::parse(line).is_some());
-        let has_base = [
-            "clash",
-            "surge",
-            "surfboard",
-            "quan",
-            "quanx",
-            "loon",
-            "mellow",
-            "sssub",
-            "singbox",
-            "stash",
-        ]
-        .iter()
-        .any(|t| {
-            (*t != "stash" || target.name == "stash")
-                && ext
-                    .document
-                    .get("custom", &format!("{t}_rule_base"))
-                    .is_some_and(|v| !v.is_empty())
-        });
-        if !has_base
-            && ext.template_vars.is_empty()
-            && ext.add_emoji.is_none()
-            && ext.remove_old_emoji.is_none()
-            && ext.enable_rule_generator
-            && !ext.overwrite_original_rules
-            && [
-                &ext.rulesets,
-                &ext.custom_proxy_groups,
-                &ext.rule_prepend_sources,
-                &ext.rule_append_sources,
-                &ext.rename,
-                &ext.emoji,
-                &ext.include_remarks,
-                &ext.exclude_remarks,
-            ]
-            .iter()
-            .all(|v| v.is_empty())
-        {
-            return Err("no effective external configuration");
-        }
-        let name = if target.mihomo() {
-            "clash"
-        } else {
-            target.name
-        };
-        if !q.yes("list")
-            && (!target.simple() || name == "sssub")
-            && let Some(path) = ext
-                .document
-                .get("custom", &format!("{name}_rule_base"))
-                .filter(|v| !v.is_empty())
-            && !fetch::allowed_base(s, path, ctx)
-        {
-            return Err("invalid external base");
-        }
-        Ok(ext)
+        let ext = parse_external(s, path, ctx, q, target, deadline)?;
+        validate_external(s, q, target, ctx, ext)
     };
     if !explicit.is_empty() {
         if let Ok(c) = load(explicit, FetchContext::PublicRequest) {
@@ -548,16 +673,23 @@ pub struct Batch {
     pub userinfo: String,
 }
 
-fn generate(p: &Plan, batch: &mut Batch, rules: &rules::RulePlan) -> Result<String> {
+fn generate(
+    p: &Plan,
+    batch: &mut Batch,
+    rules: &mut rules::RulePlan,
+    rendered: Option<String>,
+) -> Result<String> {
     let s = p.settings;
     let q = p.q;
     let name = p.target.name;
-    let base = if p.target.simple() && name != "sssub"
+    let base = if let Some(rendered) = rendered {
+        rendered
+    } else if p.target.simple() && name != "sssub"
         || q.yes("list") && !matches!(name, "mellow" | "surfboard" | "sssub" | "stash")
     {
         String::new()
     } else {
-        p.base()?
+        p.base(None)?
     };
     let _timer = crate::telemetry::SERIALIZE.start();
     let output = if p.target.mihomo() || name == "stash" {
@@ -572,8 +704,8 @@ fn generate(p: &Plan, batch: &mut Batch, rules: &rules::RulePlan) -> Result<Stri
     } else if p.target.simple() {
         let nodes = batch
             .nodes
-            .iter()
-            .map(|v| v.data.clone())
+            .iter_mut()
+            .map(|v| v.data.take())
             .collect::<Vec<_>>();
         sce_links::export_counted(
             name,
@@ -647,7 +779,7 @@ fn generate(p: &Plan, batch: &mut Batch, rules: &rules::RulePlan) -> Result<Stri
             &base,
             &batch.nodes,
             &batch.providers,
-            &p.groups,
+            p.groups(),
             &rules.generated,
             &options,
             &mut batch.unsupported,
@@ -676,7 +808,93 @@ fn generate(p: &Plan, batch: &mut Batch, rules: &rules::RulePlan) -> Result<Stri
     Ok(body)
 }
 
-fn process(s: &Settings, q: &Query, h: &HeaderMap, head: bool, deadline: Instant) -> Result<Reply> {
+pub(crate) struct Download {
+    parts: PlanParts,
+    pub pending: fetch::Pending,
+}
+impl Download {
+    pub fn deadline(&self) -> Instant {
+        self.parts.deadline
+    }
+    pub fn resume(&mut self, deadline: Instant) {
+        self.parts.deadline = deadline;
+        self.pending.resume(deadline);
+    }
+}
+
+// Split a single remote list at the actual download boundary. Only use an
+// already validated static default: no imports, file reads, templates, user
+// scripts or rule downloads may be speculated on the socket runtime.
+#[cfg(target_os = "linux")]
+pub(crate) fn begin_list(
+    s: &Arc<Settings>,
+    q: &Query,
+    h: &HeaderMap,
+    deadline: Instant,
+    controller: &sce_runtime::Controller,
+) -> Option<Box<Download>> {
+    let link = q.get("url");
+    if !q.yes("list")
+        || !q.get("config").is_empty()
+        || !q.get("include").is_empty()
+        || !q.get("exclude").is_empty()
+        || !s.insert_url.is_empty() && q.flag("insert").or(s.enable_insert).unwrap_or(false)
+        || link.contains(['|', '"'])
+        || link.contains("!!import:")
+        || !link.starts_with("http://") && !link.starts_with("https://")
+    {
+        return None;
+    }
+    let target = Target::resolve(q, header(h, "user-agent"))?;
+    if !target.mihomo() {
+        return None;
+    }
+    let ext = DEFAULT
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .filter(|e| {
+            e.settings.as_ptr() == Arc::as_ptr(s)
+                && e.fresh_until.is_some_and(|t| Instant::now() < t)
+        })?
+        .config
+        .clone();
+    let ext = validate_external(s, q, target, FetchContext::TrustedConfig, ext).ok()?;
+    let plan = Plan::new(s, q, target, h, deadline, Some(ext)).ok()?;
+    let [source] = plan.links.as_slice() else {
+        return None;
+    };
+    if source.link != link
+        || !source.is_http()
+        || !source.http_has_path()
+        || sources::direct(source, target.mihomo())
+    {
+        return None;
+    }
+    assembly::prepare_rules(&plan).ok()?;
+    sources::validate_scope(source, target, false, 1).ok()?;
+    let pending = fetch::begin_subscription(
+        s,
+        link,
+        plan.provider_ua.as_deref(),
+        &plan.headers,
+        deadline,
+        controller,
+    )?;
+    Some(Box::new(Download {
+        parts: plan.parts,
+        pending,
+    }))
+}
+
+fn process(
+    s: &Arc<Settings>,
+    q: &Query,
+    h: &HeaderMap,
+    head: bool,
+    deadline: Instant,
+    download: Option<Box<Download>>,
+) -> Result<Reply> {
     let target = Target::resolve(q, header(h, "user-agent"))
         .ok_or_else(|| Reply::text(400, unsupported_target()))?;
     if q.get("url").is_empty()
@@ -684,9 +902,29 @@ fn process(s: &Settings, q: &Query, h: &HeaderMap, head: bool, deadline: Instant
     {
         return Err(Reply::text(400, MISSING));
     }
-    let plan = Plan::new(s, q, target, h, deadline)?;
-    let rules = assembly::prepare_rules(&plan)?;
-    let mut batch = sources::sources(&plan)?;
+    let (plan, pending) = if let Some(download) = download {
+        (
+            Plan {
+                settings: s,
+                q,
+                parts: download.parts,
+            },
+            Some(download.pending),
+        )
+    } else {
+        (Plan::new(s, q, target, h, deadline, None)?, None)
+    };
+    let reusable = reusable_clash(&plan);
+    let cached = reusable.then(|| clash::sections::lookup(&plan)).flatten();
+    // A matching snapshot was built only from inline and native rules.
+    // Everything else must still validate local paths and external rules
+    // before any subscription work.
+    let prepared = if cached.is_none() {
+        Some(assembly::prepare_rules(&plan)?)
+    } else {
+        None
+    };
+    let mut batch = sources::sources(&plan, pending)?;
     let mut response = Reply::text(200, "");
     if !batch.userinfo.is_empty()
         && q.flag("append_info").unwrap_or_else(|| {
@@ -707,12 +945,37 @@ fn process(s: &Settings, q: &Query, h: &HeaderMap, head: bool, deadline: Instant
         ));
     }
     sources::finish(&plan, &mut batch)?;
-    let rules = {
-        let _timer = crate::telemetry::RULES.start();
-        assembly::assemble_rules(&plan, rules)?
+    let reusable = reusable
+        && batch.nodes.is_empty()
+        && matches!(batch.providers.as_slice(), [pr] if pr.group == 0 && pr.source.tag.is_empty());
+    let mut rendered = None;
+    let mut hit = None;
+    if reusable && let Some(sections) = cached.as_ref() {
+        let base = plan.base(Some(&sections.base))?;
+        let _timer = crate::telemetry::SERIALIZE.start();
+        hit = sections.render(&plan, &base, &batch.providers);
+        rendered = Some(base);
+        response.rules = sections.count;
+    }
+    let mut assembled = rules::RulePlan::default();
+    let mut body = if let Some(body) = hit {
+        body
+    } else {
+        let rules = match prepared {
+            Some(rules) => rules,
+            None => assembly::prepare_rules(&plan)?,
+        };
+        let publish = reusable && cached.is_none() && rules.native_clash();
+        assembled = {
+            let _timer = crate::telemetry::RULES.start();
+            assembly::assemble_rules(&plan, rules)?
+        };
+        response.rules = assembled.len() as u64;
+        if publish {
+            clash::sections::store(&plan, &assembled);
+        }
+        generate(&plan, &mut batch, &mut assembled, rendered)?
     };
-    response.rules = rules.len() as u64;
-    let mut body = generate(&plan, &mut batch, &rules)?;
     if !q.yes("list")
         && matches!(target.name, "surge" | "surfboard")
         && s.write_managed_config
@@ -745,7 +1008,7 @@ fn process(s: &Settings, q: &Query, h: &HeaderMap, head: bool, deadline: Instant
         response.set("profile-update-interval", &(interval / 3600).to_string())
     }
     if q.explain() {
-        response.body = crate::explain::report(&plan, &batch, &rules, body.len()).into();
+        response.body = crate::explain::report(&plan, &batch, &assembled, body.len()).into();
         response.set("content-type", "application/json; charset=utf-8");
     } else {
         response.body = body.into();
@@ -790,16 +1053,26 @@ pub fn age_request(q: &Query, h: &HeaderMap) -> Result<Option<sce_native::AgeRec
     Ok(age)
 }
 
+pub struct Execution {
+    pub deadline: Instant,
+    pub download: Option<Box<Download>>,
+}
+
 pub fn subscription(
-    s: &Settings,
+    s: &Arc<Settings>,
     q: &Query,
     h: &HeaderMap,
     head: bool,
-    deadline: Instant,
+    execution: Execution,
     age: Option<sce_native::AgeRecipient>,
     shared: bool,
 ) -> Reply {
-    let convert = || process(s, q, h, head, deadline).unwrap_or_else(|reply| reply);
+    let Execution {
+        deadline,
+        mut download,
+    } = execution;
+    let mut convert =
+        || process(s, q, h, head, deadline, download.take()).unwrap_or_else(|reply| reply);
     let mut r = convert();
     // Only the owner retries, once, under the original absolute deadline.
     // Never replay user code, uploads, imports or an admission failure.

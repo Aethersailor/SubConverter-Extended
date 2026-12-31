@@ -57,19 +57,27 @@ where
     B: Buf,
 {
     pub(crate) fn new(io: T) -> Buffered<T, B> {
+        Self::with_capacity(io, INIT_BUFFER_SIZE)
+    }
+
+    pub(super) fn with_capacity(io: T, initial: usize) -> Buffered<T, B> {
         let strategy = if io.is_write_vectored() {
             WriteStrategy::Queue
         } else {
             WriteStrategy::Flatten
         };
-        let write_buf = WriteBuf::new(strategy);
+        let write_buf = WriteBuf::with_capacity(strategy, initial);
         Buffered {
             flush_pipeline: false,
             io,
             partial_len: None,
             read_blocked: false,
             read_buf: BytesMut::with_capacity(0),
-            read_buf_strategy: ReadStrategy::default(),
+            read_buf_strategy: ReadStrategy::Adaptive {
+                decrease_now: false,
+                next: initial,
+                max: DEFAULT_MAX_BUFFER_SIZE,
+            },
             write_buf,
         }
     }
@@ -88,7 +96,11 @@ where
             max >= MINIMUM_MAX_BUFFER_SIZE,
             "The max_buf_size cannot be smaller than {MINIMUM_MAX_BUFFER_SIZE}.",
         );
-        self.read_buf_strategy = ReadStrategy::with_max(max);
+        self.read_buf_strategy = ReadStrategy::Adaptive {
+            decrease_now: false,
+            next: self.read_buf_strategy.next().min(INIT_BUFFER_SIZE),
+            max,
+        };
         self.write_buf.max_buf_size = max;
     }
 
@@ -443,7 +455,7 @@ impl ReadStrategy {
                     let decr_to = prev_power_of_two(*next);
                     if bytes_read < decr_to {
                         if *decrease_now {
-                            *next = cmp::max(decr_to, INIT_BUFFER_SIZE);
+                            *next = cmp::max(decr_to, INIT_BUFFER_SIZE.min(*next));
                             *decrease_now = false;
                         } else {
                             // Decreasing is a two "record" process.
@@ -556,9 +568,14 @@ pub(super) struct WriteBuf<B> {
 }
 
 impl<B: Buf> WriteBuf<B> {
+    #[cfg(test)]
     fn new(strategy: WriteStrategy) -> WriteBuf<B> {
+        Self::with_capacity(strategy, INIT_BUFFER_SIZE)
+    }
+
+    fn with_capacity(strategy: WriteStrategy, initial: usize) -> WriteBuf<B> {
         WriteBuf {
-            headers: Cursor::new(Vec::with_capacity(INIT_BUFFER_SIZE)),
+            headers: Cursor::new(Vec::with_capacity(initial)),
             max_buf_size: DEFAULT_MAX_BUFFER_SIZE,
             queue: BufList::new(),
             strategy,

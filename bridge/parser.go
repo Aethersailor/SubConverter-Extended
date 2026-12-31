@@ -20,25 +20,55 @@ type proxySchema struct {
 	Proxies []map[string]any `yaml:"proxies"`
 }
 
-func parseSubscriptionWithMihomo(subscription string) ([]map[string]any, error) {
-	buf := []byte(subscription)
-	schema := &proxySchema{}
-	fromURI := false
+// A list of unindented URI scalars cannot be a native provider mapping.
+// Leave comments, YAML separators and ambiguous input to the YAML parser.
+func plainLinks(text string) bool {
+	found := false
+	for line := range strings.SplitSeq(text, "\n") {
+		line = strings.TrimSuffix(line, "\r")
+		if line == "" {
+			continue
+		}
+		scheme, _, ok := strings.Cut(line, "://")
+		if !ok || scheme == "" || strings.HasSuffix(line, ":") ||
+			strings.ContainsAny(line, " \t\r\u0085\u2028\u2029") {
+			return false
+		}
+		for i := 0; i < len(scheme); i++ {
+			c := scheme[i]
+			if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || i > 0 && c >= '0' && c <= '9') {
+				return false
+			}
+		}
+		found = true
+	}
+	return found
+}
 
-	// Match Mihomo's proxy-provider parser: prefer a native `proxies` YAML
-	// document, then fall back to its URI/base64 subscription converter.
-	if err := yaml.Unmarshal(buf, schema); err != nil {
-		// Decode the subscription envelope before processing individual links.
-		// Native YAML and Base64 data must never undergo URL query decoding.
-		links := expandMieruStandardSubscription(string(decodeSubscriptionEnvelope(buf)))
+func parseSubscriptionWithMihomo(subscription string) ([]map[string]any, error) {
+	schema := &proxySchema{}
+	fromURI := plainLinks(subscription)
+	var err error
+	if !fromURI {
+		buf := []byte(subscription)
+		err = yaml.Unmarshal(buf, schema)
+		if err != nil {
+			subscription = string(decodeSubscriptionEnvelope(buf))
+			fromURI = true
+		}
+	}
+	if fromURI {
+		links := expandMieruStandardSubscription(subscription)
 		prepared := preprocessSubscription(links)
 		proxies, convertErr := convert.ConvertsV2Ray([]byte(prepared))
 		if convertErr != nil {
+			if err == nil {
+				err = yaml.Unmarshal([]byte(subscription), schema)
+			}
 			return nil, fmt.Errorf("%w, %w", err, convertErr)
 		}
 		restoreEmptyNames(prepared, proxies)
 		schema.Proxies = proxies
-		fromURI = true
 	}
 
 	if schema.Proxies == nil {

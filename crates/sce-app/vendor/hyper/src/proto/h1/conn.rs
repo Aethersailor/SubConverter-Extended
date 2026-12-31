@@ -48,8 +48,17 @@ where
     T: Http1Transaction,
 {
     pub(crate) fn new(io: I) -> Conn<I, B, T> {
+        Self::from_buffered(Buffered::new(io))
+    }
+
+    #[cfg(feature = "server")]
+    pub(crate) fn with_small_buffers(io: I) -> Conn<I, B, T> {
+        Self::from_buffered(Buffered::with_capacity(io, 1024))
+    }
+
+    fn from_buffered(io: Buffered<I, EncodedBuf<B>>) -> Conn<I, B, T> {
         Conn {
-            io: Buffered::new(io),
+            io,
             state: State {
                 allow_half_close: false,
                 cached_headers: None,

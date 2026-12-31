@@ -71,7 +71,7 @@ pub fn is_param_hardcoded(protocol: &str, field: &str) -> bool {
     param_info(protocol, field).is_some_and(|p| p.hardcoded)
 }
 
-pub use ffi::release_unused_memory;
+pub use ffi::{configure_conversion_runtime, release_unused_memory};
 
 // Match the existing large-parse reclamation policy on success and failure.
 fn after_parse(size: usize) {

@@ -5,8 +5,15 @@ use super::{
     source,
 };
 use curl::easy::{Easy, List};
-use std::{net::IpAddr, time::Duration};
+use std::{
+    net::{IpAddr, ToSocketAddrs},
+    sync::{Mutex, RwLock},
+    time::{Duration, Instant},
+};
 use url::{Host, Url};
+
+#[cfg(target_os = "linux")]
+mod multi;
 
 #[derive(Clone, Copy)]
 pub(super) enum Failure {
@@ -68,7 +75,7 @@ impl From<curl::Error> for Failure {
 
 type Transfer<T> = std::result::Result<T, Failure>;
 
-// A fresh handle per hop prevents connection, resolver, authentication and
+// A fresh handle per hop prevents connection, origin DNS, authentication and
 // cookie state from leaking across origins. Only a same-origin redirect may
 // carry the in-memory cookie jar to the next handle.
 fn handle(
@@ -143,7 +150,47 @@ fn pin(easy: &mut Easy, url: &Url, ips: &[IpAddr]) -> Transfer<()> {
     Ok(())
 }
 
-fn perform(easy: &mut Easy, flight: &Flight, left: usize) -> Transfer<Fetched> {
+// libcurl normally starts a resolver thread for each new handle. Only reuse
+// answers for the operator's explicit SOCKS5h server, never for a subscription.
+fn pin_proxy(easy: &mut Easy, url: &Url) -> Transfer<()> {
+    struct Answers {
+        host: String,
+        expires: Instant,
+        ips: Vec<IpAddr>,
+    }
+    static LAST: RwLock<Option<Answers>> = RwLock::new(None);
+    static REFRESH: Mutex<()> = Mutex::new(());
+    let host = url.domain().ok_or("invalid proxy host")?;
+    if let Some(entry) = LAST
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .filter(|entry| entry.host == host && entry.expires > Instant::now())
+    {
+        return pin(easy, url, &entry.ips);
+    }
+    // Refresh on just one transfer worker. Other requests and all retries
+    // can still resolve independently through libcurl.
+    let Ok(_refresh) = REFRESH.try_lock() else {
+        return Ok(());
+    };
+    let Ok(addrs) = (host, url.port().ok_or("invalid proxy port")?).to_socket_addrs() else {
+        return Ok(());
+    };
+    let ips: Vec<_> = addrs.map(|a| a.ip()).collect();
+    if ips.is_empty() {
+        return Ok(());
+    }
+    pin(easy, url, &ips)?;
+    *LAST.write().unwrap_or_else(|e| e.into_inner()) = Some(Answers {
+        host: host.to_owned(),
+        expires: Instant::now() + Duration::from_secs(30),
+        ips,
+    });
+    Ok(())
+}
+
+fn limits(easy: &mut Easy, flight: &Flight, left: usize) -> Transfer<()> {
     // curl truncates to whole milliseconds and treats zero as unlimited.
     // Round up so the precise request deadline wins over a download error.
     let remaining = flight
@@ -155,31 +202,42 @@ fn perform(easy: &mut Easy, flight: &Flight, left: usize) -> Transfer<Fetched> {
         easy.max_filesize(left as u64)?;
     }
     easy.progress(true)?;
+    Ok(())
+}
+
+fn append(body: &mut Vec<u8>, flight: &Flight, left: usize, chunk: &[u8]) -> usize {
+    if chunk.len() > left.saturating_sub(body.len())
+        || flight
+            .reserve(body.len().saturating_add(chunk.len()))
+            .is_err()
+        || body.try_reserve(chunk.len()).is_err()
+    {
+        return 0;
+    }
+    body.extend_from_slice(chunk);
+    chunk.len()
+}
+
+fn userinfo(info: &mut String, line: &[u8]) {
+    if line.starts_with(b"HTTP/") {
+        info.clear();
+    } else if let Ok(line) = std::str::from_utf8(line)
+        && let Some((name, value)) = line.split_once(':')
+        && name.eq_ignore_ascii_case("subscription-userinfo")
+    {
+        *info = value.trim().to_string();
+    }
+}
+
+fn perform(easy: &mut Easy, flight: &Flight, left: usize) -> Transfer<Fetched> {
+    limits(easy, flight, left)?;
     let mut response = Fetched::default();
     let mut transfer = easy.transfer();
     transfer
         .progress_function(|_, downloaded, _, _| downloaded <= left as f64 && flight.active())?;
-    transfer.write_function(|chunk| {
-        if chunk.len() > left.saturating_sub(response.bytes.len())
-            || flight
-                .reserve(response.bytes.len().saturating_add(chunk.len()))
-                .is_err()
-            || response.bytes.try_reserve(chunk.len()).is_err()
-        {
-            return Ok(0);
-        }
-        response.bytes.extend_from_slice(chunk);
-        Ok(chunk.len())
-    })?;
+    transfer.write_function(|chunk| Ok(append(&mut response.bytes, flight, left, chunk)))?;
     transfer.header_function(|line| {
-        if line.starts_with(b"HTTP/") {
-            response.userinfo.clear();
-        } else if let Ok(line) = std::str::from_utf8(line)
-            && let Some((name, value)) = line.split_once(':')
-            && name.eq_ignore_ascii_case("subscription-userinfo")
-        {
-            response.userinfo = value.trim().to_string();
-        }
+        userinfo(&mut response.userinfo, line);
         true
     })?;
     transfer.perform()?;
@@ -187,11 +245,17 @@ fn perform(easy: &mut Easy, flight: &Flight, left: usize) -> Transfer<Fetched> {
     Ok(response)
 }
 
+pub(super) type First = Transfer<(Easy, Fetched)>;
+#[cfg(target_os = "linux")]
+pub(super) use multi::{lane, start};
+
 fn attempt(
     req: &Request,
     flight: &Flight,
     initial: &Url,
     first_ips: &[IpAddr],
+    retry: bool,
+    mut first: Option<First>,
 ) -> Transfer<Fetched> {
     let route = req.proxy.route(initial, req.restricted)?;
     let mut wire = route.wire(initial)?;
@@ -208,11 +272,22 @@ fn attempt(
         } else {
             policy::inspect(&logical, req.restricted, remote_dns)?
         };
-        let mut easy = handle(req, &route, &wire, forward, cookies.as_ref())?;
-        if req.restricted && !remote_dns {
-            pin(&mut easy, &logical, &ips)?;
-        }
-        let response = perform(&mut easy, flight, left)?;
+        let (mut easy, response) = if let Some(exchange) = first.take() {
+            exchange?
+        } else {
+            let mut easy = handle(req, &route, &wire, forward, cookies.as_ref())?;
+            if req.restricted && !remote_dns {
+                pin(&mut easy, &logical, &ips)?;
+            } else if req.dedicated
+                && !retry
+                && route.no_proxy.is_empty()
+                && let Some(proxy) = &req.proxy.remote_socks
+            {
+                pin_proxy(&mut easy, proxy)?;
+            }
+            let response = perform(&mut easy, flight, left)?;
+            (easy, response)
+        };
         if req.restricted && !relayed && route.proxy.is_empty() {
             let peer = easy
                 .primary_ip()?
@@ -252,8 +327,14 @@ fn attempt(
     Err("redirect limit".into())
 }
 
-fn download(req: &Request, flight: &Flight, initial: &Url, ips: &[IpAddr]) -> Transfer<Fetched> {
-    let mut result = attempt(req, flight, initial, ips);
+fn download(
+    req: &Request,
+    flight: &Flight,
+    initial: &Url,
+    ips: &[IpAddr],
+    first: Option<First>,
+) -> Transfer<Fetched> {
+    let mut result = attempt(req, flight, initial, ips, false, first);
     let delays: &[u64] = if req.adaptive {
         &[200, 500, 1000]
     } else {
@@ -277,7 +358,7 @@ fn download(req: &Request, flight: &Flight, initial: &Url, ips: &[IpAddr]) -> Tr
             break;
         }
         flight.pause(delay)?;
-        result = attempt(req, flight, initial, ips);
+        result = attempt(req, flight, initial, ips, true, None);
     }
     result
 }
@@ -286,8 +367,13 @@ pub(super) fn inspect(req: &Request, url: &Url) -> Result<Vec<IpAddr>> {
     req.proxy.inspect(url, req.restricted)
 }
 
-pub(super) fn fetch(req: &Request, flight: &Flight, ips: &[IpAddr]) -> Transfer<Fetched> {
-    let failure = match download(req, flight, &req.url, ips) {
+pub(super) fn fetch(
+    req: &Request,
+    flight: &Flight,
+    ips: &[IpAddr],
+    first: Option<First>,
+) -> Transfer<Fetched> {
+    let failure = match download(req, flight, &req.url, ips, first) {
         Ok(response) => return Ok(response),
         Err(failure) => failure,
     };
@@ -298,7 +384,7 @@ pub(super) fn fetch(req: &Request, flight: &Flight, ips: &[IpAddr]) -> Transfer<
     {
         flight.remaining()?;
         let ips = inspect(req, &fallback)?;
-        match download(req, flight, &fallback, &ips) {
+        match download(req, flight, &fallback, &ips, None) {
             Ok(response) => return Ok(response),
             Err(blocked @ Failure::Policy(_)) => return Err(blocked),
             Err(_) => (),

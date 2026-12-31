@@ -81,6 +81,7 @@ pub struct Builder {
     h1_header_read_timeout: Dur,
     h1_writev: Option<bool>,
     max_buf_size: Option<usize>,
+    small_initial_buffers: bool,
     pipeline_flush: bool,
     date_header: bool,
 }
@@ -253,6 +254,7 @@ impl Builder {
             h1_header_read_timeout: Dur::Default(Some(Duration::from_secs(30))),
             h1_writev: None,
             max_buf_size: None,
+            small_initial_buffers: false,
             pipeline_flush: false,
             date_header: true,
         }
@@ -434,6 +436,13 @@ impl Builder {
         self
     }
 
+    /// Start short HTTP/1 exchanges with small buffers. The existing maximum
+    /// head size and adaptive growth still apply.
+    pub fn small_initial_buffers(&mut self, enabled: bool) -> &mut Self {
+        self.small_initial_buffers = enabled;
+        self
+    }
+
     /// Bind a connection together with a [`Service`](crate::service::Service).
     ///
     /// This returns a Future that must be polled in order for HTTP to be
@@ -475,7 +484,11 @@ impl Builder {
         <S::ResBody as Body>::Error: Into<Box<dyn StdError + Send + Sync>>,
         I: Read + Write + Unpin,
     {
-        let mut conn = proto::Conn::new(io);
+        let mut conn = if self.small_initial_buffers {
+            proto::Conn::with_small_buffers(io)
+        } else {
+            proto::Conn::new(io)
+        };
         conn.set_h1_parser_config(self.h1_parser_config.clone());
         conn.set_timer(self.timer.clone());
         if !self.h1_keep_alive {

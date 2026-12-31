@@ -41,7 +41,10 @@ md5 = "0.8"
 curl = { version = "0.4", default-features = false }
 
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1", features = ["fs", "stdio"] }
+rustix = { version = "1", features = ["fs", "stdio", "process"] }
+
+[target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
+mimalloc = "3.7"
 
 [target.'cfg(windows)'.dependencies]
 sce-platform = {path="../sce-platform"}

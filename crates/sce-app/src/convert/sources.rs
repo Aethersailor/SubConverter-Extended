@@ -44,7 +44,12 @@ pub(super) fn parse_request(q: &Query, target: Target) -> Result<Vec<Source>> {
     Ok(sources)
 }
 
-fn validate_scope(source: &Source, target: Target, remote: bool, number: usize) -> Result<()> {
+pub(super) fn validate_scope(
+    source: &Source,
+    target: Target,
+    remote: bool,
+    number: usize,
+) -> Result<()> {
     if source.interval.is_some()
         && (!remote
             || !matches!(
@@ -121,18 +126,23 @@ impl Filters<'_> {
     }
 }
 
+pub(super) fn direct(source: &Source, mihomo: bool) -> bool {
+    source.node
+        || source.telegram()
+        || source.link.starts_with("Netch://")
+        || !mihomo && source.legacy_http()
+}
+
 fn parse_nodes(
     p: &Plan,
     source: &Source,
     context: FetchContext,
     userinfo: &mut String,
+    pending: Option<fetch::Pending>,
 ) -> Option<(Vec<serde_json::Value>, bool)> {
     let link = &source.link;
     let mihomo = p.target.mihomo();
-    let direct = source.node
-        || source.telegram()
-        || link.starts_with("Netch://")
-        || !mihomo && source.legacy_http();
+    let direct = direct(source, mihomo);
     let mut header = String::new();
     let install = link.starts_with("surge:///install-config");
     let local = context == FetchContext::TrustedConfig
@@ -168,15 +178,19 @@ fn parse_nodes(
         } else {
             link
         };
-        let result = fetch::read_with_headers(
-            p.settings,
-            addr,
-            Kind::Subscription,
-            context,
-            p.deadline,
-            p.provider_ua.as_deref(),
-            &p.headers,
-        )
+        let result = if let Some(pending) = pending {
+            pending.wait()
+        } else {
+            fetch::read_with_headers(
+                p.settings,
+                addr,
+                Kind::Subscription,
+                context,
+                p.deadline,
+                p.provider_ua.as_deref(),
+                &p.headers,
+            )
+        }
         .ok()?;
         header = result.userinfo;
         download = String::from_utf8(result.bytes).ok()?;
@@ -228,6 +242,7 @@ fn add_nodes(
     raw: &str,
     id: i32,
     context: FetchContext,
+    pending: Option<fetch::Pending>,
 ) -> Result<()> {
     let fail = || Reply::text(400, FAILED);
     if Instant::now() >= p.deadline {
@@ -248,7 +263,7 @@ fn add_nodes(
     }
     if link.contains('|') {
         for item in link.split('|').filter(|s| !s.is_empty()) {
-            if let Err(err) = add_nodes(p, batch, filters, item, id, context)
+            if let Err(err) = add_nodes(p, batch, filters, item, id, context, None)
                 && !p.settings.skip_failed_links
             {
                 return Err(err);
@@ -264,7 +279,8 @@ fn add_nodes(
             ..Default::default()
         }
     };
-    let (nodes, filter) = parse_nodes(p, &source, context, &mut batch.userinfo).ok_or_else(fail)?;
+    let (nodes, filter) =
+        parse_nodes(p, &source, context, &mut batch.userinfo, pending).ok_or_else(fail)?;
     for data in nodes {
         let mut node = Node {
             tag: data["_sce"]["group"]
@@ -291,7 +307,7 @@ fn add_nodes(
     Ok(())
 }
 
-pub(super) fn sources(p: &Plan) -> Result<Batch> {
+pub(super) fn sources(p: &Plan, mut pending: Option<fetch::Pending>) -> Result<Batch> {
     let s = p.settings;
     let native = p.native(&p.links);
     let remote = |source: &Source| {
@@ -313,10 +329,11 @@ pub(super) fn sources(p: &Plan) -> Result<Batch> {
     } else {
         Vec::new().into_iter()
     };
-    let filters = Filters {
+    // A request with only remote providers never filters local nodes.
+    let filters = std::cell::LazyCell::new(|| Filters {
         include: p.include.iter().map(|s| Selector::new(s)).collect(),
         exclude: p.exclude.iter().map(|s| Selector::new(s)).collect(),
-    };
+    });
     let mut batch = Batch::default();
     let mut names = HashSet::new();
     let mut inserted = Vec::new();
@@ -390,7 +407,7 @@ pub(super) fn sources(p: &Plan) -> Result<Batch> {
                     next_group += if insert { -1 } else { 1 };
                     id
                 };
-                let result = add_nodes(p, &mut batch, &filters, line, id, context);
+                let result = add_nodes(p, &mut batch, &filters, line, id, context, pending.take());
                 if s.skip_failed_links && result.as_ref().is_err_and(|e| e.code == 400) {
                     return Ok(());
                 }
@@ -409,7 +426,7 @@ pub(super) fn sources(p: &Plan) -> Result<Batch> {
     }
     batch.insert_count = inserted.len();
     batch.direct_count = batch.nodes.len();
-    if p.q.flag("prepend").unwrap_or(s.prepend_insert_url) {
+    if !inserted.is_empty() && p.q.flag("prepend").unwrap_or(s.prepend_insert_url) {
         inserted.append(&mut batch.nodes);
         batch.nodes = inserted
     } else {

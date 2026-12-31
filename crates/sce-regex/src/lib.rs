@@ -18,6 +18,14 @@ impl Regex {
         Self::compile(expr, PCRE2_ANCHORED | PCRE2_ENDANCHORED)
     }
 
+    /// For repeatedly matched operator rules only. PCRE2 keeps the
+    /// interpreter available on platforms without JIT support.
+    pub fn prepare_reuse(&mut self) {
+        // SAFETY: This pattern is exclusively owned and fully compiled.
+        // PCRE2 releases any generated code with the original pattern.
+        unsafe { pcre2_jit_compile_8(self.code.as_ptr(), PCRE2_JIT_COMPLETE) };
+    }
+
     fn compile(expr: &str, flags: u32) -> Option<Self> {
         // SAFETY: PCRE2 copies the length-delimited expression. Both error
         // outputs live through the call. Only successfully allocated, matching
@@ -44,16 +52,20 @@ impl Regex {
         // SAFETY: PCRE2 checks UTF-8 and gets exactly the borrowed slice.
         // No concurrent access or callback can reuse the non-Sync scratch
         // data. We never read captured pointers after this call.
-        let result = unsafe {
+        let run = |flags| unsafe {
             pcre2_match_8(
                 self.code.as_ptr(),
                 input.as_ptr(),
                 input.len(),
                 0,
-                0,
+                flags,
                 self.data.as_ptr(),
                 null_mut(),
             )
+        };
+        let result = match run(0) {
+            PCRE2_ERROR_JIT_STACKLIMIT => run(PCRE2_NO_JIT),
+            result => result,
         };
         match result {
             PCRE2_ERROR_NOMATCH => Ok(false),
@@ -64,7 +76,10 @@ impl Regex {
 
     /// Return a changed value only if the entire substitution succeeded.
     pub fn replace(&self, input: &str, replacement: &str) -> Option<String> {
-        const FLAGS: u32 = PCRE2_SUBSTITUTE_GLOBAL
+        // Reusable patterns may use JIT to reject nonmatches. Substitution
+        // must retain the interpreter's stack and backtracking semantics.
+        const FLAGS: u32 = PCRE2_NO_JIT
+            | PCRE2_SUBSTITUTE_GLOBAL
             | PCRE2_SUBSTITUTE_EXTENDED
             | PCRE2_SUBSTITUTE_UNKNOWN_UNSET
             | PCRE2_SUBSTITUTE_UNSET_EMPTY

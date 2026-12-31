@@ -5,6 +5,11 @@ limit upstream. The service accepts subscription links within the original
 800 KiB request head. Keeping the changes in the parser and URI type lets
 Hyper continue to own request framing, buffering, and connection reuse.
 
+The HTTP/1 server builder also has an opt-in `small_initial_buffers`
+setting. Dedicated servers start each connection with 1 KiB read and
+header buffers. Growth and the configured request limit are unchanged.
+The default builder retains Hyper's 8 KiB initial sizes.
+
 These sources come from the following crates.io archives. The hashes are
 the registry checksums recorded before switching to local Cargo patches.
 

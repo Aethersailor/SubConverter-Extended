@@ -165,7 +165,7 @@ fn load(
     key: &Key,
     max: usize,
     ttl: Option<Duration>,
-    flight: &Flight,
+    reserve: impl FnOnce(usize) -> Result<()>,
 ) -> Option<Fetched> {
     directory(path.parent()?, false).ok()?;
     if !fs::symlink_metadata(path).ok()?.is_file() {
@@ -173,11 +173,12 @@ fn load(
     }
     let mut file = File::open(path).ok()?;
     let info = file.metadata().ok()?;
-    if let Some(ttl) = ttl
-        && info.modified().ok()?.elapsed().ok()? > ttl
-    {
-        return None;
-    }
+    let fresh_until = if let Some(ttl) = ttl {
+        let now = Instant::now();
+        now.checked_add(ttl.checked_sub(info.modified().ok()?.elapsed().ok()?)?)
+    } else {
+        None
+    };
     let mut expected = [0; 32];
     file.read_exact(&mut expected).ok()?;
     let mut length = [0; 8];
@@ -190,17 +191,37 @@ fn load(
     if header_size > 102400 || body_size == 0 || body_size > max {
         return None;
     }
-    flight.reserve(body_size.saturating_add(header_size)).ok()?;
+    reserve(body_size.saturating_add(header_size)).ok()?;
     let mut header = vec![0; header_size];
     file.read_exact(&mut header).ok()?;
     let mut result = Fetched {
         userinfo: String::from_utf8(header).ok()?,
         bytes: Vec::new(),
+        fresh_until,
     };
     result.bytes.try_reserve_exact(body_size).ok()?;
     result.bytes.resize(body_size, 0);
     file.read_exact(&mut result.bytes).ok()?;
     (expected == checksum(key, &result)).then_some(result)
+}
+
+// A trusted config cache hit needs no resolver, transfer worker or shared
+// flight. Public reads must still validate DNS and routing before any hit.
+pub(super) fn trusted_config(req: &Request, s: &Settings) -> Option<Fetched> {
+    if req.ttl.is_zero() {
+        return None;
+    }
+    let id = identity(req, s, Kind::Config, FetchContext::TrustedConfig);
+    let path = req
+        .cache_dir
+        .join(format!("{:x}", sha2::digest::Output::<Sha256>::from(id)));
+    let mut lease = None;
+    let value = load(&path, &id, req.max, Some(req.ttl), |n| {
+        lease = sce_runtime::working(n).map_err(|_| "fetch memory exhausted")?;
+        Ok(())
+    })?;
+    sce_runtime::keep(lease);
+    Some(value)
 }
 
 // Disk entries survive reloads. In-flight work has its own generation,
@@ -271,6 +292,7 @@ pub(super) struct Flight {
     persist: AtomicBool,
     result: Mutex<Option<Result<Fetched>>>,
     changed: Condvar,
+    ready: tokio::sync::Notify,
 }
 
 impl Flight {
@@ -317,16 +339,22 @@ impl Flight {
     }
 
     fn wait_result(&self, deadline: Instant) -> Result<Fetched> {
+        // Drop the result lock before returning to the compute queue.
+        let mut loan = sce_runtime::download_wait(false);
         let mut result = self.result.lock().unwrap_or_else(|e| e.into_inner());
         while result.is_none() && !sce_runtime::cancelled() {
             let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
                 break;
             };
-            result = self
+            let interval = Duration::from_millis(if loan.is_none() { 4 } else { 20 });
+            let (next, timeout) = self
                 .changed
-                .wait_timeout(result, remaining.min(Duration::from_millis(20)))
-                .unwrap_or_else(|e| e.into_inner())
-                .0;
+                .wait_timeout(result, remaining.min(interval))
+                .unwrap_or_else(|e| e.into_inner());
+            result = next;
+            if timeout.timed_out() && loan.is_none() {
+                loan = sce_runtime::download_wait(true);
+            }
         }
         let last = self.release_consumer();
         if Instant::now() >= deadline || sce_runtime::cancelled() {
@@ -363,18 +391,34 @@ impl Flight {
         let ips = transfer::inspect(&req, &req.url)?;
         self.remaining()?;
         let cached = !req.ttl.is_zero();
-        if cached && let Some(value) = load(path, key, req.max, Some(req.ttl), self) {
+        if cached
+            && self.persist.load(Ordering::Acquire)
+            && let Some(value) = load(path, key, req.max, Some(req.ttl), |n| self.reserve(n))
+        {
             return Ok(value);
         }
-        let result = transfer::fetch(&req, self, &ips);
+        self.complete(&req, path, key, &ips, None, true)
+    }
+
+    fn complete(
+        &self,
+        req: &Request,
+        path: &Path,
+        key: &Key,
+        ips: &[std::net::IpAddr],
+        first: Option<transfer::First>,
+        allow_disk: bool,
+    ) -> Result<Fetched> {
+        let cached = !req.ttl.is_zero();
+        let result = transfer::fetch(req, self, ips, first);
         self.remaining()?;
         match &result {
-            Ok(value) if cached && self.persist.load(Ordering::Acquire) => {
+            Ok(value) if allow_disk && cached && self.persist.load(Ordering::Acquire) => {
                 // A filesystem failure must not discard a successful download.
-                let _ = store(path, key, value, &req);
+                let _ = store(path, key, value, req);
             }
-            Err(err) if cached && req.stale && err.allows_stale() => {
-                if let Some(stale) = load(path, key, req.max, None, self) {
+            Err(err) if allow_disk && cached && req.stale && err.allows_stale() => {
+                if let Some(stale) = load(path, key, req.max, None, |n| self.reserve(n)) {
                     return Ok(stale);
                 }
             }
@@ -427,9 +471,30 @@ pub(crate) struct Pending {
 }
 
 impl Pending {
+    pub fn resume(&mut self, deadline: Instant) {
+        // Only the consumer deadline can move. The transfer's own deadline
+        // and the deadlines of other subscribers remain unchanged.
+        self.deadline = deadline;
+    }
+
+    /// A subscriber can park its future instead of a conversion thread.
+    /// The normal consumer path still accounts for the received allocation.
+    pub async fn ready(&self) {
+        let flight = self.flight.as_ref().expect("pending transfer");
+        let notified = flight.ready.notified();
+        if flight
+            .result
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_none()
+        {
+            notified.await;
+        }
+    }
+
     pub fn wait(mut self) -> Result<Fetched> {
         let flight = self.flight.take().expect("pending transfer");
-        let result = sce_runtime::wait_for_io(|| flight.wait_result(self.deadline));
+        let result = flight.wait_result(self.deadline);
         if matches!(result, Err("fetch failed")) {
             crate::telemetry::upstream_error();
         }
@@ -451,7 +516,6 @@ pub(super) fn fetch(
     kind: Kind,
     context: FetchContext,
     deadline: Instant,
-    background: bool,
     controller: Option<&sce_runtime::Controller>,
 ) -> Result<Pending> {
     let timer = crate::telemetry::FETCH.start();
@@ -491,7 +555,6 @@ pub(super) fn fetch(
         return Ok(pending(flight));
     }
     let charge = controller.map_or_else(sce_runtime::fetch, sce_runtime::Controller::fetch)?;
-    let inline = !background && !cached && charge.controlled() && s.resource_control == "force_max";
     if !charge.controlled()
         && s.resource_control != "force_max"
         && registry.active >= s.max_concurrent_threads
@@ -509,46 +572,96 @@ pub(super) fn fetch(
         persist: AtomicBool::new(persist),
         result: Mutex::new(None),
         changed: Condvar::new(),
+        ready: tokio::sync::Notify::new(),
     });
-    if inline {
-        // An unshared download already runs in a blocking conversion job.
-        // It has no other consumers to outlive and needs no second thread.
-        drop(registry);
-        let result = std::panic::catch_unwind(|| flight.run(req, &path, &id))
-            .unwrap_or(Err("fetch aborted"));
-        *flight.result.lock().unwrap_or_else(|e| e.into_inner()) = Some(result);
-        return Ok(pending(flight));
-    }
     if cached {
         registry.work.insert(key, flight.clone());
     }
     registry.active += 1;
+    drop(registry);
     // Blocking getaddrinfo can outlive a request. A timed-out consumer leaves
     // immediately, but its job keeps the slot until the real operation exits.
-    let worker = flight.clone();
-    let started = dispatch(Box::new(move || {
-        let result = std::panic::catch_unwind(|| worker.run(req, &path, &id))
-            .unwrap_or(Err("fetch aborted"));
+    let finish = move |worker: &Arc<Flight>, result| {
         let mut registry = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
         registry.active -= 1;
         if registry
             .work
             .get(&key)
-            .is_some_and(|active| Arc::ptr_eq(active, &worker))
+            .is_some_and(|active| Arc::ptr_eq(active, worker))
         {
             registry.work.remove(&key);
         }
         drop(registry);
         *worker.result.lock().unwrap_or_else(|e| e.into_inner()) = Some(result);
         worker.changed.notify_all();
+        worker.ready.notify_waiters();
+    };
+    let worker = flight.clone();
+    #[cfg(target_os = "linux")]
+    if kind == Kind::Subscription
+        && (!cached || gated)
+        && req.can_multiplex()
+        && let Some(lane) = transfer::lane()
+    {
+        let resolve = req.url.domain().is_some();
+        let start = move || {
+            let launch = || {
+                let ips = transfer::inspect(&req, &req.url)?;
+                let owner = worker.clone();
+                transfer::start(&lane, req, &worker, move |req, first| {
+                    let worker = owner.clone();
+                    let immediate = !owner.persist.load(Ordering::Acquire) || req.ttl.is_zero();
+                    let success = first
+                        .as_ref()
+                        .is_ok_and(|(easy, _)| easy.response_code().ok() == Some(200));
+                    let complete = move || {
+                        // The completed handle is consumed, never reused after an unwind.
+                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            worker.complete(
+                                &req,
+                                &path,
+                                &id,
+                                &ips,
+                                Some(first),
+                                !(success && immediate),
+                            )
+                        }))
+                        .unwrap_or(Err("fetch aborted"));
+                        finish(&worker, result);
+                    };
+                    if success && immediate {
+                        complete()
+                    } else if dispatch(Box::new(complete)).is_err() {
+                        finish(&owner, Err("fetch capacity"));
+                    }
+                })
+                .map_err(|error| error.message())
+            };
+            // The shared lane is used only to submit a new, owned handle.
+            if let Err(error) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(launch))
+                .unwrap_or(Err("fetch aborted"))
+            {
+                finish(&worker, Err(error));
+            }
+        };
+        if resolve {
+            if dispatch(Box::new(start)).is_err() {
+                finish(&flight, Err("fetch capacity"));
+            }
+        } else {
+            start();
+        }
+        return Ok(pending(flight));
+    }
+    let started = dispatch(Box::new(move || {
+        let result = std::panic::catch_unwind(|| worker.run(req, &path, &id))
+            .unwrap_or(Err("fetch aborted"));
+        finish(&worker, result);
     }));
     if started.is_err() {
-        registry.active -= 1;
-        if cached {
-            registry.work.remove(&key);
-        }
+        finish(&flight, Err("fetch capacity"));
+        flight.release_consumer();
         return Err("fetch capacity");
     }
-    drop(registry);
     Ok(pending(flight))
 }

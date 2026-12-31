@@ -6,7 +6,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
     cell::RefCell,
-    collections::VecDeque,
+    collections::BTreeMap,
     fmt,
     sync::{
         Arc,
@@ -35,11 +35,13 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {}
 
 #[derive(Clone)]
-pub struct Cancellation(Arc<Signal>);
+pub struct Cancellation {
+    signal: Arc<Signal>,
+    deadline: Instant,
+}
 struct Signal {
     cancelled: AtomicBool,
     event: Notify,
-    deadline: Instant,
 }
 
 #[must_use]
@@ -52,23 +54,25 @@ impl Drop for CancelOnDrop {
 
 impl Cancellation {
     pub fn new(deadline: Instant) -> Self {
-        Self(Arc::new(Signal {
-            cancelled: AtomicBool::new(false),
-            event: Notify::new(),
+        Self {
+            signal: Arc::new(Signal {
+                cancelled: AtomicBool::new(false),
+                event: Notify::new(),
+            }),
             deadline,
-        }))
+        }
     }
     pub fn cancel_on_drop(&self) -> CancelOnDrop {
         CancelOnDrop(self.clone())
     }
     pub fn cancel(&self) {
-        self.0.cancelled.store(true, Ordering::Release);
-        self.0.event.notify_waiters();
+        self.signal.cancelled.store(true, Ordering::Release);
+        self.signal.event.notify_waiters();
     }
     pub fn check(&self) -> Result<(), Error> {
-        if Instant::now() >= self.0.deadline {
+        if Instant::now() >= self.deadline {
             Err(Error::Deadline)
-        } else if self.0.cancelled.load(Ordering::Acquire) {
+        } else if self.signal.cancelled.load(Ordering::Acquire) {
             Err(Error::Cancelled)
         } else {
             Ok(())
@@ -79,7 +83,7 @@ impl Cancellation {
 #[derive(Default, Serialize)]
 pub(crate) struct Usage {
     #[serde(skip)]
-    pub queue: VecDeque<Arc<Waiter>>,
+    pub queue: BTreeMap<u64, Arc<Waiter>>,
     pub accepted: u64,
     pub active: u64,
     waiting_io: u64,
@@ -126,6 +130,7 @@ enum JobKind {
 }
 
 pub(crate) struct Waiter {
+    ticket: u64,
     notify: Notify,
     queued: Instant,
     deadline: Instant,
@@ -135,7 +140,7 @@ pub(crate) struct Waiter {
 
 impl Usage {
     pub fn wake_next(&self) {
-        if let Some(next) = self.queue.front() {
+        if let Some((_, next)) = self.queue.first_key_value() {
             next.notify.notify_one();
         }
     }
@@ -170,7 +175,7 @@ impl Usage {
     }
 
     fn waiting(&self, filter: impl Fn(JobKind) -> bool) -> (u64, u64, u64) {
-        let mut waiting = self.queue.iter().filter(|w| filter(w.kind)).peekable();
+        let mut waiting = self.queue.values().filter(|w| filter(w.kind)).peekable();
         let oldest = waiting
             .peek()
             .map_or(0, |w| w.queued.elapsed().as_millis() as u64);
@@ -241,9 +246,16 @@ enum Slot {
 
 impl State {
     fn can_start(&self) -> bool {
-        self.limits.unrestricted
-            || self.usage.active < self.limits.workers.min(self.limits.active)
-                && self.usage.active - self.usage.waiting_io + self.usage.resuming < self.limits.cpu
+        let running = self.usage.active - self.usage.waiting_io;
+        if self.limits.unrestricted {
+            // Dispatch in waves instead of making every arrival create a
+            // blocking thread. Slow downloads make room for the next job.
+            // Limit already started downloads as well as runnable work. The
+            // rest stay in FIFO order without consuming transfer deadlines.
+            return running < self.dispatch_width && self.usage.active < self.dispatch_width * 16;
+        }
+        self.usage.active < self.limits.workers.min(self.limits.active)
+            && running + self.usage.resuming < self.limits.cpu
     }
 
     fn reject<T>(&mut self) -> Result<T, Error> {
@@ -332,7 +344,9 @@ impl Drop for Permit {
                 u.wake_next();
             }
             Slot::Queued(waiter) => {
-                u.queue.retain(|entry| !Arc::ptr_eq(entry, waiter));
+                // A wave of client disconnects must not scan the entire FIFO
+                // once per cancelled request.
+                u.queue.remove(&waiter.ticket);
                 u.abandoned = u.abandoned.saturating_add(1);
                 if Instant::now() >= waiter.deadline {
                     u.count(waiter.kind, |n| n.deadline += 1);
@@ -388,10 +402,13 @@ impl Controller {
             s.usage.count(kind, |n| n.rejected += 1);
             return s.reject();
         }
-        let slot = if s.can_start() && s.usage.queue.is_empty() {
+        let slot = if (s.limits.unrestricted && kind != JobKind::Conversion)
+            || (s.can_start() && s.usage.queue.is_empty())
+        {
             Slot::Active(kind)
         } else {
             Slot::Queued(Arc::new(Waiter {
+                ticket: s.usage.accepted,
                 notify: Notify::new(),
                 queued: Instant::now(),
                 deadline,
@@ -405,7 +422,7 @@ impl Controller {
         }
         s.usage.count(kind, |n| n.accepted += 1);
         if let Slot::Queued(waiter) = &slot {
-            s.usage.queue.push_back(waiter.clone());
+            s.usage.queue.insert(waiter.ticket, waiter.clone());
         } else {
             s.usage.start(kind, bytes);
         }
@@ -445,21 +462,21 @@ impl Controller {
     ) -> Result<Job, Error> {
         cancel.check()?;
         let bytes = bytes.max(1) as u64;
-        let mut permit = self.enqueue(bytes, cancel.0.deadline, kind)?;
+        let mut permit = self.enqueue(bytes, cancel.deadline, kind)?;
         if let Slot::Queued(waiter) = &permit.slot {
             loop {
-                let cancelled = cancel.0.event.notified();
+                let cancelled = cancel.signal.event.notified();
                 cancel.check()?;
                 {
                     let mut s = self.state();
                     if s.can_start()
                         && s.usage
                             .queue
-                            .front()
-                            .is_some_and(|x| Arc::ptr_eq(x, waiter))
+                            .first_key_value()
+                            .is_some_and(|(&ticket, _)| ticket == waiter.ticket)
                     {
                         let u = &mut s.usage;
-                        u.queue.pop_front();
+                        u.queue.pop_first();
                         u.queued_bytes -= bytes;
                         u.active_bytes += bytes;
                         u.start(kind, bytes);
@@ -472,7 +489,7 @@ impl Controller {
                 tokio::select! {
                     _ = waiter.notify.notified() => (),
                     _ = cancelled => return Err(Error::Cancelled),
-                    _ = tokio::time::sleep_until(cancel.0.deadline.into()) => return Err(Error::Deadline),
+                    _ = tokio::time::sleep_until(cancel.deadline.into()) => return Err(Error::Deadline),
                 }
             }
             permit.slot = Slot::Active(kind);
@@ -508,6 +525,44 @@ impl Drop for Reset {
 }
 
 impl Job {
+    /// Release the dispatch slot while an asynchronous download is in flight.
+    /// The job remains charged and is returned to the same request on wakeup.
+    pub fn suspend_download(&self) -> impl Drop + use<> {
+        let rt = &self.permit.rt;
+        debug_assert!(rt.0.mode == Mode::ForceMax);
+        {
+            let mut state = rt.state();
+            state.usage.waiting_io += 1;
+            state.usage.wake_next();
+        }
+        Waiting {
+            rt: Some(rt.clone()),
+        }
+    }
+
+    pub async fn resume_download(&self) -> tokio::sync::OwnedSemaphorePermit {
+        // Hundreds of sockets can complete in one poll. Queue the CPU
+        // continuations here instead of starting hundreds of OS threads.
+        self.permit
+            .rt
+            .0
+            .completions
+            .as_ref()
+            .expect("dedicated runtime")
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("live conversion pool")
+    }
+
+    /// Switch from the queue deadline to the conversion deadline without
+    /// replacing the caller's disconnect signal.
+    pub fn begin_execution(&mut self, deadline: Instant) -> Result<(), Error> {
+        self.cancel.check()?;
+        self.cancel.deadline = deadline;
+        self.cancel.check()
+    }
+
     /// Keep the slot in the blocking worker until the actual computation
     /// finishes, even if its caller drops the JoinHandle or times out.
     pub fn run<T>(self, f: impl FnOnce() -> T) -> T {
@@ -533,20 +588,18 @@ pub fn cancellation() -> Option<Cancellation> {
 // Only the compute slot can be lent to another request. Prefer returning
 // owners over new arrivals, including after a pressure guard lowers the cap.
 struct Waiting {
-    rt: Controller,
+    rt: Option<Controller>,
 }
 
 impl Drop for Waiting {
     fn drop(&mut self) {
-        let mut state = self.rt.state();
+        let Some(rt) = &self.rt else { return };
+        let mut state = rt.state();
         state.usage.resuming += 1;
-        while state.usage.active - state.usage.waiting_io >= state.limits.cpu {
-            state = self
-                .rt
-                .0
-                .resume
-                .wait(state)
-                .unwrap_or_else(|e| e.into_inner());
+        while !state.limits.unrestricted
+            && state.usage.active - state.usage.waiting_io >= state.limits.cpu
+        {
+            state = rt.0.resume.wait(state).unwrap_or_else(|e| e.into_inner());
         }
         state.usage.resuming -= 1;
         state.usage.waiting_io -= 1;
@@ -561,22 +614,33 @@ impl Drop for Waiting {
 /// Run a blocking I/O wait outside the compute limit. The closure must
 /// release its transfer locks before returning to the compute queue.
 pub fn wait_for_io<T>(wait: impl FnOnce() -> T) -> T {
+    let _waiting = Waiting { rt: lend_slot() };
+    wait()
+}
+
+/// Lend the compute slot immediately on small systems. Dedicated servers
+/// skip the scheduler round trip unless a transfer actually stalls.
+pub fn download_wait(slow: bool) -> Option<impl Drop> {
+    let dedicated = CURRENT.with_borrow(|ctx| {
+        ctx.as_ref()
+            .is_some_and(|ctx| ctx.rt.0.mode == Mode::ForceMax)
+    });
+    (slow || !dedicated).then(|| Waiting { rt: lend_slot() })
+}
+
+fn lend_slot() -> Option<Controller> {
     let rt = CURRENT.with_borrow_mut(|ctx| {
-        let ctx = ctx
-            .as_mut()
-            .filter(|ctx| !ctx.waiting && ctx.rt.0.mode != Mode::ForceMax)?;
+        let ctx = ctx.as_mut().filter(|ctx| !ctx.waiting)?;
         ctx.waiting = true;
         Some(ctx.rt.clone())
     });
-    let _waiting = rt.map(|rt| {
+    if let Some(rt) = &rt {
         let mut state = rt.state();
         state.usage.waiting_io += 1;
         rt.0.resume.notify_one();
         state.usage.wake_next();
-        drop(state);
-        Waiting { rt }
-    });
-    wait()
+    }
+    rt
 }
 
 /// Keep converted input allocations accounted after ownership passes into a

@@ -94,6 +94,7 @@ pub fn preference_import(
 pub struct Fetched {
     pub bytes: Vec<u8>,
     pub userinfo: String,
+    pub fresh_until: Option<Instant>,
 }
 
 impl Fetched {
@@ -104,6 +105,7 @@ impl Fetched {
         Ok(Self {
             bytes,
             userinfo: String::new(),
+            fresh_until: None,
         })
     }
 
@@ -122,6 +124,7 @@ struct Request {
     headers: Headers,
     agent: String,
     adaptive: bool,
+    dedicated: bool,
     cache_dir: PathBuf,
     ttl: Duration,
     max_age: Duration,
@@ -200,13 +203,61 @@ pub fn read_with_headers(
     }
 
     let request = remote(s, addr, kind, context, ua, headers)?;
-    cache::fetch(request, s, kind, context, deadline, false, None)?.wait()
+    if kind == Kind::Config
+        && context == FetchContext::TrustedConfig
+        && let Some(data) = cache::trusted_config(&request, s)
+    {
+        return Ok(data);
+    }
+    cache::fetch(request, s, kind, context, deadline, None)?.wait()
 }
 
 fn download_limit(s: &Settings) -> usize {
     match s.max_allowed_download_size {
         0 => usize::MAX,
         size => size,
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn begin_subscription(
+    s: &Settings,
+    addr: &str,
+    ua: Option<&str>,
+    headers: &Headers,
+    deadline: Instant,
+    controller: &sce_runtime::Controller,
+) -> Option<Pending> {
+    let context = FetchContext::PublicRequest;
+    if !s.is_public_fetch_restricted(context)
+        || addr.trim_ascii() != addr
+        || addr.chars().any(char::is_control)
+        || Instant::now() >= deadline
+    {
+        return None;
+    }
+    let request = remote(s, addr, Kind::Subscription, context, ua, headers).ok()?;
+    if !request.can_multiplex() {
+        return None;
+    }
+    cache::fetch(
+        request,
+        s,
+        Kind::Subscription,
+        context,
+        deadline,
+        Some(controller),
+    )
+    .ok()
+}
+
+#[cfg(target_os = "linux")]
+impl Request {
+    fn can_multiplex(&self) -> bool {
+        self.dedicated
+            && self.url == self.original
+            && (self.proxy.remote_socks.is_some() && self.restricted
+                || self.proxy.mode == policy::Mode::Direct && self.url.domain().is_none())
     }
 }
 
@@ -221,7 +272,7 @@ pub(crate) fn start_rules(
         return Err("deadline");
     }
     let request = remote(s, addr, Kind::Rules, context, None, &Headers::new())?;
-    cache::fetch(request, s, Kind::Rules, context, deadline, true, controller)
+    cache::fetch(request, s, Kind::Rules, context, deadline, controller)
 }
 
 fn remote(
@@ -276,6 +327,7 @@ fn remote(
         headers: selected,
         agent: agent.to_owned(),
         adaptive: matches!(s.resource_control.as_str(), "adaptive" | "force_max"),
+        dedicated: s.resource_control == "force_max",
         cache_dir: s.root.join("cache").join("rust-fetch-v1"),
         ttl: Duration::from_secs(ttl.max(0) as u64),
         max_age: Duration::from_secs(

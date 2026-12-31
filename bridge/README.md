@@ -5,6 +5,12 @@ The bridge handles native subscription parsing for Clash and ClashR, decoding
 of MRS rulesets and Age response encryption. Other formats use the Rust
 importers. A rejected native subscription never falls back to a second parser.
 
+Before preloading rules, the service configures the embedded Go runtime.
+`compat` defaults to `GOMAXPROCS=1` and `GOGC=50` to reduce the working
+set on routers. `force_max` defaults to `GOGC=500` to reduce collection
+overhead during bursts. Explicit environment values take precedence.
+`adaptive` leaves both settings to the Go runtime.
+
 ## Building
 
 Install Rust, Go and a C compiler for the target. From the repository root,

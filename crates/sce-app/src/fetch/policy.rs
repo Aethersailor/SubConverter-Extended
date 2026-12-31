@@ -218,6 +218,7 @@ pub(crate) struct Proxy {
     pub bypass: String,
     relay: Option<Url>,
     local_socks: bool,
+    pub(super) remote_socks: Option<Url>,
 }
 
 impl Proxy {
@@ -252,12 +253,16 @@ impl Proxy {
         };
         let mut relay = None;
         let mut local_socks = false;
+        let mut remote_socks = None;
         if !endpoint.is_empty() || mode == Mode::Cors {
             let url = validate_proxy(&endpoint, mode == Mode::Cors)?;
             if mode == Mode::Cors {
                 relay = Some(url);
             } else {
                 local_socks = matches!(url.scheme(), "socks4" | "socks5");
+                if mode == Mode::Explicit && url.scheme() == "socks5h" && url.domain().is_some() {
+                    remote_socks = Some(url);
+                }
             }
         }
         Ok(Self {
@@ -266,6 +271,7 @@ impl Proxy {
             bypass,
             relay,
             local_socks,
+            remote_socks,
         })
     }
 

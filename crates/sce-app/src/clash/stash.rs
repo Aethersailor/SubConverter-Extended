@@ -114,7 +114,7 @@ pub(super) fn supports_remote(p: &Plan, sources: &[Source]) -> bool {
     let names = stash_provider_names(sources);
     let mut selected = false;
     let mut custom = false;
-    for group in p.groups.iter().filter_map(|s| Group::parse(s)) {
+    for group in p.groups().iter().filter_map(|s| Group::parse(s)) {
         custom = true;
         let Some(selection) = RemoteSelection::parse(&group) else {
             return false;
@@ -283,7 +283,7 @@ pub(super) fn reserved(root: &Map<String, Value>, p: &Plan) -> Result<HashSet<St
             return Err(invalid_entry("proxy-groups.name"));
         }
     }
-    for group in p.groups.iter().filter_map(|s| Group::parse(s)) {
+    for group in p.groups().iter().filter_map(|s| Group::parse(s)) {
         if group.name.is_empty() || !used.insert(group.name.to_owned()) {
             return Err(invalid_entry("custom proxy-group name"));
         }

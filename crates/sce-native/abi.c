@@ -9,6 +9,7 @@ _Static_assert(MRS_OK == 0 && MRS_INVALID == 1 &&
 
 #define CHECK(name, type) _Static_assert(_Generic(&name, type: 1, default: 0), #name)
 CHECK(ReleaseUnusedMemory, void (*)(void));
+CHECK(ConfigureConversionRuntime, void (*)(int));
 CHECK(ResolveAgeRecipient, char *(*)(char *));
 CHECK(EncryptAgeArmored, char *(*)(char *, char *));
 CHECK(ConvertSubscription, char *(*)(char *));

@@ -179,7 +179,7 @@ The `proxy-providers` path reduces access problems that arise when the conversio
 | Runtime reliability | Adds request coalescing, response microcaching, bounded rule processing tasks, connection reuse, graceful shutdown, redaction of sensitive log fields, and configurable resource limits. |
 
 > [!TIP]
-> Choose `compat` for private use on small devices and `adaptive` for dynamic resource control. Use `force_max` on dedicated public servers that must absorb sudden traffic. In this mode the service applies no CPU, memory, connection or queue quotas. The operating system and runtime still determine available capacity. Configure request deadlines and input validation for your deployment.
+> Choose `compat` for small devices. It runs one conversion at a time and can start another while waiting for downloads. Choose `adaptive` to adjust parallelism with load. On dedicated public servers, `force_max` schedules conversions across available CPUs and lets slow downloads yield their slots. It ignores the ordinary connection and thread settings and tries to raise the process file descriptor soft limit to the hard limit on Linux. Capacity depends on hardware, subscription size and upstream latency. In `force_max`, bodyless GET and HEAD requests to `/sub` can queue for up to 300 seconds separately from `request_deadline_ms`. Account for both intervals when setting client and proxy timeouts. Other requests include queue time in their deadline.
 
 See [Upstream Relationship and Support Scope](https://github.com/Aethersailor/SubConverter-Extended/wiki/Support-and-License) for the full list of differences, limitations, and compatibility behavior.
 

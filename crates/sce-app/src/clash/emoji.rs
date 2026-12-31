@@ -219,14 +219,21 @@ pub(super) fn append(items: &mut Vec<Value>, provider: &Provider, lines: &[Strin
         if expr.is_empty() || emoji.is_empty() {
             continue;
         }
-        let selector = Selector::new(expr);
-        if !matches!(selector.kind, "" | "GROUP" | "GROUPID" | "INSERT") {
-            return None;
-        }
-        let expr = selector.filter;
-        if !selector.source(provider.group, &provider.source.tag) || expr.is_empty() {
-            continue;
-        }
+        // Plain expressions need no source selection. Building a Selector
+        // would compile the same pattern again before the empty-name test.
+        let expr = if expr.starts_with("!!") {
+            let selector = Selector::new(expr);
+            if !matches!(selector.kind, "" | "GROUP" | "GROUPID" | "INSERT") {
+                return None;
+            }
+            if !selector.source(provider.group, &provider.source.tag) || selector.filter.is_empty()
+            {
+                continue;
+            }
+            selector.filter
+        } else {
+            expr
+        };
         let Some(compiled) = pattern(expr) else {
             continue;
         };

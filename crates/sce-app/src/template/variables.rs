@@ -13,7 +13,7 @@ use std::{
 const MAX_DEPTH: usize = 32;
 const MAX_NODES: usize = 131_072;
 
-fn pointer(name: &str) -> Result<String, Error> {
+pub(super) fn pointer(name: &str) -> Result<String, Error> {
     if name.len() > MAX_BYTES || name.matches(['.', '/']).take(MAX_DEPTH).count() >= MAX_DEPTH {
         return Err(invalid());
     }
@@ -178,6 +178,15 @@ impl Object for Variables {
 }
 
 impl Variables {
+    pub(super) fn static_clash_inputs(&self, paths: &[String]) -> bool {
+        // The legacy JSON pointer grammar gives "target." the same path
+        // as "target". Check the resulting tree, not just the parsed target.
+        self.0.lock().is_ok_and(|tree| {
+            tree.data.pointer("/request/target").and_then(Json::as_str) == Some("clash")
+                && paths.iter().all(|p| tree.data.pointer(p).is_none())
+        })
+    }
+
     pub(super) fn new(
         s: &Settings,
         q: &Query,

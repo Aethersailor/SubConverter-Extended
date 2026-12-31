@@ -336,12 +336,12 @@ impl Config {
                 &format!("{} ruleset(s).", self.count),
             );
         }
-        if !p.groups.is_empty() {
+        if !p.groups().is_empty() {
             add(
                 "custom_groups",
                 "effective",
                 "loaded",
-                &format!("{} custom group(s).", p.groups.len()),
+                &format!("{} custom group(s).", p.groups().len()),
             );
         }
         let renames = rename_count(p);
@@ -462,7 +462,7 @@ pub fn report(p: &Plan, batch: &Batch, rules: &RulePlan, bytes: usize) -> String
             "base_fetch_context":cfg.base, "ruleset_fetch_context":cfg.rules, "ruleset_count":cfg.count,
             "rule_provider_count":cfg.references, "inline_rule_source_count":cfg.inline,
             "expanded_rule_source_count":cfg.expanded, "unsupported_ruleset_count":cfg.unsupported,
-            "custom_group_count":p.groups.len(), "remote_subscription_count":inputs.remotes
+            "custom_group_count":p.groups().len(), "remote_subscription_count":inputs.remotes
         },
         "nodes":{"insert":batch.insert_count,"direct":batch.direct_count,"total":total,
             "generated":generated,"unsupported":unsupported,"unsupported_protocols":protocols},

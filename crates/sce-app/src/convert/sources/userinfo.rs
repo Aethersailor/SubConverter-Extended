@@ -4,7 +4,7 @@ use chrono::{Local, NaiveDateTime, TimeZone};
 use sce_config::Settings;
 use sce_core::{
     decode_base64,
-    group::{full_pattern, pattern},
+    group::{Regex, full_pattern, pattern},
 };
 use serde_json::Value;
 
@@ -20,32 +20,82 @@ pub(super) fn from_source(
     if !header.trim().is_empty() {
         return Some(header.trim().to_owned());
     }
-    let stream = first_field(nodes, &settings.stream_rules);
-    let time = first_field(nodes, &settings.time_rules);
+    // Match data is mutable and local to a PCRE2 worker. Cache only the
+    // operator's current rules, never names or captures from a subscription.
+    thread_local! {
+        static RULES: std::cell::RefCell<Option<MetadataRules>> = const { std::cell::RefCell::new(None) };
+    }
+    let (stream, time) = if settings.resource_control == "force_max" {
+        RULES.with_borrow_mut(|slot| {
+            if slot
+                .as_ref()
+                .is_none_or(|r| r.generation != settings.generation)
+            {
+                *slot = Some(MetadataRules::new(settings, true));
+            }
+            slot.as_ref().unwrap().read(settings, nodes)
+        })
+    } else {
+        MetadataRules::new(settings, false).read(settings, nodes)
+    };
     if stream.is_empty() && time.is_empty() {
         return None;
     }
     format_info(quota(&stream), expiry(&time))
 }
 
-fn first_field(nodes: &[Value], rules: &[String]) -> String {
-    if rules.is_empty() {
+struct MetadataRules {
+    generation: u64,
+    streams: Vec<(usize, Regex)>,
+    times: Vec<(usize, Regex)>,
+}
+
+impl MetadataRules {
+    fn new(s: &Settings, reuse: bool) -> Self {
+        let compile = |rules: &[String]| {
+            rules
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| !s.starts_with("script:"))
+                .filter_map(|(i, s)| {
+                    let (expr, _) = sce_config::split_replacement(s, '|').unwrap_or((s, ""));
+                    let mut re = full_pattern(expr)?;
+                    // JIT has different depth, heap and match accounting.
+                    // Preserve explicit PCRE2 limits with the interpreter.
+                    if reuse && !expr.contains("(*LIMIT_") {
+                        re.prepare_reuse()
+                    }
+                    Some((i, re))
+                })
+                .collect()
+        };
+        Self {
+            generation: s.generation,
+            streams: compile(&s.stream_rules),
+            times: compile(&s.time_rules),
+        }
+    }
+    fn read(&self, s: &Settings, nodes: &[Value]) -> (String, String) {
+        (
+            first_field(nodes, &s.stream_rules, &self.streams),
+            first_field(nodes, &s.time_rules, &self.times),
+        )
+    }
+}
+
+fn first_field(nodes: &[Value], rules: &[String], compiled: &[(usize, Regex)]) -> String {
+    if compiled.is_empty() {
         return String::new();
     }
-    let rules: Vec<_> = rules
-        .iter()
-        .filter(|s| !s.starts_with("script:"))
-        .filter_map(|s| {
-            let (expr, replacement) = sce_config::split_replacement(s, '|').unwrap_or((s, ""));
-            Some((full_pattern(expr)?, expr, replacement))
-        })
-        .collect();
     for node in nodes {
         let name = node["name"].as_str().unwrap_or_default();
-        for (full, expr, replacement) in &rules {
+        for (index, full) in compiled {
             if !full.is_match(name.as_bytes()).unwrap_or(false) {
                 continue;
             }
+            let rule = &rules[*index];
+            let (expr, replacement) =
+                sce_config::split_replacement(rule, '|').unwrap_or((rule, ""));
             let Some(value) = pattern(expr).and_then(|re| re.replace(name, replacement)) else {
                 continue;
             };

@@ -93,7 +93,10 @@ fn generate_one(
     } else {
         group.kind
     };
-    let mut v = json!({"name":group.name,"type":kind});
+    let mut fields = serde_json::Map::with_capacity(if kind == "select" { 5 } else { 8 });
+    fields.insert("name".into(), Value::from(group.name));
+    fields.insert("type".into(), Value::from(kind));
+    let mut v = Value::Object(fields);
     let doc = p
         .ext
         .as_ref()
@@ -110,7 +113,7 @@ fn generate_one(
             json!(strategy)
         };
     }
-    let members = group.members(nodes);
+    let mut members = group.members(nodes);
     let (selected, filter) = if stash {
         if matches!(group.kind, "ssid" | "smart") {
             return Err("Invalid request: the selected Stash target cannot represent a Smart or SSID custom proxy group without changing its semantics.\n无效请求：Stash 目标无法在不改变语义的前提下表示 Smart 或 SSID 自定义策略组。".into());
@@ -131,7 +134,7 @@ fn generate_one(
         }
         let selected = super::stash::selection(group, providers)?;
         if !members.is_empty() {
-            v["proxies"] = json!(members);
+            v["proxies"] = super::strings(std::mem::take(&mut members));
         } else if selected.0.is_empty() {
             v["proxies"] = json!(["DIRECT"]);
         }
@@ -159,7 +162,7 @@ fn generate_one(
     if !selected.is_empty() {
         v["use"] = json!(selected);
         if !filter.is_empty() {
-            v["filter"] = json!(filter);
+            v["filter"] = Value::String(filter);
         }
     }
     if stash {
@@ -172,7 +175,7 @@ fn generate_one(
             v["lazy"] = json!(lazy == "true");
         }
     } else if !members.is_empty() {
-        v["proxies"] = json!(members);
+        v["proxies"] = super::strings(members);
     } else if !selected.is_empty() {
         v["empty-fallback"] = json!("REJECT");
     }
@@ -390,8 +393,8 @@ pub(super) fn generate(
     base: Value,
     stash: bool,
 ) -> Result<Value, String> {
-    let mut groups = Vec::new();
-    let mut seen = HashSet::new();
+    let mut groups = Vec::with_capacity(p.groups().len());
+    let mut seen = HashSet::with_capacity(p.groups().len());
     let mut defaults = HashMap::new();
     if !stash && let Some(items) = base.as_array() {
         for item in items.iter().filter_map(health_fields) {
@@ -406,7 +409,7 @@ pub(super) fn generate(
                 .or_insert(Some(item));
         }
     }
-    for line in &p.groups {
+    for line in p.groups() {
         let Some(group) = Group::parse(line) else {
             continue;
         };
@@ -420,7 +423,7 @@ pub(super) fn generate(
         groups.push(entry);
     }
     if stash {
-        return super::stash::attach(groups, base, nodes, providers, &p.groups);
+        return super::stash::attach(groups, base, nodes, providers, p.groups());
     }
     if groups.is_empty() {
         return Ok(Value::Null);

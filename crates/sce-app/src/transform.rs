@@ -1,6 +1,56 @@
 use crate::convert::Plan;
 use sce_core::{Node, group::Selector};
 use serde_json::Value;
+use std::{cell::RefCell, rc::Rc, sync::Weak};
+
+struct OperatorRenames {
+    settings: Weak<sce_config::Settings>,
+    patterns: Vec<(sce_core::group::Regex, String)>,
+}
+
+// Keep mutable PCRE2 match data on the conversion thread. Only unqualified
+// patterns from the operator's settings can take this path. Selectors and
+// caller-supplied substitutions always go through normal source selection.
+fn operator_renames(p: &Plan, entries: &Vec<String>) -> Option<Rc<OperatorRenames>> {
+    if p.settings.resource_control != "force_max"
+        || entries.is_empty()
+        || !std::ptr::eq(entries, &p.settings.rename)
+    {
+        return None;
+    }
+    thread_local! {
+        static LAST: RefCell<Option<Rc<OperatorRenames>>> = const { RefCell::new(None) };
+    }
+    LAST.with_borrow_mut(|last| {
+        if let Some(rules) = last.as_ref()
+            && std::ptr::eq(rules.settings.as_ptr(), std::sync::Arc::as_ptr(p.settings))
+        {
+            return Some(rules.clone());
+        }
+        let mut patterns = Vec::new();
+        for entry in entries {
+            if entry.starts_with("script:") {
+                continue;
+            }
+            let (expr, value) = sce_config::split_replacement(entry, '@').unwrap_or((entry, ""));
+            if expr.starts_with("!!") || expr.contains("(*LIMIT_") {
+                return None;
+            }
+            if !expr.is_empty()
+                && let Some(mut regex) = sce_core::group::pattern(expr)
+            {
+                regex.prepare_reuse();
+                patterns.push((regex, value.to_owned()));
+            }
+        }
+        let rules = Rc::new(OperatorRenames {
+            settings: std::sync::Arc::downgrade(p.settings),
+            patterns,
+        });
+        *last = Some(rules.clone());
+        Some(rules)
+    })
+}
 
 fn transformations(lines: &[String], delimiter: char) -> Vec<(Selector<'_>, &str)> {
     lines
@@ -61,6 +111,9 @@ pub(crate) fn sorting(p: &Plan) -> Sort {
 }
 
 pub fn preprocess(p: &Plan, nodes: &mut [Node]) -> Result<(), sce_script::Error> {
+    if nodes.is_empty() {
+        return Ok(());
+    }
     let s = p.settings;
     let ext = p.ext.as_ref();
     let q = p.q;
@@ -77,7 +130,12 @@ pub fn preprocess(p: &Plan, nodes: &mut [Node]) -> Result<(), sce_script::Error>
             .filter(|v| !v.is_empty())
             .unwrap_or(&s.rename)
     };
-    let renames = transformations(entries, '@');
+    let compiled = operator_renames(p, entries);
+    let renames = if compiled.is_none() {
+        transformations(entries, '@')
+    } else {
+        Vec::new()
+    };
     let (add, remove) = emoji_options(p);
     let emojis = if add {
         transformations(
@@ -104,6 +162,20 @@ pub fn preprocess(p: &Plan, nodes: &mut [Node]) -> Result<(), sce_script::Error>
                 n.data["name"] = Value::from(rest)
             } else if clean != name {
                 n.data["name"] = Value::from(clean)
+            }
+        }
+        if let Some(rules) = &compiled {
+            let mut updated = None;
+            for (regex, replacement) in &rules.patterns {
+                let input = updated.as_deref().unwrap_or_else(|| n.name());
+                if !matches!(regex.is_match(input.as_bytes()), Ok(false))
+                    && let Some(value) = regex.replace(input, replacement)
+                {
+                    updated = Some(value);
+                }
+            }
+            if let Some(value) = updated.filter(|s| !s.is_empty()) {
+                n.data["name"] = Value::from(value);
             }
         }
         let original = (!renames.is_empty()).then(|| n.name().to_owned());
