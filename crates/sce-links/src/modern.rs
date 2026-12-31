@@ -29,12 +29,19 @@ pub fn parse(scheme: &str, uri: &Uri) -> Option<Value> {
         wireguard(&mut n, &user, q)?;
         return Some(n);
     }
-    xray::apply_tls(&mut n, q, or(q.s("security"), "tls"), q.s("sni"));
+    if kind == "hysteria" {
+        n["tls"] = true.into();
+        alpn(&mut n, q.s("alpn"));
+    } else {
+        xray::apply_tls(&mut n, q, or(q.s("security"), "tls"), q.s("sni"));
+        if kind != "tuic" {
+            n.put("client-fingerprint", q.first(&["fp", "fingerprint"]));
+        }
+    }
     n.put_flag(
         "skip-cert-verify",
         q.first(&["insecure", "allow_insecure", "allow-insecure"]),
     );
-    n.put("client-fingerprint", q.first(&["fp", "fingerprint"]));
     let option = |a, b, default: u16| {
         let value = q.first(&[a, b]).trim();
         let raw = if a.starts_with("idle_") {
@@ -46,6 +53,7 @@ pub fn parse(scheme: &str, uri: &Uri) -> Option<Value> {
     };
     match kind {
         "tuic" => {
+            n["_sce"].put("alpn", q.s("alpn"));
             if let Some((id, password)) = user.split_once(':') {
                 if !uuid(id) || password.is_empty() {
                     return None;
@@ -75,6 +83,9 @@ pub fn parse(scheme: &str, uri: &Uri) -> Option<Value> {
             n["request-timeout"] = option("request_timeout", "request-timeout", 15000).into();
         }
         "anytls" => {
+            // v1 keeps the declared security type, but this URI importer
+            // leaves the independent TLSSecure flag unset.
+            n["tls"] = false.into();
             n["password"] = user.into();
             n["idle-session-check-interval"] = option(
                 "idle_session_check_interval",
@@ -89,6 +100,7 @@ pub fn parse(scheme: &str, uri: &Uri) -> Option<Value> {
             n.put_flag("tfo", q.s("tfo"));
         }
         "naive" => {
+            n["tls"] = true.into();
             let (username, password) = user.split_once(':').unwrap_or(("", &user));
             if password.is_empty() {
                 return None;
@@ -217,20 +229,28 @@ fn hysteria2(scheme: &str, uri: &Uri) -> Option<Value> {
             None => (String::new(), raw),
         };
         let (host, spec) = authority(server, "443", false)?;
-        let mut tokens = spec.split(',');
+        let mut tokens = spec.split_terminator(',');
         let (first, end) = port_range(tokens.next()?)?;
         let mut extra = Vec::new();
         if first < end {
             extra.push(format!("{}-{end}", first + 1))
         }
-        for token in tokens.chain(q.s("ports").split(',').filter(|_| !q.s("ports").is_empty())) {
+        for token in tokens {
             port_range(token)?;
             extra.push(token.to_owned())
+        }
+        let query_ports = q.s("ports");
+        if !query_ports.is_empty() {
+            for token in query_ports.split_terminator(',') {
+                port_range(token)?;
+            }
+            extra.push(query_ports.to_owned());
         }
         let mut n = node("hysteria2", host, first, &uri.name);
         n["password"] = or(&user, q.s("password")).into();
         if !extra.is_empty() {
-            n["ports"] = format!("{first},{}", extra.join(",")).into()
+            n["ports"] = format!("{first},{}", extra.join(",")).into();
+            n["_sce"]["additional-ports"] = true.into();
         }
         n
     };
@@ -238,7 +258,13 @@ fn hysteria2(scheme: &str, uri: &Uri) -> Option<Value> {
         n.put(key, q.s(key))
     }
     alpn(&mut n, q.s("alpn"));
-    n.put_flag("skip-cert-verify", q.s("insecure"));
+    n["_sce"].put("alpn", q.s("alpn"));
+    let insecure = if scheme.starts_with("hysteria2+realm") {
+        q.s("insecure")
+    } else {
+        uri.raw_arg("insecure")
+    };
+    n.put_flag("skip-cert-verify", insecure);
     n.put("fingerprint", q.first(&["pinSHA256", "pinsha256"]));
     n["_sce"].put("ech", q.s("ech"));
     if q.s("obfs").trim().eq_ignore_ascii_case("gecko") {
@@ -255,14 +281,14 @@ fn hysteria2(scheme: &str, uri: &Uri) -> Option<Value> {
 }
 
 pub fn wireguard(n: &mut Value, user: &str, q: &Value) -> Option<()> {
-    if q.s("publickey").is_empty() || user.is_empty() {
+    if q.s("publickey").is_empty() || user.is_empty() || q.s("address").is_empty() {
         return None;
     }
     n["private-key"] = user.into();
     n["public-key"] = q["publickey"].clone();
     n.put("pre-shared-key", q.s("presharedkey"));
     let mut addresses = Vec::new();
-    for entry in q.s("address").split(',').map(str::trim) {
+    for entry in q.s("address").split_terminator(',').map(str::trim) {
         let host = entry.split('/').next()?;
         let (field, max) = match host.parse::<IpAddr>().ok()? {
             IpAddr::V4(_) => ("ip", 32),
@@ -286,14 +312,14 @@ pub fn wireguard(n: &mut Value, user: &str, q: &Value) -> Option<()> {
     }
     n["_sce"]["addresses"] = json!(addresses);
     if !q.s("mtu").is_empty() {
-        n["mtu"] = port(q.s("mtu"))?.into()
+        n["mtu"] = port(q.s("mtu").trim())?.into()
     }
     if !q.s("reserved").is_empty() {
         let bytes = q
             .s("reserved")
             .trim()
             .trim_matches(['\'', '"'])
-            .split([',', '/'])
+            .split_terminator([',', '/'])
             .map(|t| {
                 let t = t.trim();
                 if t.len() > 3 || !t.bytes().all(|b| b.is_ascii_digit()) {
@@ -302,6 +328,9 @@ pub fn wireguard(n: &mut Value, user: &str, q: &Value) -> Option<()> {
                 t.parse::<u8>().ok()
             })
             .collect::<Option<Vec<_>>>()?;
+        if bytes.is_empty() {
+            return None;
+        }
         n["reserved"] = json!(bytes);
     }
     Some(())

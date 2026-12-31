@@ -219,14 +219,11 @@ fn single(target: &str, n: &Value) -> Option<String> {
             }
             let proto = or(n.s("protocol"), "origin");
             let obfs = or(n.s("obfs"), "plain");
-            let group = or(
-                meta.s("group"),
-                if kind == "ss" {
-                    "SSProvider"
-                } else {
-                    "SSRProvider"
-                },
-            );
+            let group = meta["group"].as_str().unwrap_or(if kind == "ss" {
+                "SSProvider"
+            } else {
+                "SSRProvider"
+            });
             let payload = format!(
                 "{endpoint}:{proto}:{method}:{obfs}:{}/?group={}&remarks={}&obfsparam={}&protoparam={}",
                 base64_url(password),
@@ -292,8 +289,13 @@ fn vmess(n: &Value) -> String {
         meta.s("header")
     };
     let sec = xray::security(n);
+    let (host, path) = if net == "quic" {
+        (meta.s("quic-security"), meta.s("quic-secret"))
+    } else {
+        (xray::host(n), xray::path(n))
+    };
     let mut j = json!({"v":"2","ps":n.s("name"),"add":n.s("server"),"port":n.text("port"),"type":or(header,"none"),"id":n.s("uuid"),
-        "aid":or(&n.text("alterId"),"0"),"scy":or(n.s("cipher"),"auto"),"net":net,"path":xray::path(n),"host":xray::host(n),
+        "aid":or(&n.text("alterId"),"0"),"scy":or(n.s("cipher"),"auto"),"net":net,"path":path,"host":host,
         "tls":if matches!(sec,"tls"|"reality"){sec}else{""}});
     j.put("sni", xray::sni(n));
     j.put("alpn", &n.text("alpn"));
@@ -309,7 +311,11 @@ fn vmess(n: &Value) -> String {
 fn xray_link(n: &Value, endpoint: &str, name: &str) -> Option<String> {
     let kind = n.s("type");
     let vless = kind == "vless";
-    let net = xray::network(n.s("network"));
+    let net = if vless {
+        xray::network(n.s("network"))
+    } else {
+        or(n.s("network"), "tcp").to_owned()
+    };
     let meta = &n["_sce"];
     let sec = xray::security(n);
     let sni = xray::sni(n);
@@ -391,8 +397,11 @@ fn xray_link(n: &Value, endpoint: &str, name: &str) -> Option<String> {
         }
         "quic" => {
             q.add("headerType", header);
-            q.add("quicSecurity", host);
-            q.add("key", path)
+            q.add(
+                "quicSecurity",
+                if vless { meta.s("quic-security") } else { host },
+            );
+            q.add("key", if vless { meta.s("quic-secret") } else { path })
         }
         _ => {}
     }
@@ -438,8 +447,9 @@ fn shadowrocket(n: &Value, endpoint: &str, name: &str) -> Option<String> {
     let mut q = Query::default();
     let insecure = n.flag("skip-cert-verify");
     if n.s("type") == "anytls" {
+        let security = xray::security(n).trim();
         if n.s("password").is_empty()
-            || !matches!(xray::security(n), "" | "tls")
+            || !(security.is_empty() || security.eq_ignore_ascii_case("tls"))
             || !n.text("alpn").is_empty()
             || !idle_defaults(n)
             || n.get("xudp").is_some()

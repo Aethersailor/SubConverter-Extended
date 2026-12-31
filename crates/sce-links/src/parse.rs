@@ -257,17 +257,23 @@ fn parse_ss_document(doc: &Value, ssd: bool, nodes: &mut Vec<Value>) {
     } else {
         &doc["servers"]
     };
-    let group = doc.s(if ssd { "airport" } else { "remarks" });
+    let scalar = |obj: &Value, key: &str| match obj[key] {
+        Value::Array(_) | Value::Object(_) => String::new(),
+        _ => obj.text(key),
+    };
+    let group = scalar(doc, if ssd { "airport" } else { "remarks" });
     let mut append = |item: &Value| {
         let key = |a, b| if ssd { a } else { b };
         let field = |k: &str| {
-            if ssd && item.get(k).is_none() {
-                doc.text(k)
+            let value = scalar(item, k);
+            if ssd && value.is_empty() {
+                scalar(doc, k)
             } else {
-                item.text(k)
+                value
             }
         };
-        let host = item.s("server");
+        let host = unbracket(item.s("server"));
+        let remarks = scalar(item, "remarks");
         let Some(number) = port(&field(key("port", "server_port"))) else {
             return;
         };
@@ -279,23 +285,22 @@ fn parse_ss_document(doc: &Value, ssd: bool, nodes: &mut Vec<Value>) {
             || password.is_empty()
             || cipher.is_empty()
             || [
-                host,
-                &password,
-                &cipher,
-                &plugin,
-                &options,
-                item.s("remarks"),
-                group,
+                host, &password, &cipher, &plugin, &options, &remarks, &group,
             ]
             .iter()
             .any(|s| s.contains(['\r', '\n', '\0']))
         {
             return;
         }
-        let mut n = node("ss", host, number, item.s("remarks"));
+        let mut n = node("ss", host, number, &remarks);
+        if ssd {
+            n["name"] = remarks.into();
+            n["_sce"]["group"] = group.as_str().into();
+        } else {
+            n["_sce"].put("group", &group);
+        }
         n["password"] = password.into();
         n["cipher"] = cipher.into();
-        n["_sce"].put("group", group);
         add_plugin(&mut n, &plugin, &options);
         nodes.push(n)
     };
@@ -306,6 +311,12 @@ fn parse_ss_document(doc: &Value, ssd: bool, nodes: &mut Vec<Value>) {
     }
 }
 
+fn unbracket(host: &str) -> &str {
+    host.strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host)
+}
+
 fn proxy(scheme: &str, uri: &Uri) -> Option<Value> {
     let args = &uri.args;
     if scheme == "tg" || scheme == "https" && uri.body.starts_with("t.me/") {
@@ -314,11 +325,13 @@ fn proxy(scheme: &str, uri: &Uri) -> Option<Value> {
             "socks" => "socks5",
             _ => return None,
         };
-        let host = args.s("server");
-        if host.is_empty() {
+        // Telegram stores the server and port verbatim, unlike credentials.
+        let host = uri.raw_arg("server");
+        if host.is_empty() || host.contains(['\r', '\n', '\0']) {
             return None;
         }
-        let mut n = node(kind, host, port(args.s("port"))?, args.s("remarks"));
+        let mut n = node(kind, host, port(uri.raw_arg("port"))?, args.s("remarks"));
+        n["server"] = unbracket(host).into();
         n.put("username", args.s("user"));
         n.put("password", args.s("pass"));
         n["_sce"].put("group", args.s("group"));
@@ -396,13 +409,15 @@ pub(super) fn netch_node(j: &Value) -> Option<Value> {
     }
     let mut n = node(kind, host, port(&j.text("Port"))?, j.s("Remark"));
     n["_sce"].put("group", j.s("Group"));
-    n.put("password", j.s("Password"));
-    for (src, key) in [
-        ("EnableUDP", "udp"),
-        ("EnableTFO", "tfo"),
-        ("AllowInsecure", "skip-cert-verify"),
-    ] {
-        n.put_flag(key, &j.text(src));
+    if !matches!(kind, "vmess" | "vless" | "wireguard") {
+        n.put("password", j.s("Password"));
+    }
+    if kind != "http" {
+        n.put_flag("udp", &j.text("EnableUDP"));
+    }
+    if kind != "wireguard" {
+        n.put_flag("tfo", &j.text("EnableTFO"));
+        n.put_flag("skip-cert-verify", &j.text("AllowInsecure"));
     }
     match kind {
         "ss" | "ssr" => {
@@ -427,17 +442,7 @@ pub(super) fn netch_node(j: &Value) -> Option<Value> {
             }
         }
         "vmess" | "vless" | "trojan" => xray::netch(&mut n, j)?,
-        "wireguard" => {
-            let params = json!({"publickey":j.s("PeerPublicKey"),"address":j.s("LocalAddresses"),
-                "presharedkey":j.s("PreSharedKey"),"mtu":j.text("MTU")});
-            if [j.s("PrivateKey"), j.s("PeerPublicKey")]
-                .iter()
-                .any(|s| s.contains(['\r', '\n']))
-            {
-                return None;
-            }
-            modern::wireguard(&mut n, j.s("PrivateKey"), &params)?;
-        }
+        "wireguard" => crate::structured::wireguard::netch(&mut n, j)?,
         "snell" => {
             if j.s("Password").is_empty() {
                 return None;
@@ -453,11 +458,13 @@ pub(super) fn netch_node(j: &Value) -> Option<Value> {
             }
         }
         _ => {
-            n.put("username", j.first(&["Username", "UserName"]));
+            n.put("username", j.s("Username"));
             if typ == "https" {
                 n["tls"] = true.into()
             }
         }
     }
+    // Netch computes transport defaults from the original hostname.
+    n["server"] = unbracket(host).into();
     Some(n)
 }

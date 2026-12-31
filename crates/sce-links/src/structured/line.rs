@@ -198,6 +198,7 @@ fn loon(name: &str, kind: &str, fields: &[&str]) -> Option<Value> {
                     return None;
                 }
                 anytls(&mut n, &Value::Null, false);
+                sec = "";
             }
             "hysteria2" => {
                 known(
@@ -324,6 +325,7 @@ fn quanx(kind: &str, fields: &[&str]) -> Option<Value> {
         }
         xray_id(&mut n, pass, if aead { "0" } else { "1" }, method);
         if !vmess {
+            n["cipher"] = method.into();
             n.put("flow", flow);
             n["packet-encoding"] = "none".into();
         }

@@ -326,7 +326,7 @@ fn xray_proxy(n: &mut Value, src: &Value, surge: bool) -> Option<()> {
         &xray::network(net),
         if vless { "none" } else { "" },
         host,
-        path,
+        if vless { path.trim() } else { path },
         mode,
     );
     if vless {

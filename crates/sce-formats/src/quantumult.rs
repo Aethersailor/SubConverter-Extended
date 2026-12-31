@@ -61,8 +61,12 @@ pub(crate) fn mellow(x: &Proxy) -> Option<String> {
             match x.net {
                 "ws" => out += &format!("&ws.host={}", encode(x.host)),
                 "http" => option(&mut out, "&http.host=", &encode(x.host)),
-                "quic" if !x.host.is_empty() => {
-                    out += &format!("&quic.security={}&quic.key={}", x.host, x.path)
+                "quic" if !x.meta.s("quic-security").is_empty() => {
+                    out += &format!(
+                        "&quic.security={}&quic.key={}",
+                        x.meta.s("quic-security"),
+                        x.meta.s("quic-secret")
+                    )
                 }
                 _ => {}
             }

@@ -266,6 +266,9 @@ fn profile_cipher(method: &str, android: bool) -> bool {
 }
 
 fn transport(n: &Value, android: bool, out: &mut Value) -> Option<String> {
+    if n.s("network").trim().eq_ignore_ascii_case("websocket") {
+        return None;
+    }
     let mut net = xray::network(n.s("network"));
     if net == "tcp" {
         net = "raw".into()
@@ -348,7 +351,7 @@ fn tls(n: &Value, allow: Option<bool>, out: &mut Value) -> Option<&'static str> 
         out.put("AllowInsecure", &v.to_string())
     }
     out.put("Sni", xray::sni(n));
-    out.put("Alpn", &n.text("alpn"));
+    out.put("Alpn", or(n["_sce"].s("alpn"), &n.text("alpn")));
     out.put("Fingerprint", xray::fp(n));
     out.put("PublicKey", key);
     out.put("ShortId", sid);
@@ -377,7 +380,7 @@ fn hysteria2(
     if !matches!(obfs.as_str(), "" | "salamander" | "gecko")
         || obfs.is_empty() != n.s("obfs-password").is_empty()
         || !matches!(xray::security(n), "" | "tls")
-        || !android && !n.text("alpn").is_empty()
+        || !android && (!meta.s("alpn").is_empty() || !n.text("alpn").is_empty())
         || android
             && (!meta.s("realm-url").is_empty() || obfs == "gecko" || !n.s("public-key").is_empty())
     {
@@ -388,7 +391,7 @@ fn hysteria2(
         out.put("AllowInsecure", &v.to_string())
     }
     out.put("Sni", xray::sni(n));
-    out.put("Alpn", &n.text("alpn"));
+    out.put("Alpn", or(meta.s("alpn"), &n.text("alpn")));
     if !android {
         out.put("Cert", n.s("public-key"))
     }

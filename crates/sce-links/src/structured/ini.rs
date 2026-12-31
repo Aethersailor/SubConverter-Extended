@@ -214,6 +214,7 @@ fn surge(name: &str, fields: &[&str]) -> Option<Value> {
             n.put("sni", opts.s("sni"));
             if kind == "trojan" {
                 xray::transport(&mut n, "tcp", "", opts.s("sni"), "", "");
+                n["tls"] = true.into();
             } else {
                 anytls(&mut n, &Value::Null, false);
             }

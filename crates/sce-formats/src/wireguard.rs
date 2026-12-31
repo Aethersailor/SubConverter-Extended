@@ -29,11 +29,17 @@ fn network(value: &str) -> Option<String> {
     } else {
         32
     };
-    let bits = match parts.next() {
-        Some(s) => s.parse::<u8>().ok()?,
-        None => max,
-    };
-    (bits <= max && parts.next().is_none()).then(|| format!("{addr}/{bits}"))
+    if let Some(bits) = parts.next() {
+        if !bits.bytes().all(|b| b.is_ascii_digit())
+            || bits.parse::<u8>().ok()? > max
+            || parts.next().is_some()
+        {
+            return None;
+        }
+        Some(value.into())
+    } else {
+        Some(format!("{addr}/{max}"))
+    }
 }
 
 impl<'a> Peer<'a> {

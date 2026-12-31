@@ -65,7 +65,7 @@ fn vless(x: &Proxy) -> Option<String> {
     }
     option(&mut out, ", flow=", flow);
     if (x.tls || reality) && !x.alpn.is_empty() {
-        if x.alpn.iter().any(|s| s.is_empty() || !scalar(s)) {
+        if x.alpn.iter().any(|s| s.is_empty() || !alpn_scalar(s)) {
             return None;
         }
         out += &format!(", alpn=\"{}\"", x.alpn.join(","));
@@ -73,8 +73,13 @@ fn vless(x: &Proxy) -> Option<String> {
     if !x.meta.first(&["extra", "fm", "ech", "pqv"]).is_empty() {
         return None;
     }
-    for key in ["authority", "vcn", "pcs"] {
-        let value = x.meta.s(key);
+    // The URI and Clash importers insert these options in different orders.
+    for (key, value) in x.meta.as_object().into_iter().flatten() {
+        let key = key.as_str();
+        if !matches!(key, "authority" | "pcs" | "vcn") {
+            continue;
+        }
+        let value = value.as_str()?;
         if value.is_empty() {
             continue;
         }
@@ -108,10 +113,11 @@ fn vless(x: &Proxy) -> Option<String> {
             return None;
         }
         let mut headers = Vec::new();
+        let explicit_host = x.meta.flag("explicit-host").unwrap_or(!x.host.is_empty());
         let params = if ws { &n["ws-opts"] } else { &n["xhttp-opts"] };
         if let Some(m) = params["headers"].as_object() {
             for (k, v) in m {
-                if k.eq_ignore_ascii_case("host") || k.eq_ignore_ascii_case("edge") {
+                if k.eq_ignore_ascii_case("host") {
                     continue;
                 }
                 headers.push(format!("{k}:{}", v.as_str()?));
@@ -123,11 +129,11 @@ fn vless(x: &Proxy) -> Option<String> {
                 out += ", ws-http-upgrade=true";
             }
             option(&mut out, ", ws-path=", x.path);
-            if !x.edge.is_empty() {
-                headers.push(format!("Edge:{}", x.edge));
-            }
-            if !x.host.is_empty() {
+            if explicit_host {
                 headers.push(format!("Host:{}", x.host));
+            }
+            if !x.meta.s("edge").is_empty() {
+                headers.push(format!("Edge:{}", x.meta.s("edge")));
             }
         } else {
             if !matches!(mode, "" | "auto" | "stream-one" | "stream-up" | "packet-up") {
@@ -136,7 +142,9 @@ fn vless(x: &Proxy) -> Option<String> {
             out += ", xhttp=true";
             option(&mut out, ", xhttp-mode=", mode);
             option(&mut out, ", xhttp-path=", x.path);
-            option(&mut out, ", xhttp-host=", x.host);
+            if explicit_host {
+                option(&mut out, ", xhttp-host=", x.host);
+            }
         }
         if headers.iter().any(|h| h.contains('|') || !scalar(h)) {
             return None;
@@ -215,7 +223,9 @@ fn modern(x: &Proxy) -> Option<String> {
     let alpn = x.alpn.first().copied().unwrap_or_default();
     if tuic && secret.is_empty()
         || hy && !x.hy2_supported()
-        || ![secret, x.sni, alpn].into_iter().all(scalar)
+        || (hy || tuic) && x.meta.s("alpn").contains(',')
+        || !alpn_scalar(alpn)
+        || ![secret, x.sni].into_iter().all(scalar)
     {
         return None;
     }

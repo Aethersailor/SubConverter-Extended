@@ -14,7 +14,7 @@ mod ini;
 mod legacy;
 mod line;
 mod singbox;
-mod wireguard;
+pub(super) mod wireguard;
 
 pub(super) fn parse(input: &str, surge_vless: bool) -> Option<Vec<Value>> {
     let text = input.trim_start();
@@ -150,7 +150,7 @@ fn simple_obfs(n: &mut Value, plugin: &str, mode: &str, host: &str) {
 fn port_spec(raw: &str) -> Option<(String, u16)> {
     let mut first = None;
     let mut parts = Vec::new();
-    for item in raw.split(',') {
+    for item in raw.split_terminator(',') {
         let range = item.trim().replace(':', "-");
         let (start, _) = modern::port_range(&range)?;
         first.get_or_insert(start);
@@ -180,6 +180,7 @@ fn set_headers(n: &mut Value, key: &str, headers: &Value, strings_only: bool) ->
             }
             let text = scalar(value);
             if name.eq_ignore_ascii_case("host") {
+                n["_sce"]["explicit-host"] = true.into();
                 if key == "xhttp-opts" {
                     n["_sce"]["host"] = text.into();
                 } else {

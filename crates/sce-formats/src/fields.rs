@@ -62,6 +62,9 @@ pub(crate) fn endpoint(host: &str, port: u32) -> String {
 pub(crate) fn scalar(s: &str) -> bool {
     !s.contains([',', '"']) && s.trim() == s && !s.chars().any(char::is_control)
 }
+pub(crate) fn alpn_scalar(s: &str) -> bool {
+    scalar(s) || s.bytes().all(|b| b == b' ')
+}
 pub(crate) fn valid_reality(key: &str, sid: &str) -> bool {
     key.len() == 43
         && URL_SAFE_NO_PAD.decode(key).is_ok_and(|d| d.len() == 32)
@@ -173,7 +176,10 @@ impl<'a> Proxy<'a> {
             tls,
             sni: n.first(&["servername", "sni"]),
             fp: n.first(&["client-fingerprint", "fingerprint"]),
-            alpn: n.texts("alpn"),
+            alpn: match n["alpn"].as_array() {
+                Some(items) => items.iter().filter_map(Value::as_str).collect(),
+                None => n.texts("alpn"),
+            },
             key,
             sid: n["reality-opts"].s("short-id"),
             scv: q.flag("scv").or_else(|| n.flag("skip-cert-verify")),
@@ -187,16 +193,13 @@ impl<'a> Proxy<'a> {
         endpoint(self.server, self.port)
     }
     pub fn group(&self) -> &str {
-        or(
-            self.meta.s("group"),
-            match self.kind {
-                "ss" => "SSProvider",
-                "ssr" => "SSRProvider",
-                "vmess" => "V2RayProvider",
-                "socks5" => "SocksProvider",
-                _ => "HTTPProvider",
-            },
-        )
+        self.meta["group"].as_str().unwrap_or(match self.kind {
+            "ss" => "SSProvider",
+            "ssr" => "SSRProvider",
+            "vmess" => "V2RayProvider",
+            "socks5" => "SocksProvider",
+            _ => "HTTPProvider",
+        })
     }
     pub fn plugin(&self) -> (&str, String) {
         let plugin = or(self.meta.s("plugin"), self.n.s("plugin"));

@@ -78,15 +78,14 @@ pub(super) fn project<'js>(
     let group = if !node.tag.is_empty() || mihomo {
         &node.tag
     } else {
-        meta["group"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .unwrap_or(default_group)
+        meta["group"].as_str().unwrap_or(default_group)
     };
     let vless = if kind == 10 { n } else { legacy };
     let hy2 = if kind == 12 { n } else { legacy };
     let ws = &vless["ws-opts"];
     let headers = &ws["headers"];
+    let snell = if kind == 5 { legacy } else { null };
+    let obfs = &snell["obfs-opts"];
     let first = |values: &[&Value]| {
         values
             .iter()
@@ -94,12 +93,20 @@ pub(super) fn project<'js>(
             .find(|v| !v.is_empty())
             .unwrap_or_default()
     };
+    // VLESS gRPC stores a service name, not a transport path. Its Edge
+    // header is an ordinary Surge header, separate from the Edge property.
+    let vless_legacy = kind == 10 && !mihomo;
     let path = first(&[
-        &vless["grpc-opts"]["grpc-service-name"],
+        if vless_legacy {
+            null
+        } else {
+            &vless["grpc-opts"]["grpc-service-name"]
+        },
         &ws["path"],
         &legacy["http-opts"]["path"][0],
         &meta["path"],
         &legacy["path"],
+        &obfs["uri"],
     ]);
     let mut host = first(&[
         &headers["Host"],
@@ -107,13 +114,16 @@ pub(super) fn project<'js>(
         &legacy["http-opts"]["headers"]["Host"][0],
         &meta["host"],
         &legacy["host"],
+        &obfs["host"],
     ]);
     if host.is_empty() && !mihomo {
         let server = n["server"].as_str().unwrap_or_default();
         host = match kind {
             14 | 16 => server.to_owned(),
-            11 | 12 if legacy["sni"].is_string() => text(&legacy["sni"]),
-            3 | 10..=12 if server.parse::<std::net::IpAddr>().is_err() => server.to_owned(),
+            11 | 12 if legacy["sni"].is_string() && !meta["host"].is_string() => {
+                text(&legacy["sni"])
+            }
+            11 | 12 if server.parse::<std::net::IpAddr>().is_err() => server.to_owned(),
             _ => String::new(),
         };
     }
@@ -127,7 +137,7 @@ pub(super) fn project<'js>(
     o.set("Server", text(&n["server"]))?;
     o.set("Port", number(&n["port"]))?;
     o.set("Username", text(&legacy["username"]))?;
-    o.set("Password", text(&n["password"]))?;
+    o.set("Password", first(&[&n["password"], &snell["psk"]]))?;
     o.set(
         "EncryptMethod",
         if kind == 10 && !mihomo && cipher.is_empty() {
@@ -150,6 +160,7 @@ pub(super) fn project<'js>(
     o.set(
         "OBFS",
         match kind {
+            5 => text(&obfs["mode"]),
             11 => text(&meta["obfs-mode"]),
             12 => String::new(),
             _ => text(&legacy["obfs"]),
@@ -170,7 +181,11 @@ pub(super) fn project<'js>(
     o.set("AlterId", number(&n["alterId"]))?;
     o.set(
         "TransferProtocol",
-        first(&[&n["network"], &legacy["transport"]]),
+        if kind == 5 && !mihomo {
+            String::new()
+        } else {
+            first(&[&n["network"], &legacy["transport"]])
+        },
     )?;
     o.set(
         "FakeType",
@@ -182,13 +197,17 @@ pub(super) fn project<'js>(
     )?;
     o.set(
         "TLSSecure",
-        (tls && !matches!(kind, 13 | 14)) || meta["realm-url"].is_string(),
+        (tls && kind != 13) || meta["realm-url"].is_string(),
     )?;
     o.set("Host", host)?;
     o.set("Path", path)?;
     o.set(
         "Edge",
-        first(&[&headers["Edge"], &headers["edge"], &meta["edge"]]),
+        if vless_legacy {
+            text(&meta["edge"])
+        } else {
+            first(&[&headers["Edge"], &headers["edge"], &meta["edge"]])
+        },
     )?;
     o.set("QUICSecure", text(&meta["quic-security"]))?;
     o.set("QUICSecret", text(&meta["quic-secret"]))?;
@@ -203,8 +222,11 @@ pub(super) fn project<'js>(
     o.set("TLS13", tri(ctx, &legacy["tls13"])?)?;
     o.set("SnellVersion", number(&legacy["version"]))?;
     o.set("SnellReuse", tri(ctx, &legacy["reuse"])?)?;
-    o.set("SnellUserKey", text(&legacy["user-key"]))?;
-    o.set("SnellNetwork", text(&meta["snell-network"]))?;
+    o.set(
+        "SnellUserKey",
+        first(&[&snell["userkey"], &snell["user-key"]]),
+    )?;
+    o.set("SnellNetwork", text(&snell["network"]))?;
     o.set("SnellMode", text(&legacy["mode"]))?;
     o.set("SnellUDPPort", number(&legacy["udp-port"]))?;
     o.set("ShadowTLSPassword", text(&legacy["shadow-tls-password"]))?;
@@ -221,15 +243,24 @@ pub(super) fn project<'js>(
     o.set("PreSharedKey", text(&legacy["pre-shared-key"]))?;
     o.set("DnsServers", list(&legacy["dns"]))?;
     o.set("Mtu", number(&legacy["mtu"]))?;
+    let allowed = list(&legacy["allowed-ips"]);
     o.set(
         "AllowedIPs",
-        legacy["allowed-ips"].as_str().unwrap_or("0.0.0.0/0, ::/0"),
+        if allowed.is_empty() {
+            "0.0.0.0/0, ::/0".to_owned()
+        } else {
+            allowed.join(", ")
+        },
     )?;
     o.set("KeepAlive", number(&legacy["persistent-keepalive"]))?;
     o.set("TestUrl", text(&legacy["test-url"]))?;
-    o.set("ClientId", text(&legacy["client-id"]))?;
+    let client_id = match legacy["reserved"].as_array() {
+        Some(bytes) => bytes.iter().map(text).collect::<Vec<_>>().join(","),
+        None => text(&legacy["client-id"]),
+    };
+    o.set("ClientId", client_id)?;
     let ports = first(&[&hy2["ports"], &legacy["port-range"]]);
-    let ports = if !mihomo && kind == 12 {
+    let ports = if kind == 12 && meta["additional-ports"] == true {
         ports
             .strip_prefix(&format!("{},", number(&n["port"])))
             .unwrap_or(&ports)
@@ -240,21 +271,19 @@ pub(super) fn project<'js>(
     o.set("Auth", text(&legacy["auth"]))?;
     o.set("AuthStr", text(&legacy["auth-str"]))?;
     let alpn = list(&vless["alpn"]);
+    let raw_alpn = meta["alpn"].as_str();
     o.set(
         "Alpn",
         match kind {
-            11 => alpn.first().copied().unwrap_or_default().to_owned(),
-            12 | 13 => alpn.join(","),
-            _ => String::new(),
+            11..=13 => raw_alpn
+                .or_else(|| alpn.first().copied())
+                .unwrap_or_default(),
+            _ => "",
         },
     )?;
     o.set(
         "AlpnList",
-        if matches!(kind, 12 | 13) {
-            Vec::new()
-        } else {
-            alpn
-        },
+        if raw_alpn.is_some() { Vec::new() } else { alpn },
     )?;
     o.set("UpMbps", text(&legacy["up"]))?;
     o.set("DownMbps", text(&legacy["down"]))?;

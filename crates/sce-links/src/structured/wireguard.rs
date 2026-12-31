@@ -100,6 +100,45 @@ fn peer(item: &Value, schema: Schema, single: bool) -> Option<Value> {
     Some(p)
 }
 
+fn local_addresses(n: &mut Value, addresses: Vec<String>) {
+    for address in &addresses {
+        let ip = address.trim().split('/').next().unwrap_or_default();
+        if let Ok(parsed) = ip.parse::<IpAddr>() {
+            let key = if parsed.is_ipv4() { "ip" } else { "ipv6" };
+            if n.get(key).is_none() {
+                n[key] = ip.into();
+            }
+        }
+    }
+    n["_sce"]["addresses"] = Value::from(addresses);
+}
+
+pub(crate) fn netch(n: &mut Value, item: &Value) -> Option<()> {
+    let private = item.s("PrivateKey");
+    let public = item.s("PeerPublicKey");
+    let shared = item.s("PreSharedKey");
+    if private.is_empty() || public.is_empty() || ![private, public, shared].into_iter().all(clean)
+    {
+        return None;
+    }
+    n["private-key"] = private.into();
+    n["public-key"] = public.into();
+    n.put("pre-shared-key", shared);
+    let addresses = item
+        .s("LocalAddresses")
+        .split_terminator(',')
+        .map(network)
+        .collect::<Option<Vec<_>>>()?;
+    if addresses.is_empty() {
+        return None;
+    }
+    local_addresses(n, addresses);
+    if let Some(mtu) = port(item.text("MTU").trim()) {
+        n["mtu"] = mtu.into();
+    }
+    Some(())
+}
+
 pub(super) fn parse(item: &Value, schema: Schema) -> Option<Value> {
     let singbox = matches!(schema, Schema::Outbound | Schema::Endpoint);
     let private = item.s(if singbox {
@@ -155,16 +194,7 @@ pub(super) fn parse(item: &Value, schema: Schema) -> Option<Value> {
     if multi {
         n["peers"] = Value::Array(peers);
     }
-    for address in &addresses {
-        let ip = address.trim().split('/').next()?;
-        if let Ok(parsed) = ip.parse::<IpAddr>() {
-            let key = if parsed.is_ipv4() { "ip" } else { "ipv6" };
-            if n.get(key).is_none() {
-                n[key] = ip.into();
-            }
-        }
-    }
-    n["_sce"]["addresses"] = Value::from(addresses);
+    local_addresses(&mut n, addresses);
     if let Some(mtu) = port(&item.text("mtu")) {
         n["mtu"] = mtu.into();
     }

@@ -195,6 +195,15 @@ pub struct Uri<'a> {
 }
 
 impl<'a> Uri<'a> {
+    pub fn raw_arg(&self, name: &str) -> &'a str {
+        self.query
+            .rsplit('&')
+            .filter_map(|item| item.split_once('='))
+            .find(|(key, _)| *key == name)
+            .map(|(_, value)| value)
+            .unwrap_or_default()
+    }
+
     // SOCKS only splits off a fragment. HTTP(S) and Telegram only split
     // off the query: a '#' in the Base64 authority must fail decoding.
     pub fn proxy(raw: &'a str, socks: bool) -> Option<Self> {
@@ -265,10 +274,11 @@ impl Query {
 }
 
 pub fn alpn(n: &mut Value, text: &str) {
+    // v1's trim() preserves all-space tokens but splitAlpn drops empty ones.
     let items: Vec<_> = text
-        .split(',')
-        .map(str::trim)
+        .split_terminator(',')
         .filter(|v| !v.is_empty())
+        .map(|v| or(v.trim_matches(' '), v))
         .collect();
     if !items.is_empty() {
         n["alpn"] = json!(items)

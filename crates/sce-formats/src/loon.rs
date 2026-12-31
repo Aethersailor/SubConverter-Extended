@@ -20,7 +20,9 @@ fn xray(x: &Proxy) -> Option<String> {
         || !matches!(x.meta.s("header"), "" | "none")
         || n.flag("tls13").is_some()
         || n.flag("xudp") == Some(true)
-        || ![x.host, x.sni, x.fp, x.path].into_iter().all(scalar)
+        || ![x.host, x.sni, x.fp, x.path]
+            .into_iter()
+            .all(|s| !s.contains([',', '"', '\r', '\n', '\0']))
         || !x.tls && (!x.sni.is_empty() || !x.fp.is_empty() || security == "tls")
         || x.tls && security == "none"
     {
@@ -44,7 +46,7 @@ fn xray(x: &Proxy) -> Option<String> {
             line += &format!(",transport={net},path={},host={}", x.path, x.host)
         }
         if let Some(alpn) = x.alpn.first() {
-            if !scalar(alpn) {
+            if !alpn_scalar(alpn) {
                 return None;
             }
             option(&mut line, ",alpn=", alpn);

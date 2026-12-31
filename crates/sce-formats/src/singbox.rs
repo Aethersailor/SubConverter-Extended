@@ -51,8 +51,23 @@ fn transport(x: &Proxy, out: &mut Value) -> Option<()> {
 fn tls(x: &Proxy) -> Value {
     let mut tls = json!({"enabled":true});
     let alpn = |tls: &mut Value| {
-        if !x.alpn.is_empty() {
-            tls["alpn"] = json!(x.alpn)
+        // Scalar ALPN from TUIC and Hysteria 2 URIs keeps interior empty
+        // elements here, unlike the preference lists used by other clients.
+        let scalar = x.meta.s("alpn");
+        let split;
+        let protocols = if scalar.is_empty() {
+            &x.alpn
+        } else {
+            split = scalar.split_terminator(',').collect::<Vec<_>>();
+            &split
+        };
+        if !protocols.is_empty() {
+            tls["alpn"] = json!(
+                protocols
+                    .iter()
+                    .map(|s| or(s.trim_matches(' '), s))
+                    .collect::<Vec<_>>()
+            )
         }
     };
     if x.kind == "hysteria" {
@@ -97,7 +112,7 @@ fn tls(x: &Proxy) -> Value {
 }
 
 fn ports(spec: &str) -> Option<Vec<String>> {
-    spec.split(',')
+    spec.split_terminator(',')
         .map(|v| {
             let v = v.trim();
             let (lo, hi) = v.split_once(['-', ':']).unwrap_or((v, v));
@@ -210,6 +225,7 @@ fn snell(x: &Proxy, out: &mut Value, override_udp: Option<bool>) -> Option<()> {
             ])
             .is_empty()
         || !x.path.is_empty()
+        || !n["obfs-opts"].s("uri").is_empty()
         || !x.via.is_empty()
         || x.tls
         || !x.sni.is_empty()

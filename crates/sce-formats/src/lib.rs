@@ -7,7 +7,7 @@ mod ini;
 mod loon;
 mod quantumult;
 mod rules;
-pub use rules::{SingBoxRules, ini_supported};
+pub use rules::{SingBoxRules, ini_source_supported, ini_supported};
 mod singbox;
 mod surge;
 mod wireguard;

@@ -10,19 +10,41 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 /// True when a rule read from a file can be emitted by this INI target.
 /// Explicit [] rules use the user's spelling and bypass this filter.
 pub fn ini_supported(target: Target, kind: &str) -> bool {
-    let quantumult = matches!(target.name, "quan" | "quanx");
-    match kind {
-        "MATCH" | "FINAL" | "DOMAIN" | "DOMAIN-SUFFIX" | "DOMAIN-KEYWORD" | "IP-CIDR"
-        | "SRC-IP-CIDR" | "GEOIP" => true,
-        "IP-CIDR6" => target.name != "quan",
-        "DOMAIN-WILDCARD" => target.name == "surge" && target.surge_version <= 2,
-        "USER-AGENT" => target.name != "surfboard",
-        "HOST" | "HOST-SUFFIX" | "HOST-KEYWORD" => quantumult,
-        "PROCESS-NAME" | "IN-PORT" | "DEST-PORT" | "SRC-IP" => !quantumult,
-        "URL-REGEX" => !quantumult && target.name != "surfboard",
-        "AND" | "OR" | "NOT" => target.name == "surge" && target.surge_version > 2,
-        _ => false,
+    ini_source_supported(target, kind, false)
+}
+
+/// v1 expanded rules by prefix except for Surge 3+ classical payloads.
+/// The latter carry no policy and may contain commas inside a regex.
+pub fn ini_source_supported(target: Target, kind: &str, classical: bool) -> bool {
+    let modern_surge = target.name == "surge" && target.surge_version > 2;
+    let accepts = |types: &[&str]| {
+        if classical && modern_surge {
+            types.contains(&kind)
+        } else {
+            types.iter().any(|ty| kind.starts_with(ty))
+        }
+    };
+    if target.name == "quan" && kind.starts_with("IP-CIDR6") {
+        return false;
     }
+    if accepts(&[
+        "DOMAIN",
+        "DOMAIN-SUFFIX",
+        "DOMAIN-KEYWORD",
+        "IP-CIDR",
+        "SRC-IP-CIDR",
+        "GEOIP",
+        "MATCH",
+        "FINAL",
+    ]) {
+        return true;
+    }
+    if matches!(target.name, "quan" | "quanx") {
+        return accepts(&["USER-AGENT", "HOST"]);
+    }
+    accepts(&["IP-CIDR6", "PROCESS-NAME", "IN-PORT", "DEST-PORT", "SRC-IP"])
+        || target.name != "surfboard" && accepts(&["USER-AGENT", "URL-REGEX"])
+        || modern_surge && accepts(&["AND", "OR", "NOT"])
 }
 
 pub(crate) fn ini_rules(ini: &mut Ini, target: Target, rules: &[String], overwrite: bool) {
@@ -78,7 +100,6 @@ pub(crate) fn ini_rules(ini: &mut Ini, target: Target, rules: &[String], overwri
                     _ => {}
                 }
             }
-            "MATCH" => ini.line(section, format!("FINAL,{rest}")),
             "IP-CIDR6" if quantumult => {
                 if target.name == "quanx" {
                     ini.line(section, format!("IP6-CIDR,{rest}"));
@@ -104,9 +125,9 @@ fn criterion(
         kind,
         "DOMAIN-REGEX" | "INBOUND" | "PROCESS-NAME" | "PROCESS-PATH" | "PACKAGE-NAME" | "USER"
     ) {
-        value.trim().to_owned()
+        value.trim_ascii_end().to_owned()
     } else {
-        value.trim().to_ascii_lowercase()
+        value.trim_ascii_end().to_ascii_lowercase()
     };
     let mut source = false;
     let field = match kind {
@@ -207,7 +228,7 @@ impl SingBoxRules {
             let kind = fields
                 .next()
                 .unwrap_or_default()
-                .trim()
+                .trim_ascii_end()
                 .to_ascii_uppercase();
             if matches!(kind.as_str(), "MATCH" | "FINAL") {
                 self.generated += usize::from(self.final_dest.is_empty());

@@ -111,6 +111,7 @@ fn proxy(src: &Value, surge: bool) -> Option<Value> {
             copy_text(&mut n, src, &["username", "password"]);
             if kind == "http" {
                 n["tls"] = (sec == "tls").into();
+                n["_sce"]["group"] = "".into();
             }
         }
         "vmess" | "vless" | "trojan" => xray_proxy(&mut n, src, surge)?,
@@ -137,6 +138,7 @@ fn proxy(src: &Value, surge: bool) -> Option<Value> {
                 n.put("network", network(src, false)?);
             } else {
                 n["password"] = src.text("password").into();
+                n["_sce"]["host"] = reality.s("server_name").into();
                 n.put("public-key", tls.s("certificate"));
                 n.put("obfs", src["obfs"].s("type"));
                 n.put("obfs-password", src["obfs"].s("password"));
@@ -181,19 +183,25 @@ fn xray_proxy(n: &mut Value, src: &Value, surge: bool) -> Option<()> {
     let kind = src.s("type");
     let t = &src["transport"];
     let net = if t.is_object() { t.s("type") } else { "tcp" };
+    let reality_host = if t.is_object() {
+        src["tls"]["reality"].s("server_name")
+    } else {
+        ""
+    };
     let (host, path) = match net {
-        "tcp" => ("", ""),
+        "tcp" => (reality_host, ""),
         "http" => {
             let h = match t.get("host") {
-                None => "",
+                None => reality_host,
                 Some(Value::String(v)) => v,
                 Some(Value::Array(a)) => a.first()?.as_str()?,
                 _ => return None,
             };
             (h, t.s("path"))
         }
-        "ws" => (t["headers"].s("Host"), t.s("path")),
-        "grpc" => ("", t.s("service_name")),
+        "ws" if t["headers"].is_object() => (t["headers"].s("Host"), t.s("path")),
+        "ws" => (reality_host, t.s("path")),
+        "grpc" => (reality_host, t.s("service_name")),
         "httpupgrade" => (t.s("host"), t.s("path")),
         _ => return None,
     };
@@ -217,13 +225,19 @@ fn xray_proxy(n: &mut Value, src: &Value, surge: bool) -> Option<()> {
         net,
         if kind == "vless" { "none" } else { "" },
         host,
-        path,
+        if kind == "vless" { path.trim() } else { path },
         if net == "grpc" { "gun" } else { "" },
     );
     if kind == "vmess" && net == "ws" {
         n["_sce"].put("edge", t["headers"].s("Edge"));
     }
+    if net == "grpc" && kind != "vless" {
+        n["_sce"]["grpc-service-name"] = path.into();
+    }
     if kind == "vless" {
+        if net == "grpc" {
+            n["grpc-opts"]["grpc-service-name"] = path.into();
+        }
         n.put("flow", src.s("flow"));
         n.put("packet-encoding", src.s("packet_encoding"));
         if surge {

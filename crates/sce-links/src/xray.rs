@@ -33,7 +33,7 @@ pub fn security(n: &Value) -> &str {
     }
     if !n["reality-opts"].s("public-key").is_empty() {
         "reality"
-    } else if n.flag("tls") || matches!(n.s("type"), "trojan" | "tuic" | "anytls" | "naive") {
+    } else if n.flag("tls") || matches!(n.s("type"), "trojan" | "tuic" | "naive") {
         "tls"
     } else {
         ""
@@ -56,11 +56,10 @@ pub fn host(n: &Value) -> &str {
     )
 }
 pub fn path(n: &Value) -> &str {
-    let fallback = if n.s("type") == "trojan" || n.s("network") == "quic" {
-        ""
-    } else {
-        "/"
-    };
+    if n.s("network") == "grpc" && n.s("type") == "vless" {
+        return n["grpc-opts"].s("grpc-service-name");
+    }
+    let fallback = if n.s("type") == "trojan" { "" } else { "/" };
     let http = n["http-opts"]["path"][0].as_str().unwrap_or_default();
     or(
         n["grpc-opts"].s("grpc-service-name"),
@@ -79,7 +78,7 @@ pub fn sni(n: &Value) -> &str {
 
 pub fn apply_tls(n: &mut Value, q: &Value, sec: &str, sni: &str) {
     n["_sce"]["security"] = sec.into();
-    n["tls"] = matches!(sec, "tls" | "reality" | "xtls").into();
+    n["tls"] = (matches!(sec, "tls" | "reality") || sec == "xtls" && n.s("type") == "vless").into();
     n.put(
         if matches!(n.s("type"), "vmess" | "vless") {
             "servername"
@@ -89,15 +88,16 @@ pub fn apply_tls(n: &mut Value, q: &Value, sec: &str, sni: &str) {
         sni,
     );
     n.put("client-fingerprint", q.s("fp"));
-    n.put_flag("skip-cert-verify", q.first(&["insecure", "allowInsecure"]));
     alpn(n, &q.text("alpn"));
     for (k, v) in [("pbk", "public-key"), ("sid", "short-id")] {
         if !q.s(k).is_empty() {
             n["reality-opts"][v] = q[k].clone()
         }
     }
-    for k in EXTRA {
-        n["_sce"].put(k, q.s(k))
+    if matches!(n.s("type"), "vmess" | "vless" | "trojan") {
+        for k in EXTRA {
+            n["_sce"].put(k, q.s(k))
+        }
     }
 }
 
@@ -110,25 +110,34 @@ pub(super) fn transport(
     mode: &str,
 ) {
     let trojan = n.s("type") == "trojan";
-    let grpc = n.s("type") == "vless" && net == "grpc";
-    let host = if !trojan
-        && !grpc
-        && net != "quic"
-        && host.is_empty()
-        && n.s("server").parse::<IpAddr>().is_err()
-    {
+    let vless = n.s("type") == "vless";
+    let grpc = vless && net == "grpc";
+    n["network"] = net.into();
+    n["_sce"].put("header", header);
+    if vless && matches!(net, "ws" | "httpupgrade" | "xhttp") {
+        n["_sce"]["explicit-host"] = (!host.is_empty()).into();
+    }
+    if net == "quic" && !trojan {
+        n["_sce"].put("quic-security", host);
+        n["_sce"].put("quic-secret", path);
+        return;
+    }
+    let host = if !trojan && !grpc && host.is_empty() && n.s("server").parse::<IpAddr>().is_err() {
         n.s("server")
+    } else if trojan {
+        host
     } else {
         host.trim()
     }
     .to_owned();
-    let path = if trojan || net == "quic" {
+    let path = if trojan {
         path
+    } else if vless {
+        // A VLESS URI is decoded after trimming, preserving escaped spaces.
+        or(path, "/")
     } else {
         or(path, "/").trim()
     };
-    n["network"] = net.into();
-    n["_sce"].put("header", header);
     n["_sce"].put("mode", if grpc { or(mode, "gun") } else { mode });
     match net {
         "ws" | "httpupgrade" => {
@@ -200,7 +209,7 @@ pub fn parse(scheme: &str, uri: &Uri) -> Option<Value> {
     let mut sec = q.s("security");
     if trojan {
         n["password"] = user.into();
-        n.put_flag("tfo", q.s("tfo"));
+        n.put_flag("tfo", uri.raw_arg("tfo"));
         n["_sce"].put("group", q.s("group"));
         if h.is_empty() {
             h = name
@@ -241,6 +250,15 @@ pub fn parse(scheme: &str, uri: &Uri) -> Option<Value> {
         },
     );
     apply_tls(&mut n, q, sec, name);
+    n.put_flag(
+        "skip-cert-verify",
+        or(uri.raw_arg("insecure"), uri.raw_arg("allowInsecure")),
+    );
+    // A Trojan share link always enables TLS. The security string is also
+    // preserved independently for link round-trips.
+    if trojan {
+        n["tls"] = true.into();
+    }
     Some(n)
 }
 
@@ -357,7 +375,8 @@ fn quantumult(raw: &str) -> Option<Value> {
     }
     n["_sce"].put("group", q.s("group"));
     let mut h = q.s("tls-host");
-    for pair in q.s("obfs-header").split('|') {
+    let headers = q.s("obfs-header").replace("[Rr][Nn]", "|");
+    for pair in headers.split('|') {
         if let Some((k, v)) = pair.split_once(':') {
             if k.eq_ignore_ascii_case("Host") {
                 h = v.trim()
@@ -395,9 +414,13 @@ pub fn netch(n: &mut Value, j: &Value) -> Option<()> {
         "" => "none",
         s => s,
     };
-    let net = network(j.s("TransferProtocol"));
-    let header = j.s("FakeType");
-    let (h, p) = if net == "quic" {
+    let net = if trojan {
+        or(j.s("TransferProtocol"), "tcp").to_owned()
+    } else {
+        network(j.s("TransferProtocol"))
+    };
+    let header = if trojan { "" } else { j.s("FakeType") };
+    let (h, p) = if !trojan && net == "quic" {
         (j.s("QUICSecure"), j.s("QUICSecret"))
     } else {
         (j.s("Host"), j.s("Path"))
@@ -412,8 +435,16 @@ pub fn netch(n: &mut Value, j: &Value) -> Option<()> {
         }
         n["uuid"] = j["UserID"].clone();
         n["alterId"] = j.text("AlterID").parse::<u32>().unwrap_or_default().into();
-        n["cipher"] = or(j.s("EncryptMethod"), "auto").into();
-        n.put("flow", j.s("Flow"));
+        let default_cipher = if n.s("type") == "vless" {
+            "none"
+        } else {
+            "auto"
+        };
+        n["cipher"] = or(j.s("EncryptMethod"), default_cipher).into();
+        if n.s("type") == "vless" {
+            n.put("flow", j.s("Flow"));
+        }
+        n["_sce"].put("edge", j.s("Edge"));
         n.put(
             "packet-encoding",
             j.first(&["PacketEncoding", "packetEncoding"]),
@@ -424,16 +455,27 @@ pub fn netch(n: &mut Value, j: &Value) -> Option<()> {
         &net,
         header,
         h,
-        p,
-        if net == "grpc" {
-            or(header, "gun")
+        if !trojan && net != "quic" {
+            p.trim()
         } else {
+            p
+        },
+        if net == "grpc" && !trojan {
+            or(header, "gun")
+        } else if net == "xhttp" && n.s("type") == "vless" {
             header
+        } else {
+            ""
         },
     );
+    if net == "grpc" && n.s("type") == "vless" {
+        n["grpc-opts"]["grpc-service-name"] = p.into();
+    } else if net == "grpc" && !trojan {
+        n["_sce"]["grpc-service-name"] = p.into();
+    }
     apply_tls(
         n,
-        j,
+        &Value::Null,
         sec,
         if trojan {
             or(j.s("ServerName"), h)
@@ -441,6 +483,9 @@ pub fn netch(n: &mut Value, j: &Value) -> Option<()> {
             j.s("ServerName")
         },
     );
+    if trojan {
+        n["tls"] = (sec != "none").into();
+    }
     n.put(
         "client-fingerprint",
         j.first(&["FingerPrint", "Fingerprint"]),
