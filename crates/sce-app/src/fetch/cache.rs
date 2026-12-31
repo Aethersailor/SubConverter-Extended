@@ -180,8 +180,12 @@ fn file_identity(info: &fs::Metadata) -> (u64, u64, i64, i64) {
 }
 
 impl ConfigStamp {
+    pub fn within_ttl(&self) -> bool {
+        self.modified.elapsed().is_ok_and(|age| age < self.ttl)
+    }
+
     pub fn fresh(&self) -> bool {
-        if !self.modified.elapsed().is_ok_and(|age| age < self.ttl) {
+        if !self.within_ttl() {
             return false;
         }
         let Ok(info) = fs::symlink_metadata(&self.path) else {

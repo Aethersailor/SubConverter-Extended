@@ -461,14 +461,22 @@ async fn request(
         } else {
             None
         };
+        // A body-bearing GET may own work for a later bodyless GET. The
+        // shared job gets the normal subscription queue budget regardless
+        // of arrival order. Each HTTP request keeps its own outer timeout.
+        let work_allowance = if context.is_some() {
+            app.queue_allowance
+        } else {
+            queue_allowance
+        };
         // Keep ownership of the slot in the worker through Go and native calls,
         // including after an abandoned request stops awaiting this task.
         let operation = async move {
-            let queue_deadline = if queue_allowance.is_zero() {
+            let queue_deadline = if work_allowance.is_zero() {
                 deadline
             } else {
                 // Include time waiting for the shared owner to be polled.
-                started + queue_allowance
+                started + work_allowance
             };
             let cancel = sce_runtime::Cancellation::new(queue_deadline);
             let _on_drop = cancel.cancel_on_drop();
@@ -485,12 +493,15 @@ async fn request(
             if owner {
                 telemetry::work_admitted(false);
             }
-            #[cfg(target_os = "linux")]
-            let mut download = if tracked
-                && !queue_allowance.is_zero()
+            let default_config = owner
+                && !work_allowance.is_zero()
                 && !worker.cfw
+                && q.get("config").is_empty()
+                && !parts.headers.contains_key("subconverter-request");
+            #[cfg(target_os = "linux")]
+            let mut download = if default_config
+                && tracked
                 && !parts.headers.contains_key("x-age-public-key")
-                && !parts.headers.contains_key("subconverter-request")
                 && q.yes("list")
             {
                 convert::begin_list(
@@ -505,6 +516,11 @@ async fn request(
             };
             #[cfg(not(target_os = "linux"))]
             let mut download: Option<Box<convert::Download>> = None;
+            let checked = if default_config && download.is_none() {
+                convert::DefaultCheck::join(&worker.snapshot())
+            } else {
+                None
+            };
             let mut start_by = queue_deadline;
             let mut remaining = limit;
             let completion = if let Some(download) = &mut download {
@@ -536,13 +552,16 @@ async fn request(
             // A worker waiting on a slow download can lend a dispatch slot
             // while still occupying an OS thread. Include the executor's own
             // queue and start the conversion clock on that thread.
-            let (begin, started) = if queue_allowance.is_zero() {
+            let (begin, started) = if work_allowance.is_zero() {
                 (None, None)
             } else {
                 let (tx, rx) = tokio::sync::oneshot::channel();
-                (Some(tx), Some(rx))
+                (
+                    Some(tx),
+                    Some((rx, start_by.min(Instant::now() + remaining))),
+                )
             };
-            let task = tokio::task::spawn_blocking(move || {
+            let mut task = tokio::task::spawn_blocking(move || {
                 let _completion = completion;
                 drop(queued);
                 let deadline = if let Some(begin) = begin {
@@ -568,7 +587,11 @@ async fn request(
                             q,
                             parts.headers,
                             peer,
-                            convert::Execution { deadline, download },
+                            convert::Execution {
+                                deadline,
+                                download,
+                                checked,
+                            },
                         );
                         if sce_runtime::cancelled() {
                             return time_limit();
@@ -588,7 +611,14 @@ async fn request(
                 reply.outcome.admitted = owner;
                 reply
             });
-            let deadline = if let Some(started) = started {
+            let deadline = if let Some((started, earliest)) = started {
+                // Nothing can expire before the earlier of the queue limit
+                // and a full execution budget measured from submission. For
+                // short jobs poll only the result, avoiding a second wakeup
+                // for each worker start. Slow jobs still use the actual start.
+                if let Ok(result) = tokio::time::timeout_at(earliest.into(), &mut task).await {
+                    return result.unwrap_or_else(|_| Reply::text(500, "Internal error.\n"));
+                }
                 match tokio::time::timeout_at(start_by.into(), started).await {
                     Ok(Ok(until)) => until,
                     _ => {
@@ -773,8 +803,12 @@ pub async fn serve(
                 tasks.spawn(async move{
                     let _slot=slot;
                     // Hyper's header timer does not bound response writes.
-                    // Reset only on a new request, never on a partial write.
-                    let (started,mut expires)=watch::channel(tokio::time::Instant::now()+limit);
+                    // HTTP/1 polls the service on this very connection task.
+                    // Share its deadline directly instead of waking ourselves
+                    // through a watch channel at each request and response.
+                    let initial = tokio::time::Instant::now() + limit;
+                    let expiry = Mutex::new(initial);
+                    let started = &expiry;
                     let (stream, trace) = telemetry::Socket::new(stream, static_files);
                     let dedicated = !app.queue_allowance.is_zero();
                     let service=service_fn(move |req: Request<Incoming>|{
@@ -787,14 +821,15 @@ pub async fn serve(
                             Duration::ZERO
                         };
                         let write_limit = limit + Duration::from_millis(250);
-                        started.send_replace(tokio::time::Instant::now()+write_limit+extra);
-                        let reset = (!extra.is_zero()).then(|| started.clone());
+                        *started.lock().unwrap_or_else(|e| e.into_inner()) =
+                            tokio::time::Instant::now() + write_limit + extra;
                         let response = request(app.clone(),addr.ip(),req,trace(),overloaded,extra);
                         async move {
                             let result = response.await;
-                            if let Some(reset) = reset {
+                            if !extra.is_zero() {
                                 // A slow reader cannot spend the unused queue allowance.
-                                reset.send_replace(tokio::time::Instant::now()+write_limit);
+                                *started.lock().unwrap_or_else(|e| e.into_inner()) =
+                                    tokio::time::Instant::now() + write_limit;
                             }
                             result
                         }
@@ -805,15 +840,26 @@ pub async fn serve(
                         .max_buf_size(MAX_REQUEST_HEAD)
                         .serve_connection(TokioIo::new(stream),service);
                     tokio::pin!(conn);
-                    loop {
-                        let deadline=*expires.borrow_and_update();
-                        tokio::select!{
-                            _=&mut conn=>break,
-                            changed=expires.changed()=>{if changed.is_err(){break}},
-                            _=tokio::time::sleep_until(deadline)=>{
-                                if *expires.borrow() <= tokio::time::Instant::now(){break}
-                            },
-                            _=stop.changed()=>{conn.as_mut().graceful_shutdown();let _=tokio::time::timeout_at(deadline,conn).await;break}
+                    let alarm = tokio::time::sleep_until(initial);
+                    tokio::pin!(alarm);
+                    let deadline = || *expiry.lock().unwrap_or_else(|e| e.into_inner());
+                    let serving = std::future::poll_fn(|cx| {
+                        if conn.as_mut().poll(cx).is_ready() {
+                            return Poll::Ready(());
+                        }
+                        // Only a new request or a conversion finishing can
+                        // change this value. A partial write never extends it.
+                        let until = deadline();
+                        if until != alarm.deadline() {
+                            alarm.as_mut().reset(until);
+                        }
+                        alarm.as_mut().poll(cx)
+                    });
+                    tokio::select! {
+                        _ = serving => (),
+                        _ = stop.changed() => {
+                            conn.as_mut().graceful_shutdown();
+                            let _ = tokio::time::timeout_at(deadline(), conn).await;
                         }
                     }
                 });

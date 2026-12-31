@@ -154,6 +154,7 @@ fn generate(
             convert::Execution {
                 deadline,
                 download: None,
+                checked: None,
             },
             None,
             false,

@@ -13,7 +13,7 @@ use sce_config::{ConfigError, ExternalConfig, FetchContext, Settings};
 use sce_core::{Node, Provider, Query, Source, Target, encode, group::pattern, unsupported_target};
 use std::{
     collections::{BTreeMap, HashSet},
-    sync::{Arc, RwLock},
+    sync::{Arc, Mutex, RwLock},
     time::Instant,
 };
 
@@ -456,19 +456,67 @@ struct ParsedDefault {
     source: String,
     config_stamp: Option<Box<fetch::ConfigStamp>>,
     config: Arc<ExternalConfig>,
+    pending: Mutex<std::sync::Weak<DefaultCheck>>,
 }
 
-impl ParsedDefault {
-    fn fresh_for(&self, settings: &Arc<Settings>) -> bool {
-        self.settings.as_ptr() == Arc::as_ptr(settings)
-            && self
+static DEFAULT: RwLock<Option<Arc<ParsedDefault>>> = RwLock::new(None);
+
+fn snapshot(s: &Arc<Settings>) -> Option<Arc<ParsedDefault>> {
+    DEFAULT
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .filter(|entry| entry.settings.as_ptr() == Arc::as_ptr(s))
+        .cloned()
+}
+
+// One validation per group of overlapping conversions. The file check is
+// started by the first admitted request, never by the arrival of a new one.
+pub(crate) struct DefaultCheck {
+    entry: Arc<ParsedDefault>,
+    valid: std::sync::OnceLock<bool>,
+}
+
+impl DefaultCheck {
+    pub fn join(s: &Arc<Settings>) -> Option<Arc<Self>> {
+        let entry = snapshot(s)?;
+        entry.config_stamp.as_ref()?;
+        let mut pending = entry.pending.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(batch) = pending.upgrade() {
+            return Some(batch);
+        }
+        let batch = Arc::new(Self {
+            entry: entry.clone(),
+            valid: std::sync::OnceLock::new(),
+        });
+        *pending = Arc::downgrade(&batch);
+        Some(batch)
+    }
+
+    fn verify(&self) -> bool {
+        *self.valid.get_or_init(|| {
+            // Detach before reading metadata. Requests arriving after a file
+            // change cannot reuse a validation started before that change.
+            let mut pending = self.entry.pending.lock().unwrap_or_else(|e| e.into_inner());
+            if std::ptr::eq(pending.as_ptr(), self) {
+                *pending = std::sync::Weak::new();
+            }
+            drop(pending);
+            self.entry
                 .config_stamp
                 .as_ref()
                 .is_some_and(|stamp| stamp.fresh())
+        })
+    }
+
+    fn current(&self, s: &Arc<Settings>) -> Option<Arc<ExternalConfig>> {
+        let entry = &self.entry;
+        (self.valid.get() == Some(&true)
+            && entry.config_stamp.as_ref()?.within_ttl()
+            && Arc::ptr_eq(&snapshot(s)?, entry))
+        .then(|| entry.config.clone())
     }
 }
-
-static DEFAULT: RwLock<Option<ParsedDefault>> = RwLock::new(None);
 
 fn reusable_clash(p: &Plan) -> bool {
     p.settings.resource_control == "force_max"
@@ -504,11 +552,8 @@ fn parse_external(
     }
     let trusted = ctx == FetchContext::TrustedConfig && path == s.default_external_config;
     if trusted
-        && let Some(hit) = DEFAULT
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .filter(|hit| hit.fresh_for(s))
+        && let Some(hit) = snapshot(s)
+        && hit.config_stamp.as_ref().is_some_and(|stamp| stamp.fresh())
     {
         return Ok(hit.config.clone());
     }
@@ -558,12 +603,13 @@ fn parse_external(
             .iter()
             .any(|entry| entry.value.contains("!!import:"))
     {
-        *DEFAULT.write().unwrap_or_else(|e| e.into_inner()) = Some(ParsedDefault {
+        *DEFAULT.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(ParsedDefault {
             settings: Arc::downgrade(s),
             source: rendered,
             config_stamp,
             config: config.clone(),
-        });
+            pending: Mutex::new(std::sync::Weak::new()),
+        }));
     }
     Ok(config)
 }
@@ -575,28 +621,29 @@ fn validate_external(
     ctx: FetchContext,
     ext: Arc<ExternalConfig>,
 ) -> std::result::Result<Arc<ExternalConfig>, &'static str> {
-    let has_base = [
-        "clash",
-        "surge",
-        "surfboard",
-        "quan",
-        "quanx",
-        "loon",
-        "mellow",
-        "sssub",
-        "singbox",
-        "stash",
-    ]
-    .iter()
-    .any(|t| {
-        (*t != "stash" || target.name == "stash")
-            && ext
-                .document
-                .get("custom", &format!("{t}_rule_base"))
-                .is_some_and(|v| !v.is_empty())
-    });
-    if !has_base
-        && ext.template_vars.is_empty()
+    let has_base = || {
+        [
+            "clash",
+            "surge",
+            "surfboard",
+            "quan",
+            "quanx",
+            "loon",
+            "mellow",
+            "sssub",
+            "singbox",
+            "stash",
+        ]
+        .iter()
+        .any(|t| {
+            (*t != "stash" || target.name == "stash")
+                && ext
+                    .document
+                    .get("custom", &format!("{t}_rule_base"))
+                    .is_some_and(|v| !v.is_empty())
+        })
+    };
+    if ext.template_vars.is_empty()
         && ext.add_emoji.is_none()
         && ext.remove_old_emoji.is_none()
         && ext.enable_rule_generator
@@ -613,6 +660,7 @@ fn validate_external(
         ]
         .iter()
         .all(|v| v.is_empty())
+        && !has_base()
     {
         return Err("no effective external configuration");
     }
@@ -857,13 +905,11 @@ pub(crate) fn begin_list(
     if !target.mihomo() {
         return None;
     }
-    let ext = DEFAULT
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .filter(|e| e.fresh_for(s))?
-        .config
-        .clone();
+    let entry = snapshot(s)?;
+    if !entry.config_stamp.as_ref()?.fresh() {
+        return None;
+    }
+    let ext = entry.config.clone();
     let ext = validate_external(s, q, target, FetchContext::TrustedConfig, ext).ok()?;
     let plan = Plan::new(s, q, target, h, deadline, Some(ext)).ok()?;
     let [source] = plan.links.as_slice() else {
@@ -899,6 +945,7 @@ fn process(
     head: bool,
     deadline: Instant,
     download: Option<Box<Download>>,
+    checked: Option<Arc<DefaultCheck>>,
 ) -> Result<Reply> {
     let target = Target::resolve(q, header(h, "user-agent"))
         .ok_or_else(|| Reply::text(400, unsupported_target()))?;
@@ -917,7 +964,11 @@ fn process(
             Some(download.pending),
         )
     } else {
-        (Plan::new(s, q, target, h, deadline, None)?, None)
+        let valid = checked
+            .filter(|hit| hit.verify())
+            .and_then(|hit| hit.current(s))
+            .and_then(|ext| validate_external(s, q, target, FetchContext::TrustedConfig, ext).ok());
+        (Plan::new(s, q, target, h, deadline, valid)?, None)
     };
     let reusable = reusable_clash(&plan);
     let cached = reusable.then(|| clash::sections::lookup(&plan)).flatten();
@@ -1061,6 +1112,7 @@ pub fn age_request(q: &Query, h: &HeaderMap) -> Result<Option<sce_native::AgeRec
 pub struct Execution {
     pub deadline: Instant,
     pub download: Option<Box<Download>>,
+    pub checked: Option<Arc<DefaultCheck>>,
 }
 
 pub fn subscription(
@@ -1075,9 +1127,12 @@ pub fn subscription(
     let Execution {
         deadline,
         mut download,
+        mut checked,
     } = execution;
-    let mut convert =
-        || process(s, q, h, head, deadline, download.take()).unwrap_or_else(|reply| reply);
+    let mut convert = || {
+        process(s, q, h, head, deadline, download.take(), checked.take())
+            .unwrap_or_else(|reply| reply)
+    };
     let mut r = convert();
     // Only the owner retries, once, under the original absolute deadline.
     // Never replay user code, uploads, imports or an admission failure.

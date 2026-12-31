@@ -78,20 +78,165 @@ pub fn prepare(settings: &Settings, q: &Query, h: &HeaderMap) -> Option<Subscrip
 
 type Channel = watch::Sender<Option<Reply>>;
 
-// In a burst of unique subscriptions the original HTTP task can usually
-// drive the whole conversion. If it leaves first, keep polling the *same*
-// job until remaining subscribers receive the result or all leave.
-struct Owner<F: Future<Output = ()> + Send + 'static>(Option<std::pin::Pin<Box<F>>>);
-impl<F: Future<Output = ()> + Send + 'static> Drop for Owner<F> {
+// Unique GETs do not need a channel. Allocate one only on the first
+// follower, or for the ordinary modes' detached background task.
+struct Flight {
+    id: u64,
+    detached: bool,
+    sender: Option<Arc<Channel>>,
+}
+
+impl Flight {
+    fn subscribe(&mut self) -> watch::Receiver<Option<Reply>> {
+        if let Some(sender) = &self.sender {
+            return sender.subscribe();
+        }
+        let (sender, receiver) = watch::channel(None);
+        self.sender = Some(Arc::new(sender));
+        receiver
+    }
+
+    fn listening(&self) -> bool {
+        self.sender
+            .as_ref()
+            .is_some_and(|tx| tx.receiver_count() != 0)
+    }
+}
+
+#[derive(Clone)]
+struct Ticket {
+    state: Arc<Mutex<State>>,
+    key: Key,
+    id: u64,
+    ttl: u64,
+    max: usize,
+}
+
+impl Ticket {
+    // Test for the final disconnect while holding the same lock used to
+    // join. A departing owner must not remove a replacement for its key.
+    fn detach(&self) -> Option<Arc<Channel>> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let flight = state
+            .inflight
+            .get_mut(&self.key)
+            .filter(|f| f.id == self.id)?;
+        if flight.listening() {
+            flight.detached = true;
+            return flight.sender.clone();
+        }
+        state.inflight.remove(&self.key);
+        state.abandoned += 1;
+        None
+    }
+
+    async fn drive(
+        self,
+        mut task: std::pin::Pin<Box<impl Future<Output = Reply>>>,
+        sender: Arc<Channel>,
+    ) {
+        loop {
+            tokio::select! {
+                reply = &mut task => {
+                    self.complete(reply, false);
+                    return;
+                }
+                _ = sender.closed() => {
+                    if self.detach().is_none() { return; }
+                }
+            }
+        }
+    }
+
+    fn complete(&self, reply: Reply, keep: bool) -> Option<Reply> {
+        // Do not copy headers under the global registry lock.
+        let candidate = if self.ttl > 0
+            && reply.code == 200
+            && !crate::server::header(&reply.headers, "cache-control")
+                .to_ascii_lowercase()
+                .contains("no-store")
+        {
+            let size = reply.body.len()
+                + reply
+                    .headers
+                    .iter()
+                    .map(|(k, v)| k.as_str().len() + v.len())
+                    .sum::<usize>();
+            (size <= self.max).then(|| (reply.clone(), size))
+        } else {
+            None
+        };
+
+        // Usually exactly one entry is displaced. Release its response
+        // permit after unlocking the registry, outside the join path.
+        let mut evicted = None;
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.rejected += u64::from(reply.outcome.capacity);
+        let key = self.key;
+        let std::collections::hash_map::Entry::Occupied(active) = state.inflight.entry(key) else {
+            return keep.then_some(reply);
+        };
+        if active.get().id != self.id {
+            return keep.then_some(reply);
+        }
+        let sender = active.remove().sender;
+        if let Some((copy, size)) = candidate {
+            if let Some(old) = state.cached.remove(&key) {
+                state.used -= old.size;
+                state.expiry.remove(&(old.expires, key));
+                evicted = Some(old);
+            }
+            while state.cached.len() >= 2048 || state.used > self.max - size {
+                let Some((_, old)) = state.expiry.pop_first() else {
+                    break;
+                };
+                if let Some(entry) = state.cached.remove(&old) {
+                    state.used -= entry.size;
+                    evicted = Some(entry);
+                }
+            }
+            state.used += size;
+            let expires = Instant::now() + Duration::from_secs(self.ttl);
+            state.expiry.insert((expires, key));
+            state.cached.insert(
+                key,
+                Entry {
+                    reply: copy,
+                    expires,
+                    size,
+                },
+            );
+        }
+        drop(state);
+        drop(evicted);
+        if let Some(sender) = sender {
+            if !keep {
+                sender.send_replace(Some(reply));
+                return None;
+            }
+            sender.send_replace(Some(reply.clone()));
+        }
+        Some(reply)
+    }
+}
+
+struct Owner<F: Future<Output = Reply> + Send + 'static> {
+    ticket: Ticket,
+    task: Option<std::pin::Pin<Box<F>>>,
+}
+
+impl<F: Future<Output = Reply> + Send + 'static> Drop for Owner<F> {
     fn drop(&mut self) {
-        if let Some(task) = self.0.take()
+        if let Some(task) = self.task.take()
+            && let Some(sender) = self.ticket.detach()
             && !std::thread::panicking()
             && let Ok(runtime) = tokio::runtime::Handle::try_current()
         {
-            runtime.spawn(task);
+            runtime.spawn(self.ticket.clone().drive(task, sender));
         }
     }
 }
+
 struct Entry {
     reply: Reply,
     expires: Instant,
@@ -99,7 +244,7 @@ struct Entry {
 }
 #[derive(Default)]
 struct State {
-    inflight: HashMap<Key, Arc<Channel>>,
+    inflight: HashMap<Key, Flight>,
     cached: HashMap<Key, Entry>,
     expiry: BTreeSet<(Instant, Key)>,
     used: usize,
@@ -164,7 +309,7 @@ impl Responses {
             statistics,
             dedicated,
         } = context;
-        let (mut receiver, owner) = {
+        let (owner, receiver) = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(entry) = state.cached.get(&key)
                 && entry.expires > Instant::now()
@@ -172,21 +317,31 @@ impl Responses {
                 crate::telemetry::work_admitted(true);
                 return entry.reply.clone();
             }
-            if let Some(sender) = state.inflight.get(&key)
-                && sender.receiver_count() != 0
+            if let Some(flight) = state.inflight.get_mut(&key)
+                && (!flight.detached || flight.listening())
             {
-                let receiver = sender.subscribe();
+                let receiver = flight.subscribe();
                 if statistics {
                     state.attached += 1;
                     state.waiting += 1;
                 }
-                (receiver, None)
+                (None, Some(receiver))
             } else {
-                let (sender, receiver) = watch::channel(None);
-                let sender = Arc::new(sender);
-                state.inflight.insert(key, sender.clone());
                 state.owners += 1;
-                (receiver, Some(sender))
+                let id = state.owners;
+                let mut flight = Flight {
+                    id,
+                    detached: !dedicated,
+                    sender: None,
+                };
+                let receiver = (!dedicated).then(|| flight.subscribe());
+                let sender = flight.sender.clone();
+                if state.inflight.insert(key, flight).is_some() {
+                    // The previous detached task has lost its last consumer.
+                    // Its cleanup will see the new id and leave it alone.
+                    state.abandoned += 1;
+                }
+                (Some((id, sender)), receiver)
             }
         };
         let mut follower = (statistics && owner.is_none()).then(|| {
@@ -196,74 +351,31 @@ impl Responses {
                 delivered: false,
             }
         });
-        if let Some(sender) = owner {
-            let cache = self.state.clone();
-            let max = self.bytes;
-            let run = async move {
-                let response = tokio::select! {
-                    _=sender.closed()=>None,
-                    result=job=>Some(result),
-                };
-                let mut state = cache.lock().unwrap_or_else(|e| e.into_inner());
-                state.abandoned += u64::from(response.is_none());
-                state.rejected += u64::from(response.as_ref().is_some_and(|r| r.outcome.capacity));
-                if state
-                    .inflight
-                    .get(&key)
-                    .is_some_and(|current| Arc::ptr_eq(current, &sender))
-                {
-                    state.inflight.remove(&key);
-                    if ttl > 0
-                        && let Some(reply) = &response
-                        && reply.code == 200
-                        && !crate::server::header(&reply.headers, "cache-control")
-                            .to_ascii_lowercase()
-                            .contains("no-store")
-                    {
-                        let size = reply.body.len()
-                            + reply
-                                .headers
-                                .iter()
-                                .map(|(k, v)| k.as_str().len() + v.len())
-                                .sum::<usize>();
-                        if size <= max {
-                            if let Some(old) = state.cached.remove(&key) {
-                                state.used -= old.size;
-                                state.expiry.remove(&(old.expires, key));
-                            }
-                            while state.cached.len() >= 2048 || state.used > max - size {
-                                let Some((_, old)) = state.expiry.pop_first() else {
-                                    break;
-                                };
-                                if let Some(entry) = state.cached.remove(&old) {
-                                    state.used -= entry.size
-                                }
-                            }
-                            state.used += size;
-                            let expires = Instant::now() + Duration::from_secs(ttl);
-                            state.expiry.insert((expires, key));
-                            state.cached.insert(
-                                key,
-                                Entry {
-                                    reply: reply.clone(),
-                                    expires,
-                                    size,
-                                },
-                            );
-                        }
-                    }
-                }
-                drop(state);
-                sender.send_replace(response);
+        if let Some((id, sender)) = owner {
+            let ticket = Ticket {
+                state: self.state.clone(),
+                key,
+                id,
+                ttl,
+                max: self.bytes,
             };
-            if dedicated {
-                let mut owner = Owner(Some(Box::pin(run)));
-                owner.0.as_mut().expect("pending conversion").await;
-                owner.0 = None;
+            if let Some(sender) = sender {
+                tokio::spawn(ticket.drive(Box::pin(job), sender));
             } else {
-                tokio::spawn(run);
+                let mut owner = Owner {
+                    ticket,
+                    task: Some(Box::pin(job)),
+                };
+                let reply = owner.task.as_mut().expect("pending conversion").await;
+                owner.task = None;
+                let mut reply = owner.ticket.complete(reply, true).expect("owner's reply");
+                if statistics {
+                    reply.outcome.owner = true;
+                }
+                return reply;
             }
         }
+        let mut receiver = receiver.expect("response subscriber");
         if receiver.changed().await.is_err() {
             return Reply::text(503, "Conversion interrupted.\n");
         }
