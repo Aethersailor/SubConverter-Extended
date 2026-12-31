@@ -47,7 +47,15 @@ impl Query {
         let (path, query) = target.split_once('?').unwrap_or((target, ""));
         let mut seen = HashSet::new();
         let mut pairs = Vec::new();
-        let value = |s: &str| decode(&s.replace('+', " "));
+        // Only literal plus signs represent spaces. Avoid copying the entire
+        // encoded URL first when the client used percent escapes throughout.
+        let value = |s: &str| {
+            if s.as_bytes().contains(&b'+') {
+                decode(&s.replace('+', " "))
+            } else {
+                decode(s)
+            }
+        };
         for raw in query.split('&') {
             let raw = raw.trim_matches([' ', '\t']);
             if raw.is_empty() || raw.starts_with('=') || !seen.insert(raw) {

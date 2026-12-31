@@ -308,11 +308,16 @@ async fn request(
         let explain = q.explain();
         let tracked = path == "/sub" && parts.method == Method::GET;
         let owner = tracked || path == "/sub" && head;
-        let share = tracked && !app.cfw;
-        let context = share.then(|| (q.clone(), parts.headers.clone()));
         let stats_headers = (tracked && app.statistics.is_some()).then(|| parts.headers.clone());
         let worker = app.clone();
         admission.admit(started);
+        // Compute the identity while the request is still borrowed. The worker
+        // then owns the only copy of the decoded subscription query.
+        let context = if tracked && !app.cfw {
+            crate::shared::prepare(&app.snapshot(), &q, &parts.headers)
+        } else {
+            None
+        };
         // Keep ownership of the slot in the worker through Go and native calls,
         // including after an abandoned request stops awaiting this task.
         let operation = async move {
@@ -361,10 +366,8 @@ async fn request(
             .await
             .unwrap_or_else(|_| Reply::text(500, "Internal error.\n"))
         };
-        let mut reply = if let Some((q, h)) = context {
-            app.responses
-                .subscribe(&app.snapshot(), &q, &h, operation)
-                .await
+        let mut reply = if let Some(context) = context {
+            app.responses.subscribe(context, operation).await
         } else {
             operation.await
         };

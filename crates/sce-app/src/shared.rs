@@ -25,7 +25,13 @@ pub fn eligible(settings: &Settings, q: &Query, h: &HeaderMap) -> bool {
         && !h.contains_key("subconverter-request")
 }
 
-fn key(settings: &Settings, q: &Query, h: &HeaderMap) -> Option<Key> {
+pub struct Subscription {
+    key: Key,
+    ttl: u64,
+    statistics: bool,
+}
+
+pub fn prepare(settings: &Settings, q: &Query, h: &HeaderMap) -> Option<Subscription> {
     if !eligible(settings, q, h) {
         return None;
     }
@@ -57,7 +63,15 @@ fn key(settings: &Settings, q: &Query, h: &HeaderMap) -> Option<Key> {
             add(b"0")
         }
     }
-    Some(hash.finalize().into())
+    Some(Subscription {
+        key: hash.finalize().into(),
+        ttl: if q.explain() {
+            0
+        } else {
+            settings.response_cache_ttl.min(5)
+        },
+        statistics: settings.statistics_enabled,
+    })
 }
 
 type Channel = watch::Sender<Option<Reply>>;
@@ -122,18 +136,15 @@ impl Responses {
         });
     }
 
-    pub async fn subscribe<F>(&self, settings: &Settings, q: &Query, h: &HeaderMap, job: F) -> Reply
+    pub async fn subscribe<F>(&self, context: Subscription, job: F) -> Reply
     where
         F: Future<Output = Reply> + Send + 'static,
     {
-        let Some(key) = key(settings, q, h) else {
-            return job.await;
-        };
-        let ttl = if q.explain() {
-            0
-        } else {
-            settings.response_cache_ttl.min(5)
-        };
+        let Subscription {
+            key,
+            ttl,
+            statistics,
+        } = context;
         let (mut receiver, owner) = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(entry) = state.cached.get(&key)
@@ -146,7 +157,7 @@ impl Responses {
                 && sender.receiver_count() != 0
             {
                 let receiver = sender.subscribe();
-                if settings.statistics_enabled {
+                if statistics {
                     state.attached += 1;
                     state.waiting += 1;
                 }
@@ -159,7 +170,7 @@ impl Responses {
                 (receiver, Some(sender))
             }
         };
-        let mut follower = (settings.statistics_enabled && owner.is_none()).then(|| {
+        let mut follower = (statistics && owner.is_none()).then(|| {
             crate::telemetry::work_admitted(true);
             Follower {
                 state: &self.state,
@@ -232,9 +243,7 @@ impl Responses {
             return Reply::text(503, "Conversion interrupted.\n");
         }
         let mut result = receiver.borrow_and_update().clone();
-        if settings.statistics_enabled
-            && let Some(reply) = &mut result
-        {
+        if statistics && let Some(reply) = &mut result {
             if let Some(follower) = &mut follower {
                 follower.delivered = true;
             } else {
