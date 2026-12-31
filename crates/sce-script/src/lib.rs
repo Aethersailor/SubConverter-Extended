@@ -155,7 +155,7 @@ pub fn sort(
     let source = configured(s, "node_pref", "sort_script", &limits)?;
     let mut destinations = execute(s, None, limits, &source, |ctx, limits| {
         let compare: Function = ctx.eval("compare")?;
-        let sort: Function = ctx.eval(include_str!("sort.js"))?;
+        let sort: Function = ctx.eval(concat!("(", include_str!("sort.js"), ")"))?;
         let values = Array::new(ctx.clone())?;
         node::visit(ctx, nodes, mihomo, limits, |i, value| values.set(i, value))?;
         let order: Array = sort.call((values, compare))?;

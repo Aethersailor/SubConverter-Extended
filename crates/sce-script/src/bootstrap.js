@@ -1,6 +1,6 @@
 // Evaluated once per invocation. Native functions and module/timer state
 // live only inside this closure. Node values are never evaluated as source.
-((host, defaults, stdio) => {
+function bootstrap(host, defaults, stdio) {
     // Some QuickJS builds return a signed result for a small negative
     // BigInt with 32–63 bits. Preserve the native conversions and exceptions.
     const asUintN = BigInt.asUintN;
@@ -273,4 +273,4 @@
         timer.run();
         return true;
     };
-})
+}

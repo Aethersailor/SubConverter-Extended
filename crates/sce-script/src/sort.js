@@ -1,4 +1,4 @@
-((nodes, compare) => {
+function sortNodes(nodes, compare) {
     const order = nodes.map((_, i) => i);
     return order.sort((i, j) => {
         const a = nodes[i], b = nodes[j];
@@ -13,4 +13,4 @@
         }
         throw new TypeError("compare must return a boolean or a finite number");
     });
-})
+}

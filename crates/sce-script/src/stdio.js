@@ -1,6 +1,6 @@
 // Local stdio compatibility. Buffers and cursors belong to this invocation.
 // No OS descriptor is exposed. Append commits only the newly written suffix.
-(host => {
+function stdio(host) {
     const pending = new Set();
     function index(n) {
         const value = Math.trunc(+n) || 0;
@@ -228,4 +228,4 @@
             SEEK_SET: 0, SEEK_CUR: 1, SEEK_END: 2
         }
     };
-})
+}

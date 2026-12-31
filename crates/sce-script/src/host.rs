@@ -227,7 +227,8 @@ pub(super) fn install<'js>(
         0,
         false,
     )?;
-    let bootstrap: Function = ctx.eval(include_str!("bootstrap.js"))?;
-    let stdio: Function = ctx.eval(include_str!("stdio.js"))?;
+    // Evaluate the declarations as expressions so the helpers stay off globalThis.
+    let bootstrap: Function = ctx.eval(concat!("(", include_str!("bootstrap.js"), ")"))?;
+    let stdio: Function = ctx.eval(concat!("(", include_str!("stdio.js"), ")"))?;
     bootstrap.call((host, defaults, stdio))
 }
