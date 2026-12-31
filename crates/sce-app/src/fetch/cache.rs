@@ -5,14 +5,14 @@ use std::{
     collections::HashMap,
     fs::{self, File},
     io::{self, Read, Write},
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
         Arc, Condvar, LazyLock, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc::{SyncSender, TrySendError, sync_channel},
     },
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 use tempfile::NamedTempFile;
 
@@ -160,25 +160,59 @@ fn store(path: &Path, key: &Key, value: &Fetched, request: &Request) -> io::Resu
     Ok(())
 }
 
+// The parsed default may outlive a disk entry removed or replaced by
+// another process. Check the original record before skipping the read.
+#[derive(Clone, Eq, PartialEq)]
+pub(crate) struct ConfigStamp {
+    path: PathBuf,
+    modified: SystemTime,
+    len: u64,
+    ttl: Duration,
+    #[cfg(unix)]
+    identity: (u64, u64, i64, i64),
+}
+
+#[cfg(unix)]
+fn file_identity(info: &fs::Metadata) -> (u64, u64, i64, i64) {
+    use std::os::unix::fs::MetadataExt;
+    // A sync tool may overwrite a cache entry in place and restore mtime.
+    (info.dev(), info.ino(), info.ctime(), info.ctime_nsec())
+}
+
+impl ConfigStamp {
+    pub fn fresh(&self) -> bool {
+        if !self.modified.elapsed().is_ok_and(|age| age < self.ttl) {
+            return false;
+        }
+        let Ok(info) = fs::symlink_metadata(&self.path) else {
+            return false;
+        };
+        #[cfg(unix)]
+        if file_identity(&info) != self.identity {
+            return false;
+        }
+        info.is_file() && info.len() == self.len && info.modified().ok() == Some(self.modified)
+    }
+}
+
 fn load(
     path: &Path,
     key: &Key,
     max: usize,
     ttl: Option<Duration>,
     reserve: impl FnOnce(usize) -> Result<()>,
-) -> Option<Fetched> {
+) -> Option<(Fetched, fs::Metadata)> {
     directory(path.parent()?, false).ok()?;
     if !fs::symlink_metadata(path).ok()?.is_file() {
         return None;
     }
     let mut file = File::open(path).ok()?;
     let info = file.metadata().ok()?;
-    let fresh_until = if let Some(ttl) = ttl {
-        let now = Instant::now();
-        now.checked_add(ttl.checked_sub(info.modified().ok()?.elapsed().ok()?)?)
-    } else {
-        None
-    };
+    if let Some(ttl) = ttl
+        && info.modified().ok()?.elapsed().ok()? > ttl
+    {
+        return None;
+    }
     let mut expected = [0; 32];
     file.read_exact(&mut expected).ok()?;
     let mut length = [0; 8];
@@ -197,12 +231,12 @@ fn load(
     let mut result = Fetched {
         userinfo: String::from_utf8(header).ok()?,
         bytes: Vec::new(),
-        fresh_until,
+        config_stamp: None,
     };
     result.bytes.try_reserve_exact(body_size).ok()?;
     result.bytes.resize(body_size, 0);
     file.read_exact(&mut result.bytes).ok()?;
-    (expected == checksum(key, &result)).then_some(result)
+    (expected == checksum(key, &result)).then_some((result, info))
 }
 
 // A trusted config cache hit needs no resolver, transfer worker or shared
@@ -216,10 +250,18 @@ pub(super) fn trusted_config(req: &Request, s: &Settings) -> Option<Fetched> {
         .cache_dir
         .join(format!("{:x}", sha2::digest::Output::<Sha256>::from(id)));
     let mut lease = None;
-    let value = load(&path, &id, req.max, Some(req.ttl), |n| {
+    let (mut value, info) = load(&path, &id, req.max, Some(req.ttl), |n| {
         lease = sce_runtime::working(n).map_err(|_| "fetch memory exhausted")?;
         Ok(())
     })?;
+    value.config_stamp = Some(Box::new(ConfigStamp {
+        path,
+        modified: info.modified().ok()?,
+        len: info.len(),
+        ttl: req.ttl,
+        #[cfg(unix)]
+        identity: file_identity(&info),
+    }));
     sce_runtime::keep(lease);
     Some(value)
 }
@@ -393,7 +435,7 @@ impl Flight {
         let cached = !req.ttl.is_zero();
         if cached
             && self.persist.load(Ordering::Acquire)
-            && let Some(value) = load(path, key, req.max, Some(req.ttl), |n| self.reserve(n))
+            && let Some((value, _)) = load(path, key, req.max, Some(req.ttl), |n| self.reserve(n))
         {
             return Ok(value);
         }
@@ -418,7 +460,7 @@ impl Flight {
                 let _ = store(path, key, value, req);
             }
             Err(err) if allow_disk && cached && req.stale && err.allows_stale() => {
-                if let Some(stale) = load(path, key, req.max, None, |n| self.reserve(n)) {
+                if let Some((stale, _)) = load(path, key, req.max, None, |n| self.reserve(n)) {
                     return Ok(stale);
                 }
             }
@@ -467,7 +509,7 @@ fn dispatch(job: Download) -> io::Result<()> {
 pub(crate) struct Pending {
     flight: Option<Arc<Flight>>,
     deadline: Instant,
-    _timer: Option<crate::telemetry::Timer>,
+    timer: Option<crate::telemetry::Timer>,
 }
 
 impl Pending {
@@ -479,7 +521,7 @@ impl Pending {
 
     /// A subscriber can park its future instead of a conversion thread.
     /// The normal consumer path still accounts for the received allocation.
-    pub async fn ready(&self) {
+    pub async fn ready(&mut self) {
         let flight = self.flight.as_ref().expect("pending transfer");
         let notified = flight.ready.notified();
         if flight
@@ -490,6 +532,8 @@ impl Pending {
         {
             notified.await;
         }
+        // Waiting for the next compute slot is accounted as queue time.
+        self.timer = None;
     }
 
     pub fn wait(mut self) -> Result<Fetched> {
@@ -522,7 +566,7 @@ pub(super) fn fetch(
     let pending = |flight| Pending {
         flight: Some(flight),
         deadline,
-        _timer: timer,
+        timer,
     };
     let id = identity(&req, s, kind, context);
     let path = req

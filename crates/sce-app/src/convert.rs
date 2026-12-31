@@ -454,8 +454,18 @@ impl<'a> Plan<'a> {
 struct ParsedDefault {
     settings: std::sync::Weak<Settings>,
     source: String,
-    fresh_until: Option<Instant>,
+    config_stamp: Option<Box<fetch::ConfigStamp>>,
     config: Arc<ExternalConfig>,
+}
+
+impl ParsedDefault {
+    fn fresh_for(&self, settings: &Arc<Settings>) -> bool {
+        self.settings.as_ptr() == Arc::as_ptr(settings)
+            && self
+                .config_stamp
+                .as_ref()
+                .is_some_and(|stamp| stamp.fresh())
+    }
 }
 
 static DEFAULT: RwLock<Option<ParsedDefault>> = RwLock::new(None);
@@ -493,27 +503,25 @@ fn parse_external(
         return Err("deadline");
     }
     let trusted = ctx == FetchContext::TrustedConfig && path == s.default_external_config;
-    let current = |v: &&ParsedDefault| v.settings.as_ptr() == Arc::as_ptr(s);
     if trusted
         && let Some(hit) = DEFAULT
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
-            .filter(current)
-        && hit.fresh_until.is_some_and(|until| Instant::now() < until)
+            .filter(|hit| hit.fresh_for(s))
     {
         return Ok(hit.config.clone());
     }
-    let fetched = fetch::read(s, path, Kind::Config, ctx, deadline, None)?;
+    let mut fetched = fetch::read(s, path, Kind::Config, ctx, deadline, None)?;
     if Instant::now() >= deadline || sce_runtime::cancelled() {
         return Err("deadline");
     }
     // A verified disk hit may share only the remaining HTTP cache lifetime.
     // Local files, stale responses and system proxy changes require a new read.
-    let fresh_until = if s.proxy_config.trim().eq_ignore_ascii_case("system") {
+    let config_stamp = if s.proxy_config.trim().eq_ignore_ascii_case("system") {
         None
     } else {
-        fetched.fresh_until
+        fetched.config_stamp.take()
     };
     let text = fetched.text()?;
     let reusable = trusted && text.len() <= 256 * 1024 && !template::dynamic(&text);
@@ -522,8 +530,8 @@ fn parse_external(
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
-            .filter(current)
-            .filter(|v| v.source == text && v.fresh_until == fresh_until)
+            .filter(|v| v.settings.as_ptr() == Arc::as_ptr(s))
+            .filter(|v| v.source == text && v.config_stamp == config_stamp)
     {
         return Ok(hit.config.clone());
     }
@@ -553,7 +561,7 @@ fn parse_external(
         *DEFAULT.write().unwrap_or_else(|e| e.into_inner()) = Some(ParsedDefault {
             settings: Arc::downgrade(s),
             source: rendered,
-            fresh_until,
+            config_stamp,
             config: config.clone(),
         });
     }
@@ -853,10 +861,7 @@ pub(crate) fn begin_list(
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .as_ref()
-        .filter(|e| {
-            e.settings.as_ptr() == Arc::as_ptr(s)
-                && e.fresh_until.is_some_and(|t| Instant::now() < t)
-        })?
+        .filter(|e| e.fresh_for(s))?
         .config
         .clone();
     let ext = validate_external(s, q, target, FetchContext::TrustedConfig, ext).ok()?;

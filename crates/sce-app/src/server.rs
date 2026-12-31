@@ -454,7 +454,9 @@ async fn request(
         admission.admit(started);
         // Compute the identity while the request is still borrowed. The worker
         // then owns the only copy of the decoded subscription query.
-        let context = if tracked && !app.cfw && queue_allowance == app.queue_allowance {
+        // GET bodies have already been drained and do not affect conversion.
+        // Each subscriber keeps its own HTTP timeout even when sharing work.
+        let context = if tracked && !app.cfw {
             crate::shared::prepare(&app.snapshot(), &q, &parts.headers)
         } else {
             None
@@ -470,7 +472,7 @@ async fn request(
             };
             let cancel = sce_runtime::Cancellation::new(queue_deadline);
             let _on_drop = cancel.cancel_on_drop();
-            let queued = telemetry::QUEUE.start();
+            let mut queued = telemetry::QUEUE.start();
             let mut permit = match worker
                 .controller
                 .admit_request(request_bytes, &cancel, owner)
@@ -484,7 +486,7 @@ async fn request(
                 telemetry::work_admitted(false);
             }
             #[cfg(target_os = "linux")]
-            let download = if tracked
+            let mut download = if tracked
                 && !queue_allowance.is_zero()
                 && !worker.cfw
                 && !parts.headers.contains_key("x-age-public-key")
@@ -502,12 +504,13 @@ async fn request(
                 None
             };
             #[cfg(not(target_os = "linux"))]
-            let download: Option<Box<convert::Download>> = None;
+            let mut download: Option<Box<convert::Download>> = None;
             let mut start_by = queue_deadline;
             let mut remaining = limit;
-            let completion = if let Some(download) = &download {
+            let completion = if let Some(download) = &mut download {
                 let until = download.deadline();
                 let _suspended = permit.suspend_download();
+                let paused = queued.as_mut().map(telemetry::Timer::pause);
                 if permit.begin_execution(until).is_err()
                     || tokio::time::timeout_at(until.into(), download.pending.ready())
                         .await
@@ -517,6 +520,7 @@ async fn request(
                 }
                 // Charge the transfer to execution, then resume the original
                 // queue clock while waiting for the post-download CPU stage.
+                drop(paused);
                 remaining = until.saturating_duration_since(Instant::now());
                 start_by += limit - remaining;
                 if permit.begin_execution(start_by).is_err() {
@@ -540,7 +544,6 @@ async fn request(
             };
             let task = tokio::task::spawn_blocking(move || {
                 let _completion = completion;
-                let mut download = download;
                 drop(queued);
                 let deadline = if let Some(begin) = begin {
                     let until = Instant::now() + remaining;

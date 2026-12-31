@@ -1,7 +1,7 @@
 //! All HTTP(S) reads share the same routing, trust, transfer and cache policy.
 //! Local paths and inline data never go through curl or the network cache.
 mod cache;
-pub(crate) use cache::{Pending, admission_snapshot};
+pub(crate) use cache::{ConfigStamp, Pending, admission_snapshot};
 pub(crate) mod policy;
 mod source;
 mod transfer;
@@ -94,7 +94,7 @@ pub fn preference_import(
 pub struct Fetched {
     pub bytes: Vec<u8>,
     pub userinfo: String,
-    pub fresh_until: Option<Instant>,
+    pub config_stamp: Option<Box<ConfigStamp>>,
 }
 
 impl Fetched {
@@ -105,7 +105,7 @@ impl Fetched {
         Ok(Self {
             bytes,
             userinfo: String::new(),
-            fresh_until: None,
+            config_stamp: None,
         })
     }
 

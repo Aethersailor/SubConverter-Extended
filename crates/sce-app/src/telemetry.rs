@@ -36,6 +36,20 @@ struct Histogram {
 pub struct Stage(Mutex<Histogram>);
 pub struct Timer(&'static Stage, Instant);
 
+impl Timer {
+    // Keep one sample across both queue waits, excluding the transfer even
+    // when the request times out or disconnects while the timer is paused.
+    pub fn pause(&mut self) -> impl Drop + '_ {
+        struct Pause<'a>(&'a mut Instant, Instant);
+        impl Drop for Pause<'_> {
+            fn drop(&mut self) {
+                *self.0 += self.1.elapsed();
+            }
+        }
+        Pause(&mut self.1, Instant::now())
+    }
+}
+
 impl Stage {
     const fn new() -> Self {
         Self(Mutex::new(Histogram {
