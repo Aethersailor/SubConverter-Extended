@@ -144,7 +144,29 @@ fn installer_files() -> impl Iterator<Item = &'static str> {
         .chain([SERVICE])
 }
 
-fn install_file(source: &Path, target: &Path, sha: &str) -> Result<()> {
+// Windows can deny a rename while an installer or scanner has a file or
+// directory open without FILE_SHARE_DELETE. Give each move a bounded wait.
+// The caller must revalidate both paths before retrying the failed move.
+#[cfg(windows)]
+fn handoff_wait() -> impl FnMut(&io::Error) -> bool {
+    use windows_sys::Win32::Foundation::{
+        ERROR_ACCESS_DENIED, ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION,
+    };
+    let mut waits_ms = [20, 40, 80, 160, 250, 250, 250].into_iter();
+    move |err| {
+        if matches!(
+            err.raw_os_error().map(|code| code as u32),
+            Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION)
+        ) && let Some(delay) = waits_ms.next()
+        {
+            std::thread::sleep(std::time::Duration::from_millis(delay));
+            return true;
+        }
+        false
+    }
+}
+
+fn install_file(source: &Path, target: &Path, sha: &str, _entry: Option<&Entry>) -> Result<()> {
     let parent = target.parent().unwrap();
     let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
     regular(source, true)?;
@@ -160,6 +182,27 @@ fn install_file(source: &Path, target: &Path, sha: &str) -> Result<()> {
         digest(tmp.path())? == sha,
         "launcher changed during handoff"
     );
+    #[cfg(windows)]
+    if let Some(entry) = _entry {
+        let mut wait = handoff_wait();
+        while let Err(err) = tmp.persist(target) {
+            if !wait(&err.error) {
+                return Err(err.into());
+            }
+            tmp = err.file;
+            directory(parent)?;
+            ensure!(
+                entry.current(parent)? == entry.original,
+                "launcher modified during adoption"
+            );
+            regular(tmp.path(), true)?;
+            ensure!(
+                digest(tmp.path())? == sha,
+                "launcher changed during handoff"
+            );
+        }
+        return sync_dir(parent);
+    }
     tmp.persist(target)?;
     sync_dir(parent)
 }
@@ -285,7 +328,7 @@ impl Store {
                 if exists(&old)? {
                     ensure!(digest(&old)? == sha, "previous launcher backup differs");
                 } else {
-                    install_file(&path, &old, &sha)?;
+                    install_file(&path, &old, &sha, None)?;
                 }
                 Some(sha)
             } else {
@@ -305,7 +348,7 @@ impl Store {
                 );
             }
             let replacement = digest(&source)?;
-            install_file(&source, &replacements.join(name), &replacement)?;
+            install_file(&source, &replacements.join(name), &replacement, None)?;
             files.push(Entry {
                 name: name.into(),
                 original,
@@ -423,7 +466,12 @@ impl Store {
                 continue;
             }
             ensure!(sha == entry.original, "launcher modified during adoption");
-            install_file(&staged.join(&entry.name), &target, &entry.replacement)?;
+            install_file(
+                &staged.join(&entry.name),
+                &target,
+                &entry.replacement,
+                Some(entry),
+            )?;
         }
         Ok(())
     }
