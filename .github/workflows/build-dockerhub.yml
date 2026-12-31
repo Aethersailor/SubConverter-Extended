@@ -12,7 +12,7 @@ on:
   workflow_dispatch:
     inputs:
       package_version:
-        description: "Optional vX.Y.Z to build all packages and image archives without publishing. Leave empty for a normal build."
+        description: "On dev, enter v1.Y.Z or v2.Y.Z to build all packages and image archives without publishing. Leave empty for a normal build."
         type: string
         default: ""
       refresh_dependencies:
