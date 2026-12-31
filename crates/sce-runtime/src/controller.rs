@@ -51,30 +51,35 @@ impl Limits {
             };
         }
         let compat = mode == Mode::Compat;
-        let mut cpu = (e.effective_cpu_millis / 1000).max(1);
-        if compat {
-            cpu = cpu.min(s.max_concurrent_threads.max(1) as u64)
-        }
+        let hardware = (e.effective_cpu_millis / 1000).max(1);
+        let threads = s.max_concurrent_threads.max(1) as u64;
+        let cpu = hardware.min(threads);
         let connections = s.max_pending_connections.max(1) as u64;
         let pending = if compat { 2048 } else { connections.min(2048) };
-        let mut outbound = cpu * 16;
+        let mut outbound = if compat { cpu } else { hardware } * 16;
         if e.nofile_soft != 0 {
             outbound = outbound.min((e.nofile_soft / 4).max(1))
         }
-        let mut workers = outbound;
-        if compat {
-            workers = workers.min(s.max_concurrent_threads as u64);
-        }
+        // Adaptive CPU permits still scale with load. The configured HTTP
+        // worker count bounds both ordinary modes, including jobs in I/O.
+        let mut workers = outbound.min(threads);
         if e.pids_max != 0 {
             workers = workers.min(e.pids_max.saturating_sub(e.pids_current) / 3);
         }
+        let workers = workers.max(cpu);
         Self {
             unrestricted: false,
             cpu,
-            workers: workers.max(cpu),
+            workers,
             active: pending,
-            accepted_connections: connections,
-            queued: pending,
+            // In compat, a running request does not occupy a waiting slot.
+            // Adaptive also uses this setting as its total admission limit.
+            accepted_connections: if compat {
+                connections + workers
+            } else {
+                connections
+            },
+            queued: connections.min(pending),
             outbound,
             admission_bytes: 64 * MIB,
             retained_bytes: if compat { u64::MAX } else { 64 * MIB },
@@ -196,6 +201,11 @@ impl Controller {
 
     pub fn worker_threads(&self) -> usize {
         self.0.full.cpu.min(8) as usize
+    }
+
+    pub fn accepted_connections(&self) -> Option<usize> {
+        let limits = self.0.full;
+        (!limits.unrestricted).then_some(limits.accepted_connections as usize)
     }
 
     pub fn blocking_threads(&self) -> usize {

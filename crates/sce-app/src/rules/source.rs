@@ -33,6 +33,7 @@ pub struct Source<'a> {
     pub stash_format: Option<String>,
     pub context: FetchContext,
     pub preloaded: Option<std::sync::Arc<super::cache::Entry>>,
+    pending: std::cell::Cell<Option<fetch::Pending>>,
 }
 
 impl<'a> Source<'a> {
@@ -84,7 +85,15 @@ impl<'a> Source<'a> {
             stash_format: None,
             context,
             preloaded: None,
+            pending: std::cell::Cell::new(None),
         }
+    }
+    pub fn prefetch(&self, s: &Settings, deadline: Instant) -> bool {
+        let Ok(download) = fetch::start_rules(s, self.addr, self.context, deadline, None) else {
+            return false;
+        };
+        self.pending.set(Some(download));
+        true
     }
     pub fn remote(&self) -> bool {
         self.addr.starts_with("https://") || self.addr.starts_with("http://")
@@ -103,6 +112,9 @@ impl<'a> Source<'a> {
                 .is_some_and(|s| s.eq_ignore_ascii_case(".mrs"))
     }
     pub fn read(&self, s: &Settings, deadline: Instant) -> Result<Vec<u8>, &'static str> {
+        if let Some(download) = self.pending.take() {
+            return download.wait().map(|v| v.bytes);
+        }
         fetch::read(s, self.addr, Kind::Rules, self.context, deadline, None).map(|v| v.bytes)
     }
     pub fn load(

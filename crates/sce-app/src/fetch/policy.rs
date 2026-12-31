@@ -16,7 +16,7 @@ fn authority(input: &str) -> Result<&str> {
         || host_port.ends_with(':')
         || host_port.contains('%')
         || input.contains('\\')
-        || input.chars().any(|c| c.is_ascii_control() || c == ' ')
+        || input.chars().any(|c| c.is_control() || c == ' ')
     {
         return Err("invalid URL");
     }
@@ -292,7 +292,9 @@ impl Proxy {
                         Some(Host::Domain(_)) => host.trim_end_matches('.').to_owned(),
                         _ if curl::Version::get().version_num() < 0x075600 => String::new(),
                         Some(Host::Ipv4(_)) => format!("{host}/32"),
-                        Some(Host::Ipv6(ip)) => format!("{ip}/128"),
+                        // Some libcurl releases ignore an IPv6 /128 in
+                        // NO_PROXY. A bare IPv6 literal is an exact match.
+                        Some(Host::Ipv6(ip)) => ip.to_string(),
                         _ => return Err("invalid host"),
                     };
                 }

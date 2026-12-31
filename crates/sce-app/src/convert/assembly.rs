@@ -86,7 +86,10 @@ pub(super) fn assemble_rules(p: &Plan, prepared: PreparedRules) -> Result<rules:
     let limit = s.max_allowed_rules;
     let stash = p.target.name == "stash";
     let script = p.target.mihomo() && p.q.yes("script") && !p.q.yes("expand");
-    for (number, group, source) in prepared.sources {
+    let window = rules::parallelism(s, prepared.sources.len());
+    let mut scheduled = 0;
+    for (index, (number, group, source)) in prepared.sources.iter().enumerate() {
+        let group = *group;
         let inline = source.typed.starts_with("[]");
         // Script mode limits provider groups. Inline GEOIP and the fallback
         // policy still apply after the final provider.
@@ -100,8 +103,35 @@ pub(super) fn assemble_rules(p: &Plan, prepared: PreparedRules) -> Result<rules:
         {
             break;
         }
+        // Schedule transfers in source order, then consume each result only
+        // when its original line is reached. Never prefetch client providers.
+        if window > 1 {
+            let used = if script {
+                out.script_groups.len()
+            } else {
+                out.generated.len().max(out.singbox.generated())
+            };
+            let remaining = if limit == 0 {
+                window
+            } else {
+                limit.saturating_sub(used).min(window)
+            };
+            let end = (index + remaining).min(prepared.sources.len());
+            scheduled = scheduled.max(index);
+            while scheduled < end {
+                let (_, group, next) = &prepared.sources[scheduled];
+                if crate::rule_provider::needs_download(p, group, next)
+                    && !next.prefetch(s, p.deadline)
+                {
+                    // Retry this source first when consuming an earlier
+                    // result releases its slot. Later sources must not jump it.
+                    break;
+                }
+                scheduled += 1;
+            }
+        }
         if !inline
-            && crate::rule_provider::plan(p, &mut out, group, &source)
+            && crate::rule_provider::plan(p, &mut out, group, source)
                 .map_err(|e| Reply::text(400, e))?
         {
             continue;
@@ -122,7 +152,7 @@ pub(super) fn assemble_rules(p: &Plan, prepared: PreparedRules) -> Result<rules:
                 ));
             }
             Err("cannot read source" | "local file outside scope") => {
-                return Err(local_error(p, number));
+                return Err(local_error(p, *number));
             }
             Err(e) => {
                 return Err(Reply::text(

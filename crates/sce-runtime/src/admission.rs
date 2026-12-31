@@ -606,17 +606,25 @@ pub fn working(bytes: usize) -> Result<Option<Permit>, Error> {
 #[must_use]
 pub struct Fetch(Option<Permit>);
 
+impl Controller {
+    /// Shared downloads can outlive the request that started them. Carry
+    /// only its controller, never its worker permit or cancellation token.
+    pub fn current() -> Option<Self> {
+        CURRENT.with_borrow(|ctx| ctx.as_ref().map(|ctx| ctx.rt.clone()))
+    }
+
+    pub fn fetch(&self) -> Result<Fetch, &'static str> {
+        self.acquire(Slot::Fetch, 0)
+            .map(|permit| Fetch(Some(permit)))
+            .map_err(|_| "outbound capacity exhausted")
+    }
+}
+
 pub fn fetch() -> Result<Fetch, &'static str> {
     if cancelled() {
         return Err("request cancelled");
     }
-    CURRENT.with_borrow(|ctx| {
-        ctx.as_ref()
-            .map(|ctx| ctx.rt.acquire(Slot::Fetch, 0))
-            .transpose()
-            .map(Fetch)
-            .map_err(|_| "outbound capacity exhausted")
-    })
+    CURRENT.with_borrow(|ctx| ctx.as_ref().map_or(Ok(Fetch(None)), |ctx| ctx.rt.fetch()))
 }
 
 impl Fetch {

@@ -1,7 +1,7 @@
 //! All HTTP(S) reads share the same routing, trust, transfer and cache policy.
 //! Local paths and inline data never go through curl or the network cache.
 mod cache;
-pub(crate) use cache::admission_snapshot;
+pub(crate) use cache::{Pending, admission_snapshot};
 pub(crate) mod policy;
 mod source;
 mod transfer;
@@ -10,7 +10,6 @@ use sce_config::{FetchContext, Settings};
 use sce_core::decode_base64;
 use std::{
     collections::BTreeMap,
-    io::Read,
     path::PathBuf,
     time::{Duration, Instant},
 };
@@ -176,10 +175,7 @@ pub fn read_with_headers(
     if Instant::now() >= deadline {
         return Err("deadline");
     }
-    let max = match s.max_allowed_download_size {
-        0 => usize::MAX,
-        size => size,
-    };
+    let max = download_limit(s);
     let restricted = s.is_public_fetch_restricted(context);
     if restricted && (addr.trim_ascii() != addr || addr.chars().any(char::is_control)) {
         return Err("invalid source");
@@ -197,16 +193,46 @@ pub fn read_with_headers(
         let path = s
             .resolve_local(addr, context)
             .map_err(|_| "local file outside scope")?;
-        let mut bytes = Vec::new();
-        std::fs::File::open(path)
-            .and_then(|file| {
-                file.take((max as u64).saturating_add(1))
-                    .read_to_end(&mut bytes)
-            })
-            .map_err(|_| "cannot read source")?;
-        return Fetched::checked(bytes, max);
+        // The per-download quota applies to transfers, not to files that
+        // have already passed the local path and request policy checks.
+        let bytes = std::fs::read(path).map_err(|_| "cannot read source")?;
+        return Fetched::checked(bytes, usize::MAX);
     }
 
+    let request = remote(s, addr, kind, context, ua, headers)?;
+    cache::fetch(request, s, kind, context, deadline, false, None)?.wait()
+}
+
+fn download_limit(s: &Settings) -> usize {
+    match s.max_allowed_download_size {
+        0 => usize::MAX,
+        size => size,
+    }
+}
+
+pub(crate) fn start_rules(
+    s: &Settings,
+    addr: &str,
+    context: FetchContext,
+    deadline: Instant,
+    controller: Option<&sce_runtime::Controller>,
+) -> Result<Pending> {
+    if Instant::now() >= deadline {
+        return Err("deadline");
+    }
+    let request = remote(s, addr, Kind::Rules, context, None, &Headers::new())?;
+    cache::fetch(request, s, Kind::Rules, context, deadline, true, controller)
+}
+
+fn remote(
+    s: &Settings,
+    addr: &str,
+    kind: Kind,
+    context: FetchContext,
+    ua: Option<&str>,
+    headers: &Headers,
+) -> Result<Request> {
+    let restricted = s.is_public_fetch_restricted(context);
     let (proxy, ttl) = match kind {
         Kind::Config => (&s.proxy_config, s.cache_config),
         Kind::Subscription => (&s.proxy_subscription, s.cache_subscription),
@@ -240,13 +266,13 @@ pub fn read_with_headers(
             return Err("invalid header");
         }
     }
-    let request = Request {
+    Ok(Request {
         original,
         url,
         proxy: policy::Proxy::capture(proxy, &s.proxy_bypass, restricted)?,
         restricted,
         insecure: s.allow_insecure_tls,
-        max,
+        max: download_limit(s),
         headers: selected,
         agent: agent.to_owned(),
         adaptive: matches!(s.resource_control.as_str(), "adaptive" | "force_max"),
@@ -259,11 +285,5 @@ pub fn read_with_headers(
                 .max(1) as u64,
         ),
         stale: s.serve_cache_on_fetch_fail,
-    };
-    let _timer = crate::telemetry::FETCH.start();
-    let result = cache::fetch(request, s, kind, context, deadline);
-    if matches!(result, Err("fetch failed")) {
-        crate::telemetry::upstream_error();
-    }
-    result
+    })
 }

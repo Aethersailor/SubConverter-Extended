@@ -193,6 +193,42 @@ fn ini_reference(p: &Plan, group: &str, source: &Source) -> Option<String> {
     }
 }
 
+fn stash_provider<'a>(source: &'a Source) -> Option<(&'static str, &'a str, &'a str)> {
+    let behavior = source.format.behavior()?;
+    let leaf = source.path().rsplit('/').next().unwrap_or_default();
+    let (stem, extension) = leaf.rsplit_once('.').unwrap_or((leaf, ""));
+    if source.stash_format.is_none()
+        && !matches!(
+            extension.to_ascii_lowercase().as_str(),
+            "mrs" | "yaml" | "yml"
+        )
+    {
+        return None;
+    }
+    Some((behavior, stem, extension))
+}
+
+fn expand_clash(p: &Plan) -> bool {
+    p.q.yes("expand") || p.settings.managed_config_prefix.is_empty() && !p.q.yes("script")
+}
+
+// Only start work that plan() or the subsequent inline conversion will read.
+pub(crate) fn needs_download(p: &Plan, group: &str, source: &Source) -> bool {
+    if !source.remote() || source.preloaded.is_some() {
+        return false;
+    }
+    if p.target.mihomo() {
+        return expand_clash(p)
+            || source.format.behavior().is_none()
+                && !p.q.yes("classic")
+                && !p.settings.managed_config_prefix.is_empty();
+    }
+    if p.target.name == "stash" {
+        return stash_provider(source).is_none();
+    }
+    ini_reference(p, group, source).is_none()
+}
+
 pub fn plan(
     p: &Plan,
     out: &mut RulePlan,
@@ -207,25 +243,9 @@ pub fn plan(
     let mut no_resolve = source.no_resolve && source.format == Format::IpCidr;
     if p.target.name == "stash"
         && remote
-        && let Some(behavior) = native
+        && let Some((behavior, stem, extension)) = stash_provider(source)
     {
-        let leaf = addr
-            .split(['?', '#'])
-            .next()
-            .unwrap_or_default()
-            .rsplit('/')
-            .next()
-            .unwrap_or_default();
-        let (stem, extension) = leaf.rsplit_once('.').unwrap_or((leaf, ""));
         let option = source.stash_format.as_deref();
-        if option.is_none()
-            && !matches!(
-                extension.to_ascii_lowercase().as_str(),
-                "mrs" | "yaml" | "yml"
-            )
-        {
-            return Ok(false);
-        }
         if group.is_empty()
             || group.trim() != group
             || group.contains(',')
@@ -293,7 +313,7 @@ pub fn plan(
         return Ok(false);
     }
     let prefix = &p.settings.managed_config_prefix;
-    if p.q.yes("expand") || prefix.is_empty() && !p.q.yes("script") {
+    if expand_clash(p) {
         return Ok(false);
     }
     if !remote && !source.local() {
@@ -312,20 +332,14 @@ pub fn plan(
     if stem.contains(['\n', '\r', '\0']) {
         return Err("invalid provider name");
     }
-    let mut name = stem.clone();
-    let mut suffix = 2;
-    while out.references.iter().any(|r| r.stem == name) {
-        name = format!("{stem} {suffix}");
-        suffix += 1;
-    }
     let limit = p.settings.max_allowed_rules;
     let limited = !p.q.yes("script") && limit != 0;
     let mut types = Vec::new();
     let mut keywords = Vec::new();
     if let Some(behavior) = native {
-        types.push((behavior, name.clone()))
+        types.push((behavior, ""))
     } else if p.q.yes("classic") {
-        types.push(("classical", name.clone()))
+        types.push(("classical", ""))
     } else {
         let mut domain = false;
         let mut ip = false;
@@ -337,43 +351,85 @@ pub fn plan(
             }
             Err(e) => return Err(e),
         };
-        for line in lines {
-            if limited && out.generated.len() >= limit {
-                return Ok(true);
-            }
-            let mut fields = line.split(',');
-            match fields.next() {
-                Some("DOMAIN" | "DOMAIN-SUFFIX") => domain = true,
-                Some("IP-CIDR" | "IP-CIDR6") => {
-                    if !ip {
-                        no_resolve = line.ends_with(",no-resolve")
-                    }
-                    ip = true;
+        // Domain/ipcidr providers cannot express a process, port, logical
+        // condition, etc. Preserve the complete source in its original
+        // order rather than silently dropping these rules from mixed lists.
+        let classical = lines.iter().any(|line| {
+            line.split_once(',').is_some_and(|(kind, _)| {
+                !matches!(
+                    kind,
+                    "DOMAIN"
+                        | "DOMAIN-SUFFIX"
+                        | "DOMAIN-KEYWORD"
+                        | "IP-CIDR"
+                        | "IP-CIDR6"
+                        | "RULE-SET"
+                        | "SUB-RULE"
+                        | "MATCH"
+                        | "FINAL"
+                ) && crate::rules::exportable(kind, 6)
+            })
+        });
+        if classical {
+            types.push(("classical", ""));
+        } else {
+            for line in lines {
+                if limited && out.generated.len() >= limit {
+                    return Ok(true);
                 }
-                Some("DOMAIN-KEYWORD") => {
-                    if let Some(text) = fields.next() {
-                        if p.q.yes("script") {
-                            keywords.push(literal(text.trim()));
-                        } else {
-                            let option = fields.next().map(|s| format!(",{s}")).unwrap_or_default();
-                            out.generated
-                                .push(format!("DOMAIN-KEYWORD,{},{group}{option}", text.trim()))
+                let mut fields = line.split(',');
+                match fields.next() {
+                    Some("DOMAIN" | "DOMAIN-SUFFIX") => domain = true,
+                    Some("IP-CIDR" | "IP-CIDR6") => {
+                        if !ip {
+                            no_resolve = line.ends_with(",no-resolve")
+                        }
+                        ip = true;
+                    }
+                    Some("DOMAIN-KEYWORD") => {
+                        if let Some(text) = fields.next() {
+                            if p.q.yes("script") {
+                                keywords.push(literal(text.trim()));
+                            } else {
+                                let option =
+                                    fields.next().map(|s| format!(",{s}")).unwrap_or_default();
+                                out.generated
+                                    .push(format!("DOMAIN-KEYWORD,{},{group}{option}", text.trim()))
+                            }
                         }
                     }
+                    _ => {}
                 }
-                _ => {}
+            }
+            if domain {
+                types.push(("domain", " (Domain)"))
+            }
+            if ip {
+                types.push(("ipcidr", " (IP-CIDR)"))
+            }
+            if types.is_empty() {
+                types.push(("classical", ""))
             }
         }
-        if domain {
-            types.push(("domain", format!("{name} (Domain)")))
-        }
-        if ip {
-            types.push(("ipcidr", format!("{name} (IP-CIDR)")))
-        }
-        if types.is_empty() {
-            types.push(("classical", name.clone()))
-        }
     }
+    // Compare the final keys too: a literal "foo (Domain)" can collide
+    // with a split provider from "foo". Reserve names before writing either
+    // script references or RULE-SET lines.
+    let mut name = stem.clone();
+    let mut suffix = 2;
+    while out.references.iter().any(|r| {
+        r.stem == name
+            || r.name
+                .strip_prefix(&name)
+                .is_some_and(|tail| types.iter().any(|(_, label)| *label == tail))
+    }) {
+        name = format!("{stem} {suffix}");
+        suffix += 1;
+    }
+    let types: Vec<_> = types
+        .into_iter()
+        .map(|(behavior, label)| (behavior, format!("{name}{label}")))
+        .collect();
     let path = addr
         .split(['?', '#'])
         .next()

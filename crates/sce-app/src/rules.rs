@@ -4,7 +4,7 @@ pub use external::external;
 mod source;
 
 use crate::server::Reply;
-pub use cache::{on_reload, preload, preloaded};
+pub use cache::{on_reload, parallelism, preload, preloaded};
 use sce_config::{FetchContext, Settings};
 use sce_core::{Query, decode_base64};
 pub use source::{Format, Source};

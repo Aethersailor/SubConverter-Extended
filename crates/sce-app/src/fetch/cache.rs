@@ -308,8 +308,12 @@ impl Flight {
         self.remaining().map(|_| ())
     }
 
-    fn wait(&self, deadline: Instant) -> Result<Fetched> {
-        sce_runtime::wait_for_io(|| self.wait_result(deadline))
+    fn release_consumer(&self) -> bool {
+        let last = self.consumers.fetch_sub(1, Ordering::AcqRel) == 1;
+        if last {
+            self.changed.notify_all();
+        }
+        last
     }
 
     fn wait_result(&self, deadline: Instant) -> Result<Fetched> {
@@ -324,10 +328,7 @@ impl Flight {
                 .unwrap_or_else(|e| e.into_inner())
                 .0;
         }
-        let last = self.consumers.fetch_sub(1, Ordering::AcqRel) == 1;
-        if last {
-            self.changed.notify_all();
-        }
+        let last = self.release_consumer();
         if Instant::now() >= deadline || sce_runtime::cancelled() {
             return Err("deadline");
         }
@@ -417,13 +418,48 @@ fn dispatch(job: Download) -> io::Result<()> {
     Ok(())
 }
 
+// A queued ruleset owns one consumer until its turn in the ordered output.
+// Early errors and rule limits drop outstanding consumers without waiting.
+pub(crate) struct Pending {
+    flight: Option<Arc<Flight>>,
+    deadline: Instant,
+    _timer: Option<crate::telemetry::Timer>,
+}
+
+impl Pending {
+    pub fn wait(mut self) -> Result<Fetched> {
+        let flight = self.flight.take().expect("pending transfer");
+        let result = sce_runtime::wait_for_io(|| flight.wait_result(self.deadline));
+        if matches!(result, Err("fetch failed")) {
+            crate::telemetry::upstream_error();
+        }
+        result
+    }
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        if let Some(flight) = &self.flight {
+            flight.release_consumer();
+        }
+    }
+}
+
 pub(super) fn fetch(
     req: Request,
     s: &Settings,
     kind: Kind,
     context: FetchContext,
     deadline: Instant,
-) -> Result<Fetched> {
+    background: bool,
+    controller: Option<&sce_runtime::Controller>,
+) -> Result<Pending> {
+    let timer = crate::telemetry::FETCH.start();
+    let pending = |flight| Pending {
+        flight: Some(flight),
+        deadline,
+        _timer: timer,
+    };
     let id = identity(&req, s, kind, context);
     let path = req
         .cache_dir
@@ -452,10 +488,10 @@ pub(super) fn fetch(
             flight.persist.store(true, Ordering::Release);
         }
         drop(registry);
-        return flight.wait(deadline);
+        return Ok(pending(flight));
     }
-    let charge = sce_runtime::fetch()?;
-    let inline = !cached && charge.controlled() && s.resource_control == "force_max";
+    let charge = controller.map_or_else(sce_runtime::fetch, sce_runtime::Controller::fetch)?;
+    let inline = !background && !cached && charge.controlled() && s.resource_control == "force_max";
     if !charge.controlled()
         && s.resource_control != "force_max"
         && registry.active >= s.max_concurrent_threads
@@ -481,7 +517,7 @@ pub(super) fn fetch(
         let result = std::panic::catch_unwind(|| flight.run(req, &path, &id))
             .unwrap_or(Err("fetch aborted"));
         *flight.result.lock().unwrap_or_else(|e| e.into_inner()) = Some(result);
-        return flight.wait_result(deadline);
+        return Ok(pending(flight));
     }
     if cached {
         registry.work.insert(key, flight.clone());
@@ -514,5 +550,5 @@ pub(super) fn fetch(
         return Err("fetch capacity");
     }
     drop(registry);
-    flight.wait(deadline)
+    Ok(pending(flight))
 }
