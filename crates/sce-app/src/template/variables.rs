@@ -25,11 +25,53 @@ fn pointer(name: &str) -> Result<String, Error> {
 
 struct Tree {
     data: Json,
+    scopes: Vec<Vec<Undo>>,
     nodes: usize,
     bytes: usize,
 }
 
+// Only changed values need to survive until an include returns. An
+// assignment saves the first container change or the old leaf, never
+// a snapshot of the entire render context.
+enum Undo {
+    Replace(String, Json),
+    Remove(String, String),
+    Truncate(String, usize),
+}
+
 impl Tree {
+    fn include(&mut self, enter: bool) -> Result<(), Error> {
+        if enter {
+            if self.scopes.len() >= 16 {
+                return Err(invalid());
+            }
+            self.scopes.push(Vec::new());
+        } else {
+            for undo in self.scopes.pop().ok_or_else(invalid)?.into_iter().rev() {
+                match undo {
+                    Undo::Replace(path, old) => {
+                        *self.data.pointer_mut(&path).ok_or_else(invalid)? = old
+                    }
+                    Undo::Remove(path, key) => {
+                        self.data
+                            .pointer_mut(&path)
+                            .and_then(Json::as_object_mut)
+                            .and_then(|map| map.remove(&key))
+                            .ok_or_else(invalid)?;
+                    }
+                    Undo::Truncate(path, len) => {
+                        self.data
+                            .pointer_mut(&path)
+                            .and_then(Json::as_array_mut)
+                            .ok_or_else(invalid)?
+                            .truncate(len);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn put(&mut self, name: &str, value: &str, append: bool) -> Result<(), Error> {
         self.put_value(name, Json::String(value.to_owned()), value.len(), append)
     }
@@ -48,9 +90,14 @@ impl Tree {
             .ok_or_else(invalid)?;
         let pointer = pointer(name)?;
         let mut current = &mut self.data;
+        let mut scope = self.scopes.last_mut();
+        let mut offset = 0;
         for part in pointer[1..].split('/') {
             let key = part.replace("~1", "/").replace("~0", "~");
             if current.is_null() {
+                if let Some(log) = scope.take() {
+                    log.push(Undo::Replace(pointer[..offset].to_owned(), Json::Null));
+                }
                 *current =
                     if key == "-" || (!key.is_empty() && key.bytes().all(|b| b.is_ascii_digit())) {
                         Json::Array(Vec::new())
@@ -61,6 +108,9 @@ impl Tree {
             current = match current {
                 Json::Object(map) => {
                     if !map.contains_key(&key) {
+                        if let Some(log) = scope.take() {
+                            log.push(Undo::Remove(pointer[..offset].to_owned(), key.clone()));
+                        }
                         self.nodes = self.nodes.checked_sub(1).ok_or_else(invalid)?;
                     }
                     map.entry(key).or_insert(Json::Null)
@@ -74,6 +124,9 @@ impl Tree {
                         key.parse::<usize>().map_err(|_| invalid())?
                     };
                     if index >= items.len() {
+                        if let Some(log) = scope.take() {
+                            log.push(Undo::Truncate(pointer[..offset].to_owned(), items.len()));
+                        }
                         let new_len = index.checked_add(1).ok_or_else(invalid)?;
                         self.nodes = self
                             .nodes
@@ -86,6 +139,10 @@ impl Tree {
                 // A scalar already present at an intermediate key wins.
                 _ => return Ok(()),
             };
+            offset += part.len() + 1;
+        }
+        if let Some(log) = scope {
+            log.push(Undo::Replace(pointer, current.take()));
         }
         if append && let Json::String(existing) = current {
             existing.push_str(value.as_str().ok_or_else(invalid)?);
@@ -130,6 +187,7 @@ impl Variables {
     ) -> Result<Arc<Self>, Error> {
         let mut tree = Tree {
             data: json!({}),
+            scopes: Vec::new(),
             nodes: MAX_NODES,
             bytes: MAX_BYTES,
         };
@@ -170,6 +228,7 @@ impl Variables {
         // inspects the input, not the data introduced by a set statement.
         let assignments = Tree {
             data: json!({}),
+            scopes: Vec::new(),
             nodes: MAX_NODES,
             bytes: MAX_BYTES,
         };
@@ -181,6 +240,12 @@ impl Variables {
         env: &mut Environment<'_>,
         deadline: std::time::Instant,
     ) {
+        // Inja scopes statement assignments to the included template. Its
+        // callback data (set, append, split) remains shared with the caller.
+        let variables = self.clone();
+        env.add_function("__include_scope", move |enter: bool| -> Result<(), Error> {
+            variables.1.lock().map_err(|_| invalid())?.include(enter)
+        });
         let variables = self.clone();
         env.add_function("__input", move |name: &str| -> Result<Value, Error> {
             let path = pointer(name)?;

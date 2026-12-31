@@ -1,9 +1,11 @@
 //! Subscription metadata is collected per successful subscription, before
 //! filtering. Missing metadata leaves a previous source's header untouched.
-use crate::transform;
 use chrono::{Local, NaiveDateTime, TimeZone};
 use sce_config::Settings;
-use sce_core::{decode_base64, group::pattern};
+use sce_core::{
+    decode_base64,
+    group::{full_pattern, pattern},
+};
 use serde_json::Value;
 
 pub(super) fn from_source(
@@ -34,17 +36,19 @@ fn first_field(nodes: &[Value], rules: &[String]) -> String {
         .iter()
         .filter(|s| !s.starts_with("script:"))
         .filter_map(|s| {
-            let (expr, replacement) = s.rsplit_once('|').unwrap_or((s, ""));
-            Some((pattern(&format!(r"\A(?:{expr})\z"))?, expr, replacement))
+            let (expr, replacement) = sce_config::split_replacement(s, '|').unwrap_or((s, ""));
+            Some((full_pattern(expr)?, expr, replacement))
         })
         .collect();
     for node in nodes {
         let name = node["name"].as_str().unwrap_or_default();
-        for (pattern, expr, replacement) in &rules {
-            if !pattern.is_match(name.as_bytes()).unwrap_or(false) {
+        for (full, expr, replacement) in &rules {
+            if !full.is_match(name.as_bytes()).unwrap_or(false) {
                 continue;
             }
-            let value = transform::replace(name, expr, replacement);
+            let Some(value) = pattern(expr).and_then(|re| re.replace(name, replacement)) else {
+                continue;
+            };
             if value == name {
                 continue;
             }

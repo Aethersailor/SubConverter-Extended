@@ -31,7 +31,7 @@ hyper-util = { version="0.1", features=["tokio"] }
 http-body-util = "0.1"
 url = "2"
 minijinja = { version = "=2.24.0", features = ["loader", "custom_syntax", "fuel", "unstable_machinery"] }
-pcre2 = "0.2"
+serde = "1"
 serde_yaml_ng = "0.10"
 md5 = "0.8"
 

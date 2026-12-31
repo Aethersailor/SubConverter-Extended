@@ -1,3 +1,4 @@
+mod expression;
 mod functions;
 mod syntax;
 mod variables;

@@ -1,79 +1,14 @@
 use crate::convert::Plan;
-use sce_core::{
-    Node,
-    group::{Selector, pattern},
-};
+use sce_core::{Node, group::Selector};
 use serde_json::Value;
-
-pub fn replace(input: &str, expr: &str, replacement: &str) -> String {
-    if input.is_empty() || expr.is_empty() {
-        return input.to_owned();
-    }
-    let Some(regex) = pattern(expr) else {
-        return input.to_owned();
-    };
-    let mut result = String::new();
-    let mut last = 0;
-    for capture in regex.captures_iter(input.as_bytes()) {
-        let Ok(c) = capture else {
-            return input.to_owned();
-        };
-        let Some(hit) = c.get(0) else { continue };
-        let Some(before) = input.get(last..hit.start()) else {
-            return input.to_owned();
-        };
-        result.push_str(before);
-        let mut rest = replacement;
-        while let Some((prefix, tail)) = rest.split_once('$') {
-            result.push_str(prefix);
-            if let Some(t) = tail.strip_prefix('$') {
-                result.push('$');
-                rest = t;
-                continue;
-            }
-            let (index, after) =
-                if let Some((num, t)) = tail.strip_prefix('{').and_then(|t| t.split_once('}')) {
-                    (num, t)
-                } else {
-                    let len = tail.bytes().take_while(u8::is_ascii_digit).count();
-                    tail.split_at(len)
-                };
-            if index.is_empty() {
-                result.push('$');
-                rest = tail;
-                continue;
-            }
-            let group = match index.parse::<usize>() {
-                Ok(i) => c.get(i),
-                Err(_) => c.name(index),
-            };
-            if let Some(m) = group
-                && let Some(text) = input.get(m.start()..m.end())
-            {
-                result.push_str(text)
-            }
-            if result.len() > 1024 * 1024 {
-                return input.to_owned();
-            }
-            rest = after;
-        }
-        result.push_str(rest);
-        if result.len() > 1024 * 1024 {
-            return input.to_owned();
-        }
-        last = hit.end();
-    }
-    result.push_str(&input[last..]);
-    result
-}
 
 fn transformations(lines: &[String], delimiter: char) -> Vec<(Selector<'_>, &str)> {
     lines
         .iter()
         .filter(|s| !s.starts_with("script:"))
-        .filter_map(|s| {
-            let (expr, value) = s.rsplit_once(delimiter)?;
-            Some((Selector::new(expr), value))
+        .map(|s| {
+            let (expr, value) = sce_config::split_replacement(s, delimiter).unwrap_or((s, ""));
+            (Selector::new(expr), value)
         })
         .collect()
 }
@@ -123,26 +58,32 @@ pub fn preprocess(p: &Plan, nodes: &mut [Node]) {
         .or_else(|| s.document.tribool("common", "append_proxy_type"))
         .unwrap_or(false);
     for n in nodes.iter_mut() {
-        let original = n.name().to_owned();
         if remove {
-            let clean = original
-                .trim_start_matches(|c: char| ('\u{1f000}'..='\u{1ffff}').contains(&c))
-                .trim();
-            if !clean.is_empty() {
+            let name = n.name();
+            let suffix =
+                name.trim_start_matches(|c: char| ('\u{1f000}'..='\u{1ffff}').contains(&c));
+            let rest = if suffix.is_empty() { name } else { suffix };
+            let clean = rest.trim_matches(' ');
+            if clean.is_empty() {
+                n.data["name"] = Value::from(rest)
+            } else if clean != name {
                 n.data["name"] = Value::from(clean)
             }
         }
+        let original = (!renames.is_empty()).then(|| n.name().to_owned());
         for (sel, replacement) in &renames {
-            if sel.matches(n) {
-                n.data["name"] = Value::from(replace(n.name(), sel.filter, replacement))
+            if let Some(value) = sel.rename(n, replacement) {
+                n.data["name"] = Value::from(value)
             }
         }
-        if n.name().is_empty() {
+        if n.name().is_empty()
+            && let Some(original) = original
+        {
             n.data["name"] = Value::from(original)
         }
         if let Some((_, emoji)) = emojis
             .iter()
-            .find(|(sel, v)| !v.is_empty() && sel.matches(n))
+            .find(|(sel, v)| !v.is_empty() && !sel.filter.is_empty() && sel.matches(n))
         {
             n.data["name"] = Value::from(format!("{emoji} {}", n.name()));
         }

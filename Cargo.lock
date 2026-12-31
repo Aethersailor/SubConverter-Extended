@@ -936,17 +936,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "pcre2"
-version = "0.2.11"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9e970b0fcce0c7ee6ef662744ff711f21ccd6f11b7cf03cd187a80e89797fc67"
-dependencies = [
- "libc",
- "log",
- "pcre2-sys",
-]
-
-[[package]]
 name = "pcre2-sys"
 version = "0.2.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1245,7 +1234,6 @@ dependencies = [
  "ipnet",
  "md5",
  "minijinja",
- "pcre2",
  "percent-encoding",
  "rustix",
  "sce-config",
@@ -1257,6 +1245,7 @@ dependencies = [
  "sce-runtime",
  "sce-script",
  "sce-statistics",
+ "serde",
  "serde_json",
  "serde_yaml_ng",
  "sha2",
@@ -1286,8 +1275,8 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "md5",
- "pcre2",
  "percent-encoding",
+ "sce-regex",
  "serde_json",
 ]
 
@@ -1340,6 +1329,13 @@ dependencies = [
  "tempfile",
  "toml",
  "url",
+]
+
+[[package]]
+name = "sce-regex"
+version = "0.1.0"
+dependencies = [
+ "pcre2-sys",
 ]
 
 [[package]]

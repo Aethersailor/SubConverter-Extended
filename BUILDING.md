@@ -91,6 +91,7 @@ A successful cross-build does not validate installation on a specific device.
 |---|---|
 | sce-app | HTTP, CLI, fetching, templates, rules, diagnostics and service orchestration |
 | sce-core | Request parameters, target selection, source tags, groups and YAML emission |
+| sce-regex | PCRE2 matching and extended replacement expressions |
 | sce-config | Preferences, imports, external configuration and reload validation |
 | sce-native / sce-platform | Mihomo Go bindings and operating system entry points |
 | sce-links / sce-formats | Legacy inputs, share links and client-specific configuration |

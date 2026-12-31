@@ -7,5 +7,5 @@ edition = "2024"
 base64 = "0.22"
 serde_json = { version = "1", features = ["preserve_order"] }
 percent-encoding = "2"
-pcre2 = "0.2"
+sce-regex = {path = "../sce-regex"}
 md5 = "0.8"

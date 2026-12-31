@@ -6,7 +6,12 @@ use sce_core::{decode, encode, group::pattern};
 use std::{collections::HashMap, io::Write, sync::Mutex, time::Instant};
 
 fn trim_of(text: &str, chars: &str) -> String {
-    let trimmed = chars.chars().next().map_or(text, |c| text.trim_matches(c));
+    // v1 uses a single byte. A non-ASCII leading byte must never split a UTF-8 character.
+    let trimmed = chars
+        .chars()
+        .next()
+        .filter(char::is_ascii)
+        .map_or(text, |c| text.trim_matches(c));
     // trimOf returns its input unchanged when every character matches.
     if trimmed.is_empty() { text } else { trimmed }.to_owned()
 }
@@ -52,7 +57,13 @@ pub(super) fn register(
     env.add_function("bool", |s: &str| {
         i64::from(s == "1" || s.eq_ignore_ascii_case("true"))
     });
-    env.add_function("string", |n: i64| n.to_string());
+    env.add_function("string", |n: Value| {
+        let number = match n.kind() {
+            ValueKind::Bool => i32::from(n.is_true()),
+            _ => integer(n)? as i32,
+        };
+        Ok::<_, Error>(number.to_string())
+    });
 
     let s = s.clone();
     let strict = !base || s.resource_control == "force_max";
@@ -142,13 +153,159 @@ fn numeric_prefix(value: &Value, decimal: bool) -> Result<&str, Error> {
     Ok(&input[..i])
 }
 
-fn builtins(env: &mut Environment<'_>, deadline: Instant) {
-    env.add_function("__exponent", |v: Value| {
-        if let Some(n) = v.as_i64().filter(|n| *n < 0) {
-            Value::from(n as f64)
+// nlohmann::json iterates by value, including a single value for a scalar.
+fn values(v: &Value) -> Result<impl Iterator<Item = Value> + '_, Error> {
+    if v.is_undefined() {
+        return Err(invalid());
+    }
+    let map = v.kind() == ValueKind::Map;
+    let sequence = map || matches!(v.kind(), ValueKind::Seq | ValueKind::Iterable);
+    let items = if sequence { Some(v.try_iter()?) } else { None };
+    Ok(items
+        .into_iter()
+        .flatten()
+        .map(move |item| {
+            if map {
+                v.get_item(&item).unwrap_or(Value::UNDEFINED)
+            } else {
+                item
+            }
+        })
+        .chain((!sequence && !v.is_none()).then(|| v.clone())))
+}
+
+fn integer(v: Value) -> Result<i64, Error> {
+    if !v.is_number() {
+        return Err(invalid());
+    }
+    if v.is_integer() {
+        return i64::try_from(v);
+    }
+    Ok(f64::try_from(v)? as i64)
+}
+
+// std::stod also accepts hexadecimal mantissas with an optional binary exponent.
+fn float(value: &Value) -> Result<f64, Error> {
+    let s = value.as_str().ok_or_else(invalid)?.trim_ascii_start();
+    let unsigned = s.strip_prefix(['+', '-']).unwrap_or(s);
+    let Some(hex) = unsigned
+        .strip_prefix("0x")
+        .or_else(|| unsigned.strip_prefix("0X"))
+    else {
+        return numeric_prefix(value, true)?.parse().map_err(|_| invalid());
+    };
+    let mut result = 0.0;
+    let mut exponent = 0i32;
+    let mut fraction = false;
+    for (i, c) in hex.char_indices() {
+        if let Some(digit) = c.to_digit(16) {
+            result = result * 16.0 + f64::from(digit);
+            if fraction {
+                exponent = exponent.saturating_sub(4);
+            }
+        } else if c == '.' && !fraction {
+            fraction = true;
         } else {
-            v
+            if matches!(c, 'p' | 'P') {
+                let exp = &hex[i + 1..];
+                let end = exp
+                    .bytes()
+                    .enumerate()
+                    .take_while(|&(j, b)| b.is_ascii_digit() || j == 0 && matches!(b, b'+' | b'-'))
+                    .count();
+                exponent = exponent.saturating_add(exp[..end].parse().unwrap_or(0));
+            }
+            break;
         }
+    }
+    let result = result * 2.0_f64.powi(exponent);
+    Ok(if s.starts_with('-') { -result } else { result })
+}
+
+// MiniJinja allows string/list repetition and treats true as 1. Inja
+// arithmetic uses JSON number types, with string concatenation only for +.
+fn binary(op: &str, a: Value, b: Value) -> Result<Value, Error> {
+    if a.is_undefined() || b.is_undefined() {
+        return Err(invalid());
+    }
+    if matches!(op, "==" | "!=") {
+        let equal = a.kind() == b.kind() && a == b;
+        return Ok(Value::from(equal == (op == "==")));
+    }
+    if matches!(op, "<" | ">" | "<=" | ">=") {
+        let rank = |v: &Value| match v.kind() {
+            ValueKind::None => 0,
+            ValueKind::Bool => 1,
+            ValueKind::Number => 2,
+            ValueKind::Map => 3,
+            ValueKind::Seq | ValueKind::Iterable => 4,
+            _ => 5,
+        };
+        let cmp = rank(&a).cmp(&rank(&b)).then_with(|| a.cmp(&b));
+        return Ok(Value::from(match op {
+            "<" => cmp.is_lt(),
+            ">" => cmp.is_gt(),
+            "<=" => cmp.is_le(),
+            _ => cmp.is_ge(),
+        }));
+    }
+    if op == "+"
+        && let (Some(left), Some(right)) = (a.as_str(), b.as_str())
+    {
+        if left.len() + right.len() > MAX_BYTES {
+            return Err(invalid());
+        }
+        return Ok(Value::from(format!("{left}{right}")));
+    }
+    if !a.is_number() || !b.is_number() {
+        return Err(invalid());
+    }
+    if op == "%" {
+        return integer(a)?
+            .checked_rem(integer(b)?)
+            .map(Value::from)
+            .ok_or_else(invalid);
+    }
+    if a.is_integer() && b.is_integer() && op != "/" {
+        let (x, y) = (integer(a.clone())?, integer(b.clone())?);
+        let value = match op {
+            "+" => x.checked_add(y),
+            "-" => x.checked_sub(y),
+            "*" => x.checked_mul(y),
+            "^" if y >= 0 => Some((x as f64).powf(y as f64) as i64),
+            "^" => return Ok(Value::from((x as f64).powf(y as f64))),
+            _ => None,
+        };
+        return value.map(Value::from).ok_or_else(invalid);
+    }
+    let (x, y) = (f64::try_from(a)?, f64::try_from(b)?);
+    let result = match op {
+        "+" => x + y,
+        "-" => x - y,
+        "*" => x * y,
+        "/" if y != 0.0 => x / y,
+        "^" => x.powf(y),
+        _ => return Err(invalid()),
+    };
+    result
+        .is_finite()
+        .then(|| Value::from(result))
+        .ok_or_else(invalid)
+}
+
+fn builtins(env: &mut Environment<'_>, deadline: Instant) {
+    env.add_function("__required", |v: Value| {
+        if v.is_undefined() {
+            Err(invalid())
+        } else {
+            Ok(v)
+        }
+    });
+    env.add_function("__binary", binary);
+    env.add_function("__literal", |s: &str| {
+        serde_json::from_str::<serde_json::Value>(s)
+            .map(Value::from_serialize)
+            .map_err(|_| invalid())
     });
     env.add_function(
         "__lookup",
@@ -169,7 +326,29 @@ fn builtins(env: &mut Environment<'_>, deadline: Instant) {
         if v.is_undefined() { vec![] } else { vec![v] }
     });
     env.add_function("__pairs", filters::items);
-    env.add_function("at", |v: Value, key: Value| v.get_item(&key));
+    env.add_function("__contains", |item: Value, container: Value| {
+        if item.is_undefined() {
+            return Err(invalid());
+        }
+        Ok::<_, Error>(
+            values(&container)?
+                .any(|candidate| candidate.kind() == item.kind() && candidate == item),
+        )
+    });
+    env.add_function("at", |v: Value, key: Value| {
+        let item = match v.kind() {
+            ValueKind::Map if key.as_str().is_some() => v.get_item(&key)?,
+            ValueKind::Seq | ValueKind::Iterable => {
+                v.get_item_by_index(usize::try_from(integer(key)?).map_err(|_| invalid())?)?
+            }
+            _ => return Err(invalid()),
+        };
+        if item.is_undefined() {
+            Err(invalid())
+        } else {
+            Ok(item)
+        }
+    });
     env.add_function("existsIn", |v: Value, key: &str| {
         v.get_attr(key).is_ok_and(|v| !v.is_undefined())
     });
@@ -188,10 +367,15 @@ fn builtins(env: &mut Environment<'_>, deadline: Instant) {
     env.add_function("isNumber", |v: Value| v.is_number());
     env.add_function("isInteger", |v: Value| v.is_integer());
     env.add_function("isFloat", |v: Value| v.is_number() && !v.is_integer());
-    env.add_function("odd", |n: i64| n % 2 != 0);
-    env.add_function("even", |n: i64| n % 2 == 0);
-    env.add_function("divisibleBy", |n: i64, d: i64| n.checked_rem(d) == Some(0));
-    env.add_function("range", functions::range);
+    env.add_function("odd", |n: Value| integer(n).map(|v| v % 2 != 0));
+    env.add_function("even", |n: Value| integer(n).map(|v| v % 2 == 0));
+    env.add_function("divisibleBy", |n: Value, d: Value| {
+        Ok::<_, Error>(integer(n)?.checked_rem(integer(d)?) == Some(0))
+    });
+    env.add_function("range", |v: Value| {
+        let n = usize::try_from(integer(v)?).map_err(|_| invalid())?;
+        functions::range(isize::try_from(n).map_err(|_| invalid())?, None, None)
+    });
     env.add_function("upper", |s: &str| s.to_ascii_uppercase());
     env.add_function("lower", |s: &str| s.to_ascii_lowercase());
     env.add_function("capitalize", |s: &str| {
@@ -201,14 +385,12 @@ fn builtins(env: &mut Environment<'_>, deadline: Instant) {
         }
         text
     });
-    env.add_function("first", filters::first);
-    env.add_function("last", filters::last);
+    env.add_function("first", |v: &Value| values(v)?.next().ok_or_else(invalid));
+    env.add_function("last", |v: &Value| values(v)?.last().ok_or_else(invalid));
     env.add_function("int", |v: &Value| -> Result<i32, Error> {
         numeric_prefix(v, false)?.parse().map_err(|_| invalid())
     });
-    env.add_function("float", |v: &Value| -> Result<f64, Error> {
-        numeric_prefix(v, true)?.parse().map_err(|_| invalid())
-    });
+    env.add_function("float", float);
     env.add_function("round", |n: f64, precision: i32| -> Result<Value, Error> {
         let factor = 10_f64.powi(precision);
         let value = (n * factor).round() / factor;
@@ -224,13 +406,13 @@ fn builtins(env: &mut Environment<'_>, deadline: Instant) {
     });
     env.add_function(
         "join",
-        move |values: Value, separator: &str| -> Result<String, Error> {
+        move |items: Value, separator: &str| -> Result<String, Error> {
             let mut joined = Output {
                 bytes: Vec::new(),
                 charge: sce_runtime::working(0).map_err(|_| invalid())?,
                 deadline,
             };
-            for (index, value) in values.try_iter()?.enumerate() {
+            for (index, value) in values(&items)?.enumerate() {
                 if index > 0 {
                     joined
                         .write_all(separator.as_bytes())
@@ -245,7 +427,14 @@ fn builtins(env: &mut Environment<'_>, deadline: Instant) {
             String::from_utf8(joined.bytes).map_err(|_| invalid())
         },
     );
-    env.add_function("min", filters::min);
-    env.add_function("max", filters::max);
-    env.add_function("sort", filters::sort);
+    env.add_function("min", |v: &Value| values(v)?.min().ok_or_else(invalid));
+    env.add_function("max", |v: &Value| values(v)?.max().ok_or_else(invalid));
+    env.add_function("sort", |v: Value| {
+        if !matches!(v.kind(), ValueKind::Seq | ValueKind::Iterable) {
+            return Err(invalid());
+        }
+        let mut items = v.try_iter()?.collect::<Vec<_>>();
+        items.sort();
+        Ok(Value::from(items))
+    });
 }
