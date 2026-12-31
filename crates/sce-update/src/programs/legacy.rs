@@ -205,9 +205,41 @@ fn tree_digest(dir: &Path) -> Result<String> {
     ))
 }
 
+// Windows may briefly deny moving a directory when an installer or scanner
+// has opened it or a child without FILE_SHARE_DELETE. Retry only the failed
+// rename, never the download, journal writes or a completed move.
+#[cfg(windows)]
+fn rename_for_handoff(from: &Path, to: &Path) -> Result<()> {
+    use windows_sys::Win32::Foundation::{
+        ERROR_ACCESS_DENIED, ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION,
+    };
+
+    let mut waits_ms = [20, 40, 80, 160, 250, 250, 250].into_iter();
+    loop {
+        match fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                let retryable = matches!(
+                    err.raw_os_error().map(|code| code as u32),
+                    Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION)
+                );
+                let Some(delay) = waits_ms.next().filter(|_| retryable) else {
+                    return Err(err.into());
+                };
+                std::thread::sleep(std::time::Duration::from_millis(delay));
+                directory(from)?;
+                ensure!(!exists(to)?, "destination already exists during handoff");
+            }
+        }
+    }
+}
+
 fn move_dir(from: &Path, to: &Path) -> Result<()> {
     directory(from)?;
     ensure!(!exists(to)?, "destination already exists during handoff");
+    #[cfg(windows)]
+    rename_for_handoff(from, to)?;
+    #[cfg(not(windows))]
     fs::rename(from, to)?;
     sync_dir(parent_dir(to)?)?;
     sync_dir(parent_dir(from)?)
