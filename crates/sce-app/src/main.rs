@@ -124,7 +124,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     if !curl::Version::get().feature_ssl() {
         return Err("the selected libcurl has no TLS support".into());
     }
-    let root = if env::var("SUBCONVERTER_PORTABLE_RUNTIME").as_deref() == Ok("1") {
+    // A bare command found via PATH used the caller's working directory in
+    // v1. Explicit executable paths still resolve relative to the binary.
+    let mut args = env::args_os();
+    let via_path = args
+        .next()
+        .is_some_and(|arg| Path::new(&arg).file_name() == Some(arg.as_os_str()));
+    let root = if via_path || env::var("SUBCONVERTER_PORTABLE_RUNTIME").as_deref() == Ok("1") {
         env::current_dir()?
     } else {
         env::current_exe()?
@@ -132,7 +138,6 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             .ok_or("invalid program location")?
             .to_owned()
     };
-    let mut args = env::args_os().skip(1);
     // PREF_PATH belongs to the launchers. The packaged binary selector can
     // pass it through to its child, whereas a bare invocation uses discovery.
     let mut pref = env::var_os("SUBCONVERTER_PORTABLE_ROOT")

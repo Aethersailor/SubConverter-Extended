@@ -78,10 +78,10 @@ impl Limits {
             cpu,
             workers,
             active: pending,
-            // In compat, a running request does not occupy a waiting slot.
-            // Adaptive also uses this setting as its total admission limit.
+            // Match v1's compat socket limit. Idle keep-alive connections
+            // share this capacity, independently of the request queue below.
             accepted_connections: if compat {
-                connections + workers
+                connections.max(10_240)
             } else {
                 connections
             },
