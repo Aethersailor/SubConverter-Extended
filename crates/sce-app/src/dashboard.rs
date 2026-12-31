@@ -37,24 +37,64 @@ fn credentials(s: &Settings, h: &HeaderMap) -> bool {
     expected.len() <= 1018 && bool::from(encoded.trim().as_bytes().ct_eq(expected.as_bytes()))
 }
 
+// A Forwarded extension may contain quoted commas, semicolons or escaped
+// quotes. An incomplete quoted string invalidates the entire proxy chain.
+fn split_quoted(value: &str, delimiter: char) -> Option<Vec<&str>> {
+    let mut quoted = false;
+    let mut escaped = false;
+    let parts = value
+        .split(|ch| {
+            if escaped {
+                escaped = false;
+            } else if quoted && ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                quoted = !quoted;
+            } else if !quoted && ch == delimiter {
+                return true;
+            }
+            false
+        })
+        .collect();
+    (!quoted).then_some(parts)
+}
+
 fn forwarded(value: &str) -> Option<IpAddr> {
-    let mut values = value
-        .split(';')
-        .filter_map(|pair| pair.trim().split_once('='))
-        .filter(|(k, _)| k.eq_ignore_ascii_case("for"));
-    let (_, s) = values.next()?;
-    if values.next().is_some() {
+    let mut node = None;
+    for param in split_quoted(value, ';')? {
+        let (name, raw) = param.split_once('=')?;
+        if name.trim().eq_ignore_ascii_case("for") && node.replace(raw.trim()).is_some() {
+            return None;
+        }
+    }
+    let mut value = node?;
+    let mut decoded = String::new();
+    if let Some(quoted) = value.strip_prefix('"') {
+        let mut chars = quoted.strip_suffix('"')?.chars();
+        while let Some(ch) = chars.next() {
+            decoded.push(match ch {
+                '"' => return None,
+                '\\' => chars.next()?,
+                _ => ch,
+            });
+        }
+        value = &decoded;
+    }
+    let (address, port) = if let Some(bracketed) = value.strip_prefix('[') {
+        let (address, rest) = bracketed.split_once(']')?;
+        if rest.is_empty() {
+            return address.trim().parse().ok();
+        }
+        (address, rest.strip_prefix(':')?)
+    } else if let Ok(ip) = value.trim().parse() {
+        return Some(ip);
+    } else {
+        value.split_once(':')?
+    };
+    if !port.bytes().all(|ch| ch.is_ascii_digit()) || port.parse::<u16>().ok()? == 0 {
         return None;
     }
-    let s = if let Some(s) = s.strip_prefix('"') {
-        s.strip_suffix('"')?
-    } else {
-        s
-    };
-    s.trim_matches(['[', ']'])
-        .parse()
-        .ok()
-        .or_else(|| s.parse::<std::net::SocketAddr>().ok().map(|a| a.ip()))
+    address.trim().parse().ok()
 }
 
 fn client(s: &Settings, h: &HeaderMap, peer: IpAddr) -> Option<IpAddr> {
@@ -75,8 +115,13 @@ fn client(s: &Settings, h: &HeaderMap, peer: IpAddr) -> Option<IpAddr> {
     if !matches!(key, "forwarded" | "x-forwarded-for") {
         return value.trim().parse().ok();
     }
+    let pieces = if key == "forwarded" {
+        split_quoted(value, ',')?
+    } else {
+        value.split(',').collect()
+    };
     let mut chain = Vec::new();
-    for piece in value.split(',') {
+    for piece in pieces {
         if chain.len() == 16 {
             return None;
         }

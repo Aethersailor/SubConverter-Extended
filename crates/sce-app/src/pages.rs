@@ -70,7 +70,14 @@ fn version(s: &Settings, h: &HeaderMap) -> Reply {
     );
     r
 }
-pub fn get(s: &Settings, path: &str, q: &Query, h: &HeaderMap, head: bool) -> Reply {
+pub fn get(
+    s: &Settings,
+    path: &str,
+    q: &Query,
+    h: &HeaderMap,
+    head: bool,
+    controller: &sce_runtime::Controller,
+) -> Reply {
     match path{
         "/version"=>version(s,h),
         "/inspect"=>html(INSPECT,s.statistics_enabled),
@@ -82,17 +89,26 @@ pub fn get(s: &Settings, path: &str, q: &Query, h: &HeaderMap, head: bool) -> Re
                 if !q.0.is_empty(){
                     let at=location.find('#').unwrap_or(location.len());
                     let base=&location[..at];
-                    let sep=if !base.contains('?'){"?"}else if base.ends_with(['?','&']){""}else{"&"};
+                    let sep=match base.split_once('?') {
+                        None => "?",
+                        Some((_, query)) if query.is_empty() || query.ends_with('&') => "",
+                        Some(_) => "&",
+                    };
                     location.insert_str(at,&format!("{}{}",sep,q.encoded()));
                 }
                 return Reply::new(302,"").header("location",&location)
             }
-            file(s,path).unwrap_or_else(||Reply::new(404,""))
+            file(s,path,head,controller).unwrap_or_else(||Reply::new(404,""))
         }
     }
 }
 
-fn file(s: &Settings, path: &str) -> Option<Reply> {
+fn file(
+    s: &Settings,
+    path: &str,
+    head: bool,
+    controller: &sce_runtime::Controller,
+) -> Option<Reply> {
     if s.serve_file_root.is_empty() {
         return None;
     }
@@ -111,14 +127,25 @@ fn file(s: &Settings, path: &str) -> Option<Reply> {
     if !real.is_file() {
         return None;
     }
-    let file = fs::File::open(&real).ok()?;
-    let mut data = Vec::new();
-    const LIMIT: u64 = 64 * 1024 * 1024;
-    file.take(LIMIT + 1).read_to_end(&mut data).ok()?;
-    if data.len() as u64 > LIMIT {
-        return Some(Reply::new(503, "").header("retry-after", "1"));
+    let mut file = fs::File::open(&real).ok()?;
+    let size = file.metadata().ok()?.len();
+    let content_type = static_content_type(&real);
+    if head {
+        return Some(
+            Reply::new(200, "")
+                .header("content-type", content_type)
+                .header("content-length", &size.to_string()),
+        );
     }
-    Some(Reply::new(200, data).header("content-type", static_content_type(&real)))
+    let Ok(size) = usize::try_from(size) else {
+        return Some(Reply::new(503, "").header("retry-after", "1"));
+    };
+    if size > 64 * 1024 {
+        return Some(Reply::file(file, size, content_type, controller));
+    }
+    let mut data = vec![0; size];
+    file.read_exact(&mut data).ok()?;
+    Some(Reply::new(200, data).header("content-type", content_type))
 }
 
 fn static_content_type(path: &std::path::Path) -> &'static str {

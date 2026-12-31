@@ -40,25 +40,52 @@ pub(crate) fn enabled(level: Level) -> bool {
     level as u8 <= THRESHOLD.load(Ordering::Relaxed)
 }
 
+fn setting_source(settings: &sce_config::Settings, key: &str, environment: bool) -> String {
+    use sce_config::Format;
+    let file = settings
+        .document
+        .get("security", key)
+        .map(|_| match settings.document.format {
+            Format::Ini => "file:ini",
+            Format::Toml => "file:toml",
+            Format::Yaml => "file:yaml",
+        });
+    match (environment, file) {
+        (true, Some(file)) => format!("environment file_candidate={file}"),
+        (true, None) => "environment".to_owned(),
+        (false, file) => file.unwrap_or("builtin-default").to_owned(),
+    }
+}
+
 pub(crate) fn security_posture(settings: &sce_config::Settings) {
-    use sce_config::{Format, SecurityProfile};
+    use sce_config::{SecurityProfile, Source};
+    // A CFW reload runs on a conversion worker. It must not wait for stderr.
+    let report = |level, text: String| {
+        if sce_runtime::cancellation().is_some() {
+            response(level, text);
+        } else {
+            write(level, &text);
+        }
+    };
     let profile = settings.security_profile.as_str();
     if enabled(Level::Info) {
-        let file = settings
-            .document
-            .get("security", "allow_public_upload")
-            .map(|_| match settings.document.format {
-                Format::Ini => "file:ini",
-                Format::Toml => "file:toml",
-                Format::Yaml => "file:yaml",
-            });
+        let source = match settings.security_profile_source {
+            Source::ReloadRetained => "reload-retained".to_owned(),
+            source => setting_source(settings, "profile", source == Source::Environment),
+        };
+        let fallback = settings
+            .warnings
+            .contains(&"SECURITY_PROFILE_INVALID_FALLBACK");
+        report(
+            Level::Info,
+            format!(
+                "SECURITY_PROFILE_EFFECTIVE profile={profile} source={source} input_valid={} compatibility_fallback={fallback}",
+                !fallback
+            ),
+        );
         let from_environment =
             std::env::var("SUBCONVERTER_ALLOW_PUBLIC_UPLOAD").is_ok_and(|v| !v.is_empty());
-        let source = match (from_environment, file) {
-            (true, Some(file)) => format!("environment file_candidate={file}"),
-            (true, None) => "environment".to_owned(),
-            (false, file) => file.unwrap_or("builtin-default").to_owned(),
-        };
+        let source = setting_source(settings, "allow_public_upload", from_environment);
         let effective = if settings.is_public_upload_allowed() {
             "allowed"
         } else {
@@ -69,9 +96,9 @@ pub(crate) fn security_posture(settings: &sce_config::Settings) {
             SecurityProfile::Strict => "strict-policy",
             SecurityProfile::Public => "public-upload-setting",
         };
-        write(
+        report(
             Level::Info,
-            &format!(
+            format!(
                 "SECURITY_UPLOAD_EFFECTIVE profile={profile} configured_allow_public_upload={} source={source} effective={effective} reason={reason}",
                 settings.allow_public_upload
             ),
@@ -85,13 +112,29 @@ pub(crate) fn security_posture(settings: &sce_config::Settings) {
         } else {
             &settings.listen_address
         };
-        write(
+        report(
             Level::Warn,
-            &format!(
+            format!(
                 "SECURITY_EXPOSURE_POSSIBLE profile=lan bind={address}:{} public_reachability=unknown 请核实端口发布、防火墙与反向代理。公网部署请显式使用 public 或 strict。",
                 settings.listen_port
             ),
         );
+    }
+}
+
+pub(crate) fn on_reload(old: &sce_config::Settings, next: &sce_config::Settings) {
+    configure(&next.log_level);
+    for warning in &next.warnings {
+        if !old.warnings.contains(warning) {
+            response(Level::Warn, format!("PREFERENCE_WARNING {warning}"));
+        }
+    }
+    if next.security_profile != old.security_profile
+        || next.security_profile_source != old.security_profile_source
+        || next.allow_public_upload != old.allow_public_upload
+        || next.warnings != old.warnings
+    {
+        security_posture(next);
     }
 }
 

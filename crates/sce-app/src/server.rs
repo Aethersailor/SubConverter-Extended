@@ -1,9 +1,9 @@
 use crate::logging::{self, Level};
 use crate::{RuntimeState, convert, pages, rules, telemetry};
-use http_body_util::{BodyExt, Full, Limited};
+use http_body_util::{BodyExt, Either, Full, Limited};
 use hyper::{
     HeaderMap, Method, Request, Response, StatusCode,
-    body::{Bytes, Incoming},
+    body::{Body, Bytes, Frame, Incoming, SizeHint},
     header::{self, HeaderName, HeaderValue},
     server::conn::http1,
     service::service_fn,
@@ -15,18 +15,83 @@ use std::{
     convert::Infallible,
     io,
     net::IpAddr,
+    pin::Pin,
     sync::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
+    task::{Context, Poll, ready},
     time::{Duration, Instant},
 };
-use tokio::{net::TcpListener, sync::watch, task::JoinSet, time::timeout};
+use tokio::{
+    io::{AsyncRead, ReadBuf},
+    net::TcpListener,
+    sync::watch,
+    task::JoinSet,
+    time::timeout,
+};
 
 // The v1 limit covers the request line, all fields, and the final CRLF.
 // The HTTP/1 parser also checks the actual head size after a read completes.
 const MAX_REQUEST_HEAD: usize = hyper::http::uri::MAX_LEN;
 static SERIAL: AtomicUsize = AtomicUsize::new(0);
+
+type ResponseBody = Either<Full<Bytes>, StaticBody>;
+
+// Only /sub replies can be shared or cached. A file has a single reader.
+#[derive(Clone)]
+struct StaticBody(Arc<StaticReader>);
+
+struct StaticReader {
+    file: tokio::fs::File,
+    buffer: Vec<u8>,
+    remaining: u64,
+    transfer: Arc<telemetry::FileTransfer>,
+}
+
+impl Body for StaticBody {
+    type Data = Bytes;
+    type Error = io::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<io::Result<Frame<Bytes>>>> {
+        if self.is_end_stream() {
+            return Poll::Ready(None);
+        }
+        let reader = Arc::get_mut(&mut self.0)
+            .ok_or_else(|| io::Error::other("shared static file response"))?;
+        // Bound each read by the size advertised in Content-Length. A file
+        // truncated while in flight must terminate the incomplete response.
+        reader
+            .buffer
+            .resize(reader.remaining.min(64 * 1024) as usize, 0);
+        let mut buf = ReadBuf::new(&mut reader.buffer);
+        ready!(Pin::new(&mut reader.file).poll_read(cx, &mut buf))?;
+        let len = buf.filled().len();
+        if len == 0 {
+            return Poll::Ready(Some(Err(io::ErrorKind::UnexpectedEof.into())));
+        }
+        reader.remaining -= len as u64;
+        if reader.remaining == 0 {
+            reader.transfer.last_frame();
+        }
+        reader.buffer.truncate(len);
+        Poll::Ready(Some(Ok(Frame::data(
+            std::mem::take(&mut reader.buffer).into(),
+        ))))
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.0.remaining == 0
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        SizeHint::with_exact(self.0.remaining)
+    }
+}
+
 #[derive(Clone)]
 pub struct Reply {
     pub outcome: telemetry::Outcome,
@@ -34,6 +99,7 @@ pub struct Reply {
     pub code: u16,
     pub body: Bytes,
     pub headers: HeaderMap,
+    file: Option<StaticBody>,
 }
 impl Reply {
     pub fn new(code: u16, body: impl Into<Bytes>) -> Self {
@@ -43,10 +109,31 @@ impl Reply {
             rules: 0,
             body: body.into(),
             headers: HeaderMap::new(),
+            file: None,
         }
     }
     pub fn text(code: u16, body: impl Into<Bytes>) -> Self {
         Self::new(code, body).header("content-type", "text/plain;charset=utf-8")
+    }
+    pub fn file(
+        file: std::fs::File,
+        size: usize,
+        content_type: &str,
+        controller: &sce_runtime::Controller,
+    ) -> Self {
+        let Ok(permit) = controller.retain(size) else {
+            return capacity_error(
+                "Service temporarily unavailable: retained byte or execution capacity is full.\n服务暂时不可用：保留字节或执行容量已满。\n",
+            );
+        };
+        let mut reply = Self::new(200, "").header("content-type", content_type);
+        reply.file = Some(StaticBody(Arc::new(StaticReader {
+            file: tokio::fs::File::from_std(file),
+            buffer: Vec::new(),
+            remaining: size as u64,
+            transfer: telemetry::FileTransfer::new(permit),
+        })));
+        reply
     }
     pub fn header(mut self, name: &'static str, val: &str) -> Self {
         self.set(name, val);
@@ -63,7 +150,7 @@ impl Reply {
         peer: IpAddr,
         health: bool,
         event: RequestEvent,
-    ) -> Response<Full<Bytes>> {
+    ) -> Response<ResponseBody> {
         if self.code >= 400 && !self.headers.contains_key(header::CACHE_CONTROL) {
             self.set("cache-control", "private, no-store");
         }
@@ -79,6 +166,28 @@ impl Reply {
         } else {
             Level::Info
         };
+        let size = self
+            .file
+            .as_ref()
+            .map_or(self.body.len() as u64, |f| f.0.remaining);
+        if event.path == "/sub" && logging::enabled(Level::Debug) {
+            logging::response(
+                Level::Debug,
+                format!(
+                    "request_id={id} SUBSCRIPTION_RESULT status={} rule_conversions={}",
+                    self.code, self.rules,
+                ),
+            );
+        }
+        if event.path == "/sub" && logging::enabled(Level::Verbose) {
+            logging::response(
+                Level::Verbose,
+                format!(
+                    "request_id={id} SUBSCRIPTION_ADMISSION admitted={} coalescing_owner={} capacity_error={}",
+                    self.outcome.admitted, self.outcome.owner, self.outcome.capacity,
+                ),
+            );
+        }
         if logging::enabled(level) {
             logging::response(
                 level,
@@ -88,7 +197,7 @@ impl Reply {
                     event.path,
                     self.code,
                     event.start.elapsed().as_millis(),
-                    if head { 0 } else { self.body.len() }
+                    if head { 0 } else { size }
                 ),
             );
         }
@@ -105,9 +214,14 @@ impl Reply {
         if !health {
             self.set("x-client-ip", &peer.to_string());
         }
-        self.headers
-            .insert(header::CONTENT_LENGTH, self.body.len().into());
-        let mut res = Response::new(Full::new(if head { Bytes::new() } else { self.body }));
+        // A static HEAD response supplies its length from file metadata.
+        if !head || !self.headers.contains_key(header::CONTENT_LENGTH) {
+            self.headers.insert(header::CONTENT_LENGTH, size.into());
+        }
+        let mut res = Response::new(match self.file {
+            Some(file) if !head => Either::Right(file),
+            _ => Either::Left(Full::new(if head { Bytes::new() } else { self.body })),
+        });
         *res.status_mut() =
             StatusCode::from_u16(self.code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
         *res.headers_mut() = self.headers;
@@ -197,8 +311,13 @@ impl App {
                         && !sce_runtime::cancelled()
                     {
                         rules::on_reload(&current, &next);
-                        logging::configure(&next.log_level);
+                        logging::on_reload(&current, &next);
                         *current = Arc::new(next);
+                    } else if Arc::ptr_eq(&current, &s) && !sce_runtime::cancelled() {
+                        logging::response(
+                            Level::Error,
+                            "PREFERENCE_RELOAD_FAILED action=keep-previous".into(),
+                        );
                     }
                     s = current.clone();
                 }
@@ -220,7 +339,7 @@ impl App {
             ),
             "/getruleset" => rules::get(&s, &query, deadline),
             "/healthz" => Reply::new(200, "ok").header("content-type", "text/plain; charset=utf-8"),
-            _ => pages::get(&s, &path, &query, &headers, head),
+            _ => pages::get(&s, &path, &query, &headers, head, &self.controller),
         }
     }
 }
@@ -232,8 +351,12 @@ fn time_limit() -> Reply {
     )
 }
 fn busy() -> Reply {
-    let mut reply =
-        Reply::text(503, "Service temporarily unavailable.\n").header("retry-after", "1");
+    capacity_error("Service temporarily unavailable.\n")
+}
+fn capacity_error(message: &'static str) -> Reply {
+    let mut reply = Reply::new(503, message)
+        .header("content-type", "text/plain; charset=utf-8")
+        .header("retry-after", "1");
     reply.outcome.capacity = true;
     reply
 }
@@ -258,7 +381,8 @@ async fn request(
     peer: IpAddr,
     req: Request<Incoming>,
     mut trace: telemetry::Request,
-) -> Result<Response<Full<Bytes>>, Infallible> {
+    overloaded: bool,
+) -> Result<Response<ResponseBody>, Infallible> {
     let (parts, body) = req.into_parts();
     let head = parts.method == Method::HEAD;
     let raw = parts.uri.path_and_query().map_or("/", |v| v.as_str());
@@ -285,6 +409,20 @@ async fn request(
         },
     };
     let deadline = event.start + limit;
+    if overloaded && !(health && body.size_hint().exact() == Some(0)) {
+        trace.admit(event.start);
+        let reply = capacity_error(
+            "Service temporarily unavailable: connection capacity is outside the hard resource envelope.\n服务暂时不可用：连接容量超出硬资源包络。\n",
+        );
+        trace.send(reply.code, reply.outcome, None);
+        let mut response = reply.finish(head, peer, health, event);
+        response
+            .headers_mut()
+            .remove(header::ACCESS_CONTROL_ALLOW_ORIGIN);
+        response.headers_mut().remove("x-client-ip");
+        response.headers_mut().remove(header::SERVER);
+        return Ok(response);
+    }
     let admission = &mut trace;
     let started = event.start;
     let job = async move {
@@ -383,7 +521,8 @@ async fn request(
         reply
     };
     let reply = timeout(limit, job).await.unwrap_or_else(|_| time_limit());
-    trace.send(reply.code, reply.outcome);
+    let file = reply.file.as_ref().map(|body| body.0.transfer.clone());
+    trace.send(reply.code, reply.outcome, file);
     Ok(reply.finish(head, peer, health, event))
 }
 
@@ -496,6 +635,11 @@ pub async fn serve(
         None
     };
     let mut tasks = JoinSet::new();
+    let static_files =
+        !settings.serve_file_root.is_empty() || (cfw && settings.reload_conf_on_request);
+    // Allow one extra socket to answer health checks or send a terminal 503.
+    // At that point leave later arrivals in the kernel's listen backlog.
+    let capacity = app.controller.accepted_connections().unwrap_or(usize::MAX);
     let (drain, stop) = watch::channel(false);
     let signal = shutdown();
     tokio::pin!(signal);
@@ -503,7 +647,7 @@ pub async fn serve(
         tokio::select! {
             result=&mut signal=>{result?;break}
             Some(_)=tasks.join_next()=>{}
-            incoming=listener.accept()=>{
+            incoming=listener.accept(), if tasks.len() <= capacity => {
                 let (stream,addr)=match incoming {
                     Ok(pair)=>pair,
                     Err(error)=>{
@@ -514,7 +658,8 @@ pub async fn serve(
                         continue;
                     }
                 };
-                let Ok(slot)=app.controller.connection() else{continue};
+                let slot=app.controller.connection().ok();
+                let overloaded=slot.is_none();
                 let app=app.clone();
                 let mut stop=stop.clone();
                 tasks.spawn(async move{
@@ -522,12 +667,13 @@ pub async fn serve(
                     // Hyper's header timer does not bound response writes.
                     // Reset only on a new request, never on a partial write.
                     let (started,mut expires)=watch::channel(tokio::time::Instant::now()+limit);
-                    let (stream, trace) = telemetry::Socket::new(stream);
+                    let (stream, trace) = telemetry::Socket::new(stream, static_files);
                     let service=service_fn(move |req|{
                         started.send_replace(tokio::time::Instant::now()+limit+Duration::from_millis(250));
-                        request(app.clone(),addr.ip(),req,trace())
+                        request(app.clone(),addr.ip(),req,trace(),overloaded)
                     });
                     let conn=http1::Builder::new().title_case_headers(true).timer(TokioTimer::new()).header_read_timeout(limit)
+                        .keep_alive(!overloaded)
                         .max_buf_size(MAX_REQUEST_HEAD)
                         .serve_connection(TokioIo::new(stream),service);
                     tokio::pin!(conn);

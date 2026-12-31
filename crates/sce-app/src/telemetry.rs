@@ -152,8 +152,27 @@ impl Lifecycle {
     }
 }
 
-// Hyper HTTP/1 flushes each response before advancing to the next request.
-// A dropped service future or an unflushed write is not a successful response.
+// Hyper may flush the headers and several chunks before it polls the last
+// frame. Keep the file permit on the socket through that final flush, even
+// when dashboard counters are disabled.
+pub struct FileTransfer {
+    last_frame: AtomicBool,
+    _permit: sce_runtime::Permit,
+}
+
+impl FileTransfer {
+    pub fn new(permit: sce_runtime::Permit) -> Arc<Self> {
+        Arc::new(Self {
+            last_frame: AtomicBool::new(false),
+            _permit: permit,
+        })
+    }
+
+    pub fn last_frame(&self) {
+        self.last_frame.store(true, Ordering::Release);
+    }
+}
+
 pub struct Request {
     pending: Option<Arc<Mutex<Option<Report>>>>,
     admission: Option<Duration>,
@@ -164,11 +183,15 @@ struct Report {
     admission: Option<Duration>,
     code: u16,
     outcome: Outcome,
+    file: Option<Arc<FileTransfer>>,
     sent: bool,
 }
 
 impl Drop for Report {
     fn drop(&mut self) {
+        if !ENABLED.load(Ordering::Relaxed) {
+            return;
+        }
         SEND.record(self.sending.elapsed());
         if let Some(elapsed) = self.admission {
             ADMISSION.record(elapsed);
@@ -203,18 +226,21 @@ impl Drop for Report {
 
 impl Request {
     pub fn admit(&mut self, start: Instant) {
-        if self.pending.is_some() {
+        if ENABLED.load(Ordering::Relaxed) {
             self.admission = Some(start.elapsed());
         }
     }
 
-    pub fn send(mut self, code: u16, outcome: Outcome) {
-        if let Some(pending) = self.pending.take() {
+    pub fn send(mut self, code: u16, outcome: Outcome, file: Option<Arc<FileTransfer>>) {
+        if let Some(pending) = self.pending.take()
+            && (file.is_some() || ENABLED.load(Ordering::Relaxed))
+        {
             *lock(&pending) = Some(Report {
                 sending: Instant::now(),
                 admission: self.admission,
                 code,
                 outcome,
+                file,
                 sent: false,
             });
         }
@@ -223,7 +249,7 @@ impl Request {
 
 impl Drop for Request {
     fn drop(&mut self) {
-        if self.pending.is_some() {
+        if self.pending.is_some() && ENABLED.load(Ordering::Relaxed) {
             if let Some(elapsed) = self.admission {
                 ADMISSION.record(elapsed);
             }
@@ -238,8 +264,8 @@ pub struct Socket {
 }
 
 impl Socket {
-    pub fn new(stream: TcpStream) -> (Self, impl Fn() -> Request) {
-        let pending = ENABLED.load(Ordering::Relaxed).then(Arc::default);
+    pub fn new(stream: TcpStream, static_files: bool) -> (Self, impl Fn() -> Request) {
+        let pending = (static_files || ENABLED.load(Ordering::Relaxed)).then(Arc::default);
         let socket = Self {
             stream,
             pending: pending.clone(),
@@ -286,7 +312,13 @@ impl AsyncWrite for Socket {
         let flushed = Pin::new(&mut self.stream).poll_flush(cx);
         if flushed.is_ready()
             && let Some(pending) = &self.pending
-            && let Some(mut report) = lock(pending).take()
+            && let Some(mut report) = lock(pending).take_if(|report| {
+                matches!(flushed, Poll::Ready(Err(_)))
+                    || report
+                        .file
+                        .as_ref()
+                        .is_none_or(|file| file.last_frame.load(Ordering::Acquire))
+            })
         {
             report.sent = matches!(flushed, Poll::Ready(Ok(())));
         }
