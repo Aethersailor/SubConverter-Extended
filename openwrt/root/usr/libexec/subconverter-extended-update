@@ -2258,6 +2258,12 @@ initialize() {
 }
 
 command_name="${1:-status}"
+# The IPK removal hook and manual APK downgrades have no update transaction.
+# Use the running installation's embedded hashes without initializing APK.
+if [ "$command_name" = preserve-resources ]; then
+  preserve_installed_resources
+  exit $?
+fi
 if ! /usr/libexec/subconverter-extended-runtime-dir; then
   printf '%s\n' '{"ok":false,"state":"error","error":"Cannot use the private runtime directory."}'
   exit 1
@@ -2367,7 +2373,7 @@ case "$command_name" in
     exit $?
     ;;
   *)
-    printf 'Usage: %s {status|check|apply|rollback|recover|daemon}\n' "$0" >&2
+    printf 'Usage: %s {status|check|apply|rollback|recover|daemon|preserve-resources}\n' "$0" >&2
     exit 2
     ;;
 esac

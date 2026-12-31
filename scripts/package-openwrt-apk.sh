@@ -154,7 +154,8 @@ files are never overwritten. Compatibility links resolve the built-in relative
 resource paths and keep older generated configurations working after an
 in-place package upgrade.
 
-When upgrading from v1.16.1 or v1.16.2, edits to shipped files reached through the
+When upgrading from v1.8 through v1.16.5 or a package with a resource
+manifest, edits to shipped files reached through the
 default /etc/subconverter/base or snippets link are kept in a private copy
 under /etc/subconverter. The link then points to that copy across upgrades
 and rollbacks. Unmodified directories keep tracking the packaged defaults.
@@ -162,6 +163,9 @@ This covers regular files in the two linked directories. Custom directories
 and custom top-level links are left alone. Nested symlinks are copied as
 links without reading their targets. Check relative links outside the copied
 tree after upgrading. Special files stay at their original location.
+For a manual APK downgrade to a package that predates this protection,
+run /usr/libexec/subconverter-extended-update preserve-resources first.
+Stop if it reports an error. The built-in rollback handles this automatically.
 Back up edits made directly under /opt before upgrading. Ensure /etc has
 space for the whole edited directory. APK can replace files even if a hook
 fails. On failure, check /opt/subconverter-extended/.recovery-* for saved
@@ -208,7 +212,9 @@ marker = "exit 1 # @INSTALLED_RESOURCES@"
 script = updater.read_text()
 if not lines or script.count(marker) != 1 or template.count("@FACTORY_HASHES@") != 1:
     raise SystemExit("Cannot embed the OpenWrt resource inventory")
-updater.write_text(script.replace(marker, template.replace("@FACTORY_HASHES@", "\n".join(lines))))
+inventory = "\n".join(lines)
+(base.parent / "BASE-RESOURCES.sha256").write_text(inventory + "\n")
+updater.write_text(script.replace(marker, template.replace("@FACTORY_HASHES@", inventory)))
 PY
 }
 
@@ -333,7 +339,7 @@ package_arch() (
   # service state for post-upgrade. Each hook retains its own set -e and
   # early exits; invoking either as an if/|| condition would disable that.
   {
-    printf '%s\n' '#!/bin/sh' 'set +e' '('
+    printf '%s\n' '#!/bin/sh' 'set +e' '(' 'set -- --apk'
     cat "${PKG_DIR}/ipk/preserve-resources.sh"
     printf '\n%s\n' ')' 'migration_result=$?' '('
     cat "${APK_SCRIPTS_DIR}/pre-upgrade"
