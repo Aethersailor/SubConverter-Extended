@@ -1,8 +1,9 @@
 //! Atomic writes for generator artifacts and existing Gist preferences.
 #[cfg(unix)]
+use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::{
-    fs,
     io::{self, Write},
     path::{Path, PathBuf},
 };
