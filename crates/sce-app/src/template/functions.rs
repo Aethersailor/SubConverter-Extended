@@ -222,6 +222,35 @@ fn float(value: &Value) -> Result<f64, Error> {
     Ok(if s.starts_with('-') { -result } else { result })
 }
 
+// Ranges and JSON arrays represent the same Inja type. Keep JSON booleans
+// distinct from numbers even inside nested arrays or objects.
+fn equal(a: &Value, b: &Value) -> Result<bool, Error> {
+    use ValueKind::{Iterable, Map, Seq};
+    match (a.kind(), b.kind()) {
+        (Seq | Iterable, Seq | Iterable) => {
+            let mut right = b.try_iter()?;
+            for item in a.try_iter()? {
+                let Some(other) = right.next() else {
+                    return Ok(false);
+                };
+                if !equal(&item, &other)? {
+                    return Ok(false);
+                }
+            }
+            Ok(right.next().is_none())
+        }
+        (Map, Map) if a.len() == b.len() => {
+            for key in a.try_iter()? {
+                if !equal(&a.get_item(&key)?, &b.get_item(&key)?)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+        (left, right) => Ok(left == right && a == b),
+    }
+}
+
 // MiniJinja allows string/list repetition and treats true as 1. Inja
 // arithmetic uses JSON number types, with string concatenation only for +.
 fn binary(op: &str, a: Value, b: Value) -> Result<Value, Error> {
@@ -229,7 +258,7 @@ fn binary(op: &str, a: Value, b: Value) -> Result<Value, Error> {
         return Err(invalid());
     }
     if matches!(op, "==" | "!=") {
-        let equal = a.kind() == b.kind() && a == b;
+        let equal = equal(&a, &b)?;
         return Ok(Value::from(equal == (op == "==")));
     }
     if matches!(op, "<" | ">" | "<=" | ">=") {
@@ -330,10 +359,12 @@ fn builtins(env: &mut Environment<'_>, deadline: Instant) {
         if item.is_undefined() {
             return Err(invalid());
         }
-        Ok::<_, Error>(
-            values(&container)?
-                .any(|candidate| candidate.kind() == item.kind() && candidate == item),
-        )
+        for candidate in values(&container)? {
+            if equal(&item, &candidate)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     });
     env.add_function("at", |v: Value, key: Value| {
         let item = match v.kind() {

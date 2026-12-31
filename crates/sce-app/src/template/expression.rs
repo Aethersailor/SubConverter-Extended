@@ -145,14 +145,16 @@ impl<'a> Parser<'a> {
                 {
                     return self.loop_field(fields);
                 }
-                if matches!(*root, "request" | "local" | "global") && path.len() > root.len() {
+                if matches!(*root, "request" | "local" | "global") && path.len() > root.len()
+                    || path
+                        .split('.')
+                        .next()
+                        .is_some_and(|s| s.contains(['-', '/']))
+                {
                     return Ok(format!("__input(\"{path}\")"));
                 }
                 if let Some((root, fields)) = path.split_once('.') {
                     return Ok(format!("__lookup({root},\"{fields}\")"));
-                }
-                if path.contains(['-', '/']) {
-                    return Ok(format!("__input(\"{path}\")"));
                 }
                 Ok(path.to_owned())
             }
