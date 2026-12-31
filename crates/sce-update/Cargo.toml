@@ -34,4 +34,4 @@ tar = { version = "0.4", default-features = false }
 [target.'cfg(windows)'.dependencies]
 sce-platform = { path = "../sce-platform" }
 windows-sys = { version = "0.61", features = ["Win32_System_Threading", "Win32_System_JobObjects", "Win32_System_Diagnostics_ToolHelp", "Win32_Security"] }
-zip = { version = "8", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+zip = { version = "9.10.1", default-features = false, features = ["deflate-flate2-zlib-rs"] }

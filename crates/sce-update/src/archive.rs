@@ -138,7 +138,7 @@ pub fn unpack(archive: &mut File, root: &Path) -> Result<()> {
                 !entry.is_symlink() && matches!(mode & 0o170000, 0 | 0o040000 | 0o100000),
                 "unsupported Windows archive entry"
             );
-            let name = entry.name().to_owned();
+            let name = entry.name()?.into_owned();
             target.entry(&name, entry.is_dir(), mode, entry.size(), entry)?;
         }
     }
