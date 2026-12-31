@@ -155,7 +155,7 @@ impl Settings {
         context: FetchContext,
     ) -> Result<ExternalConfig> {
         let path = self.resolve_local(path, context)?;
-        self.parse_external(&read_file(&path, self.max_allowed_download_size)?, context)
+        self.parse_external(&read_file(&path)?, context)
     }
 
     pub fn parse_external(&self, content: &str, context: FetchContext) -> Result<ExternalConfig> {
@@ -171,7 +171,7 @@ impl Settings {
         mut remote: impl FnMut(&str, FetchContext) -> Result<String>,
     ) -> Result<ExternalConfig> {
         let limit = self.max_allowed_download_size;
-        check_size(content.len(), limit)?;
+        // Enforce transfer size at fetch time, before template rendering.
         let mut doc = Document::parse_external(content)?;
         let mut options = structured::GroupOptions::new();
         let mut imports = std::collections::HashMap::<String, String>::new();
@@ -186,16 +186,13 @@ impl Settings {
                     if let Some(text) = imports.get(path) {
                         return Ok(text.clone());
                     }
-                    if self.max_allowed_rulesets != 0 && imports.len() >= self.max_allowed_rulesets
-                    {
-                        return Err(ConfigError::LimitExceeded("external imports"));
-                    }
+                    // The ruleset quota counts expanded ruleset entries below.
+                    // Rename, emoji and group imports do not consume it.
                     let text = if is_remote(path) {
-                        remote(path, context)
+                        remote(path, context)?
                     } else {
-                        read_file(&self.resolve_local(path, context)?, limit)
-                    }?;
-                    check_size(text.len(), limit)?;
+                        read_file(&self.resolve_local(path, context)?)?
+                    };
                     imports.insert(path.to_owned(), text.clone());
                     Ok(text)
                 })?;
@@ -262,7 +259,7 @@ impl Settings {
                     // The administrator may explicitly reference resources
                     // outside the application root in local preferences.
                     let local = policy.local_path(Path::new(path))?;
-                    read_file(&policy.factory_copy(&local).unwrap_or(local), limit)
+                    read_file(&policy.factory_copy(&local).unwrap_or(local))
                 }
             };
             // INI and YAML only replace the original list on complete success.
@@ -313,6 +310,27 @@ impl Settings {
         self.emoji = load("emojis", "rule")?;
         self.stream_rules = load("userinfo", "stream_rule")?;
         self.time_rules = load("userinfo", "time_rule")?;
+        // Old INI/YAML examples counted the colon as the year. Only replace
+        // that exact broken rule in memory. For the old TOML ASCII-only
+        // example, let any explicit full-width rule take precedence.
+        let mut full_width = false;
+        for rule in &mut self.time_rules {
+            match structured::split_replacement(rule, '|') {
+                Some((r"^到期时间(:|：)(\d+)-(\d+)-(\d+)$", "$1:$2:$3:0:0:0")) => {
+                    *rule = r"^到期时间[:：](\d+)-(\d+)-(\d+)$|$1:$2:$3:0:0:0".into();
+                }
+                Some((r"^到期时间:(\d+)-(\d+)-(\d+)$", "$1:$2:$3:0:0:0"))
+                    if doc.format == Format::Toml =>
+                {
+                    full_width = true;
+                }
+                _ => {}
+            }
+        }
+        if full_width {
+            self.time_rules
+                .push(r"^到期时间：(\d+)-(\d+)-(\d+)$|$1:$2:$3:0:0:0".into());
+        }
         self.tasks = load("tasks", "task")?;
         self.document.group_options.extend(options);
         Ok(())
@@ -351,19 +369,11 @@ fn is_import(item: &str, format: Format) -> bool {
     }
 }
 
-fn read_file(path: &Path, limit: usize) -> Result<String> {
+fn read_file(path: &Path) -> Result<String> {
     if !fs::metadata(path)?.is_file() {
         return Err(ConfigError::Invalid("local file"));
     }
-    let mut buffer = String::new();
-    let bytes = if limit == 0 {
-        u64::MAX
-    } else {
-        (limit as u64).saturating_add(1)
-    };
-    File::open(path)?.take(bytes).read_to_string(&mut buffer)?;
-    check_size(buffer.len(), limit)?;
-    Ok(buffer)
+    Ok(fs::read_to_string(path)?)
 }
 
 fn expand(
@@ -393,7 +403,9 @@ fn expand(
         if content.is_empty() {
             return Err(ConfigError::ImportFailed);
         }
-        check_size(content.len(), limit)?;
+        if is_remote(path) {
+            check_size(content.len(), limit)?;
+        }
         if doc.format == Format::Toml {
             lines.extend(structured::toml_import(&content, key, options)?);
         } else {

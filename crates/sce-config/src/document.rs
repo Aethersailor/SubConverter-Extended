@@ -1,6 +1,5 @@
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::str::FromStr;
 
 use crate::structured;
 use crate::{ConfigError, Result};
@@ -200,13 +199,51 @@ impl Document {
         }
     }
 
-    pub(crate) fn number<T: FromStr>(&self, section: &str, key: &str, default: T) -> Result<T> {
-        match self.get(section, key).map(str::parse) {
-            Some(Ok(n)) => Ok(n),
-            Some(Err(_)) if self.format != Format::Ini => {
-                Err(ConfigError::Invalid("numeric setting"))
+    pub(crate) fn number<T: TryFrom<i128>>(
+        &self,
+        section: &str,
+        key: &str,
+        default: T,
+    ) -> Result<T> {
+        let Some(text) = self.get(section, key) else {
+            return Ok(default);
+        };
+        // yaml-cpp uses C integer notation only for numeric bindings. Keep
+        // the original text for names, IDs, regular expressions and globals.
+        let number = if self.format == Format::Yaml {
+            let digits = text.strip_prefix(['-', '+']).unwrap_or(text);
+            let (digits, radix) = match digits
+                .strip_prefix("0x")
+                .or_else(|| digits.strip_prefix("0X"))
+            {
+                Some(hex) => (hex, 16),
+                None if digits.starts_with('0') => (digits, 8),
+                None => (digits, 10),
+            };
+            i128::from_str_radix(digits, radix)
+                .ok()
+                .filter(|n| *n >= 0 && !digits.starts_with(['+', '-']))
+                .map(|n| if text.starts_with('-') { -n } else { n })
+        } else {
+            text.parse::<i128>().ok()
+        };
+        // v1 used a signed download limit and converted TOML rule counts
+        // to size_t. Their negative values imposed no effective upper bound.
+        let unlimited = section == "advanced"
+            && (key == "max_allowed_download_size"
+                || (self.format == Format::Toml
+                    && matches!(key, "max_allowed_rules" | "max_allowed_rulesets")));
+        let value = number.map(|n| {
+            if unlimited && (i64::MIN as i128..0).contains(&n) {
+                0
+            } else {
+                n
             }
-            _ => Ok(default),
+        });
+        match value.and_then(|n| T::try_from(n).ok()) {
+            Some(n) => Ok(n),
+            None if self.format == Format::Ini => Ok(default),
+            None => Err(ConfigError::Invalid("numeric setting")),
         }
     }
 

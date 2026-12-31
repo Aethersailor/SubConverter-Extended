@@ -105,6 +105,26 @@ pub(crate) fn normalize(root: Table, format: Format, external: bool) -> Result<D
         }
     }
     let mut doc = Document::new(format);
+    // Shipped TOML examples use [[template_args]] at the document root,
+    // whereas v1 read [[custom.template_args]]. Preserve the v1 precedence
+    // when both spellings occur, regardless of table traversal order.
+    if external {
+        let custom = root["custom"].as_table().ok_or(BAD_TYPE)?;
+        let (first, second) = if format == Format::Toml {
+            (root.get("template_args"), custom.get("template_args"))
+        } else {
+            (custom.get("template_args"), root.get("template_args"))
+        };
+        for values in [first, second]
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_array)
+        {
+            if format != Format::Toml || values.iter().all(Value::is_table) {
+                pairs(&mut doc, values, "template", "key", "value")?;
+            }
+        }
+    }
     for (name, value) in &root {
         if let Some(table) = value.as_table() {
             if external && name != "custom" {
@@ -129,9 +149,6 @@ pub(crate) fn normalize(root: Table, format: Format, external: bool) -> Result<D
         } else if let Some(items) = value.as_array() {
             match (format, external, name.as_str()) {
                 (_, false, "aliases") => pairs(&mut doc, items, "aliases", "uri", "target")?,
-                (Format::Yaml, true, "template_args") => {
-                    pairs(&mut doc, items, "template", "key", "value")?
-                }
                 (_, false, "tasks") => records(&mut doc, items, "tasks", "task")?,
                 (Format::Toml, _, "custom_groups" | "rulesets")
                 | (Format::Toml, true, "emoji" | "rename_node") => {
@@ -159,6 +176,20 @@ fn read_section(doc: &mut Document, section: &str, table: &Table, prefix: &str) 
     for (key, value) in table {
         let name = format!("{prefix}{key}");
         match (section, name.as_str(), value) {
+            // Disabled cache settings are not bound in v1. This allows
+            // deployments to keep dormant, even untyped, TTL overrides.
+            (
+                "advanced",
+                "cache_subscription"
+                | "cache_config"
+                | "cache_ruleset"
+                | "serve_cache_on_fetch_fail",
+                _,
+            ) if doc.format == Format::Toml
+                && table.get("enable_cache").and_then(Value::as_bool) == Some(false) => {}
+            ("common", "filter_script", _)
+                if doc.format == Format::Toml
+                    && table.get("enable_filter").and_then(Value::as_bool) != Some(true) => {}
             ("statistics", "geo", Value::Table(geo)) => {
                 for (key, value) in geo {
                     let key = if key == "provider" {
@@ -175,9 +206,7 @@ fn read_section(doc: &mut Document, section: &str, table: &Table, prefix: &str) 
             ("template", "globals", Value::Array(items)) => {
                 pairs(doc, items, "template.globals", "key", "value")?
             }
-            ("custom", "template_args", Value::Array(items)) if doc.format == Format::Toml => {
-                pairs(doc, items, "template", "key", "value")?
-            }
+            ("custom", "template_args", _) => {}
             ("custom", "proxy_groups" | "custom_proxy_group", Value::Array(items))
             | ("proxy_groups", "custom_proxy_group", Value::Array(items)) => {
                 if key != "custom_proxy_group" || !table.contains_key("proxy_groups") {
@@ -224,11 +253,6 @@ fn read_section(doc: &mut Document, section: &str, table: &Table, prefix: &str) 
 }
 
 fn field(doc: &mut Document, section: &str, key: &str, value: &Value) -> Result<()> {
-    if crate::document::is_boolean_switch(section, key)
-        && !(value.is_bool() || doc.format == Format::Yaml && value.is_str())
-    {
-        return Err(BAD_TYPE);
-    }
     let list = matches!(
         (section, key),
         ("common", "default_url" | "insert_url")
@@ -242,6 +266,16 @@ fn field(doc: &mut Document, section: &str, key: &str, value: &Value) -> Result<
             )
     );
     if list {
+        // The statistics reader used find_or<string_array>. A wrong type
+        // resets the entire list, never partially trusting a proxy range.
+        if section == "statistics"
+            && doc.format == Format::Toml
+            && !value
+                .as_array()
+                .is_some_and(|a| a.iter().all(Value::is_str))
+        {
+            return Ok(());
+        }
         if let Some(items) = value.as_array() {
             for item in items {
                 doc.push(section, key, item.as_str().ok_or(BAD_TYPE)?.to_owned());
@@ -251,88 +285,126 @@ fn field(doc: &mut Document, section: &str, key: &str, value: &Value) -> Result<
         }
         return Ok(());
     }
-    if doc.format == Format::Toml {
-        let valid = match key {
-            "port"
-            | "interval"
-            | "max_concurrent_threads"
+    // Match by section as well as key. V1 permits deployment-specific
+    // tables (including arrays) unrelated to SCE, e.g. [other].port.
+    let kind = match (section, key) {
+        ("server", "port")
+        | ("proxy_provider", "interval")
+        | ("managed_config", "config_update_interval")
+        | (
+            "advanced",
+            "max_concurrent_threads"
             | "max_pending_connections"
             | "max_allowed_rules"
             | "max_allowed_rulesets"
             | "max_allowed_download_size"
             | "request_deadline_ms"
-            | "config_update_interval"
             | "response_cache_ttl"
             | "cache_config"
             | "cache_subscription"
-            | "cache_ruleset"
-            | "flush_interval"
+            | "cache_ruleset",
+        )
+        | (
+            "statistics",
+            "flush_interval"
             | "dashboard_auth_window_seconds"
             | "dashboard_auth_lock_seconds"
-            | "dashboard_auth_max_failures" => value.is_integer(),
-            "listen"
-            | "profile"
-            | "base_path"
-            | "health_check_url"
-            | "log_level"
-            | "resource_control"
-            | "managed_config_prefix"
-            | "serve_file_root"
+            | "dashboard_auth_max_failures",
+        ) => value.is_integer(),
+        ("server", "listen" | "serve_file_root")
+        | ("security", "profile")
+        | (
+            "common",
+            "base_path"
             | "proxy_bypass"
             | "proxy_config"
             | "proxy_ruleset"
             | "proxy_subscription"
             | "default_external_config"
-            | "data_dir"
+            | "filter_script",
+        )
+        | ("proxy_provider", "health_check_url")
+        | ("advanced", "log_level" | "resource_control" | "force_max_curve_fingerprint")
+        | ("managed_config", "managed_config_prefix" | "quanx_device_id")
+        | ("node_pref", "sort_script" | "clash_proxies_style" | "clash_proxy_groups_style")
+        | ("template", "template_path")
+        | ("surge_external_proxy", "surge_ssr_path")
+        | (
+            "statistics",
+            "data_dir"
+            | "geo_provider"
             | "dashboard_auth_username"
-            | "dashboard_auth_password" => value.is_str(),
-            "proxy_direct"
-            | "enabled"
-            | "allow_public_upload"
-            | "allow_insecure_tls"
-            | "enable_insert"
-            | "add_emoji"
-            | "remove_old_emoji"
-            | "prepend_insert_url"
-            | "enable_rule_generator"
-            | "overwrite_original_rules"
-            | "update_ruleset_on_request"
+            | "dashboard_auth_password"
+            | "dashboard_auth_client_ip_header",
+        ) => value.is_str(),
+        (
+            "common" | "custom",
+            "clash_rule_base"
+            | "surge_rule_base"
+            | "surfboard_rule_base"
+            | "mellow_rule_base"
+            | "quan_rule_base"
+            | "quanx_rule_base"
+            | "loon_rule_base"
+            | "sssub_rule_base"
+            | "singbox_rule_base"
+            | "stash_rule_base",
+        ) => value.is_str(),
+        ("proxy_provider", "proxy_direct")
+        | ("security", "allow_public_upload")
+        | (
+            "advanced",
+            "allow_insecure_tls"
             | "enable_cache"
             | "skip_failed_links"
-            | "reload_conf_on_request"
-            | "dashboard_auth_enabled"
             | "enable_request_coalescing"
             | "coalesce_retry_on_5xx"
             | "serve_cache_on_fetch_fail"
-            | "fallback_to_default_external_config"
-            | "write_managed_config"
-            | "config_update_strict"
             | "print_debug_info"
-            | "wireguard_endpoint"
-            | "snell_outbound" => value.is_bool(),
-            _ if key.ends_with("_flag") => value.is_bool(),
-            _ if key.ends_with("_rule_base") => value.is_str(),
-            _ => true,
-        };
-        if !valid {
-            return Err(BAD_TYPE);
-        }
-    }
-    match value {
-        Value::Table(_) | Value::Array(_)
-            if matches!(
-                section,
-                "proxy_provider" | "security" | "advanced" | "server" | "custom"
-            ) =>
-        {
-            Err(BAD_TYPE)
-        }
-        Value::Table(_) | Value::Array(_) => Ok(()),
+            | "script_clean_context"
+            | "async_fetch_ruleset",
+        )
+        | (
+            "common",
+            "enable_insert"
+            | "prepend_insert_url"
+            | "reload_conf_on_request"
+            | "fallback_to_default_external_config",
+        )
+        | (
+            "node_pref",
+            "udp_flag" | "tcp_fast_open_flag" | "skip_cert_verify_flag" | "tls13_flag",
+        )
+        | ("custom_openclash_rules", "fallback_enabled")
+        | ("rulesets", "enabled" | "overwrite_original_rules" | "update_ruleset_on_request")
+        | (
+            "custom",
+            "add_emoji" | "remove_old_emoji" | "enable_rule_generator" | "overwrite_original_rules",
+        )
+        | ("statistics", "enabled" | "dashboard_auth_enabled")
+        | ("managed_config", "write_managed_config" | "config_update_strict") => value.is_bool(),
+        _ if crate::document::is_boolean_switch(section, key) => value.is_bool(),
         _ => {
-            doc.push(section, key, scalar(value)?);
-            Ok(())
+            if !matches!(value, Value::Array(_) | Value::Table(_)) {
+                doc.push(section, key, scalar(value)?);
+            }
+            return Ok(());
         }
+    };
+    if doc.format == Format::Toml && !kind {
+        // These optional settings had a fallback (or were ignored) in v1.
+        if matches!(
+            (section, key),
+            ("advanced", "log_level" | "print_debug_info")
+                | ("template", "template_path")
+                | ("node_pref", "clash_proxy_groups_style")
+        ) {
+            return Ok(());
+        }
+        return Err(BAD_TYPE);
     }
+    doc.push(section, key, scalar(value)?);
+    Ok(())
 }
 
 fn scalar(value: &Value) -> Result<String> {
@@ -364,7 +436,12 @@ fn pairs(
         let key = entry.get(key).and_then(Value::as_str).ok_or(BAD_TYPE)?;
         let value = entry.get(value).ok_or(BAD_TYPE)?;
         let text = if doc.format == Format::Toml && section == "template" {
-            value.to_string()
+            // The TOML writer may select literal or multiline quoting,
+            // which is not interchangeable with JSON/YAML string syntax.
+            match value.as_str() {
+                Some(s) => serde_json::to_string(s).map_err(|_| BAD_TYPE)?,
+                None => value.to_string(),
+            }
         } else {
             scalar(value)?
         };
@@ -577,6 +654,18 @@ fn record(table: &Table, key: &str, format: Format) -> Result<Option<String>> {
             if toml
                 && (!table.get("group").is_some_and(Value::is_str)
                     || !table.get("ruleset").is_some_and(Value::is_str))
+            {
+                return Err(BAD_TYPE);
+            }
+            if toml
+                && !matches!(
+                    string("type"),
+                    "" | "surge-ruleset"
+                        | "quantumultx"
+                        | "clash-domain"
+                        | "clash-ipcidr"
+                        | "clash-classic"
+                )
             {
                 return Err(BAD_TYPE);
             }

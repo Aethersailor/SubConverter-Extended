@@ -25,7 +25,29 @@ fn rewrite(
     let last = body.last().ok_or_else(invalid)?.1;
     let block = matches!(tokens[0].0, BlockStart);
     let tag = if !block {
-        expression(body, text, *loops)?
+        let expr = expression(body, text, *loops)?;
+        // A TOML local is already a literal. If the template provides
+        // the surrounding quotes, avoid emitting ""value"" in YAML/JSON.
+        if text[..tokens[0].1.start_offset as usize].ends_with('"')
+            && text[last.end_offset as usize..]
+                .trim_ascii_start()
+                .starts_with("}}\"")
+            && matches!(
+                body,
+                [(Ident("local"), _), (Dot, _), ..]
+                    | [
+                        (Ident("default"), _),
+                        (ParenOpen, _),
+                        (Ident("local"), _),
+                        (Dot, _),
+                        ..
+                    ]
+            )
+        {
+            format!("__quoted_local({expr})")
+        } else {
+            expr
+        }
     } else {
         match body {
             [(Ident("include" | "extends"), _), (Str(name), _)] => {
@@ -249,15 +271,11 @@ pub(super) fn compile(
         if !path.starts_with(&scope) {
             return Err(invalid());
         }
-        let limit = match s.max_allowed_download_size {
-            0 => remaining,
-            max => max.min(remaining),
-        };
         let mut source = String::new();
         File::open(path)
-            .and_then(|f| f.take(limit as u64 + 1).read_to_string(&mut source))
+            .and_then(|f| f.take(remaining as u64 + 1).read_to_string(&mut source))
             .map_err(|_| invalid())?;
-        if source.len() > limit {
+        if source.len() > remaining {
             return Err(invalid());
         }
         let (compiled, children) = prepare(&source, &syntax)?;

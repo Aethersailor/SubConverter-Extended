@@ -150,6 +150,17 @@ fn run(
     });
     let variables = variables::Variables::new(s, q, target, ext, base).map_err(|_| FAILED)?;
     variables.register(&mut env, deadline);
+    let toml = ext.is_some_and(|ext| ext.document.format == sce_config::Format::Toml);
+    env.add_function("__quoted_local", move |v: Value| {
+        if toml
+            && let Some(s) = v
+                .as_str()
+                .and_then(|s| s.strip_prefix('"')?.strip_suffix('"'))
+        {
+            return Value::from(s.to_owned());
+        }
+        v
+    });
     functions::register(&mut env, s, ctx, deadline, base);
     let root = syntax::compile(&mut env, text, s, ctx, deadline).map_err(|_| FAILED)?;
     let mut output = Output {

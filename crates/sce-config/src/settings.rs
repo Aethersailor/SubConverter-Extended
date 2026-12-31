@@ -278,7 +278,7 @@ impl Settings {
         } else {
             "dashboard_auth_client_ip_trusted_proxy_cidrs"
         };
-        let cidrs = environment("SUBCONVERTER_DASHBOARD_TRUSTED_PROXY_CIDRS")
+        let mut cidrs = environment("SUBCONVERTER_DASHBOARD_TRUSTED_PROXY_CIDRS")
             .map(|s| split_list(&s))
             .unwrap_or_else(|| {
                 if doc.format == Format::Ini {
@@ -287,7 +287,7 @@ impl Settings {
                     trim_list(doc.values("statistics", cidr_key))
                 }
             });
-        validate_dashboard(&header, &cidrs)?;
+        validate_dashboard(&header, &mut cidrs)?;
         if (header == "none") != cidrs.is_empty() {
             warnings.push("incomplete dashboard client IP policy, use socket peer");
         }

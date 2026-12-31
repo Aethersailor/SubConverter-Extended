@@ -19,19 +19,20 @@ pub(crate) fn log_level(value: &str) -> Option<String> {
     .then_some(normalized)
 }
 
-fn valid_cidr(value: &str) -> bool {
-    let Some((addr, prefix)) = value.split_once('/') else {
-        return false;
-    };
-    let Ok(addr) = addr.parse::<IpAddr>() else {
-        return false;
+fn cidr(value: &str, canonical: bool) -> Option<(IpAddr, u8)> {
+    let (addr, prefix) = value.split_once('/')?;
+    let addr = if canonical {
+        addr.trim().parse::<IpAddr>().ok()?.to_canonical()
+    } else {
+        addr.parse().ok()?
     };
     let max = if addr.is_ipv4() { 32 } else { 128 };
-    prefix.bytes().all(|b| b.is_ascii_digit())
-        && prefix.parse::<u8>().is_ok_and(|p| (1..=max).contains(&p))
+    let bits = prefix.parse::<u8>().ok()?;
+    (prefix.bytes().all(|b| b.is_ascii_digit()) && (1..=max).contains(&bits))
+        .then_some((addr, bits))
 }
 
-pub(crate) fn validate_dashboard(header: &str, cidrs: &[String]) -> Result<()> {
+pub(crate) fn validate_dashboard(header: &str, cidrs: &mut [String]) -> Result<()> {
     if !matches!(
         header,
         "none"
@@ -43,8 +44,15 @@ pub(crate) fn validate_dashboard(header: &str, cidrs: &[String]) -> Result<()> {
     ) {
         return Err(ConfigError::Invalid("dashboard client IP header"));
     }
-    if !cidrs.iter().all(|s| valid_cidr(s)) {
-        return Err(ConfigError::Invalid("dashboard trusted proxy CIDR"));
+    if cidrs.len() > 64 {
+        return Err(ConfigError::LimitExceeded("dashboard trusted proxy CIDRs"));
+    }
+    // The dashboard compares peers as canonical addresses. v1 applies the
+    // prefix to that same family, including for IPv4-mapped IPv6 addresses.
+    for item in cidrs {
+        let (addr, prefix) =
+            cidr(item, true).ok_or(ConfigError::Invalid("dashboard trusted proxy CIDR"))?;
+        *item = format!("{addr}/{prefix}");
     }
     Ok(())
 }
@@ -73,7 +81,7 @@ pub fn validate_proxy_bypass(value: &str) -> Result<()> {
         }
         count += 1;
         let valid = match token.split_once(':') {
-            Some(("CIDR", value)) => valid_cidr(value.trim()),
+            Some(("CIDR", value)) => cidr(value.trim(), false).is_some(),
             Some(("DOMAIN", value)) => valid_domain(value.trim()),
             _ => false,
         };
