@@ -44,23 +44,86 @@ pub(super) fn parse(input: &str, surge_vless: bool) -> Option<Vec<Value>> {
         || text.contains("Proxy:")
         || text.contains("\"proxies\":")
         || text.contains("\"Proxy\":"))
-        && let Ok(mut yaml) = serde_yaml_ng::from_str::<serde_yaml_ng::Value>(text)
-        && yaml.apply_merge().is_ok()
-        && let Some(proxies) = yaml.get("proxies").or_else(|| yaml.get("Proxy"))
+        && let Some(nodes) = clash_yaml(text, surge_vless)
     {
-        let nodes = proxies
-            .as_sequence()
-            .into_iter()
-            .flatten()
-            .filter_map(|v| serde_json::to_value(v).ok())
-            .filter_map(|v| clash::proxy(&v, surge_vless))
-            .collect();
         return Some(nodes);
     }
     if text.contains(',') && text.contains('=') {
         return ini::parse(text);
     }
     None
+}
+
+fn clash_yaml(text: &str, surge_vless: bool) -> Option<Vec<Value>> {
+    // Parse the full document first so anchors outside the proxy list work.
+    // v1 also accepted a top-level proxy block surrounded by other documents
+    // or plain text. Once selected, a bad block must not expose unrelated URIs.
+    let (mut yaml, document) = match serde_yaml_ng::from_str::<serde_yaml_ng::Value>(text) {
+        Ok(yaml) => (yaml, text),
+        Err(_) => {
+            let section = proxy_section(text)?;
+            let Ok(yaml) = serde_yaml_ng::from_str(section) else {
+                return Some(Vec::new());
+            };
+            (yaml, section)
+        }
+    };
+    if yaml.apply_merge().is_err() {
+        // apply_merge may have changed only part of the document. Retry
+        // from the original mappings, keeping explicitly specified fields
+        // on a node with a bad merge, just as the legacy reader did.
+        yaml = serde_yaml_ng::from_str(document).ok()?;
+        for key in ["proxies", "Proxy"] {
+            if let Some(nodes) = yaml
+                .get_mut(key)
+                .and_then(serde_yaml_ng::Value::as_sequence_mut)
+            {
+                for node in nodes {
+                    let mut merged = node.clone();
+                    if merged.apply_merge().is_ok() {
+                        *node = merged;
+                    } else if let Some(fields) = node.as_mapping_mut() {
+                        fields.remove("<<");
+                    }
+                }
+            }
+        }
+    }
+    let proxies = yaml.get("proxies").or_else(|| yaml.get("Proxy"))?;
+    Some(
+        proxies
+            .as_sequence()
+            .into_iter()
+            .flatten()
+            .filter_map(serde_yaml_ng::Value::as_mapping)
+            .filter_map(|v| serde_json::to_value(v).ok())
+            .filter_map(|v| clash::proxy(&v, surge_vless))
+            .collect(),
+    )
+}
+
+fn proxy_section(text: &str) -> Option<&str> {
+    let mut start = None;
+    let mut end = 0;
+    for line in text.split_inclusive('\n') {
+        let row = line.trim_end_matches(['\r', '\n']);
+        if start.is_none() {
+            if let Some(("proxies" | "Proxy" | "\"proxies\"" | "\"Proxy\"", value)) =
+                row.split_once(':')
+                && (value.is_empty() || value.starts_with([' ', '\t']))
+            {
+                start = Some(end);
+            }
+        } else if !row.is_empty()
+            && !row.starts_with([' ', '#'])
+            && !matches!(row, "-" | "]")
+            && !row.starts_with("- ")
+        {
+            break;
+        }
+        end += line.len();
+    }
+    start.map(|start| &text[start..end])
 }
 
 fn entries(value: &Value) -> impl Iterator<Item = &Value> {
