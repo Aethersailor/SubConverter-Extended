@@ -120,28 +120,36 @@ fn loon_aliases<'a>(
     sources: impl Iterator<Item = &'a Source>,
     used: &mut HashSet<String>,
 ) -> Vec<(String, Option<String>)> {
-    // Explicit and template names take precedence in both naming schemes.
+    // Replay v1 numbering in source order, independently of the new
+    // explicit-name reservations. Never shadow a real name with an alias.
+    let mut previous = used.clone();
+    let mut next = 0;
     let names: Vec<_> = sources
         .map(|s| {
-            (!s.provider.trim().is_empty())
-                .then(|| alias(used, &s.provider_name().replace([',', '='], "_")))
+            if s.provider.trim().is_empty() {
+                next += 1;
+                let old = alias(&mut previous, &format!("SubConverter_Remote_{next}"));
+                (None, old)
+            } else {
+                let name = s.provider_name().replace([',', '='], "_");
+                (Some(alias(used, &name)), alias(&mut previous, &name))
+            }
         })
         .collect();
-    let mut next = 0;
+    next = 0;
     names
         .into_iter()
-        .map(|name| {
-            if let Some(name) = name {
-                return (name, None);
-            }
-            next += 1;
-            (
-                alias(used, &format!("SCE_Remote_{next}")),
-                Some(alias(used, &format!("SubConverter_Remote_{next}"))),
-            )
+        .map(|(name, old)| {
+            let name = name.unwrap_or_else(|| {
+                next += 1;
+                alias(used, &format!("SCE_Remote_{next}"))
+            });
+            let legacy = (!used.contains(&old)).then_some(old);
+            (name, legacy)
         })
         .collect()
 }
+
 fn escape_regex(value: &str) -> String {
     let mut result = String::new();
     for c in value.chars() {

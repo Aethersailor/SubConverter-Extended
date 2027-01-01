@@ -453,10 +453,13 @@ pub fn export(
             let base = root.entry("proxy-providers").or_insert(Value::Null);
             merge_providers(p, base, providers, stash)?;
         }
-        let base = root
+        let mut base = root
             .get_mut("proxy-groups")
             .map(Value::take)
             .unwrap_or_default();
+        if stash && !providers.is_empty() {
+            stash::resolve_legacy_uses(&mut base, &root["proxy-providers"], providers);
+        }
         let groups = groups::generate(p, nodes, providers, base, stash)?;
         if stash {
             let mut entries = Vec::new();
