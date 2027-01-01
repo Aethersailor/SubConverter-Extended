@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 mod document;
+mod factory;
 mod imports;
 mod settings;
 mod structured;
@@ -87,6 +88,7 @@ pub enum Source {
 
 #[derive(Clone)]
 pub struct Settings {
+    factory: std::sync::Arc<std::sync::OnceLock<Option<factory::Factory>>>,
     pub generation: u64,
     pub pref_path: PathBuf,
     pub root: PathBuf,

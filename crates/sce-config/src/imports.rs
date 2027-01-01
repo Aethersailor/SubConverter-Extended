@@ -1,5 +1,4 @@
-use std::fs::{self, File};
-use std::io::Read;
+use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::document::is_comment;
@@ -25,6 +24,24 @@ impl Settings {
     /// is not a capability to read a different directory.
     pub fn resolve_local(&self, path: impl AsRef<Path>, context: FetchContext) -> Result<PathBuf> {
         let target = self.local_path(path.as_ref())?;
+        self.resolve_checked(target, context)
+    }
+
+    /// Bound the canonical user path before substituting a newer factory copy.
+    pub fn resolve_include(
+        &self,
+        scope: &Path,
+        name: &str,
+        context: FetchContext,
+    ) -> Result<PathBuf> {
+        let target = self.local_path(&scope.join(name))?;
+        if !target.starts_with(scope) {
+            return Err(ConfigError::OutsideScope);
+        }
+        self.resolve_checked(target, context)
+    }
+
+    fn resolve_checked(&self, target: PathBuf, context: FetchContext) -> Result<PathBuf> {
         let in_scope = !self.is_public_fetch_restricted(context) && target.starts_with(&self.root);
         if !in_scope && !self.is_trusted_local_path(&target) {
             return Err(ConfigError::OutsideScope);
@@ -56,77 +73,10 @@ impl Settings {
     /// from the original installation. Changed, unrecognized and external
     /// user resources keep priority. Never create or replace a file here.
     fn factory_copy(&self, target: &Path) -> Option<PathBuf> {
-        use sha2::{Digest, Sha256};
-        if crate::environment("SCE_PORTABLE_RUNTIME").as_deref() != Some("1") {
-            return None;
-        }
-        // v1.16.2 specifies only the data working directory. With an explicit
-        // ELF loader current_exe() can identify the loader, under lib*/.
-        let root = std::env::current_dir().ok()?.canonicalize().ok()?;
-        let executable = std::env::current_exe().ok()?;
-        let program = executable
-            .ancestors()
-            .skip(1)
-            .take(4)
-            .find(|dir| dir.join("PORTABLE-LAYOUT").is_file())?
-            .canonicalize()
-            .ok()?;
-        if self.root != root.join("base") || root == program || program == root.join("SCE-RUNTIME")
-        {
-            return None;
-        }
-        let relative = target.strip_prefix(&self.root).ok()?;
-        if !(relative.starts_with("base") || relative.starts_with("snippets")) {
-            return None;
-        }
-        let key = relative.to_str()?.replace('\\', "/");
-        let manifest = |path: PathBuf| -> Option<serde_json::Value> {
-            let file = File::open(path).ok()?;
-            serde_json::from_reader(file.take(1 << 20)).ok()
-        };
-        let current = manifest(program.join("BASE-RESOURCES.json"))?;
-        let replacement = current.get(&key)?.as_str()?;
-        let previous = manifest(root.join("BASE-RESOURCES.json"));
-        let legacy = previous.is_none();
-        let previous = previous.or_else(|| {
-            let build = manifest(root.join("BUILD-INFO.json"))?;
-            if build["version"] != "v1.16.1"
-                || build["revision"] != "cc86ec5413c78220c5fc42ed395f056519cb66cf"
-            {
-                return None;
-            }
-            manifest(program.join("BASE-V1.16.1.json"))
-        })?;
-        if let Some(old) = previous.as_object()?.get(&key) {
-            let original = old.as_str()?;
-            let meta = target.symlink_metadata().ok()?;
-            if original == replacement || !meta.is_file() || meta.len() > 1 << 20 {
-                return None;
-            }
-            let mut data = Vec::new();
-            File::open(target)
-                .ok()?
-                .take((1 << 20) + 1)
-                .read_to_end(&mut data)
-                .ok()?;
-            if legacy {
-                data = String::from_utf8(data)
-                    .ok()?
-                    .replace("\r\n", "\n")
-                    .into_bytes();
-            }
-            if format!("{:x}", Sha256::digest(data)) != original {
-                return None;
-            }
-        } else if !target
-            .symlink_metadata()
-            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
-        {
-            return None;
-        }
-        let base = program.join("base");
-        let path = base.join(relative).canonicalize().ok()?;
-        (path.starts_with(base) && path.is_file()).then_some(path)
+        self.factory
+            .get_or_init(|| crate::factory::Factory::load(&self.root))
+            .as_ref()?
+            .resolve(&self.root, target)
     }
 
     pub fn is_trusted_local_path(&self, path: impl AsRef<Path>) -> bool {

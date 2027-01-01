@@ -266,11 +266,8 @@ pub(super) fn compile(
             return Err(invalid());
         }
         let path = s
-            .resolve_local(scope.join(&name), ctx)
+            .resolve_include(&scope, &name, ctx)
             .map_err(|_| invalid())?;
-        if !path.starts_with(&scope) {
-            return Err(invalid());
-        }
         let mut source = String::new();
         File::open(path)
             .and_then(|f| f.take(remaining as u64 + 1).read_to_string(&mut source))

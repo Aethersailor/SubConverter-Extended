@@ -357,6 +357,7 @@ impl Settings {
         // dedicated server does not inherit implicit size/count quotas.
         let dedicated = resource_control == "force_max";
         let mut next = Self {
+            factory: Default::default(),
             generation: previous.map_or(1, |p| p.generation + 1),
             pref_path,
             root,
