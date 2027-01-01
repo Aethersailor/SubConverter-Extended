@@ -146,13 +146,39 @@ pub fn run(args: &[OsString]) -> Result<()> {
         let _ = scratch.keep();
         return execute(child);
     }
-    let store = Store::open(Some(root))?;
+    let store = if root.join("PORTABLE-LAYOUT").is_file() {
+        Store::open(None)?
+    } else {
+        Store::open(Some(root))?
+    };
     store.complete_legacy()?;
     ensure!(
         !store.pending()?,
         "recover interrupted update before starting"
     );
-    let selected = store.selection()?.active;
+    let mut forwarded = vec![OsString::from("launch")];
+    forwarded.extend_from_slice(args);
+    store.forward(&forwarded)?;
+    let mut selection = store.selection()?;
+    let mut trial = false;
+    if selection.active.installed() && store.program(&selection.active).is_err() {
+        store.broken_runtime(&selection)?;
+        selection = store.selection()?;
+    } else if let Ok(pid) = env::var("SCE_RETRY_STARTUP") {
+        store.retry_failed(pid.parse()?)?;
+        selection = store.selection()?;
+    } else if selection.active.installed()
+        && !args.iter().any(|a| a == "-g" || a == "--gen")
+        && env::var("SCE_UPDATE_VALIDATION").as_deref() != Ok("1")
+        && env::var("SUBCONVERTER_UPDATE_VALIDATION").as_deref() != Ok("1")
+        && store.program(&selection.active)?.join(SERVICE).is_file()
+    {
+        trial = store.first_start(&selection)?;
+        if !trial {
+            selection = store.selection()?;
+        }
+    }
+    let selected = selection.active;
     let dir = store.program(&selected)?;
     let service = store.service(&selected, &dir)?;
     ensure!(
@@ -166,6 +192,12 @@ pub fn run(args: &[OsString]) -> Result<()> {
     #[cfg(unix)]
     let root = &store.root;
     child
+        .env_remove("SCE_RETRY_STARTUP")
+        .env_remove("SCE_STARTUP_PID");
+    if trial {
+        child.env("SCE_STARTUP_PID", std::process::id().to_string());
+    }
+    child
         .current_dir(root)
         .env("SCE_PORTABLE_ROOT", root)
         .env("SCE_PORTABLE_RUNTIME", "1");
@@ -178,6 +210,32 @@ pub fn run(args: &[OsString]) -> Result<()> {
     let state = probe::native_path(&state)?;
     child.env("SCE_RUNTIME_STATE_FILE", &state);
     if service != SERVICE {
+        let version = crate::state::version(crate::migrate::display_version(&selected.build)?)?;
+        let setting = |suffix: &str| {
+            ["SCE", "SUBCONVERTER"].iter().find_map(|prefix| {
+                env::var(format!("{prefix}_{suffix}"))
+                    .ok()
+                    .filter(|v| !v.is_empty())
+            })
+        };
+        if version < [1, 8, 0] {
+            if let Some(port) = setting("LISTEN_PORT") {
+                let port = port.trim().parse::<u16>()?;
+                ensure!(port > 0, "invalid legacy listener port");
+                child.env("PORT", port.to_string());
+            }
+            ensure!(
+                setting("LISTEN_ADDRESS").is_none_or(|s| s == "0.0.0.0"),
+                "this v1 service cannot enforce a listener address override; configure the address in its preferences and remove the override before starting"
+            );
+        }
+        if version < [1, 1, 4] {
+            ensure!(
+                setting("SECURITY_PROFILE").is_none_or(|s| s.eq_ignore_ascii_case("lan"))
+                    && setting("ALLOW_PUBLIC_UPLOAD").is_none(),
+                "this v1 service cannot enforce the requested security settings"
+            );
+        }
         // A rollback can select a v1 executable. Keep the user's v2 settings
         // (especially the listener and security profile) effective there too.
         for (key, value) in env::vars_os() {
@@ -187,6 +245,25 @@ pub fn run(args: &[OsString]) -> Result<()> {
             if let Some(suffix) = key.strip_prefix("SCE_")
                 && !value.is_empty()
             {
+                if suffix == "SECURITY_PROFILE"
+                    && !matches!(
+                        value
+                            .to_str()
+                            .map(str::trim)
+                            .map(str::to_ascii_lowercase)
+                            .as_deref(),
+                        Some("strict" | "public" | "lan")
+                    )
+                {
+                    ensure!(
+                        env::var("SUBCONVERTER_SECURITY_PROFILE").is_ok_and(|v| matches!(
+                            v.trim().to_ascii_lowercase().as_str(),
+                            "strict" | "public" | "lan"
+                        )),
+                        "invalid SCE_SECURITY_PROFILE for rollback"
+                    );
+                    continue;
+                }
                 child.env(format!("SUBCONVERTER_{suffix}"), value);
             }
         }
@@ -204,5 +281,72 @@ pub fn run(args: &[OsString]) -> Result<()> {
         child.arg("-f").arg(path);
     }
     child.args(args);
+    #[cfg(windows)]
+    if service != SERVICE && state.is_absolute() && !state.as_os_str().is_ascii() {
+        return legacy_state(child, state);
+    }
     execute(child)
+}
+
+// The historical C++ process reads GetEnvironmentVariableA, so an absolute
+// Unicode state path can fail even with a valid Unicode installation path.
+// Relay the actual record, including its PID and bound port, without inventing
+// state or changing the service working directory.
+#[cfg(windows)]
+fn legacy_state(mut command: Command, destination: &Path) -> Result<()> {
+    use std::time::{Duration, Instant};
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("sce-state-");
+    let scratch = if env::temp_dir().as_os_str().is_ascii() {
+        builder.tempdir()?
+    } else {
+        // The C++ service changes to the preference's directory before
+        // publishing state. Use a private relative path there when its
+        // account also has a Unicode temporary directory.
+        let mut args = command.get_args();
+        let mut pref = None;
+        while let Some(arg) = args.next() {
+            if arg == "-f" || arg == "--file" {
+                pref = args.next();
+            }
+        }
+        let cwd = command.get_current_dir().context("missing program root")?;
+        let path = cwd
+            .join(pref.context("missing preference path")?)
+            .canonicalize()?;
+        builder.tempdir_in(path.parent().context("missing preference directory")?)?
+    };
+    let path = scratch.path().join("runtime.json");
+    let state_arg = if path.as_os_str().is_ascii() {
+        path.clone()
+    } else {
+        PathBuf::from(scratch.path().file_name().unwrap()).join("runtime.json")
+    };
+    let mut published = false;
+    let mut child = command
+        .env("SUBCONVERTER_RUNTIME_STATE_FILE", state_arg)
+        .spawn()?;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while Instant::now() < deadline && child.try_wait()?.is_none() {
+        if let Ok(record) = crate::state::read::<serde_json::Value>(&path)
+            && record["pid"] == child.id()
+        {
+            if let Err(error) = crate::state::write(destination, &record) {
+                eprintln!("Could not publish legacy runtime state: {error}");
+            } else {
+                published = true;
+            }
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let status = child.wait()?;
+    if published
+        && let Ok(record) = crate::state::read::<serde_json::Value>(destination)
+        && record["pid"] == child.id()
+    {
+        let _ = fs::remove_file(destination);
+    }
+    drop(scratch);
+    std::process::exit(status.code().unwrap_or(1))
 }

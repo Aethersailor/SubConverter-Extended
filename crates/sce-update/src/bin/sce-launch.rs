@@ -54,14 +54,15 @@ fn main() -> std::io::Result<()> {
         || (name.eq_ignore_ascii_case("subconverter.exe") && root.join("PORTABLE-LAYOUT").is_file())
     {
         // v1.16.2 invokes the selected runtime directly, including for probes.
-        let mut command = process::Command::new(if legacy_update {
-            updater
+        let mut command = if legacy_update {
+            process::Command::new(updater)
+        } else if env::var("SUBCONVERTER_UPDATE_VALIDATION").as_deref() == Ok("1") {
+            let mut service = process::Command::new(root.join("sce.exe"));
+            runtime(&mut service);
+            service
         } else {
-            root.join("sce.exe")
-        });
-        if !legacy_update {
-            runtime(&mut command);
-        }
+            from_legacy_host(&updater)?
+        };
         let status = command.args(env::args_os().skip(1)).status()?;
         process::exit(status.code().unwrap_or(1));
     }
@@ -95,6 +96,16 @@ fn main() -> std::io::Result<()> {
     process::exit(status.code().unwrap_or(1));
 }
 
+// The v1.16.2 host sets the data directory before it runs the selected
+// service. During normal startup use the selected updater's recovery logic.
+fn from_legacy_host(updater: &std::path::Path) -> std::io::Result<std::process::Command> {
+    let mut command = std::process::Command::new(updater);
+    command
+        .arg("launch")
+        .env("SCE_PORTABLE_ROOT", std::env::current_dir()?);
+    Ok(command)
+}
+
 #[cfg(unix)]
 #[path = "../linux.rs"]
 mod linux;
@@ -113,6 +124,12 @@ fn main() -> anyhow::Result<()> {
         dir.is_absolute() && dir.join("PORTABLE-LAYOUT").is_file(),
         "invalid runtime directory"
     );
+    if env::var("SUBCONVERTER_UPDATE_VALIDATION").as_deref() != Ok("1") {
+        return Err(from_legacy_host(&dir.join("sce-update"))?
+            .args(args)
+            .exec()
+            .into());
+    }
     Err(runtime(&mut linux::program(dir, "sce", None)?)
         .args(args)
         .exec()

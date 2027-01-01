@@ -1,7 +1,9 @@
 mod archive;
+mod dispatch;
 mod launch;
 #[cfg(unix)]
 mod linux;
+mod migrate;
 mod probe;
 mod programs;
 mod release;
@@ -34,14 +36,15 @@ impl Store {
         if cached
             && let Ok(saved) = read::<Status>(&self.dir.join("status.json"))
             && saved.schema == 1
-            && saved.current_version == selection.active.build.version
+            && saved.current_version == migrate::display_version(&selection.active.build)?
         {
             status = saved;
         }
         status.architecture = ARCH.into();
-        status.current_version = selection.active.build.version;
+        status.current_version = migrate::display_version(&selection.active.build)?.into();
         status.rollback_version = previous
-            .map(|p| p.build.version.clone())
+            .map(|p| migrate::display_version(&p.build).map(str::to_owned))
+            .transpose()?
             .unwrap_or_default();
         status.rollback_available = previous.is_some();
         Ok(status)
@@ -121,6 +124,14 @@ impl Store {
         state.latest_version = latest.clone();
         state.metadata_source = release.metadata_source.clone();
         state.download_source = release.download_source.clone();
+        if auto && self.blocked(&release.build)? {
+            state.state = "held".into();
+            state.message =
+                "Automatic installation paused for this build. Use apply to retry explicitly."
+                    .into();
+            self.emit(&state, true)?;
+            return Ok(0);
+        }
         let comparison = if dev {
             None
         } else {
@@ -211,7 +222,7 @@ impl Store {
         let _lock = self.lock()?;
         let mut config = self.config()?;
         if matches!(command, "recover" | "rollback" | "apply" | "auto") {
-            if cfg!(windows)
+            if (cfg!(windows) || self.legacy_running()?)
                 && (self.pending()?
                     || matches!(command, "rollback" | "apply")
                     || (command == "auto"
@@ -221,7 +232,7 @@ impl Store {
             {
                 ensure!(
                     !self.running()?,
-                    "stop the Windows portable runtime before updating"
+                    "stop the portable runtime before updating"
                 );
             }
             if self.recover()? {
@@ -237,7 +248,9 @@ impl Store {
             "recover" => return Ok(0),
             "check" | "apply" | "auto" => return self.check(&config, command, explicit_root),
             "rollback" => {
-                let current = self.selection()?.active.build.version;
+                let active = self.selection()?.active.build;
+                let current = migrate::display_version(&active)?.to_owned();
+                self.hold(&active)?;
                 self.rollback()?;
                 return Ok(self.changed(
                     "rolled_back",
@@ -270,6 +283,23 @@ fn main() -> ExitCode {
         .first()
         .map(|a| a.to_str().unwrap_or(""))
         .unwrap_or("status");
+    if command == "--version" && args.len() == 1 {
+        println!(
+            "sce-update {} {}",
+            option_env!("SCE_VERSION").unwrap_or("dev"),
+            option_env!("SCE_BUILD_ID").unwrap_or("")
+        );
+        return ExitCode::SUCCESS;
+    }
+    if command == "migrate" && args.len() == 3 && args[1] == "--from" && !args[2].is_empty() {
+        return match migrate::run(Path::new(&args[2])) {
+            Ok(code) => ExitCode::from(code),
+            Err(err) => {
+                eprintln!("Portable migration failed: {err:#}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     if command == "launch" {
         return match launch::run(&args[1..]) {
             Ok(()) => ExitCode::SUCCESS,
@@ -296,12 +326,20 @@ fn main() -> ExitCode {
         }
         _ => {
             eprintln!(
-                "Usage: sce-update {{status|check|apply|rollback|recover}} [--root <portable-directory>]\n       sce-update {{auto|enable-auto|disable-auto|program-path|set-proxy <auto|gh-proxy|yylx|direct>}}"
+                "Usage: sce-update migrate --from <portable-directory>
+       sce-update {{status|check|apply|rollback|recover}} [--root <portable-directory>]\n       sce-update {{auto|enable-auto|disable-auto|program-path|set-proxy <auto|gh-proxy|yylx|direct>}}"
             );
             return ExitCode::from(2);
         }
     };
     let result = Store::open(root).and_then(|store| {
+        if root.is_none()
+            && !exists(&store.dir.join("handoff.json"))?
+            && !exists(&store.dir.join("pending.json"))?
+            && !exists(&store.dir.join("adoption.json"))?
+        {
+            store.forward(&args)?;
+        }
         store.run(command, mode, root.is_some()).inspect_err(|err| {
             if command != "program-path" && state::directory(&store.dir).is_ok() {
                 store.log(&format!("{command} failed: {err:#}"));

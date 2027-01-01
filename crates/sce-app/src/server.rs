@@ -727,6 +727,7 @@ pub async fn serve(
             Duration::ZERO
         },
     });
+    crate::portable::confirm_startup()?;
     if app.statistics.is_some() {
         telemetry::enable();
     }

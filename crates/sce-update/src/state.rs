@@ -314,8 +314,21 @@ pub struct Store {
 impl Store {
     pub fn open(root: Option<&Path>) -> Result<Self> {
         let exe = env::current_exe()?;
+        // A selected worker lives under <installation>.update/versions.
+        // Its physical slot wins over variables inherited from other roots.
+        let slot_root = || {
+            let slot = exe.parent()?;
+            let versions = slot.parent()?;
+            let state = versions.parent()?;
+            if versions.file_name()? != "versions" || !slot.join("PORTABLE-LAYOUT").is_file() {
+                return None;
+            }
+            let name = state.file_name()?.to_str()?.strip_suffix(".update")?;
+            (!matches!(name, "" | "." | "..")).then(|| state.with_file_name(name))
+        };
         let root = root
             .map(Path::to_owned)
+            .or_else(slot_root)
             .or_else(|| {
                 env::var_os("SCE_PORTABLE_ROOT")
                     .filter(|s| !s.is_empty())
@@ -340,7 +353,11 @@ impl Store {
         if exists(&root)? {
             directory(&root)?;
             regular(&root.join(entry_name(&root)?), true)?;
-            Build::load(&root, true)?;
+            if exists(&root.join("BUILD-INFO.json"))? {
+                Build::load(&root, true)?;
+            } else if !exists(&dir.join("active.json"))? {
+                crate::migrate::origin_build(&root)?;
+            }
         } else {
             regular(&dir.join("handoff.json"), false)?;
             directory(&dir.join("first-update-copy"))?;
@@ -389,16 +406,41 @@ impl Store {
         })
     }
 
+    pub fn legacy_running(&self) -> Result<bool> {
+        if !exists(&self.root)? || exists(&self.dir.join("handoff.json"))? {
+            return Ok(false);
+        }
+        let active = self.selection()?.active;
+        if !active.build.version.starts_with("v1.") && active.build.version != "legacy" {
+            return Ok(false);
+        }
+        // Failed recovery still needs the external rollback command when
+        // the selected runtime has been damaged.
+        let Ok(dir) = self.program(&active) else {
+            return Ok(false);
+        };
+        let binary = dir.join(self.service(&active, &dir)?);
+        crate::migrate::running(&binary)
+    }
+
     pub fn running(&self) -> Result<bool> {
         #[derive(Deserialize)]
         struct Runtime {
             pid: u32,
         }
-        let path = self.dir.join("runtime.json");
-        if !exists(&path)? {
-            return Ok(false);
+        let guard = self.dir.join("service.lock");
+        if exists(&guard)? {
+            match File::open(&guard)?.try_lock() {
+                Ok(()) => (),
+                Err(std::fs::TryLockError::WouldBlock) => return Ok(true),
+                Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
+            }
         }
-        Ok(alive(read::<Runtime>(&path)?.pid))
+        let path = self.dir.join("runtime.json");
+        if exists(&path)? && alive(read::<Runtime>(&path)?.pid) {
+            return Ok(true);
+        }
+        self.legacy_running()
     }
 
     pub fn config(&self) -> Result<Config> {

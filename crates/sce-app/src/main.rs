@@ -112,7 +112,7 @@ fn main() -> std::process::ExitCode {
         Err(error) => {
             // Fatal startup failures are visible at every threshold.
             logging::write(Level::Fatal, &format!("Error: {error}"));
-            std::process::ExitCode::FAILURE
+            portable::retry_startup().unwrap_or(std::process::ExitCode::FAILURE)
         }
     }
 }
@@ -174,6 +174,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             _ => {}
         }
     }
+    let _run = if generate {
+        None
+    } else {
+        portable::service_lock()?
+    };
     let mut settings = Settings::discover_with(&root, pref.as_deref(), fetch::preference_import)?;
     logging::configure(&settings.log_level);
     if logging::enabled(Level::Debug) {

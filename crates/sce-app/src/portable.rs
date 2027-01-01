@@ -144,3 +144,106 @@ pub fn select() -> io::Result<()> {
         std::process::exit(status.code().unwrap_or(1));
     }
 }
+
+// v2 keeps its run lock independent of optional operator-selected telemetry.
+// Only launchers operating from the installation root can supply this context.
+fn state_dir() -> Option<PathBuf> {
+    let root = PathBuf::from(env::var_os("SCE_PORTABLE_ROOT")?);
+    if !root.is_absolute()
+        || root.canonicalize().ok()? != env::current_dir().ok()?.canonicalize().ok()?
+    {
+        return None;
+    }
+    let mut name = root.into_os_string();
+    name.push(".update");
+    let dir = PathBuf::from(name);
+    fs::symlink_metadata(&dir).ok()?.is_dir().then_some(dir)
+}
+
+pub fn service_lock() -> io::Result<Option<fs::File>> {
+    let Some(dir) = state_dir() else {
+        return Ok(None);
+    };
+    let path = dir.join("service.lock");
+    if path.try_exists()? && !path.symlink_metadata()?.is_file() {
+        return Err(io::Error::other("invalid portable service lock"));
+    }
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path)?;
+    file.try_lock_shared()?;
+    Ok(Some(file))
+}
+
+// A synthetic probe never receives this PID. Confirm only a real startup,
+// after preferences have loaded and the requested listener has been bound.
+pub fn confirm_startup() -> io::Result<()> {
+    let Some(pid) = env::var("SCE_STARTUP_PID")
+        .ok()
+        .and_then(|s| s.parse::<u32>().ok())
+    else {
+        return Ok(());
+    };
+    let dir = state_dir().ok_or_else(|| io::Error::other("missing portable state"))?;
+    let path = dir.join("startup.json");
+    if !path.symlink_metadata()?.is_file() {
+        return Err(io::Error::other("invalid startup receipt"));
+    }
+    let mut trial: serde_json::Value = serde_json::from_reader(fs::File::open(&path)?)?;
+    if pid == 0
+        || trial["pid"] != pid
+        || trial["build"]["version"] != crate::VERSION
+        || !trial["build"]["revision"]
+            .as_str()
+            .is_some_and(|s| s.starts_with(crate::BUILD_ID))
+    {
+        return Err(io::Error::other("unexpected portable startup identity"));
+    }
+    trial["pid"] = 0.into();
+    let mut file = tempfile::NamedTempFile::new_in(&dir)?;
+    serde_json::to_writer(file.as_file_mut(), &trial)?;
+    file.as_file().sync_all()?;
+    file.persist(&path)?;
+    Ok(())
+}
+
+// Preserve argv, stdio and the service PID on Unix. A successful startup
+// clears the PID, so a later runtime error cannot cause a second launch.
+pub fn retry_startup() -> Option<std::process::ExitCode> {
+    let pid = env::var("SCE_STARTUP_PID").ok()?.parse::<u32>().ok()?;
+    let path = state_dir()?.join("startup.json");
+    let trial: serde_json::Value = serde_json::from_reader(fs::File::open(path).ok()?).ok()?;
+    if pid == 0 || trial["pid"] != pid {
+        return None;
+    }
+    let exe = env::current_exe().ok()?;
+    let dir = exe
+        .ancestors()
+        .skip(1)
+        .take(4)
+        .find(|p| p.join("PORTABLE-LAYOUT").is_file())?;
+    let mut retry = Command::new(dir.join(format!("sce-update{}", env::consts::EXE_SUFFIX)));
+    retry
+        .arg("launch")
+        .args(env::args_os().skip(1))
+        .env("SCE_RETRY_STARTUP", pid.to_string())
+        .env_remove("SCE_STARTUP_PID");
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        let error = retry.exec();
+        eprintln!("Cannot recover portable startup: {error}");
+        None
+    }
+    #[cfg(windows)]
+    {
+        Some(if retry.status().ok()?.success() {
+            std::process::ExitCode::SUCCESS
+        } else {
+            std::process::ExitCode::FAILURE
+        })
+    }
+}

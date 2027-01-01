@@ -116,6 +116,28 @@ impl Probe {
         self.pid
     }
 
+    // The v1 compatibility launcher starts the service as a child. Require
+    // the actual reported PID to belong to this probe's private job.
+    pub(super) fn owns(&self, pid: u32) -> bool {
+        if self.pid == pid {
+            return true;
+        }
+        unsafe {
+            let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if process.is_null() {
+                return false;
+            }
+            let process = OwnedHandle::from_raw_handle(process);
+            let mut member = 0;
+            IsProcessInJob(
+                process.as_raw_handle(),
+                self._job.as_raw_handle(),
+                &mut member,
+            ) != 0
+                && member != 0
+        }
+    }
+
     pub(super) fn running(&self) -> Result<bool> {
         match unsafe { WaitForSingleObject(self.process.as_raw_handle(), 0) } {
             WAIT_TIMEOUT => Ok(true),

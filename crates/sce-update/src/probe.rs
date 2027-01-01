@@ -217,11 +217,22 @@ impl Store {
         // statistics enablement as a successful isolated probe.
         let old_schema = crate::state::version(&expected.version)
             .is_ok_and(|v| ([1, 8, 0]..[1, 14, 0]).contains(&v));
+        let owns_pid = identity["pid"] == probe.pid();
+        #[cfg(windows)]
+        let owns_pid = owns_pid
+            || (service == crate::state::LEGACY_SERVICE
+                && identity["pid"]
+                    .as_u64()
+                    .and_then(|n| u32::try_from(n).ok())
+                    .is_some_and(|pid| probe.owns(pid)));
         ensure!(
             identity["schema"] == 1
-                && identity["pid"] == probe.pid()
+                && owns_pid
                 && identity["listen_address"] == "127.0.0.1"
                 && identity["listen_port"] == port
+                && (service != crate::state::SERVICE
+                    || identity["version"] == expected.version
+                        && identity["build_id"] == expected.revision[..7])
                 && (identity["statistics_enabled"] == false
                     || (old_schema
                         && identity.get("statistics_enabled").is_none()

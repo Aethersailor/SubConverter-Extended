@@ -28,7 +28,7 @@ pub(crate) fn program(dir: &Path, service: &str, scratch: Option<&Path>) -> Resu
                 "invalid portable loader"
             );
             cmd = Command::new(loader);
-            if let Some(scratch) = scratch {
+            if let Some(scratch) = scratch.filter(|_| !dir.join("PORTABLE-LAYOUT").is_file()) {
                 cmd.arg("--argv0").arg(scratch.join(service));
             }
             cmd.arg("--library-path")

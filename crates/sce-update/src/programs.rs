@@ -13,6 +13,7 @@ use std::{
     io,
     path::{Path, PathBuf},
 };
+mod host;
 mod legacy;
 
 #[cfg(windows)]
@@ -20,7 +21,7 @@ const SCRIPTS: &[&str] = &["start.ps1", "start.bat", "update.ps1", "update.bat"]
 #[cfg(unix)]
 const SCRIPTS: &[&str] = &["start.sh", "update.sh"];
 
-const RUNTIME: &str = "SCE-RUNTIME";
+pub(crate) const RUNTIME: &str = "SCE-RUNTIME";
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -45,6 +46,23 @@ pub struct Selection {
     pub previous: Option<Program>,
 }
 
+impl Program {
+    fn validate(&self) -> Result<()> {
+        if self.kind == Kind::Origin && self.build.version == "legacy" {
+            ensure!(
+                crate::state::hex(&self.build.revision, 64) && self.build.build_date.is_empty(),
+                "invalid local origin"
+            );
+            return Ok(());
+        }
+        self.build.validate(self.kind != Kind::Version)
+    }
+
+    pub(crate) fn installed(&self) -> bool {
+        self.kind == Kind::Version
+    }
+}
+
 impl Selection {
     fn validate(&self) -> Result<()> {
         ensure!(
@@ -54,7 +72,7 @@ impl Selection {
         for p in std::iter::once(&self.active).chain(self.previous.iter()) {
             // The operator's original program may be a dev build. Versions
             // from the Release store must always carry a stable tag.
-            p.build.validate(p.kind != Kind::Version)?;
+            p.validate()?;
         }
         Ok(())
     }
@@ -82,10 +100,20 @@ fn validate_runtime(path: &Path, build: &Build) -> Result<()> {
         regular(&marker, false)? <= 16 && fs::read_to_string(marker)?.trim() == "1",
         "unsupported portable runtime layout"
     );
-    let names = if entry_name(path)? == SERVICE {
-        [SERVICE, UPDATER]
+    // The two v1 aliases in a v2 package are dispatchers, not a second
+    // runtime. Falling back to them on a missing service would recurse.
+    let modern = entry_name(path)? == SERVICE
+        || (!build.version.starts_with("v1.")
+            && (build.version != "dev" || exists(&path.join(UPDATER))?));
+    let names = if modern {
+        &[SERVICE, UPDATER, LEGACY_SERVICE, LEGACY_UPDATER][..]
+    } else if exists(&path.join("SCE-ORIGIN.json"))? {
+        &[UPDATER, LEGACY_SERVICE, LEGACY_UPDATER][..]
+    } else if exists(&path.join(UPDATER))? {
+        // A v1.16.2 rollback slot has a real v1 executable behind its alias.
+        &[ORIGIN, UPDATER, LEGACY_SERVICE, LEGACY_UPDATER][..]
     } else {
-        [LEGACY_SERVICE, LEGACY_UPDATER]
+        &[LEGACY_SERVICE, LEGACY_UPDATER][..]
     };
     for name in names {
         regular(&path.join(name), true)?;
@@ -98,6 +126,19 @@ fn validate_runtime(path: &Path, build: &Build) -> Result<()> {
     ] {
         regular(&path.join(name), false)?;
     }
+    Ok(())
+}
+
+fn check_legacy_updater(dir: &Path, build: &Build) -> Result<()> {
+    let output = std::process::Command::new(dir.join(LEGACY_UPDATER))
+        .arg("--version")
+        .current_dir(dir)
+        .output()?;
+    let expected = format!("sce-update {} {}", build.version, &build.revision[..7]);
+    ensure!(
+        output.status.success() && output.stdout.trim_ascii() == expected.as_bytes(),
+        "v1.16.2 updater entry does not reach the selected build"
+    );
     Ok(())
 }
 
@@ -158,7 +199,7 @@ fn valid_launchers(entries: &[Entry]) -> bool {
             && legacy_files().take(entries.len()).eq(names))
 }
 
-fn installer_files() -> impl Iterator<Item = &'static str> {
+pub(crate) fn installer_files() -> impl Iterator<Item = &'static str> {
     // The compatibility entries need their targets before they can run.
     [UPDATER, SERVICE].into_iter().chain(legacy_files())
 }
@@ -270,7 +311,7 @@ impl Store {
             selected.validate()?;
             return Ok(selected);
         }
-        let build = Build::load(&self.root, true)?;
+        let build = crate::migrate::origin_build(&self.root)?;
         // Flat dev archives also include SCE-RUNTIME for the v1.16.2
         // installer. Their own start script still launches the root program.
         let launcher = self.root.join(SCRIPTS[0]);
@@ -300,11 +341,11 @@ impl Store {
     }
 
     pub fn program(&self, p: &Program) -> Result<PathBuf> {
-        p.build.validate(p.kind != Kind::Version)?;
+        p.validate()?;
         let path = match p.kind {
             Kind::Origin => {
                 ensure!(
-                    Build::load(&self.root, true)? == p.build,
+                    crate::migrate::origin_build(&self.root)? == p.build,
                     "origin identity mismatch"
                 );
                 regular(&self.root.join(self.origin_service()?), true)?;
@@ -317,6 +358,16 @@ impl Store {
             }
         };
         validate_runtime(&path, &p.build)?;
+        if p.installed() && exists(&path.join("SCE-ORIGIN.json"))? {
+            ensure!(
+                p.build.version.starts_with("v1.")
+                    && read::<Build>(&path.join("SCE-ORIGIN.json"))? == p.build
+                    && Build::load(&self.root, false)? == p.build,
+                "unexpected origin identity"
+            );
+            regular(&self.root.join(ORIGIN), true)?;
+            return Ok(self.root.clone());
+        }
         Ok(path)
     }
 
@@ -324,6 +375,14 @@ impl Store {
         if p.kind == Kind::Origin {
             self.origin_service()
         } else {
+            if p.installed()
+                && p.build.version.starts_with("v1.")
+                && exists(&dir.join(ORIGIN))?
+                && !exists(&dir.join(SERVICE))?
+            {
+                regular(&dir.join(ORIGIN), true)?;
+                return Ok(ORIGIN);
+            }
             entry_name(dir)
         }
     }
@@ -349,6 +408,9 @@ impl Store {
                 "refusing to replace user file {name}"
             );
         }
+        let origin = crate::migrate::origin_build(&self.root)?;
+        let early = origin.version == "legacy"
+            || origin.version != "dev" && crate::state::version(&origin.version)? < [1, 8, 0];
         let backup = self.dir.join("original-launchers");
         let replacements = self.dir.join("new-launchers");
         private_dir(&backup)?;
@@ -358,10 +420,16 @@ impl Store {
             let path = self.root.join(name);
             let original = if exists(&path)? {
                 regular(&path, true)?;
-                if SCRIPTS.contains(&name) {
+                ensure!(
+                    !matches!(name, SERVICE | UPDATER),
+                    "new launcher path already occupied"
+                );
+                let sha = digest(&path)?;
+                if early {
+                    crate::migrate::check_legacy(name, &path, &sha, &origin)?;
+                } else if SCRIPTS.contains(&name) {
                     check_launcher(name, &path)?;
                 }
-                let sha = digest(&path)?;
                 let old = backup.join(name);
                 if exists(&old)? {
                     ensure!(digest(&old)? == sha, "previous launcher backup differs");
@@ -426,6 +494,12 @@ impl Store {
         );
         self.program(&tx.after.active)?;
         ensure!(!self.running()?, "stop the legacy runtime before adoption");
+        if !exists(&self.root.join(ORIGIN))? {
+            ensure!(
+                !crate::migrate::running(&self.root.join(LEGACY_SERVICE))?,
+                "stop the original service before adoption"
+            );
+        }
         self.install_launchers(tx)?;
         if selected != tx.after {
             self.select(&tx.after)?;
@@ -467,6 +541,22 @@ impl Store {
                         "original program missing"
                     );
                 }
+            }
+        }
+        // v1 flat packages have no root inventory. Match the actual original
+        // executable, not its version string. Never inventory a live user tree.
+        if let Some(sha) = tx
+            .bootstrap
+            .iter()
+            .find(|entry| entry.name == LEGACY_SERVICE)
+            .and_then(|entry| entry.original.as_deref())
+        {
+            let catalog: serde_json::Value =
+                serde_json::from_str(include_str!("../legacy-resources.json"))?;
+            if let Some(index) = catalog["programs"][sha].as_u64() {
+                let inventory = &catalog["sets"][index as usize];
+                ensure!(inventory.is_object(), "invalid factory inventory");
+                write(&self.dir.join("original-resources.json"), inventory)?;
             }
         }
         for entry in &tx.bootstrap {
@@ -545,11 +635,50 @@ impl Store {
             .clone()
             .context("no previously selected program")?;
         let program = self.program(&target)?;
-        self.validate(&program, self.service(&target, &program)?, &target.build)?;
+        let service = self.service(&target, &program)?;
+        if target.kind == Kind::Origin
+            && (target.build.version == "legacy"
+                || target.build.version != "dev"
+                    && crate::state::version(&target.build.version)? < [1, 8, 0])
+        {
+            // Early services predate the private HTTP validation protocol.
+            let path = program.join(service);
+            crate::migrate::check_legacy(LEGACY_SERVICE, &path, &digest(&path)?, &target.build)?;
+        } else {
+            self.validate(&program, service, &target.build)?;
+        }
+        let mut target = target;
+        if self.uses_v1_host()? {
+            if service == SERVICE {
+                self.validate(&program, LEGACY_SERVICE, &target.build)?;
+                check_legacy_updater(&program, &target.build)?;
+            } else if target.kind == Kind::Origin
+                || (program != self.root && !exists(&program.join(UPDATER))?)
+            {
+                target = self.legacy_slot(&selected.active, &target)?;
+            }
+        }
         self.select(&selected.next(target))
     }
 
+    pub(crate) fn uses_v1_host(&self) -> Result<bool> {
+        // A v1.16.2 launcher that originally adopted a flat root left its
+        // original BUILD-INFO intact. The active selector is authoritative.
+        Ok(!exists(&self.root.join(SERVICE))?
+            && (exists(&self.dir.join("active.json"))?
+                || (exists(&self.root.join("BUILD-INFO.json"))?
+                    && Build::load(&self.root, true)?.version == "v1.16.2")))
+    }
+
     pub fn install(&self, archive: &mut File, build: Build) -> Result<()> {
+        let temp = tempfile::Builder::new()
+            .prefix("staging-")
+            .tempdir_in(&self.dir)?;
+        archive::unpack(archive, temp.path())?;
+        self.install_package(temp, build)
+    }
+
+    pub(crate) fn install_package(&self, temp: tempfile::TempDir, build: Build) -> Result<()> {
         let selected = self.selection()?;
         if selected.adopting() {
             ensure!(
@@ -558,11 +687,7 @@ impl Store {
             );
         }
         self.program(&selected.active)?;
-        let temp = tempfile::Builder::new()
-            .prefix("staging-")
-            .tempdir_in(&self.dir)?;
         let root = temp.path();
-        archive::unpack(archive, root)?;
         check_package(root, &build)?;
         let source = root.join(RUNTIME);
         let expected = archive::tree(&source)?;
@@ -586,7 +711,12 @@ impl Store {
         };
         // Only adoption needs the outer launchers after the runtime is staged.
         let package = selected.adopting().then_some(temp);
-        self.validate(&self.program(&new)?, SERVICE, &new.build)?;
+        let dir = self.program(&new)?;
+        self.validate(&dir, SERVICE, &new.build)?;
+        if self.uses_v1_host()? {
+            self.validate(&dir, LEGACY_SERVICE, &new.build)?;
+            check_legacy_updater(&dir, &new.build)?;
+        }
         let Some(package) = package else {
             return self.select(&selected.next(new));
         };
