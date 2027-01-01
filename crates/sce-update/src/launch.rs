@@ -236,6 +236,21 @@ pub fn run(args: &[OsString]) -> Result<()> {
                 "this v1 service cannot enforce the requested security settings"
             );
         }
+        // v1 would replace a strict file setting with LAN for any invalid
+        // nonempty override. Pass only a recognized profile in either direction.
+        let valid_profile = |value: &std::ffi::OsStr| {
+            value.to_str().is_some_and(|s| {
+                matches!(
+                    s.trim().to_ascii_lowercase().as_str(),
+                    "strict" | "public" | "lan"
+                )
+            })
+        };
+        let legacy_profile =
+            env::var_os("SUBCONVERTER_SECURITY_PROFILE").is_some_and(|s| valid_profile(&s));
+        if !legacy_profile {
+            child.env_remove("SUBCONVERTER_SECURITY_PROFILE");
+        }
         // A rollback can select a v1 executable. Keep the user's v2 settings
         // (especially the listener and security profile) effective there too.
         for (key, value) in env::vars_os() {
@@ -245,23 +260,8 @@ pub fn run(args: &[OsString]) -> Result<()> {
             if let Some(suffix) = key.strip_prefix("SCE_")
                 && !value.is_empty()
             {
-                if suffix == "SECURITY_PROFILE"
-                    && !matches!(
-                        value
-                            .to_str()
-                            .map(str::trim)
-                            .map(str::to_ascii_lowercase)
-                            .as_deref(),
-                        Some("strict" | "public" | "lan")
-                    )
-                {
-                    ensure!(
-                        env::var("SUBCONVERTER_SECURITY_PROFILE").is_ok_and(|v| matches!(
-                            v.trim().to_ascii_lowercase().as_str(),
-                            "strict" | "public" | "lan"
-                        )),
-                        "invalid SCE_SECURITY_PROFILE for rollback"
-                    );
+                if suffix == "SECURITY_PROFILE" && !valid_profile(&value) {
+                    ensure!(legacy_profile, "invalid SCE_SECURITY_PROFILE for rollback");
                     continue;
                 }
                 child.env(format!("SUBCONVERTER_{suffix}"), value);
