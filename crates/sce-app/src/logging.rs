@@ -83,8 +83,7 @@ pub(crate) fn security_posture(settings: &sce_config::Settings) {
                 !fallback
             ),
         );
-        let from_environment =
-            std::env::var("SUBCONVERTER_ALLOW_PUBLIC_UPLOAD").is_ok_and(|v| !v.is_empty());
+        let from_environment = sce_config::environment("SCE_ALLOW_PUBLIC_UPLOAD").is_some();
         let source = setting_source(settings, "allow_public_upload", from_environment);
         let effective = if settings.is_public_upload_allowed() {
             "allowed"
@@ -224,8 +223,7 @@ fn emit(level: Level, text: &str) {
 fn limit_stderr_log(stderr: &io::StderrLock<'_>) {
     use rustix::fs::{FileType, SeekFrom, fstat, ftruncate, seek};
     static LIMIT: std::sync::LazyLock<i64> = std::sync::LazyLock::new(|| {
-        std::env::var("SUBCONVERTER_LOG_FILE_MAX_BYTES")
-            .ok()
+        sce_config::environment("SCE_LOG_FILE_MAX_BYTES")
             .and_then(|v| v.trim_start().parse().ok())
             .unwrap_or_default()
     });

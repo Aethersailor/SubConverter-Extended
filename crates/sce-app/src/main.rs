@@ -54,9 +54,7 @@ fn log(text: &str) {
 
 impl RuntimeState {
     fn publish(s: &Settings) -> Self {
-        let path = env::var_os("SUBCONVERTER_RUNTIME_STATE_FILE")
-            .filter(|v| !v.is_empty())
-            .map(|p| s.root.join(p));
+        let path = sce_config::environment_os("SCE_RUNTIME_STATE_FILE").map(|p| s.root.join(p));
         let record = json!({"schema":1,"pid":std::process::id(),"listen_address":s.listen_address,
             "listen_port":s.listen_port,"statistics_enabled":s.statistics_enabled,"version":VERSION,"build_id":BUILD_ID});
         if let Some(p) = &path {
@@ -130,18 +128,18 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let via_path = args
         .next()
         .is_some_and(|arg| Path::new(&arg).file_name() == Some(arg.as_os_str()));
-    let root = if via_path || env::var("SUBCONVERTER_PORTABLE_RUNTIME").as_deref() == Ok("1") {
-        env::current_dir()?
-    } else {
-        env::current_exe()?
-            .parent()
-            .ok_or("invalid program location")?
-            .to_owned()
-    };
+    let root =
+        if via_path || sce_config::environment("SCE_PORTABLE_RUNTIME").as_deref() == Some("1") {
+            env::current_dir()?
+        } else {
+            env::current_exe()?
+                .parent()
+                .ok_or("invalid program location")?
+                .to_owned()
+        };
     // PREF_PATH belongs to the launchers. The packaged binary selector can
     // pass it through to its child, whereas a bare invocation uses discovery.
-    let mut pref = env::var_os("SUBCONVERTER_PORTABLE_ROOT")
-        .filter(|root| !root.is_empty())
+    let mut pref = sce_config::environment_os("SCE_PORTABLE_ROOT")
         .and_then(|_| env::var_os("PREF_PATH"))
         .filter(|path| !path.is_empty())
         .map(PathBuf::from);

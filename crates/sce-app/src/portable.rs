@@ -63,7 +63,7 @@ fn program(root: &Path, dir: &Path) -> io::Result<Command> {
         .env("SUBCONVERTER_PORTABLE_RUNTIME", "1")
         .env("SUBCONVERTER_PROGRAM_DIR", dir)
         .current_dir(root);
-    if env::var_os("SUBCONVERTER_RUNTIME_STATE_FILE").is_none() {
+    if sce_config::environment_os("SCE_RUNTIME_STATE_FILE").is_none() {
         child.env(
             "SUBCONVERTER_RUNTIME_STATE_FILE",
             state.join("runtime.json"),
@@ -79,8 +79,8 @@ fn program(root: &Path, dir: &Path) -> io::Result<Command> {
 }
 
 pub fn select() -> io::Result<()> {
-    if env::var("SUBCONVERTER_UPDATE_VALIDATION").as_deref() == Ok("1")
-        && let Some(file) = env::var_os("SUBCONVERTER_RUNTIME_STATE_FILE")
+    if sce_config::environment("SCE_UPDATE_VALIDATION").as_deref() == Some("1")
+        && let Some(file) = sce_config::environment_os("SCE_RUNTIME_STATE_FILE")
         && let Some(state) = Path::new(&file).parent()
         && let Ok(candidate) = state.join("staging/SubConverter-Extended").canonicalize()
         && env::current_dir()?.canonicalize()? == candidate
@@ -98,8 +98,8 @@ pub fn select() -> io::Result<()> {
             "Update stopped to preserve your files. Stop the service and extract the new package separately. {hint} (replace the example path with the extracted package path)."
         )));
     }
-    if env::var("SUBCONVERTER_PORTABLE_RUNTIME").as_deref() == Ok("1")
-        || env::var("SUBCONVERTER_UPDATE_VALIDATION").as_deref() == Ok("1")
+    if sce_config::environment("SCE_PORTABLE_RUNTIME").as_deref() == Some("1")
+        || sce_config::environment("SCE_UPDATE_VALIDATION").as_deref() == Some("1")
     {
         return Ok(());
     }

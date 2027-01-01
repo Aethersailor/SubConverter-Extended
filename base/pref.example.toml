@@ -200,10 +200,10 @@ snell_outbound = false
 
 [security]
 # 安全档位：lan 保留局域网兼容行为并允许本地/私网/fake-ip 资源；public 限制公开请求控制的不受信任抓取；strict 另行强制禁止公开上传。
-# 环境变量 SUBCONVERTER_SECURITY_PROFILE=lan|public|strict 优先于文件；无效值为兼容旧部署仍回退到 lan，并输出 SECURITY_PROFILE_INVALID_FALLBACK 告警，不代表适合公网暴露。
-# SUBCONVERTER_SECURITY_PROFILE=lan|public|strict overrides the file; invalid values still fall back to lan for compatibility and emit SECURITY_PROFILE_INVALID_FALLBACK, which does not imply Internet-safe exposure.
+# 环境变量 SCE_SECURITY_PROFILE=lan|public|strict 优先于文件；无效值为兼容旧部署仍回退到 lan，并输出 SECURITY_PROFILE_INVALID_FALLBACK 告警，不代表适合公网暴露。
+# SCE_SECURITY_PROFILE=lan|public|strict overrides the file; invalid values still fall back to lan for compatibility and emit SECURITY_PROFILE_INVALID_FALLBACK, which does not imply Internet-safe exposure.
 profile = "lan"
-# 仅决定 public 档位是否允许公开上传；lan 始终保留旧上传行为，strict 始终禁止。环境变量 SUBCONVERTER_ALLOW_PUBLIC_UPLOAD 优先。
+# 仅决定 public 档位是否允许公开上传；lan 始终保留旧上传行为，strict 始终禁止。环境变量 SCE_ALLOW_PUBLIC_UPLOAD 优先。
 allow_public_upload = false
 
 [statistics]
@@ -428,9 +428,9 @@ resource_control = "compat"
 force_max_curve_fingerprint = ""
 # 普通模式的 HTTP 等待队列上限。force_max 忽略此设置。
 max_pending_connections = 10240
-# HTTP 工作线程数，最小为 1，可用 SUBCONVERTER_MAX_CONCURRENT_THREADS 覆盖。force_max 由运行时调度，忽略此设置。
+# HTTP 工作线程数，最小为 1，可用 SCE_MAX_CONCURRENT_THREADS 覆盖。force_max 由运行时调度，忽略此设置。
 max_concurrent_threads = 16
-# HTTP 请求时限（毫秒），可用 SUBCONVERTER_REQUEST_DEADLINE_MS 覆盖，范围 100～300000。仅 force_max 下无请求体的 /sub GET 和 HEAD 可额外排队最多 300 秒。
+# HTTP 请求时限（毫秒），可用 SCE_REQUEST_DEADLINE_MS 覆盖，范围 100～300000。仅 force_max 下无请求体的 /sub GET 和 HEAD 可额外排队最多 300 秒。
 request_deadline_ms = 15000
 # 单次配置允许的规则集数量上限；0 表示不限制。
 max_allowed_rulesets = 256
@@ -455,11 +455,11 @@ script_clean_context = true
 async_fetch_ruleset = true
 # 多订阅转换中某个链接失败时是否跳过并继续；false 会让失败影响整次转换。
 skip_failed_links = true
-# 是否合并内容相同的并发 GET /sub 请求，让它们共享一次转换结果；上传请求不会参与合并。SUBCONVERTER_DISABLE_COALESCING=true 可关闭。
+# 是否合并内容相同的并发 GET /sub 请求，让它们共享一次转换结果；上传请求不会参与合并。SCE_DISABLE_COALESCING=true 可关闭。
 enable_request_coalescing = true
-# 合并请求首次得到 5xx 时是否在服务端内部重试一次；SUBCONVERTER_COALESCE_RETRY_ON_5XX 可覆盖。
+# 合并请求首次得到 5xx 时是否在服务端内部重试一次；SCE_COALESCE_RETRY_ON_5XX 可覆盖。
 coalesce_retry_on_5xx = true
 # 默认验证远程 TLS 证书。仅在受控兼容场景临时设为 true；不要把它作为网络错误的常规修复手段。
 allow_insecure_tls = false
-# 符合请求合并条件且未启用 Age 加密的 200 /sub 响应微缓存秒数；0 关闭，正值最大收敛为 5。SUBCONVERTER_RESPONSE_CACHE_TTL 可覆盖。
+# 符合请求合并条件且未启用 Age 加密的 200 /sub 响应微缓存秒数；0 关闭，正值最大收敛为 5。SCE_RESPONSE_CACHE_TTL 可覆盖。
 response_cache_ttl = 0

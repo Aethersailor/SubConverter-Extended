@@ -10,8 +10,17 @@ use crate::{ConfigError, Document, Format, Result, SecurityProfile, Settings, So
 const EXTERNAL_DEFAULT: &str = "https://gcore.jsdelivr.net/gh/Aethersailor/Custom_OpenClash_Rules@refs/heads/main/cfg/Custom_Clash.ini";
 const DOWNLOAD_DEFAULT: usize = 1024 * 1024;
 
-fn environment(name: &str) -> Option<String> {
-    env::var(name).ok().filter(|s| !s.is_empty())
+/// Prefer nonempty SCE settings, then accept their v1 equivalents.
+/// Paths may contain non-UTF-8 bytes. Unprefixed settings (e.g. PORT) have no alias.
+pub fn environment_os(name: &str) -> Option<std::ffi::OsString> {
+    env::var_os(name).filter(|v| !v.is_empty()).or_else(|| {
+        let suffix = name.strip_prefix("SCE_")?;
+        env::var_os(format!("SUBCONVERTER_{suffix}")).filter(|v| !v.is_empty())
+    })
+}
+
+pub fn environment(name: &str) -> Option<String> {
+    environment_os(name)?.into_string().ok()
 }
 
 fn env_number(name: &str, fallback: i32) -> i32 {
@@ -137,26 +146,26 @@ impl Settings {
         };
 
         let mut listen_address = doc.string("server", "listen", "127.0.0.1");
-        if let Some(address) = environment("SUBCONVERTER_LISTEN_ADDRESS") {
+        if let Some(address) = environment("SCE_LISTEN_ADDRESS") {
             listen_address = address.trim().to_owned();
             if listen_address.is_empty() {
-                return Err(ConfigError::Invalid("SUBCONVERTER_LISTEN_ADDRESS"));
+                return Err(ConfigError::Invalid("SCE_LISTEN_ADDRESS"));
             }
         }
         let port = doc.number("server", "port", 25500)?;
-        let port = match environment("SUBCONVERTER_LISTEN_PORT") {
+        let port = match environment("SCE_LISTEN_PORT") {
             Some(value) => value
                 .trim()
                 .parse::<i32>()
-                .map_err(|_| ConfigError::Invalid("SUBCONVERTER_LISTEN_PORT"))?,
+                .map_err(|_| ConfigError::Invalid("SCE_LISTEN_PORT"))?,
             None => env_number("PORT", port),
         };
         let listen_port = u16::try_from(port)
             .ok()
             .filter(|n| *n > 0)
             .ok_or(ConfigError::Invalid("listen port"))?;
-        let level = if let Some(value) = environment("SUBCONVERTER_LOG_LEVEL") {
-            log_level(&value).ok_or(ConfigError::Invalid("SUBCONVERTER_LOG_LEVEL"))?
+        let level = if let Some(value) = environment("SCE_LOG_LEVEL") {
+            log_level(&value).ok_or(ConfigError::Invalid("SCE_LOG_LEVEL"))?
         } else if doc.boolean("advanced", "print_debug_info", false)? {
             "verbose".to_owned()
         } else {
@@ -164,7 +173,7 @@ impl Settings {
                 .unwrap_or_else(|| "info".to_owned())
         };
         let (profile, security_profile_source) =
-            if let Some(profile) = environment("SUBCONVERTER_SECURITY_PROFILE") {
+            if let Some(profile) = environment("SCE_SECURITY_PROFILE") {
                 (profile, Source::Environment)
             } else if let Some(profile) = doc.get("security", "profile") {
                 (profile.to_owned(), Source::File(doc.format))
@@ -186,7 +195,7 @@ impl Settings {
             }
         };
         let mut allow_public_upload = doc.boolean("security", "allow_public_upload", false)?;
-        if let Some(value) = environment("SUBCONVERTER_ALLOW_PUBLIC_UPLOAD") {
+        if let Some(value) = environment("SCE_ALLOW_PUBLIC_UPLOAD") {
             allow_public_upload = boolean(&value).unwrap_or_else(|| {
                 warnings.push("SECURITY_UPLOAD_VALUE_INVALID");
                 false
@@ -200,14 +209,14 @@ impl Settings {
         }
 
         let advanced = |key, default| doc.number::<i32>("advanced", key, default);
-        let (resource_control, resource_control_source) =
-            match environment("SUBCONVERTER_RESOURCE_CONTROL") {
-                Some(value) => (value, Source::Environment),
-                None => (
-                    doc.string("advanced", "resource_control", "compat"),
-                    source("advanced", "resource_control"),
-                ),
-            };
+        let (resource_control, resource_control_source) = match environment("SCE_RESOURCE_CONTROL")
+        {
+            Some(value) => (value, Source::Environment),
+            None => (
+                doc.string("advanced", "resource_control", "compat"),
+                source("advanced", "resource_control"),
+            ),
+        };
         let resource_control = resource_control.trim().to_ascii_lowercase();
         if !matches!(
             resource_control.as_str(),
@@ -215,25 +224,22 @@ impl Settings {
         ) {
             return Err(ConfigError::Invalid("advanced.resource_control"));
         }
-        let force_max_curve_fingerprint = environment("SUBCONVERTER_FORCE_MAX_CURVE_FINGERPRINT")
+        let force_max_curve_fingerprint = environment("SCE_FORCE_MAX_CURVE_FINGERPRINT")
             .map(|value| value.trim().to_owned())
             .unwrap_or_else(|| doc.string("advanced", "force_max_curve_fingerprint", ""));
         let threads = env_number(
-            "SUBCONVERTER_MAX_CONCURRENT_THREADS",
+            "SCE_MAX_CONCURRENT_THREADS",
             advanced("max_concurrent_threads", 16)?,
         );
         let deadline = env_number(
-            "SUBCONVERTER_REQUEST_DEADLINE_MS",
+            "SCE_REQUEST_DEADLINE_MS",
             advanced("request_deadline_ms", 15000)?,
         );
-        let ttl = env_number(
-            "SUBCONVERTER_RESPONSE_CACHE_TTL",
-            advanced("response_cache_ttl", 0)?,
-        );
-        let coalescing_disabled = environment("SUBCONVERTER_DISABLE_COALESCING")
+        let ttl = env_number("SCE_RESPONSE_CACHE_TTL", advanced("response_cache_ttl", 0)?);
+        let coalescing_disabled = environment("SCE_DISABLE_COALESCING")
             .and_then(|s| boolean(&s))
             .unwrap_or(false);
-        let retry = match environment("SUBCONVERTER_COALESCE_RETRY_ON_5XX") {
+        let retry = match environment("SCE_COALESCE_RETRY_ON_5XX") {
             Some(value) => boolean(&value).unwrap_or(false),
             None => doc.boolean("advanced", "coalesce_retry_on_5xx", true)?,
         };
@@ -248,10 +254,8 @@ impl Settings {
             }
         };
 
-        let statistics_enabled = match environment("SUBCONVERTER_STATISTICS_ENABLED") {
-            Some(value) => {
-                boolean(&value).ok_or(ConfigError::Invalid("SUBCONVERTER_STATISTICS_ENABLED"))?
-            }
+        let statistics_enabled = match environment("SCE_STATISTICS_ENABLED") {
+            Some(value) => boolean(&value).ok_or(ConfigError::Invalid("SCE_STATISTICS_ENABLED"))?,
             None => doc.boolean("statistics", "enabled", false)?,
         };
         let list = |key: &str, defaults: &str| {
@@ -266,7 +270,7 @@ impl Settings {
                 items
             }
         };
-        let mut header = environment("SUBCONVERTER_DASHBOARD_CLIENT_IP_HEADER")
+        let mut header = environment("SCE_DASHBOARD_CLIENT_IP_HEADER")
             .unwrap_or_else(|| doc.string("statistics", "dashboard_auth_client_ip_header", "none"))
             .trim()
             .to_ascii_lowercase();
@@ -278,7 +282,7 @@ impl Settings {
         } else {
             "dashboard_auth_client_ip_trusted_proxy_cidrs"
         };
-        let mut cidrs = environment("SUBCONVERTER_DASHBOARD_TRUSTED_PROXY_CIDRS")
+        let mut cidrs = environment("SCE_DASHBOARD_TRUSTED_PROXY_CIDRS")
             .map(|s| split_list(&s))
             .unwrap_or_else(|| {
                 if doc.format == Format::Ini {

@@ -711,7 +711,7 @@ pub async fn serve(
     let limit = Duration::from_millis(settings.request_deadline_ms);
     let app = Arc::new(App {
         responses: Default::default(),
-        statistics: if std::env::var("SUBCONVERTER_UPDATE_VALIDATION").as_deref() == Ok("1") {
+        statistics: if sce_config::environment("SCE_UPDATE_VALIDATION").as_deref() == Some("1") {
             None
         } else {
             sce_statistics::Statistics::start(&settings)
@@ -734,7 +734,7 @@ pub async fn serve(
         logging::write(Level::Info, &app.controller.log_line());
     }
     let (stop_cron, mut cron_shutdown) = watch::channel(false);
-    let cron = if std::env::var("SUBCONVERTER_UPDATE_VALIDATION").as_deref() != Ok("1")
+    let cron = if sce_config::environment("SCE_UPDATE_VALIDATION").as_deref() != Some("1")
         && (!settings.tasks.is_empty() || cfw)
     {
         let owner = Arc::clone(&app);
@@ -865,8 +865,7 @@ pub async fn serve(
         }
     }
     drop(listener);
-    let shutdown_ms = std::env::var("SUBCONVERTER_SHUTDOWN_DEADLINE_MS")
-        .ok()
+    let shutdown_ms = sce_config::environment("SCE_SHUTDOWN_DEADLINE_MS")
         .and_then(|v| v.trim().parse::<u64>().ok())
         .unwrap_or(4500)
         .clamp(1000, 60000);

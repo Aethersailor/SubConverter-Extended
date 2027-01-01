@@ -275,8 +275,7 @@ pub struct Responses {
 }
 impl Default for Responses {
     fn default() -> Self {
-        let bytes = std::env::var("SUBCONVERTER_RESPONSE_CACHE_MAX_BYTES")
-            .ok()
+        let bytes = sce_config::environment("SCE_RESPONSE_CACHE_MAX_BYTES")
             .and_then(|v| v.parse().ok())
             .unwrap_or(8 * 1024 * 1024);
         Self {

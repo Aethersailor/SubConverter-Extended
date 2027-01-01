@@ -57,7 +57,7 @@ impl Settings {
     /// user resources keep priority. Never create or replace a file here.
     fn factory_copy(&self, target: &Path) -> Option<PathBuf> {
         use sha2::{Digest, Sha256};
-        if std::env::var("SUBCONVERTER_PORTABLE_RUNTIME").as_deref() != Ok("1") {
+        if crate::environment("SCE_PORTABLE_RUNTIME").as_deref() != Some("1") {
             return None;
         }
         // v1.16.2 specifies only the data working directory. With an explicit

@@ -60,7 +60,7 @@ pub fn publish(p: &Plan, body: &str) -> Result<()> {
     {
         return Err("invalid destination".into());
     }
-    let mut base = std::env::var("SUBCONVERTER_GIST_API_BASE").unwrap_or_default();
+    let mut base = sce_config::environment("SCE_GIST_API_BASE").unwrap_or_default();
     if base.trim().is_empty() {
         base = "https://api.github.com".to_owned()
     }

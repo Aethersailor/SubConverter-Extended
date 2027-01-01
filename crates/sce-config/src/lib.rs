@@ -14,7 +14,7 @@ use std::io;
 use std::path::PathBuf;
 
 pub use document::{Document, Entry, Format};
-pub use settings::prepare_default_preference;
+pub use settings::{environment, environment_os, prepare_default_preference};
 pub use structured::split_replacement;
 pub use validation::validate_proxy_bypass;
 

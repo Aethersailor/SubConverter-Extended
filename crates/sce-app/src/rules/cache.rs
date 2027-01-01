@@ -68,7 +68,7 @@ fn update(s: &Settings, cfw: bool) -> bool {
 fn snapshot(s: &Settings, cfw: bool) -> Option<Snapshot> {
     if s.rulesets.is_empty()
         || update(s, cfw)
-        || std::env::var("SUBCONVERTER_UPDATE_VALIDATION").as_deref() == Ok("1")
+        || sce_config::environment("SCE_UPDATE_VALIDATION").as_deref() == Some("1")
     {
         return None;
     }
