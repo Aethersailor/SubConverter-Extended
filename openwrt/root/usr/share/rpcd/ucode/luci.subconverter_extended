@@ -12,11 +12,10 @@ const config_name = 'subconverter-extended';
 const updater = '/usr/libexec/subconverter-extended-update';
 const update_state = '/tmp/subconverter-extended/update-state.json';
 const update_lock = '/tmp/subconverter-extended/update.lock';
-const update_pending = '/etc/subconverter/update/pending.json';
-const rollback_info = '/etc/subconverter/update/rollback.json';
+const config_dir = '/usr/libexec/subconverter-extended-config-dir';
+const config_roots = [ '/etc/subconverter-extended', '/etc/subconverter' ];
 const runtime_state = '/tmp/subconverter-extended/runtime.json';
 const active_revision = '/tmp/subconverter-extended/active-pref.md5';
-const preference_files = [ '/etc/subconverter/pref.toml', '/etc/subconverter/pref.yml', '/etc/subconverter/pref.ini' ];
 const service_log = '/tmp/subconverter-extended/service.log';
 const previous_service_log = '/tmp/subconverter-extended/service.log.1';
 const build_info = '/opt/subconverter-extended/BUILD-INFO.json';
@@ -55,8 +54,9 @@ function trusted_runtime_dir() {
 function update_in_progress() {
 	if (manual_updates())
 		return false;
-	if (access(update_pending))
-		return true;
+	for (let dir in config_roots)
+		if (access(dir + '/update/pending.json'))
+			return true;
 	if (!trusted_runtime_dir() || !access(update_lock))
 		return false;
 
@@ -106,13 +106,31 @@ function updater_status() {
 	result.locked = update_in_progress();
 	if (result.rollback_available && parse_json(readfile(build_info))?.version == 'dev')
 		result.rollback_available = false;
-	if (result.rollback_available)
-		result.rollback_version = parse_json(readfile(rollback_info))?.version;
+	if (result.rollback_available) {
+		const dir = trim(read_command(`${config_dir} --update`) || '');
+		if (dir)
+			result.rollback_version = parse_json(readfile(dir + '/rollback.json'))?.version;
+	}
 	return result;
 }
 
 function preference_path(path) {
-	return !path ? preference_files[0] : substr(path, 0, 1) == '/' ? path : '/etc/subconverter/' + path;
+	if (substr(path, 0, 1) == '/')
+		return path;
+	if (path) {
+		const dir = trim(read_command(config_dir) || '');
+		return dir ? dir + '/' + path : '';
+	}
+	return trim(read_command(`${config_dir} --preference`) || '');
+}
+
+function preference_files() {
+	// An external active file remains read-only. Offer the local formats
+	// so a user can switch back without granting access to adjacent files.
+	const dir = trim(read_command(config_dir) || '');
+	if (index(config_roots, dir) < 0)
+		return [];
+	return [ dir + '/pref.toml', dir + '/pref.yml', dir + '/pref.ini' ];
 }
 
 function shellquote(value) {
@@ -156,8 +174,9 @@ function preferences(args, save) {
 	const uci = cursor();
 	const active = preference_path(uci.get(config_name, 'service', 'config_file'));
 	const file = args.file || active;
-	const context = { file, active_file: active, locked: update_in_progress() };
-	if (file != active && index(preference_files, file) < 0)
+	const files = preference_files();
+	const context = { file, files, active_file: active, locked: update_in_progress() };
+	if (!file || (file != active && index(files, file) < 0))
 		return { ...context, ok: false, error_code: 'unsupported_path' };
 	if (uci.get(config_name, 'service', 'config_version') != '2')
 		return { ...context, ok: false, error_code: 'migration_required' };

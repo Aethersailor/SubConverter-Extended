@@ -1,6 +1,5 @@
 config service 'service'
 	option config_version '2'
-	option config_file '/etc/subconverter/pref.toml'
 
 config update 'update'
 	option enabled '1'

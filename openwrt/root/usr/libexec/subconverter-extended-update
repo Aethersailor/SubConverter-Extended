@@ -36,7 +36,12 @@ RELOAD_WORKER="${RUNTIME_DIR}/reload-worker"
 DEFERRED_MAIN_RELOAD="${RUNTIME_DIR}/deferred-main-reload"
 DEFERRED_UPDATER_RELOAD="${RUNTIME_DIR}/deferred-updater-reload"
 
-PERSIST_DIR='/etc/subconverter/update'
+# A detached worker can finish reloading after rollback to a v1 APK.
+if [ "${1:-}" = __reload_worker ] && [ ! -x /usr/libexec/subconverter-extended-config-dir ]; then
+  PERSIST_DIR='/etc/subconverter/update'
+else
+  PERSIST_DIR="$(/usr/libexec/subconverter-extended-config-dir --update)" || exit 1
+fi
 PENDING_FILE="${PERSIST_DIR}/pending.json"
 LAST_GOOD_FILE="${PERSIST_DIR}/last-good.json"
 ROLLBACK_FILE="${PERSIST_DIR}/rollback.json"
@@ -1109,14 +1114,18 @@ reload_after_transaction() {
   ubus call service delete '{"name":"subconverter-extended-reload"}' >/dev/null
 }
 
+# Either end of a package exchange can still be running the v1 scripts.
+in_transaction() {
+  SCE_UPDATE_TRANSACTION=1 SUBCONVERTER_UPDATE_TRANSACTION=1 "$@"
+}
+
 reload_updater_daemon() {
   if grep -q '/services/subconverter-extended-updater/daemon$' /proc/self/cgroup 2>/dev/null; then
     defer_updater_reload
     return $?
   fi
   if [ -x /etc/init.d/subconverter-extended-updater ]; then
-    if ! SUBCONVERTER_UPDATE_TRANSACTION=1 \
-        /etc/init.d/subconverter-extended-updater reload >/dev/null 2>&1; then
+    if ! in_transaction /etc/init.d/subconverter-extended-updater reload >/dev/null 2>&1; then
       touch "$DEFERRED_UPDATER_RELOAD" 2>/dev/null || :
       return 1
     fi
@@ -1139,8 +1148,7 @@ apply_deferred_main_reload() {
   expected_running="$2"
   [ -e "$DEFERRED_MAIN_RELOAD" ] || return 0
 
-  SUBCONVERTER_UPDATE_TRANSACTION=1 \
-    "$SERVICE_INIT" reload >/dev/null 2>&1 || return 1
+  in_transaction "$SERVICE_INIT" reload >/dev/null 2>&1 || return 1
   if [ "$expected_running" = 'true' ]; then
     service_is_running || return 1
     verify_http_runtime "$expected_version" || return 1
@@ -1301,9 +1309,12 @@ verify_packaged_conversion() (
              "$PROGRAM_ROOT/lib64" "$PROGRAM_ROOT/lib" "$PROGRAM_ROOT/usr/lib"; do
     [ ! -d "$lib" ] || libpath="${libpath:+$libpath:}$lib"
   done
-  SUBCONVERTER_RESOURCE_CONTROL=compat SUBCONVERTER_STATISTICS_ENABLED=false \
+  service="$PROGRAM_ROOT/sce"
+  [ -x "$service" ] || service="$PROGRAM_ROOT/subconverter"
+  SCE_RESOURCE_CONTROL=compat SCE_STATISTICS_ENABLED=false \
+    SUBCONVERTER_RESOURCE_CONTROL=compat SUBCONVERTER_STATISTICS_ENABLED=false \
     ucode -e 'exit(system(ARGV, 30000) == 0 ? 0 : 1)' -- \
-    "$loader" --library-path "$libpath" "$PROGRAM_ROOT/subconverter" \
+    "$loader" --library-path "$libpath" "$service" \
     -f "$probe/pref.ini" -g --artifact probe >/dev/null 2>&1 &&
     grep -Fq 'name: Smoke' "$probe/nodes.yaml" &&
     grep -Fq 'server: example.com' "$probe/nodes.yaml"
@@ -1372,7 +1383,7 @@ broken-script" ] || return 1
   # Recheck and install using only the local APK and installed database,
   # independent of unavailable feed indexes on an offline router.
   result=0
-  plan="$(SUBCONVERTER_UPDATE_TRANSACTION=1 apk "$@" --no-network --repositories-file /dev/null \
+  plan="$(in_transaction apk "$@" --no-network --repositories-file /dev/null \
     --simulate add "$file" 2>&1)" || result=$?
   [ "$result" = 1 ] || return 1
   printf '%s\n' "$plan" | awk -v pkg="$PACKAGE_NAME" -v from="${target#v}-r0" -v to="${previous#v}-r0" '
@@ -1388,15 +1399,15 @@ install_cached_apk() {
   [ "$operation" != recover ] || install_log="$RUNTIME_DIR/apk-recovery.log"
   set -- --preserve-env --wait 60 --allow-untrusted --force-non-repository --cache-packages
   if [ "$operation" != apply ] &&
-     SUBCONVERTER_UPDATE_TRANSACTION=1 apk "$@" --no-network --simulate add "$apk_file" >/dev/null 2>&1; then
+     in_transaction apk "$@" --no-network --simulate add "$apk_file" >/dev/null 2>&1; then
     set -- "$@" --no-network
   elif [ "$operation" = recover ] && broken_script_recovery "$apk_file" "$@"; then
     set -- "$@" --no-network --repositories-file /dev/null
-  elif ! SUBCONVERTER_UPDATE_TRANSACTION=1 apk "$@" --simulate add "$apk_file" >/dev/null 2>&1; then
+  elif ! in_transaction apk "$@" --simulate add "$apk_file" >/dev/null 2>&1; then
     INSTALL_ERROR='APK simulation rejected the selected local Release package.'
     return 1
   fi
-  if ! SUBCONVERTER_UPDATE_TRANSACTION=1 apk "$@" add "$apk_file" > "$install_log" 2>&1; then
+  if ! in_transaction apk "$@" add "$apk_file" > "$install_log" 2>&1; then
     INSTALL_ERROR="APK installation failed: $(sanitize_text "$(tail -n 8 "$install_log" 2>/dev/null || :)")."
     return 1
   fi
@@ -1422,7 +1433,7 @@ start_for_validation() {
     VERIFY_ERROR='The installed package failed the isolated conversion check.'
     return 1
   }
-  SUBCONVERTER_UPDATE_TRANSACTION=1 "$SERVICE_INIT" start >/dev/null 2>&1 || {
+  in_transaction "$SERVICE_INIT" start >/dev/null 2>&1 || {
     VERIFY_ERROR='Unable to start the installed service for validation.'
     return 1
   }
@@ -1604,7 +1615,7 @@ perform_transaction() {
     return 1
   fi
   if ! preserve_installed_resources > "$RUNTIME_DIR/resource-migration.log" 2>&1; then
-    STATE_ERROR="Cannot save edited resources under /etc/subconverter. Check permissions, free space and $RUNTIME_DIR/resource-migration.log."
+    STATE_ERROR="Cannot save edited resources in the configuration directory. Check permissions, free space and $RUNTIME_DIR/resource-migration.log."
     set_state error false 100 '' "$STATE_ERROR"
     return 1
   fi
@@ -1631,8 +1642,7 @@ perform_transaction() {
     STATE_ERROR="$INSTALL_ERROR"
     restore_enable_state "$was_enabled" || :
     if [ "$was_running" = 'true' ]; then
-      SUBCONVERTER_UPDATE_TRANSACTION=1 \
-        "$SERVICE_INIT" start >/dev/null 2>&1 || {
+      in_transaction "$SERVICE_INIT" start >/dev/null 2>&1 || {
         set_state recovery_failed false 100 '' "$STATE_ERROR"
         return 1
       }
@@ -1653,8 +1663,7 @@ perform_transaction() {
     restore_failed=0
     restore_enable_state "$was_enabled" || restore_failed=1
     if [ "$was_running" = 'true' ]; then
-      SUBCONVERTER_UPDATE_TRANSACTION=1 \
-        "$SERVICE_INIT" start >/dev/null 2>&1 || restore_failed=1
+      in_transaction "$SERVICE_INIT" start >/dev/null 2>&1 || restore_failed=1
     fi
     if [ "$restore_failed" -ne 0 ] || ! remove_pending_durably; then
       set_state recovery_failed false 100 '' "$STATE_ERROR"

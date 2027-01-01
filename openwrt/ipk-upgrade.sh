@@ -49,7 +49,7 @@ if [ "${PKG_UPGRADE:-}" = 1 ] && [ -z "${IPKG_INSTROOT:-}" ] && [ "${IPKG_NO_SCR
 			done
 		else
 			rm -f "$ipk_state"
-			[ "$ipk_running" = true ] || export SUBCONVERTER_IPK_SKIP_START=1
+			[ "$ipk_running" = true ] || export SCE_IPK_SKIP_START=1
 		fi
 	fi
 fi

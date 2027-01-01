@@ -6,8 +6,6 @@ set -e
 (
 	mode="${1:-}"
 	root=/opt/subconverter-extended
-	dir=/etc/subconverter
-	[ "$(readlink -f "$dir")" = "$dir" ] || exit 0
 	[ "$(readlink -f "$root/base")" = "$root/base" ] || exit 0
 	# The installed updater embeds its own inventory. Incoming hooks see
 	# the *previous* package before extraction. New packages ship the same
@@ -68,11 +66,11 @@ FACTORY_HASHES
 		echo "Recover saved edits from $rescue before using the new $dir/$section." >&2
 	}
 
-	for section in base snippets; do
+	preserve_section() {
 		source="$root/base/$section"
 		link="$dir/$section"
-		[ -L "$link" ] && [ "$(readlink "$link")" = "$source" ] || continue
-		[ ! -L "$source" ] && [ -d "$source" ] || continue
+		[ -L "$link" ] && [ "$(readlink "$link")" = "$source" ] || return 0
+		[ ! -L "$source" ] && [ -d "$source" ] || return 0
 		set --
 		while read -r hash file; do
 			[ "${file%%/*}" = "$section" ] || continue
@@ -109,7 +107,7 @@ FACTORY_HASHES
 		done <<FACTORY_HASHES
 $inventory
 FACTORY_HASHES
-		[ "$#" -gt 0 ] || continue
+		[ "$#" -gt 0 ] || return 0
 
 		# Keep the edited directory together for relative references. Leave
 		# the original link intact until the private copy has been verified.
@@ -118,7 +116,7 @@ FACTORY_HASHES
 			echo "Cannot save edits under $source: check free space in $dir. APK may replace these files: $*" >&2
 			rescue_edits "$@"
 			failed=1
-			continue
+			return 0
 		}
 		if ! ucode -e '
 			import * as fs from "fs";
@@ -182,9 +180,18 @@ FACTORY_HASHES
 			echo "Migration failed for $source. Check free space and recover edits from $saved/data. APK may continue." >&2
 			rescue_edits "$@"
 			failed=1
-			continue
+			return 0
 		fi
 		echo "Preserved edited OpenWrt resources at $saved/data via $link" >&2
+	}
+
+	# Pre-install hooks run before the new directory helper is available.
+	# A rollback may leave live resource links in both directories.
+	for dir in /etc/subconverter-extended /etc/subconverter; do
+		[ -d "$dir" ] && [ "$(readlink -f "$dir")" = "$dir" ] || continue
+		for section in base snippets; do
+			preserve_section
+		done
 	done
 	exit "$failed"
 )

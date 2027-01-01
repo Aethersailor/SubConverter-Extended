@@ -1047,7 +1047,7 @@ jobs:
           ### OpenWrt 25.12+ APK (unsigned)
           Choose the package architecture from `/etc/apk/arch` (APK) or `opkg print-architecture` (IPK).
           Install an APK using the persistent cache as described in README.OpenWrt. Install or upgrade an IPK with `opkg install ./<package>.ipk`; IPK automatic updates are unavailable.
-          User configuration is created at `/etc/subconverter/pref.toml` on first start and is not overwritten by upgrades.
+          New installations use `/etc/subconverter-extended/pref.toml`. Upgrades preserve existing configurations in `/etc/subconverter`.
           - **x86_64**: `SubConverter-Extended-${{ needs.prepare.outputs.version }}-openwrt-x86_64.apk`
           - **aarch64**: `SubConverter-Extended-${{ needs.prepare.outputs.version }}-openwrt-aarch64_generic.apk`, `...-aarch64_cortex-a53.apk`, `...-aarch64_cortex-a72.apk`, `...-aarch64_cortex-a76.apk`
           - **ARM**: separate hardware- and software-float packages cover the supported ARMv5, ARMv6 and ARMv7 package architectures.

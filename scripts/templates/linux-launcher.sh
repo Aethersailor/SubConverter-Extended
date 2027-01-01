@@ -184,9 +184,10 @@ if [ "$CONFIG_MODE" = "openwrt" ]; then
     shift
     exec "$ROOT/subconverter-preferences" "$@"
   fi
+  CONFIG_DIR="$(/usr/libexec/subconverter-extended-config-dir "${PREF_PATH:-}")" || exit 1
   ensure_openwrt_resource_links
   CONF="$(resolve_openwrt_config)"
-  if [ -n "${SUBCONVERTER_RUNTIME_STATE_FILE:-}" ]; then
+  if [ -n "${SCE_RUNTIME_STATE_FILE:-${SUBCONVERTER_RUNTIME_STATE_FILE:-}}" ]; then
     md5sum < "$CONF" > /tmp/subconverter-extended/active-pref.md5
   fi
   exec "$ROOT/subconverter" -f "$CONF"

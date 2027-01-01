@@ -1,0 +1,64 @@
+#!/bin/sh
+
+# Never relocate user files. An unmodified UCI conffile can be replaced by
+# the package manager, so the installed directory also identifies a v1 site.
+current=/etc/subconverter-extended
+legacy=/etc/subconverter
+case "${1:-}" in
+	--update|--preference) mode="$1"; file='' ;;
+	*) mode=dir; file="${1:-}" ;;
+esac
+[ -n "$file" ] || file="$(uci -q get subconverter-extended.service.config_file || :)"
+has_preference() {
+	case "$file" in
+		''|/*) [ -f "$1/pref.toml" ] || [ -f "$1/pref.yml" ] || [ -f "$1/pref.ini" ] ;;
+		*) [ -f "$1/$file" ] ;;
+	esac
+}
+
+case "$file" in
+	"$legacy"/*) dir=$legacy ;;
+	"$current"/*) dir=$current ;;
+	*)
+		dir=$current
+		# An empty new directory must not mask existing relative preferences.
+		if [ -d "$legacy" ] && [ ! -d "$current" ]; then
+			dir=$legacy
+		elif has_preference "$legacy" && ! has_preference "$current"; then
+			dir=$legacy
+		fi
+		;;
+esac
+
+# The worker from the previous APK owns its journal through validation
+# and rollback, even if the new package or UCI points elsewhere.
+if [ "$mode" = --update ]; then
+	for candidate in "$legacy" "$current"; do
+		if [ -s "$candidate/update/pending.json" ]; then
+			dir=$candidate
+			break
+		fi
+	done
+	[ ! -L "$dir/update" ] || exit 1
+fi
+[ ! -L "$dir" ] || exit 1
+case "$mode" in
+	--update) printf '%s/update\n' "$dir" ;;
+	--preference)
+		case "$file" in
+			/*) ;;
+			'')
+				file="$dir/pref.toml"
+				for ext in toml yml ini; do
+					if [ -f "$dir/pref.$ext" ]; then
+						file="$dir/pref.$ext"
+						break
+					fi
+				done
+				;;
+			*) file="$dir/$file" ;;
+		esac
+		printf '%s\n' "$file"
+		;;
+	*) printf '%s\n' "$dir" ;;
+esac

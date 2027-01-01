@@ -83,7 +83,7 @@ run_mkpkg() {
 
 create_launcher() {
   local path="$1"
-  bash "${RENDER_LAUNCHER}" "${path}" openwrt "/opt/subconverter-extended" "/etc/subconverter"
+  bash "${RENDER_LAUNCHER}" "${path}" openwrt "/opt/subconverter-extended" "/etc/subconverter-extended"
 }
 
 create_readme() {
@@ -139,26 +139,27 @@ the settings page without a restart. Apply them there or run:
 The first upgrade from UCI overrides keeps a private backup before migrating
 the service settings. The update schedule stays in UCI.
 
-Configuration priority for the launcher:
+New installations use /etc/subconverter-extended. Upgrades keep the existing
+/etc/subconverter directory, including its settings, resources and update
+journal. The launcher checks these locations in order.
   1. PREF_PATH environment variable
-  2. /etc/subconverter/pref.toml
-  3. /etc/subconverter/pref.yml
-  4. /etc/subconverter/pref.ini
+  2. pref.toml in the configuration directory
+  3. pref.yml in the configuration directory
+  4. pref.ini in the configuration directory
   5. /opt/subconverter-extended/base/pref.toml (legacy fallback)
   6. /opt/subconverter-extended/base/pref.yml (legacy fallback)
   7. /opt/subconverter-extended/base/pref.ini (legacy fallback)
 
-On first start, if no user configuration exists, the launcher creates
-/etc/subconverter/pref.toml from pref.example.toml. Existing configuration
-files are never overwritten. Compatibility links resolve the built-in relative
-resource paths and keep older generated configurations working after an
-in-place package upgrade.
+On first start, the launcher copies pref.example.toml to pref.toml in the
+configuration directory if no user configuration exists. Existing files
+are never overwritten. Compatibility links resolve relative resource paths
+and keep older configurations working after an in-place package upgrade.
 
 When upgrading from v1.8 through v1.16.5 or a package with a resource
-manifest, edits to shipped files reached through the
-default /etc/subconverter/base or snippets link are kept in a private copy
-under /etc/subconverter. The link then points to that copy across upgrades
-and rollbacks. Unmodified directories keep tracking the packaged defaults.
+manifest, the installer preserves edits made through the default base or
+snippets link. It saves a private copy in the configuration directory and
+points the link to that copy across upgrades and rollbacks. Unmodified
+directories keep tracking the packaged defaults.
 This covers regular files in the two linked directories. Custom directories
 and custom top-level links are left alone. Nested symlinks are copied as
 links without reading their targets. Check relative links outside the copied
@@ -171,8 +172,8 @@ space for the whole edited directory. APK can replace files even if a hook
 fails. On failure, check /opt/subconverter-extended/.recovery-* for saved
 edits. Copy any /tmp/subconverter-extended-recovery-* directories off the
 device before rebooting. After freeing space, compare the recovered files
-with the installed defaults and merge them into your own base or snippets
-directory under /etc/subconverter. Keep backups until you verify the result.
+with the installed defaults and merge your edits into your own base or
+snippets directory. Keep backups until you verify the result.
 
 The package includes LuCI under Services -> SubConverter-Extended and an
 external updater. LuCI pages provide English and Simplified Chinese and follow

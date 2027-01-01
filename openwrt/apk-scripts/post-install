@@ -39,7 +39,7 @@ refresh_luci_rpcd() {
 	return 1
 }
 
-if [ "${SUBCONVERTER_UPDATE_TRANSACTION:-0}" = '1' ]; then
+if [ "${SCE_UPDATE_TRANSACTION:-${SUBCONVERTER_UPDATE_TRANSACTION:-0}}" = '1' ]; then
 	filelist="$root/lib/apk/packages/$pkgname.list"
 	if [ -z "$root" ]; then
 		[ -f "$filelist" ] || exit 1

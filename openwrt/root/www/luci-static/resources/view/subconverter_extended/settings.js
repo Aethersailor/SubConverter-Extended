@@ -20,7 +20,7 @@ async function readPreferences(file) {
 		return await api.preferences(file);
 	}
 	catch (error) {
-		return { file: error.file || file, active_file: error.active_file, error };
+		return { file: error.file || file, files: error.files, active_file: error.active_file, error };
 	}
 }
 
@@ -209,7 +209,7 @@ return view.extend({
 			_('Saving selects this file for the service. Switching formats does not convert existing settings.'));
 		if (!data.file)
 			file.value('', _('Unavailable'));
-		for (const path of [ '/etc/subconverter/pref.toml', '/etc/subconverter/pref.yml', '/etc/subconverter/pref.ini' ])
+		for (const path of data.files || [])
 			file.value(path, path);
 		if (data.values) {
 			const redacted = data.redacted || [];

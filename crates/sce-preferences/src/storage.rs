@@ -13,7 +13,7 @@ use std::fs;
 #[cfg(target_os = "linux")]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 
-const CONFIG: &str = "/etc/subconverter";
+const CONFIG_DIRS: [&str; 2] = ["/etc/subconverter-extended", "/etc/subconverter"];
 const UCI: &str = "/etc/config/subconverter-extended";
 
 /// rpcd compares this change token to the launcher's md5sum of the raw file.
@@ -35,6 +35,7 @@ fn open_regular(path: &Path) -> io::Result<File> {
 
 pub struct Source<'a> {
     path: &'a Path,
+    config_dir: &'static Path,
     directory: File,
     original: Option<(File, Metadata)>,
     pub text: String,
@@ -47,15 +48,19 @@ impl<'a> Source<'a> {
             .and_then(|v| v.to_str())
             .ok_or("unsupported_path")?;
         let name = path.file_name().ok_or("unsupported_path")?;
+        let config_dir = CONFIG_DIRS
+            .into_iter()
+            .map(Path::new)
+            .find(|dir| path.as_os_str() == dir.join(name).as_os_str())
+            .ok_or("unsupported_path")?;
         if !cfg!(target_os = "linux")
-            || path.as_os_str() != Path::new(CONFIG).join(name).as_os_str()
             || !matches!(ext, "toml" | "ini" | "yaml" | "yml")
             || path.is_symlink()
-            || Path::new(CONFIG).is_symlink()
+            || config_dir.is_symlink()
         {
             return Err("unsupported_path");
         }
-        let directory = File::open(CONFIG).map_err(|_| "read_failed")?;
+        let directory = File::open(config_dir).map_err(|_| "read_failed")?;
         if writing {
             directory.lock().map_err(|_| "write_failed")?;
         }
@@ -82,6 +87,7 @@ impl<'a> Source<'a> {
         }
         Ok(Self {
             path,
+            config_dir,
             directory,
             original,
             text,
@@ -149,7 +155,7 @@ impl<'a> Source<'a> {
     ) -> Result<()> {
         // NamedTempFile uses 0600 on Unix. Install in the same directory only
         // after copying metadata and flushing the replacement to disk.
-        let mut temp = NamedTempFile::new_in(CONFIG).map_err(|_| "write_failed")?;
+        let mut temp = NamedTempFile::new_in(self.config_dir).map_err(|_| "write_failed")?;
         temp.write_all(data).map_err(|_| "write_failed")?;
         #[cfg(target_os = "linux")]
         if let Some(((original, metadata), private)) = replace {

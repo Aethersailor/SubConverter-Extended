@@ -325,8 +325,8 @@ msgstr "日志"
 msgid "Loopback only (127.0.0.1)"
 msgstr "仅路由器本机（127.0.0.1）"
 
-msgid "LuCI can edit regular TOML, YAML and INI files directly under /etc/subconverter only."
-msgstr "LuCI 仅可编辑 /etc/subconverter 目录下的 TOML、YAML 和 INI 普通文件。"
+msgid "LuCI can only edit regular TOML, YAML and INI files directly in /etc/subconverter-extended or the existing /etc/subconverter directory."
+msgstr "LuCI 仅可编辑 /etc/subconverter-extended 或原有 /etc/subconverter 目录下的 TOML、YAML 和 INI 普通文件。"
 
 msgid "Managed configuration prefix"
 msgstr "托管配置地址前缀"
