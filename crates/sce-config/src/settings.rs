@@ -172,26 +172,41 @@ impl Settings {
             log_level(doc.get("advanced", "log_level").unwrap_or("info"))
                 .unwrap_or_else(|| "info".to_owned())
         };
-        let (profile, security_profile_source) =
-            if let Some(profile) = environment("SCE_SECURITY_PROFILE") {
-                (profile, Source::Environment)
-            } else if let Some(profile) = doc.get("security", "profile") {
-                (profile.to_owned(), Source::File(doc.format))
-            } else if let Some(previous) = previous {
-                (
-                    previous.security_profile.as_str().to_owned(),
-                    Source::ReloadRetained,
-                )
-            } else {
-                ("lan".to_owned(), Source::Default)
+        let parse_profile = |value: &str| match value.trim().to_ascii_lowercase().as_str() {
+            "strict" => Some(SecurityProfile::Strict),
+            "public" => Some(SecurityProfile::Public),
+            "lan" => Some(SecurityProfile::Lan),
+            _ => None,
+        };
+        let modern = env::var_os("SCE_SECURITY_PROFILE").filter(|s| !s.is_empty());
+        let legacy = environment("SUBCONVERTER_SECURITY_PROFILE");
+        let old_profile = legacy.as_deref().and_then(parse_profile);
+        let (security_profile, security_profile_source) = if let Some(value) = modern {
+            // An invalid override must never turn a protected listener into a LAN listener.
+            let profile = match value.to_str().and_then(parse_profile) {
+                Some(profile) => profile,
+                None => {
+                    warnings.push("SECURITY_PROFILE_INVALID_FALLBACK");
+                    old_profile.ok_or(ConfigError::Invalid("SCE_SECURITY_PROFILE"))?
+                }
             };
-        let security_profile = match profile.trim().to_ascii_lowercase().as_str() {
-            "strict" => SecurityProfile::Strict,
-            "public" => SecurityProfile::Public,
-            "lan" => SecurityProfile::Lan,
-            _ => {
+            (profile, Source::Environment)
+        } else if let Some(profile) = old_profile {
+            (profile, Source::Environment)
+        } else {
+            if legacy.is_some() {
                 warnings.push("SECURITY_PROFILE_INVALID_FALLBACK");
-                SecurityProfile::Lan
+            }
+            if let Some(value) = doc.get("security", "profile") {
+                let profile = parse_profile(value).unwrap_or_else(|| {
+                    warnings.push("SECURITY_PROFILE_INVALID_FALLBACK");
+                    previous.map_or(SecurityProfile::Lan, |old| old.security_profile)
+                });
+                (profile, Source::File(doc.format))
+            } else if let Some(old) = previous {
+                (old.security_profile, Source::ReloadRetained)
+            } else {
+                (SecurityProfile::Lan, Source::Default)
             }
         };
         let mut allow_public_upload = doc.boolean("security", "allow_public_upload", false)?;

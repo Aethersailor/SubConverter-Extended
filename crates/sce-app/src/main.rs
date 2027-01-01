@@ -183,6 +183,22 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
     if logging::enabled(Level::Warn) {
+        // Only report conflicting names, once at startup. Do not expose values.
+        for (key, value) in env::vars_os() {
+            let Some(key) = key.to_str() else { continue };
+            #[cfg(windows)]
+            let key = key.to_ascii_uppercase();
+            if let Some(suffix) = key.strip_prefix("SCE_")
+                && !value.is_empty()
+                && suffix
+                    .bytes()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+                && env::var_os(format!("SUBCONVERTER_{suffix}"))
+                    .is_some_and(|old| !old.is_empty() && old != value)
+            {
+                log(&format!("ENVIRONMENT_CONFLICT key=SCE_{suffix}"));
+            }
+        }
         for warning in &settings.warnings {
             log(&format!("PREFERENCE_WARNING {warning}"))
         }
