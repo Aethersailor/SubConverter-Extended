@@ -129,7 +129,10 @@ pub(crate) fn resolve_stash_names(root: &mut Map<String, Value>, rules: &mut Rul
     }
     // Replay v1 source order only for templates with old references.
     // Existing definitions, including real filenames, own their names.
-    let inherited: HashSet<_> = base.into_iter().flat_map(|map| map.keys().cloned()).collect();
+    let inherited: HashSet<_> = base
+        .into_iter()
+        .flat_map(|map| map.keys().cloned())
+        .collect();
     let aliases = std::cell::LazyCell::new(|| {
         let mut used = HashSet::new();
         let defined: HashSet<_> = rules
