@@ -10,32 +10,45 @@ use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
 
 const BUILTINS: [&str; 4] = ["DIRECT", "REJECT", "REJECT-DROP", "PASS"];
+const OLD_PROVIDER: &str = "SubConverter_Provider_";
 
 pub(crate) fn stash_provider_names(sources: &[Source]) -> Vec<String> {
+    provider_names(
+        sources.iter().filter(|s| s.native_remote()),
+        "SCE_Provider_",
+    )
+}
+
+fn provider_names<'a>(sources: impl Iterator<Item = &'a Source>, prefix: &str) -> Vec<String> {
     let mut used = HashSet::new();
+    let mut unique = |base: String| {
+        let mut name = base.clone();
+        let mut n = 0;
+        while !used.insert(name.to_ascii_lowercase()) {
+            n += 1;
+            let suffix = format!("_{n}");
+            name = format!(
+                "{}{suffix}",
+                &base[..base.floor_char_boundary(64 - suffix.len())]
+            );
+        }
+        name
+    };
+    // Reserve explicit names before numbering unnamed sources in URL order.
+    let names: Vec<_> = sources
+        .map(|s| {
+            s.explicit_provider_name()
+                .map(|name| unique(name.replace([',', '='], "_")))
+        })
+        .collect();
     let mut generated = 0;
-    sources
-        .iter()
-        .filter(|s| s.native_remote())
-        .map(|source| {
-            let base = source
-                .explicit_provider_name()
-                .map(|name| name.replace([',', '='], "_"))
-                .unwrap_or_else(|| {
-                    generated += 1;
-                    format!("SubConverter_Provider_{generated}")
-                });
-            let mut name = base.clone();
-            let mut n = 0;
-            while !used.insert(name.to_ascii_lowercase()) {
-                n += 1;
-                let suffix = format!("_{n}");
-                name = format!(
-                    "{}{suffix}",
-                    &base[..base.floor_char_boundary(64 - suffix.len())]
-                );
-            }
-            name
+    names
+        .into_iter()
+        .map(|name| {
+            name.unwrap_or_else(|| {
+                generated += 1;
+                unique(format!("{prefix}{generated}"))
+            })
         })
         .collect()
 }
@@ -93,14 +106,30 @@ impl<'a> RemoteSelection<'a> {
         Some(Self { names, selector })
     }
 
-    fn matches(&self, id: i32, source: &Source, name: &str) -> bool {
-        if let Some(sel) = &self.selector {
-            (sel.kind != "GROUP" || !source.tag.is_empty()) && sel.source(id, &source.tag)
-        } else {
-            self.names
-                .iter()
-                .any(|&n| n == name || n == source.provider)
-        }
+    fn selected<'b>(
+        &self,
+        providers: impl Iterator<Item = (i32, &'b Source, &'b str)> + Clone,
+    ) -> impl Iterator<Item = &'b str> {
+        // Only legacy selectors need the old allocation, including collision suffixes.
+        let legacy = self
+            .names
+            .iter()
+            .any(|n| n.starts_with(OLD_PROVIDER))
+            .then(|| provider_names(providers.clone().map(|(_, s, _)| s), OLD_PROVIDER));
+        providers
+            .enumerate()
+            .filter_map(move |(i, (id, source, name))| {
+                let matched = if let Some(sel) = &self.selector {
+                    (sel.kind != "GROUP" || !source.tag.is_empty()) && sel.source(id, &source.tag)
+                } else {
+                    self.names.iter().any(|&n| {
+                        n == name
+                            || n == source.provider
+                            || legacy.as_ref().is_some_and(|old| n == old[i])
+                    })
+                };
+                matched.then_some(name)
+            })
     }
 }
 
@@ -119,12 +148,13 @@ pub(super) fn supports_remote(p: &Plan, sources: &[Source]) -> bool {
         let Some(selection) = RemoteSelection::parse(&group) else {
             return false;
         };
-        selected |= sources
+        let providers = sources
             .iter()
             .enumerate()
             .filter(|(_, s)| s.native_remote())
             .zip(&names)
-            .any(|((id, source), name)| selection.matches(id as i32, source, name));
+            .map(|((id, source), name)| (id as i32, source, name.as_str()));
+        selected |= selection.selected(providers).next().is_some();
     }
     selected || !custom && !names.is_empty()
 }
@@ -300,11 +330,10 @@ pub(super) fn selection<'a>(
         return Ok((Vec::new(), String::new()));
     }
     let selection = RemoteSelection::parse(group).ok_or("Invalid request: a Stash proxy group contains multiple remote selectors with different filters.\n无效请求：Stash 策略组包含筛选条件不同的多个远程选择器。")?;
-    let selected = providers
+    let providers = providers
         .iter()
-        .filter(|pr| selection.matches(pr.group, &pr.source, &pr.name))
-        .map(|pr| pr.name.as_str())
-        .collect();
+        .map(|pr| (pr.group, &pr.source, pr.name.as_str()));
+    let selected = selection.selected(providers).collect();
     Ok((
         selected,
         selection

@@ -273,11 +273,7 @@ pub fn plan(
             }
         }
         let safe = safe.trim_end_matches('_');
-        let safe = if safe.is_empty() {
-            "SubConverter_Rule"
-        } else {
-            safe
-        };
+        let safe = if safe.is_empty() { "SCE_Rule" } else { safe };
         let mut name = safe.to_string();
         let mut suffix = 2;
         while out

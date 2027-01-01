@@ -19,8 +19,6 @@ pub fn supports_remote(target: Target, sources: &[Source], groups: &[String]) ->
         return false;
     }
     let mut remotes = Vec::new();
-    let mut next = 0;
-    let mut used = HashSet::new();
     for (i, source) in sources.iter().enumerate() {
         if source.link.starts_with("!!import:") || ((loon || surf) && source.interval.is_some()) {
             return false;
@@ -35,17 +33,19 @@ pub fn supports_remote(target: Target, sources: &[Source], groups: &[String]) ->
         {
             return false;
         }
-        let name = if loon && source.provider.trim().is_empty() {
-            next += 1;
-            format!("SubConverter_Remote_{next}")
-        } else {
-            source.provider_name().replace([',', '='], "_")
-        };
-        remotes.push((i as i32, source, alias(&mut used, &name)));
+        remotes.push((i as i32, source));
     }
     if remotes.is_empty() || !loon && !quanx && remotes.len() != 1 {
         return false;
     }
+    let aliases = if loon {
+        loon_aliases(
+            remotes.iter().map(|(_, source)| *source),
+            &mut HashSet::new(),
+        )
+    } else {
+        Vec::new()
+    };
     let mut referenced = quanx;
     for g in groups.iter().filter_map(|s| Group::parse(s)) {
         let unsupported = matches!(g.kind, "smart" | "ssid" | "relay");
@@ -69,7 +69,7 @@ pub fn supports_remote(target: Target, sources: &[Source], groups: &[String]) ->
             }
             if remotes
                 .iter()
-                .any(|(i, r, _)| (s.kind != "GROUP" || !r.tag.is_empty()) && s.source(*i, &r.tag))
+                .any(|(i, r)| (s.kind != "GROUP" || !r.tag.is_empty()) && s.source(*i, &r.tag))
             {
                 referenced = true;
             }
@@ -79,9 +79,12 @@ pub fn supports_remote(target: Target, sources: &[Source], groups: &[String]) ->
             return false;
         }
         if selected(&g).any(|p| {
-            remotes.iter().any(|(_, r, alias)| {
-                (!r.provider.is_empty() && p == r.provider) || loon && p == alias
-            })
+            remotes
+                .iter()
+                .any(|(_, r)| !r.provider.is_empty() && p == r.provider)
+                || aliases
+                    .iter()
+                    .any(|(name, old)| name == p || old.as_deref() == Some(p))
         }) {
             referenced = true;
         }
@@ -92,6 +95,7 @@ pub fn supports_remote(target: Target, sources: &[Source], groups: &[String]) ->
 struct Remote<'a> {
     provider: &'a Provider,
     alias: String,
+    legacy: Option<String>,
 }
 pub(crate) struct Remotes<'a> {
     resources: Vec<Remote<'a>>,
@@ -110,6 +114,33 @@ fn alias(used: &mut HashSet<String>, name: &str) -> String {
         i += 1;
     }
     candidate
+}
+
+fn loon_aliases<'a>(
+    sources: impl Iterator<Item = &'a Source>,
+    used: &mut HashSet<String>,
+) -> Vec<(String, Option<String>)> {
+    // Explicit and template names take precedence in both naming schemes.
+    let names: Vec<_> = sources
+        .map(|s| {
+            (!s.provider.trim().is_empty())
+                .then(|| alias(used, &s.provider_name().replace([',', '='], "_")))
+        })
+        .collect();
+    let mut next = 0;
+    names
+        .into_iter()
+        .map(|name| {
+            if let Some(name) = name {
+                return (name, None);
+            }
+            next += 1;
+            (
+                alias(used, &format!("SCE_Remote_{next}")),
+                Some(alias(used, &format!("SubConverter_Remote_{next}"))),
+            )
+        })
+        .collect()
 }
 fn escape_regex(value: &str) -> String {
     let mut result = String::new();
@@ -137,7 +168,10 @@ fn selected<'a>(group: &'a Group<'a>) -> impl Iterator<Item = &'a str> {
 
 impl Remote<'_> {
     fn named(&self, name: &str) -> bool {
-        self.alias == name || self.provider.source.provider == name || self.provider.name == name
+        self.alias == name
+            || self.legacy.as_deref() == Some(name)
+            || self.provider.source.provider == name
+            || self.provider.name == name
     }
     fn matches(&self, filter: &Selector) -> bool {
         matches!(filter.kind, "" | "GROUP" | "GROUPID")
@@ -172,9 +206,14 @@ impl<'a> Remotes<'a> {
                 }
             }
         }
-        let mut next = 0;
+        let mut aliases = if target == "loon" {
+            loon_aliases(providers.iter().map(|p| &p.source), &mut used).into_iter()
+        } else {
+            Vec::new().into_iter()
+        };
         let mut resources = Vec::new();
         for provider in providers {
+            let loon_names = aliases.next();
             let source = &provider.source;
             if !source.is_http()
                 || source
@@ -184,16 +223,15 @@ impl<'a> Remotes<'a> {
             {
                 continue;
             }
-            let name = if target == "loon" && source.provider.trim().is_empty() {
-                next += 1;
-                format!("SubConverter_Remote_{next}")
+            let (alias, legacy) = if let Some(names) = loon_names {
+                names
             } else {
-                provider.name.replace([',', '='], "_")
+                let name = provider.name.replace([',', '='], "_");
+                (alias(&mut used, &name), None)
             };
-            if name.chars().any(char::is_control) {
+            if alias.chars().any(char::is_control) {
                 continue;
             }
-            let alias = alias(&mut used, &name);
             let url = source.link.replace(',', "%2C");
             if target == "loon" {
                 ini.set("Remote Proxy", &alias, url);
@@ -205,7 +243,11 @@ impl<'a> Remotes<'a> {
                 line += ", enabled=true";
                 ini.line("server_remote", line);
             }
-            resources.push(Remote { provider, alias });
+            resources.push(Remote {
+                provider,
+                alias,
+                legacy,
+            });
         }
         Self { resources, used }
     }
@@ -274,10 +316,7 @@ impl<'a> Remotes<'a> {
                 }
             } else {
                 index += 1;
-                let name = alias(
-                    &mut self.used,
-                    &format!("SubConverter_Filter_{idx}_{index}"),
-                );
+                let name = alias(&mut self.used, &format!("SCE_Filter_{idx}_{index}"));
                 ini.set(
                     "Remote Filter",
                     &name,
