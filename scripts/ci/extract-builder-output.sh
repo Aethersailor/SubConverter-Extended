@@ -2,7 +2,7 @@
 set -euo pipefail
 
 output="${1:?builder output directory is required}"
-install -m755 "$output/src/subconverter" "$output/src/subconverter-update" .
+install -m755 "$output/src/sce" "$output/src/sce-update" "$output/src/sce-launch" .
 cp -a "$output/runtime-root" ./runtime-root
 
 if [[ ${EXTRACT_GENERATED:-false} == true ]]; then

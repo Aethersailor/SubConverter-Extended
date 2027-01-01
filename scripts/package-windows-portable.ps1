@@ -18,9 +18,9 @@ $BuildRootPath = Join-Path $Root $BuildRoot
 $PackageDir = Join-Path $Root "SubConverter-Extended"
 $RuntimeDir = Join-Path $PackageDir "SCE-RUNTIME"
 $ZipPath = Join-Path $Root "SubConverter-Extended-$Version-windows-amd64.zip"
-$ExePath = Join-Path $BuildRootPath "build/subconverter.exe"
-$UpdaterPath = Join-Path $BuildRootPath "subconverter-update.exe"
-$LauncherPath = Join-Path $BuildRootPath "subconverter-launch.exe"
+$ExePath = Join-Path $BuildRootPath "build/sce.exe"
+$UpdaterPath = Join-Path $BuildRootPath "sce-update.exe"
+$LauncherPath = Join-Path $BuildRootPath "sce-launch.exe"
 $DllListPath = Join-Path $BuildRootPath "runtime-dlls.txt"
 $TemplateDir = Join-Path $Root "scripts/templates"
 
@@ -35,9 +35,9 @@ Remove-Item -LiteralPath $ZipPath -Force -ErrorAction SilentlyContinue
 
 New-Item -ItemType Directory -Path $PackageDir | Out-Null
 New-Item -ItemType Directory -Path $RuntimeDir | Out-Null
-Copy-Item -LiteralPath $ExePath -Destination (Join-Path $RuntimeDir "subconverter.exe")
-Copy-Item -LiteralPath $LauncherPath -Destination (Join-Path $PackageDir "subconverter.exe")
-Copy-Item -LiteralPath $UpdaterPath -Destination (Join-Path $PackageDir "subconverter-update.exe")
+Copy-Item -LiteralPath $ExePath -Destination (Join-Path $RuntimeDir "sce.exe")
+Copy-Item -LiteralPath $LauncherPath -Destination (Join-Path $PackageDir "sce.exe")
+Copy-Item -LiteralPath $UpdaterPath -Destination (Join-Path $PackageDir "sce-update.exe")
 function Invoke-PackagePython {
   & python @args
   if ($LASTEXITCODE -ne 0 -and (Get-Command py -ErrorAction SilentlyContinue)) {

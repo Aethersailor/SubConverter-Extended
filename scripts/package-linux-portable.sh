@@ -32,8 +32,8 @@ copy_dir_contents() {
 rm -rf "${PACKAGE_DIR}"
 mkdir -p "${RUNTIME_DIR}"
 
-install -m755 subconverter "${RUNTIME_DIR}/subconverter"
-install -m755 subconverter-update "${PACKAGE_DIR}/subconverter-update"
+install -m755 sce "${RUNTIME_DIR}/sce"
+install -m755 sce-update "${PACKAGE_DIR}/sce-update"
 python3 "${SCRIPT_DIR}/ci/stage_base.py" "${PACKAGE_DIR}/base" --portable
 if [ -f libmihomo.so ]; then
   install -m755 libmihomo.so "${RUNTIME_DIR}/libmihomo.so"
@@ -57,7 +57,8 @@ bash "${RENDER_LAUNCHER}" "${PACKAGE_DIR}/start.sh" portable "__PORTABLE_ROOT__"
 install -m755 "${UPDATE_LAUNCHER}" "${PACKAGE_DIR}/update.sh"
 install -m644 "${UPDATE_README}" "${PACKAGE_DIR}/UPDATE-README.txt"
 if [ "${RUNTIME_DIR}" != "${PACKAGE_DIR}" ]; then
-  install -m755 "${SCRIPT_DIR}/templates/linux-portable-entry.sh" "${PACKAGE_DIR}/subconverter"
+  install -m755 "${SCRIPT_DIR}/templates/linux-portable-entry.sh" "${PACKAGE_DIR}/sce"
+  install -m755 sce-launch "${RUNTIME_DIR}/subconverter"
   python3 "${SCRIPT_DIR}/ci/stage_base.py" "${PACKAGE_DIR}" --compat-1.16.2
   # The released updaters only accept directories and regular files.
   tar --hard-dereference -czf "SubConverter-Extended-${VERSION}-linux-${ARCH}.tar.gz" "${PACKAGE_DIR}"

@@ -5,7 +5,7 @@ edition = "2024"
 publish = false
 
 [[bin]]
-name = "subconverter-preferences"
+name = "sce-preferences"
 path = "src/main.rs"
 
 [dependencies]

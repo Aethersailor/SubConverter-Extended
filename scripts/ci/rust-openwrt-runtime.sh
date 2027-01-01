@@ -23,7 +23,7 @@ for package in sce-app sce-preferences; do
     --locked --release --jobs "$THREADS" -p "$package"
 done
 strip=(/build/sdk/toolchain-*/bin/*-openwrt-linux-strip)
-for exe in subconverter subconverter-preferences; do
+for exe in sce sce-preferences; do
   "${strip[0]}" --strip-unneeded \
     -o "/openwrt-runtime/$exe" "target/$target/release/$exe"
 done

@@ -21,17 +21,34 @@ pub const ARCH: &str = if cfg!(target_arch = "x86_64") {
 };
 
 #[cfg(windows)]
-pub const SERVICE: &str = "subconverter.exe";
+pub const SERVICE: &str = "sce.exe";
 #[cfg(not(windows))]
-pub const SERVICE: &str = "subconverter";
+pub const SERVICE: &str = "sce";
 #[cfg(windows)]
-pub const UPDATER: &str = "subconverter-update.exe";
+pub const UPDATER: &str = "sce-update.exe";
 #[cfg(not(windows))]
-pub const UPDATER: &str = "subconverter-update";
+pub const UPDATER: &str = "sce-update";
+#[cfg(windows)]
+pub const LEGACY_SERVICE: &str = "subconverter.exe";
+#[cfg(not(windows))]
+pub const LEGACY_SERVICE: &str = "subconverter";
+#[cfg(windows)]
+pub const LEGACY_UPDATER: &str = "subconverter-update.exe";
+#[cfg(not(windows))]
+pub const LEGACY_UPDATER: &str = "subconverter-update";
 #[cfg(windows)]
 pub const ORIGIN: &str = "sce-origin.exe";
 #[cfg(not(windows))]
 pub const ORIGIN: &str = "sce-origin";
+
+/// Old roots and previous runtimes can remain active after a rollback.
+pub fn entry_name(dir: &Path) -> Result<&'static str> {
+    Ok(if exists(&dir.join(SERVICE))? {
+        SERVICE
+    } else {
+        LEGACY_SERVICE
+    })
+}
 
 pub fn exists(path: &Path) -> Result<bool> {
     match path.symlink_metadata() {
@@ -300,7 +317,9 @@ impl Store {
         let root = root
             .map(Path::to_owned)
             .or_else(|| {
-                env::var_os("SUBCONVERTER_PORTABLE_ROOT")
+                env::var_os("SCE_PORTABLE_ROOT")
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| env::var_os("SUBCONVERTER_PORTABLE_ROOT"))
                     .filter(|s| !s.is_empty())
                     .map(PathBuf::from)
             })
@@ -320,7 +339,7 @@ impl Store {
         // before the external recovery entry can open a temporarily absent root.
         if exists(&root)? {
             directory(&root)?;
-            regular(&root.join(SERVICE), true)?;
+            regular(&root.join(entry_name(&root)?), true)?;
             Build::load(&root, true)?;
         } else {
             regular(&dir.join("handoff.json"), false)?;

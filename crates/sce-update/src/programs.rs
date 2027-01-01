@@ -1,8 +1,8 @@
 use crate::{
     archive::{self, digest},
     state::{
-        Build, ORIGIN, SERVICE, Store, UPDATER, directory, exists, private_dir, read, regular,
-        sync_dir, write,
+        Build, LEGACY_SERVICE, LEGACY_UPDATER, ORIGIN, SERVICE, Store, UPDATER, directory,
+        entry_name, exists, private_dir, read, regular, sync_dir, write,
     },
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -82,7 +82,12 @@ fn validate_runtime(path: &Path, build: &Build) -> Result<()> {
         regular(&marker, false)? <= 16 && fs::read_to_string(marker)?.trim() == "1",
         "unsupported portable runtime layout"
     );
-    for name in [SERVICE, UPDATER] {
+    let names = if entry_name(path)? == SERVICE {
+        [SERVICE, UPDATER]
+    } else {
+        [LEGACY_SERVICE, LEGACY_UPDATER]
+    };
+    for name in names {
         regular(&path.join(name), true)?;
     }
     directory(&path.join("base"))?;
@@ -101,11 +106,13 @@ fn check_package(root: &Path, build: &Build) -> Result<()> {
         Build::load(root, false)? == *build,
         "package identity differs from Release manifest"
     );
-    for file in SCRIPTS.iter().copied().chain([SERVICE, UPDATER]) {
+    for file in installer_files() {
         regular(&root.join(file), true)?;
     }
     regular(&root.join("base/pref.example.toml"), false)?;
-    validate_runtime(&root.join(RUNTIME), build)
+    let runtime = root.join(RUNTIME);
+    regular(&runtime.join(SERVICE), true)?;
+    validate_runtime(&runtime, build)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -138,10 +145,22 @@ impl Entry {
     }
 }
 
-fn installer_files() -> impl Iterator<Item = &'static str> {
-    std::iter::once(UPDATER)
+fn legacy_files() -> impl Iterator<Item = &'static str> {
+    std::iter::once(LEGACY_UPDATER)
         .chain(SCRIPTS.iter().copied())
-        .chain([SERVICE])
+        .chain([LEGACY_SERVICE])
+}
+
+fn valid_launchers(entries: &[Entry]) -> bool {
+    let names = entries.iter().map(|e| e.name.as_str());
+    installer_files().eq(names.clone())
+        || ((SCRIPTS.len() + 1..=SCRIPTS.len() + 2).contains(&entries.len())
+            && legacy_files().take(entries.len()).eq(names))
+}
+
+fn installer_files() -> impl Iterator<Item = &'static str> {
+    // The compatibility entries need their targets before they can run.
+    [UPDATER, SERVICE].into_iter().chain(legacy_files())
 }
 
 // Windows can deny a rename while an installer or scanner has a file or
@@ -258,6 +277,7 @@ impl Store {
         let bundled = exists(&self.root.join(RUNTIME))?;
         let selects_program = bundled
             && (build.version == "v1.16.2"
+                || exists(&self.root.join(RUNTIME).join(SERVICE))?
                 || (exists(&launcher)?
                     && regular(&launcher, true)? <= 1 << 20
                     && fs::read_to_string(launcher)?.contains("program-path")));
@@ -287,7 +307,7 @@ impl Store {
                     Build::load(&self.root, true)? == p.build,
                     "origin identity mismatch"
                 );
-                regular(&self.root.join(self.service(p)?), true)?;
+                regular(&self.root.join(self.origin_service()?), true)?;
                 return Ok(self.root.clone());
             }
             Kind::Embedded => self.root.join(RUNTIME),
@@ -300,17 +320,35 @@ impl Store {
         Ok(path)
     }
 
-    pub(crate) fn service(&self, p: &Program) -> Result<&'static str> {
-        Ok(
-            if p.kind == Kind::Origin && exists(&self.root.join(ORIGIN))? {
-                ORIGIN
+    pub(crate) fn service(&self, p: &Program, dir: &Path) -> Result<&'static str> {
+        if p.kind == Kind::Origin {
+            self.origin_service()
+        } else {
+            entry_name(dir)
+        }
+    }
+
+    fn origin_service(&self) -> Result<&'static str> {
+        if exists(&self.root.join(ORIGIN))? {
+            Ok(ORIGIN)
+        } else {
+            // A non-archived flat build also uses the canonical service name.
+            if exists(&self.root.join(LEGACY_SERVICE))? {
+                Ok(LEGACY_SERVICE)
             } else {
-                SERVICE
-            },
-        )
+                Ok(SERVICE)
+            }
+        }
     }
 
     fn stage_launchers(&self, package: &Path) -> Result<Vec<Entry>> {
+        // These paths were not owned by the old flat installer.
+        for name in [SERVICE, UPDATER] {
+            ensure!(
+                !exists(&self.root.join(name))?,
+                "refusing to replace user file {name}"
+            );
+        }
         let backup = self.dir.join("original-launchers");
         let replacements = self.dir.join("new-launchers");
         private_dir(&backup)?;
@@ -336,10 +374,10 @@ impl Store {
             };
             let source = package.join(name);
             if name.starts_with("start.") {
-                let marker = if name == "start.bat" {
-                    "start.ps1"
-                } else {
-                    "program-path"
+                let marker = match name {
+                    "start.bat" => "start.ps1",
+                    "start.ps1" => "'sce.exe'",
+                    _ => "\"$ROOT/sce\"",
                 };
                 ensure!(
                     regular(&source, true)? <= 1 << 20
@@ -363,7 +401,7 @@ impl Store {
     // which cannot consume a Rust journal. Commit both refs in one rename.
     fn select(&self, after: &Selection) -> Result<()> {
         after.validate()?;
-        regular(&self.root.join(SERVICE), true)?;
+        regular(&self.root.join(entry_name(&self.root)?), true)?;
         self.program(&after.active)?;
         write(&self.dir.join("active.json"), after)
     }
@@ -398,14 +436,7 @@ impl Store {
 
     fn install_launchers(&self, tx: &Adoption) -> Result<()> {
         // Older Rust journals only installed scripts and the updater.
-        let count = tx.bootstrap.len();
-        ensure!(
-            (SCRIPTS.len() + 1..=SCRIPTS.len() + 2).contains(&count)
-                && installer_files()
-                    .take(count)
-                    .eq(tx.bootstrap.iter().map(|e| e.name.as_str())),
-            "invalid launcher list"
-        );
+        ensure!(valid_launchers(&tx.bootstrap), "invalid launcher list");
         let staged = self.dir.join("new-launchers");
         directory(&staged)?;
         // Check all paths before the first replacement. In particular, a
@@ -422,7 +453,7 @@ impl Store {
                 digest(&source)? == entry.replacement,
                 "staged launcher changed"
             );
-            if entry.name == SERVICE {
+            if entry.name == LEGACY_SERVICE {
                 let origin = self.root.join(ORIGIN);
                 if exists(&origin)? {
                     regular(&origin, true)?;
@@ -441,7 +472,7 @@ impl Store {
         for entry in &tx.bootstrap {
             let target = self.root.join(&entry.name);
             let sha = entry.current(&self.root)?;
-            if entry.name == SERVICE {
+            if entry.name == LEGACY_SERVICE {
                 let original = entry
                     .original
                     .as_deref()
@@ -502,7 +533,7 @@ impl Store {
             tx.runtime_sha256 == format!("{:x}", Sha256::digest(tree)),
             "interrupted install payload changed"
         );
-        self.validate(&path, self.service(p)?, &p.build)?;
+        self.validate(&path, self.service(p, &path)?, &p.build)?;
         self.finish_adoption(&tx)?;
         Ok(true)
     }
@@ -514,7 +545,7 @@ impl Store {
             .clone()
             .context("no previously selected program")?;
         let program = self.program(&target)?;
-        self.validate(&program, self.service(&target)?, &target.build)?;
+        self.validate(&program, self.service(&target, &program)?, &target.build)?;
         self.select(&selected.next(target))
     }
 

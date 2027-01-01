@@ -10,6 +10,12 @@ stats
 *.pyo
 *.log
 build-metadata-*.json
+/sce
+/sce-update
+/sce-launch
+sce.exe
+sce-update.exe
+sce-launch.exe
 subconverter.exe
 SubConverter-Extended/
 SubConverter-Extended-*.tar.gz

@@ -23,7 +23,10 @@ fn has_preference_arg() -> bool {
 }
 
 fn program(root: &Path, dir: &Path) -> io::Result<Command> {
-    let exe = dir.join(format!("subconverter{}", env::consts::EXE_SUFFIX));
+    let mut exe = dir.join(format!("sce{}", env::consts::EXE_SUFFIX));
+    if !exe.try_exists()? {
+        exe = dir.join(format!("subconverter{}", env::consts::EXE_SUFFIX));
+    }
     let mut child = Command::new(&exe);
     #[cfg(target_os = "linux")]
     for (arch, loader) in [
@@ -59,15 +62,11 @@ fn program(root: &Path, dir: &Path) -> io::Result<Command> {
         return Err(io::Error::other("invalid updater state directory"));
     }
     child
-        .env("SUBCONVERTER_PORTABLE_ROOT", root)
-        .env("SUBCONVERTER_PORTABLE_RUNTIME", "1")
-        .env("SUBCONVERTER_PROGRAM_DIR", dir)
+        .env("SCE_PORTABLE_ROOT", root)
+        .env("SCE_PORTABLE_RUNTIME", "1")
         .current_dir(root);
     if sce_config::environment_os("SCE_RUNTIME_STATE_FILE").is_none() {
-        child.env(
-            "SUBCONVERTER_RUNTIME_STATE_FILE",
-            state.join("runtime.json"),
-        );
+        child.env("SCE_RUNTIME_STATE_FILE", state.join("runtime.json"));
     }
     if env::var_os("PREF_PATH").is_none_or(|s| s.is_empty()) && !has_preference_arg() {
         let base = root.join("base");
@@ -91,9 +90,9 @@ pub fn select() -> io::Result<()> {
         // paths and preference names out of the log. Use the executable
         // directly so the shell wrapper cannot change the meaning of ".".
         #[cfg(windows)]
-        let hint = "In PowerShell, from the original installation directory run & 'C:/path to new package/subconverter-update.exe' apply --root . and restart with ./start.bat";
+        let hint = "In PowerShell, from the original installation directory run & 'C:/path to new package/sce-update.exe' apply --root . and restart with ./start.bat";
         #[cfg(not(windows))]
-        let hint = "From the original installation directory run '/path to new package/subconverter-update' apply --root . and restart with ./start.sh";
+        let hint = "From the original installation directory run '/path to new package/sce-update' apply --root . and restart with ./start.sh";
         return Err(io::Error::other(format!(
             "Update stopped to preserve your files. Stop the service and extract the new package separately. {hint} (replace the example path with the extracted package path)."
         )));
@@ -110,12 +109,16 @@ pub fn select() -> io::Result<()> {
     if !root.join("BUILD-INFO.json").is_file() || root.join("PORTABLE-LAYOUT").is_file() {
         return Ok(());
     }
-    let updater = root.join(format!("subconverter-update{}", env::consts::EXE_SUFFIX));
+    let mut updater = root.join(format!("sce-update{}", env::consts::EXE_SUFFIX));
+    if !updater.try_exists()? {
+        updater = root.join(format!("subconverter-update{}", env::consts::EXE_SUFFIX));
+    }
     if !updater.is_file() {
         return Ok(());
     }
     let result = Command::new(updater)
         .arg("program-path")
+        .env("SCE_PORTABLE_ROOT", root)
         .env("SUBCONVERTER_PORTABLE_ROOT", root)
         .output()?;
     if !result.status.success() {

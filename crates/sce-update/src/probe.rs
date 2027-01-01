@@ -1,5 +1,5 @@
 #[cfg(unix)]
-use crate::state::regular;
+pub(crate) use crate::linux::program;
 #[cfg(unix)]
 use std::process::Child;
 #[cfg(windows)]
@@ -7,7 +7,7 @@ mod windows;
 use crate::state::{Build, Store, exists, read, write};
 use anyhow::{Context, Result, ensure};
 use std::{
-    env, fs,
+    fs,
     io::Read,
     net::TcpListener,
     path::Path,
@@ -52,41 +52,6 @@ pub(crate) fn native_path(path: &Path) -> Result<&Path> {
 #[cfg(windows)]
 pub(crate) fn program(dir: &Path, service: &str, _: Option<&Path>) -> Result<Command> {
     Ok(Command::new(native_path(dir)?.join(service)))
-}
-
-#[cfg(unix)]
-pub(crate) fn program(dir: &Path, service: &str, scratch: Option<&Path>) -> Result<Command> {
-    let mut cmd = Command::new(dir.join(service));
-    for (arch, abi, name) in [
-        ("x86_64", "x86_64-linux-gnu", "ld-linux-x86-64.so.2"),
-        ("aarch64", "aarch64-linux-gnu", "ld-linux-aarch64.so.1"),
-        ("arm", "arm-linux-gnueabi", "ld-linux.so.3"),
-        ("arm", "arm-linux-gnueabihf", "ld-linux-armhf.so.3"),
-    ] {
-        if arch != env::consts::ARCH {
-            continue;
-        }
-        let dirs = [
-            dir.join("lib").join(abi),
-            dir.join("usr/lib").join(abi),
-            dir.join("usr").join(abi).join("lib"),
-            dir.join("lib64"),
-            dir.join("lib"),
-            dir.join("usr/lib"),
-        ];
-        if let Some(loader) = dirs.iter().map(|p| p.join(name)).find(|p| p.is_file()) {
-            regular(&loader, true)?;
-            cmd = Command::new(loader);
-            if let Some(scratch) = scratch {
-                cmd.arg("--argv0").arg(scratch.join("subconverter"));
-            }
-            cmd.arg("--library-path")
-                .arg(env::join_paths(dirs)?)
-                .arg(dir.join(service));
-            break;
-        }
-    }
-    Ok(cmd)
 }
 
 #[cfg(unix)]
@@ -172,19 +137,25 @@ impl Store {
         let mut command = program(dir, service, Some(work))?;
         #[cfg(unix)]
         protect_probe(&mut command);
+        // Rollback probes run the historical executable with a clean environment.
+        let prefix = if service == crate::state::SERVICE {
+            "SCE"
+        } else {
+            "SUBCONVERTER"
+        };
         command
             .env_clear()
             .current_dir(work)
             .arg("-f")
             .arg(pref_arg)
             .env("PREF_PATH", pref_arg)
-            .env("SUBCONVERTER_UPDATE_VALIDATION", "1")
-            .env("SUBCONVERTER_PORTABLE_RUNTIME", "1")
-            .env("SUBCONVERTER_SKIP_AUTO_UPDATE", "1")
-            .env("SUBCONVERTER_STATISTICS_ENABLED", "false")
-            .env("SUBCONVERTER_RUNTIME_STATE_FILE", state_arg)
-            .env("SUBCONVERTER_LISTEN_ADDRESS", "127.0.0.1")
-            .env("SUBCONVERTER_LISTEN_PORT", port.to_string())
+            .env(format!("{prefix}_UPDATE_VALIDATION"), "1")
+            .env(format!("{prefix}_PORTABLE_RUNTIME"), "1")
+            .env(format!("{prefix}_SKIP_AUTO_UPDATE"), "1")
+            .env(format!("{prefix}_STATISTICS_ENABLED"), "false")
+            .env(format!("{prefix}_RUNTIME_STATE_FILE"), state_arg)
+            .env(format!("{prefix}_LISTEN_ADDRESS"), "127.0.0.1")
+            .env(format!("{prefix}_LISTEN_PORT"), port.to_string())
             .env("PORT", port.to_string())
             .env("TEMP", work)
             .env("TMP", work)
@@ -193,7 +164,7 @@ impl Store {
             .stdout(Stdio::null())
             .stderr(Stdio::null());
         #[cfg(windows)]
-        if let Some(system) = env::var_os("SystemRoot") {
+        if let Some(system) = std::env::var_os("SystemRoot") {
             command.env("SystemRoot", system);
         }
         #[cfg(unix)]

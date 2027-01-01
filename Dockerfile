@@ -41,7 +41,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     bash docker/rust-build.sh build
 
 FROM scratch AS ci-export
-COPY --from=builder /out/subconverter /out/subconverter-update /src/
+COPY --from=builder /out/sce /out/sce-update /out/sce-launch /src/
 COPY --from=builder /out/bridge/ /src/bridge/
 COPY --from=builder /runtime/ /runtime-root/
 
@@ -65,10 +65,10 @@ LABEL \
 
 ENV TZ=Asia/Shanghai
 COPY --from=builder /runtime/ /
-COPY --from=builder /out/subconverter /usr/bin/subconverter
+COPY --from=builder /out/sce /usr/bin/sce
 COPY base/ /base/
 COPY resources/package-defaults/generate.ini resources/package-defaults/gistconf.ini /base/
-COPY --chmod=0755 docker/rust-start.sh /usr/local/bin/start-subconverter
+COPY --chmod=0755 docker/rust-start.sh /usr/local/bin/start-sce
 WORKDIR /base
-CMD ["/usr/local/bin/start-subconverter"]
+CMD ["/usr/local/bin/start-sce"]
 EXPOSE 25500/tcp

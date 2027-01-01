@@ -1,3 +1,9 @@
+/sce
+/sce-update
+/sce-launch
+sce.exe
+sce-update.exe
+sce-launch.exe
 subconverter.exe
 .vscode
 cmake-build-debug

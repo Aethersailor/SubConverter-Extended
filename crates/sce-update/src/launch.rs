@@ -74,6 +74,7 @@ pub fn run(args: &[OsString]) -> Result<()> {
     sce_platform::forward_console_interrupts()?;
     let exe = env::current_exe()?;
     let root = exe.parent().context("missing launcher directory")?;
+    // This handshake is initiated by the v1 Go installer with its own port and state.
     if env::var("SUBCONVERTER_UPDATE_VALIDATION").as_deref() == Ok("1")
         && env::var_os("SUBCONVERTER_RUNTIME_STATE_FILE").is_some_and(|file| {
             Path::new(&file)
@@ -125,12 +126,12 @@ pub fn run(args: &[OsString]) -> Result<()> {
             .current_dir(scratch.path())
             .arg("-f")
             .arg("pref.ini")
-            .env("SUBCONVERTER_UPDATE_VALIDATION", "1")
-            .env("SUBCONVERTER_PORTABLE_RUNTIME", "1")
-            .env("SUBCONVERTER_LISTEN_ADDRESS", "127.0.0.1")
-            .env("SUBCONVERTER_LISTEN_PORT", port.to_string())
-            .env("SUBCONVERTER_RUNTIME_STATE_FILE", state)
-            .env("SUBCONVERTER_STATISTICS_ENABLED", "false");
+            .env("SCE_UPDATE_VALIDATION", "1")
+            .env("SCE_PORTABLE_RUNTIME", "1")
+            .env("SCE_LISTEN_ADDRESS", "127.0.0.1")
+            .env("SCE_LISTEN_PORT", port.to_string())
+            .env("SCE_RUNTIME_STATE_FILE", state)
+            .env("SCE_STATISTICS_ENABLED", "false");
         #[cfg(windows)]
         {
             // Go waits for the outer launcher only. Its job's descendants
@@ -153,9 +154,9 @@ pub fn run(args: &[OsString]) -> Result<()> {
     );
     let selected = store.selection()?.active;
     let dir = store.program(&selected)?;
-    let service = store.service(&selected)?;
+    let service = store.service(&selected, &dir)?;
     ensure!(
-        dir != store.root || service != SERVICE,
+        dir != store.root || service == crate::state::ORIGIN,
         "refusing to launch the dispatcher recursively"
     );
     let mut child = probe::program(&dir, service, None)?;
@@ -166,14 +167,33 @@ pub fn run(args: &[OsString]) -> Result<()> {
     let root = &store.root;
     child
         .current_dir(root)
-        .env("SUBCONVERTER_PORTABLE_ROOT", root)
-        .env("SUBCONVERTER_PROGRAM_DIR", &dir)
-        .env("SUBCONVERTER_PORTABLE_RUNTIME", "1");
-    if env::var_os("SUBCONVERTER_RUNTIME_STATE_FILE").is_none() {
-        let path = store.dir.join("runtime.json");
-        #[cfg(windows)]
-        let path = probe::native_path(&path)?;
-        child.env("SUBCONVERTER_RUNTIME_STATE_FILE", path);
+        .env("SCE_PORTABLE_ROOT", root)
+        .env("SCE_PORTABLE_RUNTIME", "1");
+    let state = env::var_os("SCE_RUNTIME_STATE_FILE")
+        .filter(|s| !s.is_empty())
+        .or_else(|| env::var_os("SUBCONVERTER_RUNTIME_STATE_FILE").filter(|s| !s.is_empty()))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| store.dir.join("runtime.json"));
+    #[cfg(windows)]
+    let state = probe::native_path(&state)?;
+    child.env("SCE_RUNTIME_STATE_FILE", &state);
+    if service != SERVICE {
+        // A rollback can select a v1 executable. Keep the user's v2 settings
+        // (especially the listener and security profile) effective there too.
+        for (key, value) in env::vars_os() {
+            let Some(key) = key.to_str() else { continue };
+            #[cfg(windows)]
+            let key = key.to_ascii_uppercase();
+            if let Some(suffix) = key.strip_prefix("SCE_")
+                && !value.is_empty()
+            {
+                child.env(format!("SUBCONVERTER_{suffix}"), value);
+            }
+        }
+        child
+            .env("SUBCONVERTER_PORTABLE_ROOT", root)
+            .env("SUBCONVERTER_PORTABLE_RUNTIME", "1")
+            .env("SUBCONVERTER_RUNTIME_STATE_FILE", &state);
     }
     if !preference_argument(args) {
         let path = if let Some(p) = env::var_os("PREF_PATH").filter(|v| !v.is_empty()) {

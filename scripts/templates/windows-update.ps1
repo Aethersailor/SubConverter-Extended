@@ -2,9 +2,9 @@ $ErrorActionPreference = "Stop"
 
 $Root = Split-Path -Parent $MyInvocation.MyCommand.Path
 $StateRoot = "$Root.update"
-$SourceUpdater = Join-Path $Root "subconverter-update.exe"
-$Worker = Join-Path $StateRoot "subconverter-update-worker.exe"
-$WorkerTemporary = Join-Path $StateRoot (".subconverter-update-worker-{0}.exe" -f $PID)
+$SourceUpdater = Join-Path $Root "sce-update.exe"
+$Worker = Join-Path $StateRoot "sce-update-worker.exe"
+$WorkerTemporary = Join-Path $StateRoot (".sce-update-worker-{0}.exe" -f $PID)
 
 if (Test-Path -LiteralPath $StateRoot) {
   $StateItem = Get-Item -LiteralPath $StateRoot -Force
@@ -26,21 +26,23 @@ Move-Item -LiteralPath $WorkerTemporary -Destination $Worker -Force
 $EscapedRoot = $Root.Replace("'", "''")
 $RecoveryScript = @"
 `$ErrorActionPreference = 'Stop'
-`$env:SUBCONVERTER_PORTABLE_ROOT = '$EscapedRoot'
+`$env:SCE_PORTABLE_ROOT = '$EscapedRoot'
 Set-Location -LiteralPath '$($StateRoot.Replace("'", "''"))'
-& '.\subconverter-update-worker.exe' recover
+& '.\sce-update-worker.exe' recover
 exit `$LASTEXITCODE
 "@
 Set-Content -LiteralPath (Join-Path $StateRoot "recover.ps1") -Value $RecoveryScript -Encoding UTF8
 
-$PreviousRoot = $env:SUBCONVERTER_PORTABLE_ROOT
+$PreviousRoot = $env:SCE_PORTABLE_ROOT
 $PreviousLocation = Get-Location
 $PreviousDirectory = [Environment]::CurrentDirectory
 try {
-  $env:SUBCONVERTER_PORTABLE_ROOT = $Root
+  $env:SCE_PORTABLE_ROOT = $Root
   $Parent = Split-Path -Parent $Root
   Set-Location -LiteralPath $Parent
-  if ($env:SUBCONVERTER_UPDATE_VALIDATION -ne "1") {
+  $Validation = $env:SCE_UPDATE_VALIDATION
+  if (!$Validation) { $Validation = $env:SUBCONVERTER_UPDATE_VALIDATION }
+  if ($Validation -ne "1") {
     [Environment]::CurrentDirectory = $Parent
   }
   & $Worker @args
@@ -53,9 +55,9 @@ try {
     Set-Location -LiteralPath $PreviousLocation.Path
   }
   if ($null -eq $PreviousRoot) {
-    Remove-Item Env:SUBCONVERTER_PORTABLE_ROOT -ErrorAction SilentlyContinue
+    Remove-Item Env:SCE_PORTABLE_ROOT -ErrorAction SilentlyContinue
   } else {
-    $env:SUBCONVERTER_PORTABLE_ROOT = $PreviousRoot
+    $env:SCE_PORTABLE_ROOT = $PreviousRoot
   }
   Remove-Item -LiteralPath $WorkerTemporary -Force -ErrorAction SilentlyContinue
 }

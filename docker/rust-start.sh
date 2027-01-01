@@ -10,4 +10,4 @@ if [ ! -e "$conf" ]; then
   mkdir -p "$(dirname "$conf")"
   cp /base/pref.example.toml "$conf"
 fi
-exec /usr/bin/subconverter -f "$conf"
+exec /usr/bin/sce -f "$conf"

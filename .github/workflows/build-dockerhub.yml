@@ -327,7 +327,7 @@ jobs:
       - name: Clean release packaging files
         if: needs.prepare.outputs.build_packages == 'true'
         shell: bash
-        run: rm -rf SubConverter-Extended SubConverter-Extended-*.tar.gz subconverter subconverter-update runtime-root
+        run: rm -rf SubConverter-Extended SubConverter-Extended-*.tar.gz sce sce-update sce-launch runtime-root
 
       - name: Check for file changes
         id: check_changes

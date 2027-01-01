@@ -235,7 +235,7 @@ normalize_package_modes() {
   find "${root}" -type f -exec chmod 0644 {} +
 
   chmod 0755 \
-    "${root}${ROOT_DIR}/subconverter" "${root}${ROOT_DIR}/subconverter-preferences" \
+    "${root}${ROOT_DIR}/sce" "${root}${ROOT_DIR}/sce-preferences" \
     "${root}/usr/bin/subconverter-extended"
   find "${root}/etc/init.d" "${root}/etc/uci-defaults" \
        "${root}/usr/libexec" "${root}/usr/share/rpcd/ucode" \
@@ -330,7 +330,9 @@ package_arch() (
     bash "${SCRIPT_DIR}/package-openwrt-ipk.sh" \
       "${VERSION}" "${OPENWRT_ARCH}" "${PKG_ROOT}" "${PKG_DIR}/ipk"
   # The running pre-upgrade worker searches for ld-linux*.so* to probe
-  # the newly installed APK. musl's libc is also its dynamic loader.
+  # the newly installed APK and passes the old executable name to it.
+  # musl's libc is also its dynamic loader.
+  ln -s sce "${PKG_ROOT}${ROOT_DIR}/subconverter"
   ln -s /lib/libc.so "${PKG_ROOT}${ROOT_DIR}/lib/ld-linux-musl.so.1"
   write_conffile_metadata "${PKG_ROOT}"
   write_package_file_list "${PKG_ROOT}"

@@ -3,16 +3,13 @@ $Root = Split-Path -Parent $MyInvocation.MyCommand.Path
 $StateRoot = "$Root.update"
 $OriginalLocation = Get-Location
 $OriginalDirectory = [Environment]::CurrentDirectory
-$PreviousPortableRoot = $env:SUBCONVERTER_PORTABLE_ROOT
-$PreviousPortableRuntime = $env:SUBCONVERTER_PORTABLE_RUNTIME
-$PreviousProgram = $env:SUBCONVERTER_PROGRAM_DIR
-$PreviousStateFile = $env:SUBCONVERTER_RUNTIME_STATE_FILE
+$Validation = $env:SCE_UPDATE_VALIDATION
+if (!$Validation) { $Validation = $env:SUBCONVERTER_UPDATE_VALIDATION }
+$SkipAutoUpdate = $env:SCE_SKIP_AUTO_UPDATE
+if (!$SkipAutoUpdate) { $SkipAutoUpdate = $env:SUBCONVERTER_SKIP_AUTO_UPDATE }
 
 if (-not (Test-Path -LiteralPath $StateRoot)) {
   New-Item -ItemType Directory -Path $StateRoot | Out-Null
-}
-if (-not $env:SUBCONVERTER_RUNTIME_STATE_FILE) {
-  $env:SUBCONVERTER_RUNTIME_STATE_FILE = Join-Path $StateRoot "runtime.json"
 }
 
 function Invoke-UpdateCommand([string]$Command) {
@@ -103,11 +100,11 @@ function Resolve-PrefPath {
 }
 
 try {
-  if ($env:SUBCONVERTER_UPDATE_VALIDATION -ne "1") {
+  if ($Validation -ne "1") {
     # Set-Location alone leaves the process holding the old root open.
     [Environment]::CurrentDirectory = Split-Path -Parent $Root
     Invoke-UpdateRecovery
-    if ($env:SUBCONVERTER_SKIP_AUTO_UPDATE -ne "1") {
+    if ($SkipAutoUpdate -ne "1") {
       $AutomaticResult = Invoke-UpdateCommand "auto"
       if ($AutomaticResult -eq 10) {
         Enter-CurrentLauncher
@@ -122,38 +119,13 @@ try {
   }
   Set-Location -LiteralPath $Root
   $PrefPath = Resolve-PrefPath
-  $Program = $Root
-  $env:SUBCONVERTER_PORTABLE_ROOT = $Root
-  $env:SUBCONVERTER_PORTABLE_RUNTIME = "1"
-  if ($env:SUBCONVERTER_UPDATE_VALIDATION -ne "1" -and (Test-Path -LiteralPath (Join-Path $StateRoot 'active.json'))) {
-    $PreviousEncoding = [Console]::OutputEncoding
-    try {
-      [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
-      $Program = & (Join-Path $Root "subconverter-update.exe") program-path
-    } finally {
-      [Console]::OutputEncoding = $PreviousEncoding
-    }
-    if ($LASTEXITCODE -ne 0 -or $Program -isnot [string] -or -not [IO.Path]::IsPathRooted($Program)) {
-      throw "Invalid portable program directory."
-    }
-  } elseif (Test-Path -LiteralPath (Join-Path $Root 'SCE-RUNTIME\subconverter.exe') -PathType Leaf) {
-    $Program = Join-Path $Root 'SCE-RUNTIME'
-  }
-  $env:SUBCONVERTER_PROGRAM_DIR = $Program
-  $Service = Join-Path $Program 'subconverter.exe'
-  if ($Program -eq $Root -and (Test-Path -LiteralPath (Join-Path $Root 'sce-origin.exe') -PathType Leaf)) {
-    $Service = Join-Path $Root 'sce-origin.exe'
-  }
-  & $Service -f $PrefPath
+  # Direct invocation and the scripts must select the same runtime.
+  & (Join-Path $Root 'sce.exe') -f $PrefPath
   exit $LASTEXITCODE
 } finally {
   if ([IO.Directory]::Exists($OriginalDirectory)) {
     [Environment]::CurrentDirectory = $OriginalDirectory
   }
-  $env:SUBCONVERTER_PORTABLE_ROOT = $PreviousPortableRoot
-  $env:SUBCONVERTER_PORTABLE_RUNTIME = $PreviousPortableRuntime
-  $env:SUBCONVERTER_PROGRAM_DIR = $PreviousProgram
-  $env:SUBCONVERTER_RUNTIME_STATE_FILE = $PreviousStateFile
   if (Test-Path -LiteralPath $OriginalLocation.Path) {
     Set-Location -LiteralPath $OriginalLocation.Path
   }

@@ -29,11 +29,12 @@ set "SUBCONVERTER_SKIP_AUTO_UPDATE=1"
 :reenter
 :run
 setlocal
+if not defined SCE_UPDATE_VALIDATION set "SCE_UPDATE_VALIDATION=%SUBCONVERTER_UPDATE_VALIDATION%"
 rem A double-click leaves cmd holding the installation directory open.
-if not "%SUBCONVERTER_UPDATE_VALIDATION%"=="1" (
+if not "%SCE_UPDATE_VALIDATION%"=="1" (
   pushd "%~dp0.." || exit /b 1
 )
 "%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File "%~dp0start.ps1"
 set "EXITCODE=%ERRORLEVEL%"
-if not "%SUBCONVERTER_UPDATE_VALIDATION%"=="1" popd
+if not "%SCE_UPDATE_VALIDATION%"=="1" popd
 exit /b %EXITCODE%

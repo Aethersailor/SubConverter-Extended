@@ -61,7 +61,7 @@ if [[ -f /out/libmihomo.so ]]; then
   install -Dm755 /out/libmihomo.so /usr/lib/libmihomo.so
 fi
 ELF_LIBRARY_PATH="/usr/lib/$triplet:/lib/$triplet:/usr/$triplet/lib:/usr/lib" \
-  bash scripts/ci/copy-elf-runtime-deps.sh /runtime /out/subconverter /out/subconverter-update \
+  bash scripts/ci/copy-elf-runtime-deps.sh /runtime /out/sce /out/sce-update \
     libnss_dns.so.2 libnss_files.so.2 libresolv.so.2
 install -Dm644 /etc/ssl/certs/ca-certificates.crt /runtime/etc/ssl/certs/ca-certificates.crt
 install -Dm644 /etc/nsswitch.conf /runtime/etc/nsswitch.conf

@@ -1,5 +1,7 @@
 mod archive;
 mod launch;
+#[cfg(unix)]
+mod linux;
 mod probe;
 mod programs;
 mod release;
@@ -294,7 +296,7 @@ fn main() -> ExitCode {
         }
         _ => {
             eprintln!(
-                "Usage: subconverter-update {{status|check|apply|rollback|recover}} [--root <portable-directory>]\n       subconverter-update {{auto|enable-auto|disable-auto|program-path|set-proxy <auto|gh-proxy|yylx|direct>}}"
+                "Usage: sce-update {{status|check|apply|rollback|recover}} [--root <portable-directory>]\n       sce-update {{auto|enable-auto|disable-auto|program-path|set-proxy <auto|gh-proxy|yylx|direct>}}"
             );
             return ExitCode::from(2);
         }

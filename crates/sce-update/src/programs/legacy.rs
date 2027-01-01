@@ -187,8 +187,8 @@ fn verify_flat(root: &Path, next: &Build) -> Result<Build> {
         !exists(&root.join(ORIGIN))?,
         "original program path already occupied"
     );
-    regular(&root.join(SERVICE), true)?;
-    regular(&root.join(UPDATER), true)?;
+    regular(&root.join(LEGACY_SERVICE), true)?;
+    regular(&root.join(LEGACY_UPDATER), true)?;
     for name in SCRIPTS {
         let script = root.join(name);
         if exists(&script)? {
@@ -453,7 +453,7 @@ impl Store {
                 && tx.after.active.kind == Kind::Version
                 && tx.after.previous.as_ref() == Some(&tx.before.active)
                 && version(&old.version)? < version(&new.version)?
-                && installer_files().eq(tx.bootstrap.iter().map(|e| e.name.as_str())),
+                && valid_launchers(&tx.bootstrap),
             "invalid handoff record"
         );
         if exists(&pending)? && exists(&self.root)? {
@@ -530,7 +530,7 @@ impl Store {
             "installed runtime changed"
         );
         self.program(&tx.after.active)?;
-        self.validate(&dir, SERVICE, new)?;
+        self.validate(&dir, entry_name(&dir)?, new)?;
         if let Some(held) = held.as_ref().filter(|p| identity(p, old)) {
             let original = Self {
                 root: held.clone(),

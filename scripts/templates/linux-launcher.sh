@@ -17,18 +17,17 @@ if [ "$CONFIG_MODE" = "portable" ]; then
   # The legacy installer probes the staging tree and then the exchanged
   # root. Neither probe should discover or initialize a user preference.
   case "${SUBCONVERTER_UPDATE_VALIDATION:-0}:${SUBCONVERTER_RUNTIME_STATE_FILE:-}" in
-    1:*/validation-runtime-*.json) exec "$ROOT/subconverter" "$@" ;;
+    1:*/validation-runtime-*.json) exec "$ROOT/sce" "$@" ;;
   esac
+  validation=${SCE_UPDATE_VALIDATION:-${SUBCONVERTER_UPDATE_VALIDATION:-0}}
+  SCE_RUNTIME_STATE_FILE=${SCE_RUNTIME_STATE_FILE:-${SUBCONVERTER_RUNTIME_STATE_FILE:-}}
   UPDATE_STATE_DIR="${ROOT}.update"
   umask 077
   mkdir -p "$UPDATE_STATE_DIR"
-  if [ -z "${SUBCONVERTER_RUNTIME_STATE_FILE:-}" ]; then
-    SUBCONVERTER_RUNTIME_STATE_FILE="$UPDATE_STATE_DIR/runtime.json"
-    export SUBCONVERTER_RUNTIME_STATE_FILE
-  fi
+  export SCE_RUNTIME_STATE_FILE="${SCE_RUNTIME_STATE_FILE:-$UPDATE_STATE_DIR/runtime.json}"
 
-  if [ "${SUBCONVERTER_UPDATE_VALIDATION:-0}" != "1" ] && \
-     [ -x "$ROOT/subconverter-update" ]; then
+  if [ "$validation" != "1" ] && \
+     [ -x "$ROOT/sce-update" ]; then
     recover_update() {
       if "$ROOT/update.sh" recover; then
         return 0
@@ -44,7 +43,7 @@ if [ "$CONFIG_MODE" = "portable" ]; then
 
     recover_update "$@"
 
-    if [ "${SUBCONVERTER_SKIP_AUTO_UPDATE:-0}" != "1" ]; then
+    if [ "${SCE_SKIP_AUTO_UPDATE:-${SUBCONVERTER_SKIP_AUTO_UPDATE:-0}}" != "1" ]; then
       if "$ROOT/update.sh" auto; then
         automatic_result=0
       else
@@ -182,7 +181,7 @@ resolve_openwrt_config() {
 if [ "$CONFIG_MODE" = "openwrt" ]; then
   if [ "${1:-}" = '--preferences' ]; then
     shift
-    exec "$ROOT/subconverter-preferences" "$@"
+    exec "$ROOT/sce-preferences" "$@"
   fi
   CONFIG_DIR="$(/usr/libexec/subconverter-extended-config-dir "${PREF_PATH:-}")" || exit 1
   ensure_openwrt_resource_links
@@ -190,62 +189,10 @@ if [ "$CONFIG_MODE" = "openwrt" ]; then
   if [ -n "${SCE_RUNTIME_STATE_FILE:-${SUBCONVERTER_RUNTIME_STATE_FILE:-}}" ]; then
     md5sum < "$CONF" > /tmp/subconverter-extended/active-pref.md5
   fi
-  exec "$ROOT/subconverter" -f "$CONF"
+  exec "$ROOT/sce" -f "$CONF"
 fi
 
-# Resolve user preferences against the stable installation root first. Only
-# the executable, loader and libraries belong to the selected program.
+# Use the same version selector, rollback target and loader as direct invocation.
 CONF="$(resolve_portable_config)"
-if [ -f "$UPDATE_STATE_DIR/active.json" ]; then
-  program="$("$ROOT/update.sh" program-path)"
-  case "$program" in
-    /*) [ -x "$program/subconverter" ] || exit 1 ;;
-    *) echo "Invalid portable program directory." >&2; exit 1 ;;
-  esac
-elif [ -x "$ROOT/SCE-RUNTIME/subconverter" ]; then
-  program="$ROOT/SCE-RUNTIME"
-else
-  program="$ROOT"
-fi
 cd "$ROOT"
-export SUBCONVERTER_PORTABLE_RUNTIME=1
-export SUBCONVERTER_PORTABLE_ROOT="$ROOT"
-export SUBCONVERTER_PROGRAM_DIR="$program"
-service="$program/subconverter"
-if [ "$program" = "$ROOT" ] && [ -x "$ROOT/sce-origin" ]; then
-  service="$ROOT/sce-origin"
-fi
-ROOT="$program"
-if [ -x "$ROOT/lib64/ld-linux-x86-64.so.2" ]; then
-  LOADER="$ROOT/lib64/ld-linux-x86-64.so.2"
-  LIB_PATH="$ROOT/lib/x86_64-linux-gnu:$ROOT/usr/lib/x86_64-linux-gnu:$ROOT/lib64:$ROOT/lib:$ROOT/usr/lib"
-elif [ -x "$ROOT/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2" ]; then
-  LOADER="$ROOT/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2"
-  LIB_PATH="$ROOT/lib/x86_64-linux-gnu:$ROOT/usr/lib/x86_64-linux-gnu:$ROOT/lib:$ROOT/usr/lib"
-elif [ -x "$ROOT/lib/ld-linux-aarch64.so.1" ]; then
-  LOADER="$ROOT/lib/ld-linux-aarch64.so.1"
-  LIB_PATH="$ROOT/lib/aarch64-linux-gnu:$ROOT/usr/lib/aarch64-linux-gnu:$ROOT/lib:$ROOT/usr/lib"
-elif [ -x "$ROOT/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1" ]; then
-  LOADER="$ROOT/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1"
-  LIB_PATH="$ROOT/lib/aarch64-linux-gnu:$ROOT/usr/lib/aarch64-linux-gnu:$ROOT/lib:$ROOT/usr/lib"
-elif [ -x "$ROOT/lib/ld-linux.so.3" ]; then
-  LOADER="$ROOT/lib/ld-linux.so.3"
-  LIB_PATH="$ROOT/lib/arm-linux-gnueabi:$ROOT/usr/lib/arm-linux-gnueabi:$ROOT/usr/arm-linux-gnueabi/lib:$ROOT/lib:$ROOT/usr/lib"
-elif [ -x "$ROOT/usr/lib/arm-linux-gnueabi/ld-linux.so.3" ]; then
-  LOADER="$ROOT/usr/lib/arm-linux-gnueabi/ld-linux.so.3"
-  LIB_PATH="$ROOT/lib/arm-linux-gnueabi:$ROOT/usr/lib/arm-linux-gnueabi:$ROOT/usr/arm-linux-gnueabi/lib:$ROOT/lib:$ROOT/usr/lib"
-elif [ -x "$ROOT/lib/ld-linux-armhf.so.3" ]; then
-  LOADER="$ROOT/lib/ld-linux-armhf.so.3"
-  LIB_PATH="$ROOT/lib/arm-linux-gnueabihf:$ROOT/usr/lib/arm-linux-gnueabihf:$ROOT/usr/arm-linux-gnueabihf/lib:$ROOT/lib:$ROOT/usr/lib"
-elif [ -x "$ROOT/lib/arm-linux-gnueabihf/ld-linux-armhf.so.3" ]; then
-  LOADER="$ROOT/lib/arm-linux-gnueabihf/ld-linux-armhf.so.3"
-  LIB_PATH="$ROOT/lib/arm-linux-gnueabihf:$ROOT/usr/lib/arm-linux-gnueabihf:$ROOT/usr/arm-linux-gnueabihf/lib:$ROOT/lib:$ROOT/usr/lib"
-elif [ -x "$ROOT/usr/lib/arm-linux-gnueabihf/ld-linux-armhf.so.3" ]; then
-  LOADER="$ROOT/usr/lib/arm-linux-gnueabihf/ld-linux-armhf.so.3"
-  LIB_PATH="$ROOT/lib/arm-linux-gnueabihf:$ROOT/usr/lib/arm-linux-gnueabihf:$ROOT/usr/arm-linux-gnueabihf/lib:$ROOT/lib:$ROOT/usr/lib"
-else
-  echo "glibc loader not found in package." >&2
-  exit 1
-fi
-
-exec "$LOADER" --library-path "$LIB_PATH" "$service" -f "$CONF"
+exec "$ROOT/sce" -f "$CONF"

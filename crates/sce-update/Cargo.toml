@@ -3,19 +3,19 @@ name = "sce-update"
 version = "0.1.0"
 edition = "2024"
 publish = false
-default-run = "subconverter-update"
+default-run = "sce-update"
 
 [[bin]]
-name = "subconverter-update"
+name = "sce-update"
 path = "src/main.rs"
 
 [[bin]]
-name = "subconverter-launch"
-path = "src/bin/subconverter-launch.rs"
-required-features = ["windows-launcher"]
+name = "sce-launch"
+path = "src/bin/sce-launch.rs"
+required-features = ["portable-launcher"]
 
 [features]
-windows-launcher = []
+portable-launcher = []
 
 [dependencies]
 anyhow = "1"

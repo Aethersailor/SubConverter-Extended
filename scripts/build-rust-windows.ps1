@@ -21,7 +21,7 @@ try {
     # A pkg-config lookup on UCRT64 can otherwise introduce a runtime
     # dependency on the PCRE2 DLL installed in the build environment.
     $env:PCRE2_SYS_STATIC = "1"
-    $messages = & cargo build --locked --release --target x86_64-pc-windows-gnu -p sce-app -p sce-update --features sce-update/windows-launcher --bins --message-format=json-render-diagnostics
+    $messages = & cargo build --locked --release --target x86_64-pc-windows-gnu -p sce-app -p sce-update --features sce-update/portable-launcher --bins --message-format=json-render-diagnostics
     if ($LASTEXITCODE -ne 0) { throw 'Rust Windows build failed' }
     $programs = @{}
     foreach ($message in $messages) {
@@ -32,9 +32,9 @@ try {
     }
     $stage = Join-Path $OutputDirectory "build"
     New-Item -ItemType Directory -Path $stage -Force | Out-Null
-    foreach ($program in @('subconverter', 'subconverter-update', 'subconverter-launch')) {
+    foreach ($program in @('sce', 'sce-update', 'sce-launch')) {
         if (-not $programs[$program]) { throw "Expected the $program executable" }
-        $directory = if ($program -eq 'subconverter') { $stage } else { $OutputDirectory }
+        $directory = if ($program -eq 'sce') { $stage } else { $OutputDirectory }
         Copy-Item -LiteralPath $programs[$program] -Destination (Join-Path $directory "$program.exe") -Force
     }
     [IO.File]::WriteAllText((Join-Path $OutputDirectory 'runtime-dlls.txt'), '')
