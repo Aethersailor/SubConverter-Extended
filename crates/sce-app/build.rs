@@ -1,8 +1,15 @@
 fn main() {
     if std::env::var("TARGET").as_deref() == Ok("armv5te-unknown-linux-musleabi") {
-        // QuickJS performs 64-bit atomic operations on the ARMv5 EABI.
-        // Append after the QuickJS archive so --as-needed sees its references.
-        println!("cargo::rustc-link-arg=-Wl,-Bdynamic,-latomic");
+        // QuickJS needs 64-bit atomics. The OpenWrt SDK's original lock.o
+        // cannot be linked into a PIE, so use the private PIC archive.
+        if cfg!(feature = "openwrt") {
+            println!("cargo::rerun-if-env-changed=SCE_CURL_DIR");
+            let lib = std::env::var("SCE_CURL_DIR").expect("missing OpenWrt sysroot library path");
+            println!("cargo::rustc-link-arg={lib}/libatomic.a");
+            println!("cargo::rustc-link-arg=-Wl,-z,text");
+        } else {
+            println!("cargo::rustc-link-arg=-Wl,-Bdynamic,-latomic");
+        }
     }
     if std::env::var("TARGET").as_deref() == Ok("arm-unknown-linux-musleabihf") {
         println!("cargo::rustc-link-arg=-Wl,-Bstatic,-latomic,-Bdynamic");

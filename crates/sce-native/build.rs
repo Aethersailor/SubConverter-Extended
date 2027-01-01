@@ -24,7 +24,7 @@ fn go(dir: &Path) -> Command {
     cmd
 }
 
-fn prepare_bridge(root: &Path, out: &Path) -> PathBuf {
+fn prepare_bridge(root: &Path, out: &Path, openwrt: bool) -> PathBuf {
     // Keep generated sources and any Go module writes out of the checkout.
     let src = root.join("bridge");
     let dir = out.join("bridge");
@@ -59,11 +59,16 @@ fn prepare_bridge(root: &Path, out: &Path) -> PathBuf {
             "-manifest",
             "mihomo_capabilities.json",
         ]));
-    run(go(&dir)
+    let mut params = go(&dir);
+    params
         .arg("run")
         .arg(scripts.join("generate_param_compat.go"))
         .args(["-manifest", "mihomo_capabilities.json", "-rust"])
-        .arg(out.join("capabilities.rs")));
+        .arg(out.join("capabilities.rs"));
+    if openwrt {
+        params.arg("-openwrt");
+    }
+    run(&mut params);
     dir
 }
 
@@ -100,7 +105,8 @@ fn main() {
         _ => panic!("unsupported Mihomo target: {target}"),
     };
     let compiler = cc::Build::new().get_compiler();
-    let dir = prepare_bridge(&root, &out);
+    let openwrt = cfg!(feature = "openwrt") && target.contains("-linux-musl");
+    let dir = prepare_bridge(&root, &out, openwrt);
     let mut build = go(&dir);
     build
         .env("GOOS", os)
@@ -115,8 +121,16 @@ fn main() {
     } else {
         ("c-archive", "libmihomo.a")
     };
+    build.args(["build", "-trimpath", "-buildvcs=false"]);
+    if openwrt {
+        build.args([
+            "-ldflags=-s -w -funcalign=4",
+            "-gcflags=github.com/klauspost/compress/...=-l",
+        ]);
+    } else {
+        build.arg("-ldflags=-s -w");
+    }
     run(build
-        .args(["build", "-trimpath", "-buildvcs=false", "-ldflags=-s -w"])
         .arg(format!("-buildmode={mode}"))
         .arg("-o")
         .arg(out.join(library))

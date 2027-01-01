@@ -3,6 +3,9 @@ name = "sce-app"
 version = "0.1.0"
 edition = "2024"
 
+[features]
+openwrt = ["sce-native/openwrt"]
+
 [[bin]]
 name = "sce"
 path = "src/main.rs"

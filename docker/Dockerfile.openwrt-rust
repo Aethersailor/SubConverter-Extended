@@ -10,7 +10,7 @@ RUN bash openwrt-sources.sh
 
 FROM openwrt-sources AS openwrt-builder
 ARG THREADS=4
-COPY scripts/ci/rust-openwrt-curl.sh ./
+COPY scripts/ci/rust-openwrt-curl.sh scripts/ci/openwrt-atomic.sh ./
 RUN bash rust-openwrt-curl.sh
 ENV PATH=/usr/local/go/bin:$PATH
 COPY --from=go /usr/local/go /usr/local/go
@@ -21,6 +21,8 @@ COPY Cargo.toml Cargo.lock ./
 COPY crates/ crates/
 COPY bridge/go.mod bridge/go.sum bridge/*.go bridge/
 COPY scripts/rust-openwrt-build.sh scripts/generate_*.go scripts/
+COPY openwrt/tools/mieru_wire.py openwrt/tools/
+COPY openwrt/cargo.toml openwrt/sce-fetch.c openwrt/
 COPY resources/ resources/
 COPY base/base/shadowsocks_base.json base/base/
 ARG VERSION=dev
@@ -30,6 +32,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/root/go/pkg/mod \
     --mount=type=cache,target=/root/.cache/go-build \
     --mount=type=tmpfs,target=/src/target \
+    python3 openwrt/tools/mieru_wire.py /src/bridge && \
     bash scripts/ci/rust-openwrt-runtime.sh build
 
 FROM scratch AS openwrt-export

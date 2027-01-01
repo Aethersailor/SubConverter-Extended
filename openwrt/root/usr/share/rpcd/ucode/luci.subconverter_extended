@@ -5,7 +5,6 @@
 import { access, lstat, mkstemp, popen, readfile } from 'fs';
 import { cursor } from 'uci';
 import { connect } from 'ubus';
-import { init_enabled } from 'luci.sys';
 
 const service_name = 'subconverter-extended';
 const config_name = 'subconverter-extended';
@@ -233,7 +232,7 @@ function status() {
 		ok: true,
 		service: {
 			running,
-			enabled: init_enabled(service_name),
+			enabled: system([ '/etc/init.d/subconverter-extended', 'enabled' ]) == 0,
 			health: !running ? 'stopped' : configured ? 'configured' : 'starting'
 		},
 		config: {

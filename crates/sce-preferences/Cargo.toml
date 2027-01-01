@@ -4,6 +4,9 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 
+[features]
+openwrt = ["sce-config/openwrt"]
+
 [[bin]]
 name = "sce-preferences"
 path = "src/main.rs"

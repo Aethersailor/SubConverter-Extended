@@ -44,11 +44,15 @@ fn proxy(node: &mut Node, flags: &[(&str, Option<bool>)]) -> Value {
     fields.append(data);
     let mut proxy = Value::Object(fields);
     for &(key, flag) in flags {
-        if let Some(x) = flag
-            && sce_native::param_info(proxy["type"].as_str().unwrap_or_default(), key)
-                .is_some_and(|info| !info.hardcoded)
-        {
-            proxy[key] = Value::Bool(x);
+        if let Some(x) = flag {
+            let protocol = proxy["type"].as_str().unwrap_or_default();
+            #[cfg(all(feature = "openwrt", target_env = "musl", target_os = "linux"))]
+            let allowed = sce_native::can_override(protocol, key);
+            #[cfg(not(all(feature = "openwrt", target_env = "musl", target_os = "linux")))]
+            let allowed = sce_native::param_info(protocol, key).is_some_and(|info| !info.hardcoded);
+            if allowed {
+                proxy[key] = Value::Bool(x);
+            }
         }
     }
     proxy

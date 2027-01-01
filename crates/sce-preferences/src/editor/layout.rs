@@ -93,8 +93,13 @@ impl Layout {
         Ok(())
     }
 
-    fn ini(&mut self, path: &Path, text: &str) -> Result<()> {
-        let doc = sce_config::Document::parse_preference(path, text).map_err(|_| INVALID)?;
+    fn ini(&mut self, _path: &Path, text: &str) -> Result<()> {
+        // Format selection already happened in parse(). Keep the service's
+        // generic TOML/YAML normalization out of the OpenWrt editor.
+        #[cfg(all(feature = "openwrt", target_os = "linux", target_env = "musl"))]
+        let doc = sce_config::Document::parse_preference_ini(text).map_err(|_| INVALID)?;
+        #[cfg(not(all(feature = "openwrt", target_os = "linux", target_env = "musl")))]
+        let doc = sce_config::Document::parse_preference(_path, text).map_err(|_| INVALID)?;
         let delimiter = if text.contains('\n') { '\n' } else { '\r' };
         let mut lines = Vec::new();
         let mut offset = 0;

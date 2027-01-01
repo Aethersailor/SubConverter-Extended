@@ -32,6 +32,7 @@ type capabilityManifest struct {
 func main() {
 	rustPath := flag.String("rust", "", "output path for the Rust capability table")
 	manifestPath := flag.String("manifest", "", "path to mihomo_capabilities.json")
+	openwrt := flag.Bool("openwrt", false, "emit compact Clash flag lookup for OpenWrt")
 	flag.Parse()
 	if *rustPath == "" || *manifestPath == "" {
 		log.Fatal("usage: generate_param_compat -manifest <manifest_path> -rust <rust_path>")
@@ -50,12 +51,12 @@ func main() {
 		filepath.Join(mihomoRoot, "common", "convert", "converter.go"),
 		manifest.ProxyTypes,
 	)
-	if err := generateRustTable(manifest, hardcoded, *rustPath); err != nil {
+	if err := generateRustTable(manifest, hardcoded, *rustPath, *openwrt); err != nil {
 		log.Fatal(err)
 	}
 }
 
-func generateRustTable(manifest capabilityManifest, hardcoded map[string]map[string]bool, path string) error {
+func generateRustTable(manifest capabilityManifest, hardcoded map[string]map[string]bool, path string, openwrt bool) error {
 	if len(manifest.Schemes) == 0 {
 		return fmt.Errorf("Mihomo capability manifest has no schemes")
 	}
@@ -77,6 +78,19 @@ func generateRustTable(manifest capabilityManifest, hardcoded map[string]map[str
 		output.WriteString("    ]),\n")
 	}
 	output.WriteString("];\n")
+	if openwrt {
+		// Clash overrides only these fields. A dedicated lookup lets the
+		// linker discard the full table when nothing else references it.
+		output.WriteString("pub fn can_override(protocol: &str, key: &str) -> bool {\n    match (protocol, key) {\n")
+		for _, protocol := range sortedKeys(manifest.ProxyTypes) {
+			for _, key := range []string{"udp", "skip-cert-verify", "tfo"} {
+				if _, ok := manifest.ProxyTypes[protocol][key]; ok && !hardcoded[protocol][key] {
+					fmt.Fprintf(&output, "        (%q, %q) => true,\n", protocol, key)
+				}
+			}
+		}
+		output.WriteString("        _ => false,\n    }\n}\n")
+	}
 	return os.WriteFile(path, []byte(output.String()), 0o644)
 }
 

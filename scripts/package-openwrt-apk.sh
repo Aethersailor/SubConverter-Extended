@@ -26,8 +26,7 @@ RENDER_LAUNCHER="${SCRIPT_DIR}/ci/render-linux-launcher.sh"
 OPENWRT_DIR="${SCRIPT_DIR}/../openwrt"
 OVERLAY_DIR="${OPENWRT_DIR}/root"
 APK_SCRIPTS_DIR="${OPENWRT_DIR}/apk-scripts"
-PACKAGE_DEPENDS="luci-base luci-i18n-base-zh-cn curl jsonfilter ca-bundle libc libgcc1"
-if [ "$LINUX_ARCH" = armel ]; then PACKAGE_DEPENDS+=" libatomic1"; fi
+PACKAGE_DEPENDS="libc libgcc1 uci ubus ucode ucode-mod-uci ucode-mod-fs jsonfilter ca-bundle"
 
 if [ ! -d "${SOURCE_DIR}" ]; then
   echo "Package source directory not found: ${SOURCE_DIR}" >&2
@@ -91,6 +90,10 @@ create_readme() {
   cat > "${path}" <<'EOF'
 SubConverter-Extended OpenWrt package
 
+The APK updater accepts an in-progress verified upgrade from v1.
+The installed service uses its private download helper. A rollback to v1
+still needs the packages required by that older release.
+
 Install or upgrade on opkg-based OpenWrt:
   opkg install ./<package>.ipk
 
@@ -121,8 +124,9 @@ The --cache-packages option saves a copy in the cache during installation.
 The OpenWrt converter uses its own libcurl with mbedTLS. It supports HTTP,
 HTTPS, HTTP/2, IDN, HTTP(S) proxies and SOCKS proxies. Custom scripts that
 fetch URLs through the converter cannot use FTP, LDAP, SSH, Kerberos
-authentication, or Brotli and Zstandard decoding. The updater uses the
-system curl independently.
+authentication, or Brotli and Zstandard decoding. The APK updater uses the same private library.
+No system curl executable, loop device, filesystem module or LuCI
+installation is required. LuCI pages are included for systems with LuCI.
 
 Start manually:
   subconverter-extended
@@ -321,9 +325,10 @@ package_arch() (
     "${PKG_ROOT}/usr/bin" \
     "${PKG_ROOT}/usr/share/doc/${PACKAGE_NAME}"
 
-  cp -a "${SOURCE_DIR}/." "${PKG_ROOT}${ROOT_DIR}/"
+  cp -a "${SOURCE_DIR}"/{sce,sce-preferences,lib,licenses,base,BUILD-INFO.json} "${PKG_ROOT}${ROOT_DIR}/"
   install_overlay "${PKG_ROOT}"
   embed_resource_migration "${PKG_ROOT}"
+  sed -i "s/@SCE_APK_VERSION@/${APK_VERSION}/" "${PKG_ROOT}/usr/libexec/subconverter-extended-update"
   create_launcher "${PKG_ROOT}/usr/bin/subconverter-extended"
   create_readme "${PKG_ROOT}/usr/share/doc/${PACKAGE_NAME}/README.OpenWrt"
   mkdir -p "${PKG_ROOT}/usr/share/${PACKAGE_NAME}"
@@ -335,6 +340,7 @@ package_arch() (
   # The running pre-upgrade worker searches for ld-linux*.so* to probe
   # the newly installed APK and passes the old executable name to it.
   # musl's libc is also its dynamic loader.
+  install -m755 "${SOURCE_DIR}/sce-fetch" "${PKG_ROOT}${ROOT_DIR}/sce-fetch"
   ln -s sce "${PKG_ROOT}${ROOT_DIR}/subconverter"
   ln -s /lib/libc.so "${PKG_ROOT}${ROOT_DIR}/lib/ld-linux-musl.so.1"
   write_conffile_metadata "${PKG_ROOT}"
@@ -410,7 +416,7 @@ EOF
 
   rm -f "${OUT_FILE}"
   run_mkpkg "${MKPKG_SCRIPT}"
-  test -s "${OUT_FILE}"
+  python3 "${OPENWRT_DIR}/tools/compress.py" apk "${OUT_FILE}"
 )
 
 rm -rf "${WORK_DIR}"

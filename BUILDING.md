@@ -136,8 +136,23 @@ docker buildx build --platform linux/amd64 -f docker/Dockerfile.openwrt-rust \
 ```
 
 The supported SDK groups are `amd64`, `arm64`, `armv7`, `armv6` and `armel`.
-The export includes the service, preference editor, private curl library and
-licenses. The packaging step adds the OpenWrt service scripts and LuCI assets.
+The export includes the service, preference editor, private curl library,
+APK download helper and licenses. Only this builder selects the `openwrt`
+Cargo features and `openwrt/cargo.toml`. It generates the compact Mieru
+codec in its private copy of the Go bridge.
+
+The packaging step uses Python 3 and libdeflate (`libdeflate0` on Debian)
+on the build host. Both formats install native files and include the LuCI
+assets. Only APK includes the download helper. The service works without
+LuCI, system curl or additional kernel modules.
+
+When upgrading from v1, the original APK updater verifies both downloads.
+The new updater finishes the same transaction after apk removes unused
+dependencies. Restoring an older version still requires access to its
+dependencies. On ARM, the v1.8.3 updater can fail architecture detection
+before downloading a release. An existing package feed can deliver the fix
+to devices that track the package by name.
+
 A successful cross-build does not validate installation on a specific device.
 
 ## Workspace layout

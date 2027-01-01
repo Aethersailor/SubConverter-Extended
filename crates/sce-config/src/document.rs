@@ -36,6 +36,11 @@ pub struct Document {
 }
 
 impl Document {
+    #[cfg(all(feature = "openwrt", target_os = "linux", target_env = "musl"))]
+    pub fn parse_preference_ini(text: &str) -> Result<Self> {
+        Self::ini(text.trim_start_matches('\u{feff}'), IniMode::Preference)
+    }
+
     pub fn parse_preference(path: impl AsRef<Path>, text: &str) -> Result<Self> {
         let extension = path
             .as_ref()

@@ -444,6 +444,10 @@ jobs:
           BUILD_DATE: ${{ needs.prepare.outputs.build_date }}
           THREADS: "4"
         run: |
+          if ! dpkg-query -W libdeflate0 >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends libdeflate0
+          fi
           bash scripts/ci/build-openwrt-release.sh "$VERSION" "${{ matrix.arch }}" "${{ matrix.openwrt_arches }}"
 
       - name: Upload Artifact (OpenWrt ${{ matrix.arch }})

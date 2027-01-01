@@ -41,6 +41,21 @@ fi
 if [ -x /etc/init.d/subconverter-extended-updater ]; then
 	updater_running=false
 	/etc/init.d/subconverter-extended-updater running >/dev/null 2>&1 && updater_running=true
+	# On ARM, v1.8.3 exits during architecture detection. If an existing
+	# system feed delivers the fix, let procd restart the failed instance.
+	# A deliberate stop removes the instance and must stay stopped.
+	if [ "$updater_running" = false ] &&
+	   [ "$(uci -q get subconverter-extended.update.enabled || :)" = 1 ] &&
+	   [ "$(jsonfilter -i /opt/subconverter-extended/BUILD-INFO.json -e '@.version' 2>/dev/null || :)" = v1.8.3 ] &&
+	   /etc/init.d/subconverter-extended-updater enabled >/dev/null 2>&1; then
+		case "$(cat /etc/apk/arch 2>/dev/null)" in
+			arm_*|aarch64_*)
+				code="$(ubus call service list '{"name":"subconverter-extended-updater"}' |
+					jsonfilter -e '@.*.instances.daemon.exit_code' 2>/dev/null || :)"
+				[ "$code" != 1 ] || updater_running=true
+				;;
+		esac
+	fi
 	/etc/init.d/subconverter-extended-updater stop >/dev/null 2>&1 || exit 1
 	updater_wait=0
 	while /etc/init.d/subconverter-extended-updater running >/dev/null 2>&1; do
