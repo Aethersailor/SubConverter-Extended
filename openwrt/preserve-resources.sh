@@ -187,8 +187,22 @@ FACTORY_HASHES
 
 	# Pre-install hooks run before the new directory helper is available.
 	# A rollback may leave live resource links in both directories.
-	for dir in /etc/subconverter-extended /etc/subconverter; do
-		[ -d "$dir" ] && [ "$(readlink -f "$dir")" = "$dir" ] || continue
+	for config in /etc/subconverter-extended /etc/subconverter; do
+		[ -d "$config" ] || continue
+		dir="$(readlink -f "$config")" || continue
+		if [ "$dir" != "$config" ]; then
+			# Some v1 installations put the entire configuration on external
+			# storage. Only migrate the known resource links beneath a path
+			# controlled by root. Keep the configuration symlink itself intact.
+			case "$dir" in /|"$root"/*) continue ;; esac
+			parent="$dir"
+			while [ -n "$parent" ]; do
+				[ -O "$parent" ] || continue 2
+				permissions="$(LC_ALL=C ls -ldn "$parent")" || continue 2
+				case "$permissions" in ?????w*|????????w*) continue 2 ;; esac
+				parent="${parent%/*}"
+			done
+		fi
 		for section in base snippets; do
 			preserve_section
 		done

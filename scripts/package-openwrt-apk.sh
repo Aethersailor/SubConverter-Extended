@@ -139,9 +139,12 @@ the settings page without a restart. Apply them there or run:
 The first upgrade from UCI overrides keeps a private backup before migrating
 the service settings. The update schedule stays in UCI.
 
-New installations use /etc/subconverter-extended. Upgrades keep the existing
-/etc/subconverter directory, including its settings, resources and update
-journal. The launcher checks these locations in order.
+New installations use /etc/subconverter-extended. Upgrades from v1 keep
+/etc/subconverter, even if both directories contain preferences. The service
+records the absolute preference path in UCI and keeps the update journal in
+its original directory. A symlinked configuration directory remains usable by
+the service. LuCI editing and automatic updates require real directories.
+The manual launcher checks these locations in order.
   1. PREF_PATH environment variable
   2. pref.toml in the configuration directory
   3. pref.yml in the configuration directory

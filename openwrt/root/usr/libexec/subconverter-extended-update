@@ -37,7 +37,10 @@ DEFERRED_MAIN_RELOAD="${RUNTIME_DIR}/deferred-main-reload"
 DEFERRED_UPDATER_RELOAD="${RUNTIME_DIR}/deferred-updater-reload"
 
 # A detached worker can finish reloading after rollback to a v1 APK.
-if [ "${1:-}" = __reload_worker ] && [ ! -x /usr/libexec/subconverter-extended-config-dir ]; then
+if [ "${1:-}" = preserve-resources ]; then
+  # The IPK removal hook does not use a journal.
+  PERSIST_DIR=''
+elif [ "${1:-}" = __reload_worker ] && [ ! -x /usr/libexec/subconverter-extended-config-dir ]; then
   PERSIST_DIR='/etc/subconverter/update'
 else
   PERSIST_DIR="$(/usr/libexec/subconverter-extended-config-dir --update)" || exit 1
@@ -2017,7 +2020,7 @@ rollback_worker() {
 recover_impl() {
   STATE_OPERATION='recover'
   refresh_current_version
-  if [ ! -s "$PENDING_FILE" ]; then
+  if [ ! -e "$PENDING_FILE" ]; then
     return 0
   fi
 
@@ -2045,9 +2048,6 @@ recover_impl() {
     log_message crit "$STATE_ERROR"
     return 1
   fi
-  case "$was_running" in true|false) ;; *) was_running='true' ;; esac
-  case "$was_enabled" in true|false) ;; *) was_enabled='true' ;; esac
-
   # If installation never changed the package, clearing the transaction is safe.
   if [ "$pending_phase" = 'ready' ] && \
      [ "$STATE_CURRENT_VERSION" = "$pending_previous" ] && \
@@ -2277,11 +2277,20 @@ if ! /usr/libexec/subconverter-extended-runtime-dir; then
   printf '%s\n' '{"ok":false,"state":"error","error":"Cannot use the private runtime directory."}'
   exit 1
 fi
+# Do not start another download or replace the recorded state before recovery.
+case "$command_name" in
+  check|apply|rollback)
+    if [ -e "$PENDING_FILE" ]; then
+      emit_state
+      exit 1
+    fi
+    ;;
+esac
 # Development builds have no formal Release to back up. Reject unsupported
 # requests without queuing a worker or overwriting a transaction's status.
 if { [ "$command_name" = check ] || [ "$command_name" = apply ] || [ "$command_name" = rollback ]; } &&
    [ "$(read_build_info version)" = dev ]; then
-  if [ -d "$LOCK_DIR" ] || [ -s "$PENDING_FILE" ]; then
+  if [ -d "$LOCK_DIR" ]; then
     emit_state
     exit 1
   fi

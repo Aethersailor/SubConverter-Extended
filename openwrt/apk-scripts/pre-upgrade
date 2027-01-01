@@ -4,8 +4,9 @@ set -e
 [ "${SCE_UPDATE_TRANSACTION:-${SUBCONVERTER_UPDATE_TRANSACTION:-0}}" = '1' ] && exit 0
 [ -n "${IPKG_INSTROOT:-}" ] && exit 0
 [ ! -d /tmp/subconverter-extended/update.lock ] || exit 1
-[ ! -s /etc/subconverter-extended/update/pending.json ] || exit 1
-[ ! -s /etc/subconverter/update/pending.json ] || exit 1
+for pending in /etc/subconverter-extended/update/pending.json /etc/subconverter/update/pending.json; do
+	[ ! -e "$pending" ] && [ ! -L "$pending" ] || exit 1
+done
 
 umask 077
 state_file='/var/run/subconverter-extended-package-upgrade-state'

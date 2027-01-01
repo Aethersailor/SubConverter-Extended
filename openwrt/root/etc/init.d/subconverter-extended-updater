@@ -16,8 +16,9 @@ start_service() {
 	/usr/libexec/subconverter-extended-runtime-dir || return 1
 	config_load 'subconverter-extended'
 	[ -x "$UPDATER" ] || return 1
-	update_dir="$(/usr/libexec/subconverter-extended-config-dir --update)" || return 1
-	if [ -s "$update_dir/pending.json" ]; then
+	update_dir="$(/usr/libexec/subconverter-extended-config-dir --service-update)" || return 1
+	[ -n "$update_dir" ] || return 0
+	if [ -e "$update_dir/pending.json" ]; then
 		"$UPDATER" recover
 		recovery_result=$?
 		case "$recovery_result" in
@@ -59,9 +60,9 @@ reload_service() {
 	   [ "$(uci -q show subconverter-extended.update)" = "$(cat "$ACTIVE_CONFIG")" ]; then
 		return 0
 	fi
-	update_dir="$(/usr/libexec/subconverter-extended-config-dir --update)" || return 1
+	update_dir="$(/usr/libexec/subconverter-extended-config-dir --service-update)" || return 1
 	if [ "$TRANSACTION" != '1' ] && \
-	   [ -s "$update_dir/pending.json" ]; then
+	   [ -n "$update_dir" ] && [ -e "$update_dir/pending.json" ]; then
 		logger -t subconverter-extended-update \
 			'Deferring updater reload while an update transaction is active'
 		touch /tmp/subconverter-extended/deferred-updater-reload

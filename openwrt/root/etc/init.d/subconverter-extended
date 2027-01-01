@@ -19,7 +19,7 @@ start_service() {
 
 	config_load 'subconverter-extended'
 	config_file="$("$CONFIG_DIR" --preference)" || return 1
-	update_dir="$("$CONFIG_DIR" --update)" || return 1
+	update_dir="$("$CONFIG_DIR" --service-update)" || return 1
 	config_get config_version service config_version 1
 	/usr/libexec/subconverter-extended-runtime-dir || return 1
 	rm -f /tmp/subconverter-extended/runtime.json /tmp/subconverter-extended/active-pref.md5 || return 1
@@ -32,7 +32,7 @@ start_service() {
 	chmod 0600 "$SERVICE_LOG" || return 1
 
 	if [ "$(cat /usr/share/subconverter-extended/package-manager 2>/dev/null)" != ipk ] && \
-	   [ -s "$update_dir/pending.json" ] && \
+	   [ -n "$update_dir" ] && [ -e "$update_dir/pending.json" ] && \
 	   [ "$TRANSACTION" != '1' ] && [ -x "$UPDATER" ]; then
 		"$UPDATER" recover
 		recovery_result=$?
@@ -80,10 +80,10 @@ reload_service() {
 	   [ "$(uci -q show subconverter-extended.service)" = "$(cat "$ACTIVE_CONFIG")" ]; then
 		return 0
 	fi
-	update_dir="$("$CONFIG_DIR" --update)" || return 1
+	update_dir="$("$CONFIG_DIR" --service-update)" || return 1
 	if [ "$(cat /usr/share/subconverter-extended/package-manager 2>/dev/null)" != ipk ] && \
 	   [ "$TRANSACTION" != '1' ] && \
-	   [ -s "$update_dir/pending.json" ]; then
+	   [ -n "$update_dir" ] && [ -e "$update_dir/pending.json" ]; then
 		logger -t subconverter-extended \
 			'Deferring configuration reload while an update transaction is active'
 		touch /tmp/subconverter-extended/deferred-main-reload

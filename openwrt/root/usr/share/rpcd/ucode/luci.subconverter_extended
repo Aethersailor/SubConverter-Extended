@@ -55,7 +55,7 @@ function update_in_progress() {
 	if (manual_updates())
 		return false;
 	for (let dir in config_roots)
-		if (access(dir + '/update/pending.json'))
+		if (lstat(dir + '/update/pending.json'))
 			return true;
 	if (!trusted_runtime_dir() || !access(update_lock))
 		return false;
