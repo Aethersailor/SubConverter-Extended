@@ -1,10 +1,12 @@
 #!/bin/sh
 set -e
 
-[ "${SUBCONVERTER_UPDATE_TRANSACTION:-0}" = '1' ] && exit 0
+[ "${SCE_UPDATE_TRANSACTION:-${SUBCONVERTER_UPDATE_TRANSACTION:-0}}" = '1' ] && exit 0
 [ -n "${IPKG_INSTROOT:-}" ] && exit 0
 [ ! -d /tmp/subconverter-extended/update.lock ] || exit 1
-[ ! -s /etc/subconverter/update/pending.json ] || exit 1
+for pending in /etc/subconverter-extended/update/pending.json /etc/subconverter/update/pending.json; do
+	[ ! -e "$pending" ] && [ ! -L "$pending" ] || exit 1
+done
 
 umask 077
 state_file='/var/run/subconverter-extended-package-upgrade-state'
@@ -39,6 +41,21 @@ fi
 if [ -x /etc/init.d/subconverter-extended-updater ]; then
 	updater_running=false
 	/etc/init.d/subconverter-extended-updater running >/dev/null 2>&1 && updater_running=true
+	# On ARM, v1.8.3 exits during architecture detection. If an existing
+	# system feed delivers the fix, let procd restart the failed instance.
+	# A deliberate stop removes the instance and must stay stopped.
+	if [ "$updater_running" = false ] &&
+	   [ "$(uci -q get subconverter-extended.update.enabled || :)" = 1 ] &&
+	   [ "$(jsonfilter -i /opt/subconverter-extended/BUILD-INFO.json -e '@.version' 2>/dev/null || :)" = v1.8.3 ] &&
+	   /etc/init.d/subconverter-extended-updater enabled >/dev/null 2>&1; then
+		case "$(cat /etc/apk/arch 2>/dev/null)" in
+			arm_*|aarch64_*)
+				code="$(ubus call service list '{"name":"subconverter-extended-updater"}' |
+					jsonfilter -e '@.*.instances.daemon.exit_code' 2>/dev/null || :)"
+				[ "$code" != 1 ] || updater_running=true
+				;;
+		esac
+	fi
 	/etc/init.d/subconverter-extended-updater stop >/dev/null 2>&1 || exit 1
 	updater_wait=0
 	while /etc/init.d/subconverter-extended-updater running >/dev/null 2>&1; do

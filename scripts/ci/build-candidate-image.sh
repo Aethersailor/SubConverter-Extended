@@ -13,16 +13,6 @@ DOCKERFILE="$2"
 IMAGE_PLATFORM="$3"
 
 args=(--set "*.dockerfile=$DOCKERFILE" --set "*.platform=$IMAGE_PLATFORM")
-if [ "${CACHE_CPP:-false}" = true ]; then
-  # Keep the input separate from the local export saved by actions/cache.
-  mkdir -p build/ci-export/ccache
-  seed="$(mktemp -d build/ccache.XXXXXXXX)"
-  trap 'rm -rf -- "$seed"' EXIT
-  mv build/ci-export/ccache "$seed/ccache"
-  args+=(--set "*.contexts.ccache-seed=$seed/ccache" --set "*.args.CACHE_CPP=true"
-         --set files.target=ci-export-with-cache)
-fi
-
 while IFS= read -r arg; do
   [ -n "$arg" ] && args+=(--set "*.args.$arg")
 done <<< "$BUILD_ARGS"
@@ -30,8 +20,7 @@ done <<< "$BUILD_ARGS"
 image="subconverter-extended:${CI_ARCH}-ci"
 
 metadata_file="${RUNNER_TEMP}/build-metadata-${CI_ARCH}.json"
-# Build both targets together so BuildKit shares the compiler stages even
-# on cross builds, where switching TARGETARCH would recompile the Go bridge.
+# Build both targets together so the image and archive share one Cargo build.
 docker buildx bake --file - --metadata-file "$metadata_file" \
   "${args[@]}" --set "image.tags=$image" image files <<'EOF'
 target "image" {

@@ -14,18 +14,22 @@ if [ "$CONFIG_DIR" = "__ROOT_BASE__" ]; then
 fi
 
 if [ "$CONFIG_MODE" = "portable" ]; then
+  # The legacy installer probes the staging tree and then the exchanged
+  # root. Neither probe should discover or initialize a user preference.
+  case "${SUBCONVERTER_UPDATE_VALIDATION:-0}:${SUBCONVERTER_RUNTIME_STATE_FILE:-}" in
+    1:*/validation-runtime-*.json) exec "$ROOT/sce" "$@" ;;
+  esac
+  validation=${SCE_UPDATE_VALIDATION:-${SUBCONVERTER_UPDATE_VALIDATION:-0}}
+  SCE_RUNTIME_STATE_FILE=${SCE_RUNTIME_STATE_FILE:-${SUBCONVERTER_RUNTIME_STATE_FILE:-}}
   UPDATE_STATE_DIR="${ROOT}.update"
   umask 077
   mkdir -p "$UPDATE_STATE_DIR"
-  if [ -z "${SUBCONVERTER_RUNTIME_STATE_FILE:-}" ]; then
-    SUBCONVERTER_RUNTIME_STATE_FILE="$UPDATE_STATE_DIR/runtime.json"
-    export SUBCONVERTER_RUNTIME_STATE_FILE
-  fi
+  export SCE_RUNTIME_STATE_FILE="${SCE_RUNTIME_STATE_FILE:-$UPDATE_STATE_DIR/runtime.json}"
 
-  if [ "${SUBCONVERTER_UPDATE_VALIDATION:-0}" != "1" ] && \
-     [ -x "$ROOT/subconverter-update" ]; then
+  if [ "$validation" != "1" ] && \
+     [ -x "$ROOT/sce-update" ]; then
     recover_update() {
-      if "$ROOT/subconverter-update" recover; then
+      if "$ROOT/update.sh" recover; then
         return 0
       else
         recovery_result=$?
@@ -39,8 +43,8 @@ if [ "$CONFIG_MODE" = "portable" ]; then
 
     recover_update "$@"
 
-    if [ "${SUBCONVERTER_SKIP_AUTO_UPDATE:-0}" != "1" ]; then
-      if "$ROOT/subconverter-update" auto; then
+    if [ "${SCE_SKIP_AUTO_UPDATE:-${SUBCONVERTER_SKIP_AUTO_UPDATE:-0}}" != "1" ]; then
+      if "$ROOT/update.sh" auto; then
         automatic_result=0
       else
         automatic_result=$?
@@ -177,47 +181,18 @@ resolve_openwrt_config() {
 if [ "$CONFIG_MODE" = "openwrt" ]; then
   if [ "${1:-}" = '--preferences' ]; then
     shift
-    exec "$ROOT/subconverter-preferences" "$@"
+    exec "$ROOT/sce-preferences" "$@"
   fi
+  CONFIG_DIR="$(/usr/libexec/subconverter-extended-config-dir "${PREF_PATH:-}")" || exit 1
   ensure_openwrt_resource_links
   CONF="$(resolve_openwrt_config)"
-  if [ -n "${SUBCONVERTER_RUNTIME_STATE_FILE:-}" ]; then
+  if [ -n "${SCE_RUNTIME_STATE_FILE:-${SUBCONVERTER_RUNTIME_STATE_FILE:-}}" ]; then
     md5sum < "$CONF" > /tmp/subconverter-extended/active-pref.md5
   fi
-  exec "$ROOT/subconverter" -f "$CONF"
+  exec "$ROOT/sce" -f "$CONF"
 fi
 
-if [ -x "$ROOT/lib64/ld-linux-x86-64.so.2" ]; then
-  LOADER="$ROOT/lib64/ld-linux-x86-64.so.2"
-  LIB_PATH="$ROOT/lib/x86_64-linux-gnu:$ROOT/usr/lib/x86_64-linux-gnu:$ROOT/lib64:$ROOT/lib:$ROOT/usr/lib"
-elif [ -x "$ROOT/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2" ]; then
-  LOADER="$ROOT/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2"
-  LIB_PATH="$ROOT/lib/x86_64-linux-gnu:$ROOT/usr/lib/x86_64-linux-gnu:$ROOT/lib:$ROOT/usr/lib"
-elif [ -x "$ROOT/lib/ld-linux-aarch64.so.1" ]; then
-  LOADER="$ROOT/lib/ld-linux-aarch64.so.1"
-  LIB_PATH="$ROOT/lib/aarch64-linux-gnu:$ROOT/usr/lib/aarch64-linux-gnu:$ROOT/lib:$ROOT/usr/lib"
-elif [ -x "$ROOT/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1" ]; then
-  LOADER="$ROOT/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1"
-  LIB_PATH="$ROOT/lib/aarch64-linux-gnu:$ROOT/usr/lib/aarch64-linux-gnu:$ROOT/lib:$ROOT/usr/lib"
-elif [ -x "$ROOT/lib/ld-linux.so.3" ]; then
-  LOADER="$ROOT/lib/ld-linux.so.3"
-  LIB_PATH="$ROOT/lib/arm-linux-gnueabi:$ROOT/usr/lib/arm-linux-gnueabi:$ROOT/usr/arm-linux-gnueabi/lib:$ROOT/lib:$ROOT/usr/lib"
-elif [ -x "$ROOT/usr/lib/arm-linux-gnueabi/ld-linux.so.3" ]; then
-  LOADER="$ROOT/usr/lib/arm-linux-gnueabi/ld-linux.so.3"
-  LIB_PATH="$ROOT/lib/arm-linux-gnueabi:$ROOT/usr/lib/arm-linux-gnueabi:$ROOT/usr/arm-linux-gnueabi/lib:$ROOT/lib:$ROOT/usr/lib"
-elif [ -x "$ROOT/lib/ld-linux-armhf.so.3" ]; then
-  LOADER="$ROOT/lib/ld-linux-armhf.so.3"
-  LIB_PATH="$ROOT/lib/arm-linux-gnueabihf:$ROOT/usr/lib/arm-linux-gnueabihf:$ROOT/usr/arm-linux-gnueabihf/lib:$ROOT/lib:$ROOT/usr/lib"
-elif [ -x "$ROOT/lib/arm-linux-gnueabihf/ld-linux-armhf.so.3" ]; then
-  LOADER="$ROOT/lib/arm-linux-gnueabihf/ld-linux-armhf.so.3"
-  LIB_PATH="$ROOT/lib/arm-linux-gnueabihf:$ROOT/usr/lib/arm-linux-gnueabihf:$ROOT/usr/arm-linux-gnueabihf/lib:$ROOT/lib:$ROOT/usr/lib"
-elif [ -x "$ROOT/usr/lib/arm-linux-gnueabihf/ld-linux-armhf.so.3" ]; then
-  LOADER="$ROOT/usr/lib/arm-linux-gnueabihf/ld-linux-armhf.so.3"
-  LIB_PATH="$ROOT/lib/arm-linux-gnueabihf:$ROOT/usr/lib/arm-linux-gnueabihf:$ROOT/usr/arm-linux-gnueabihf/lib:$ROOT/lib:$ROOT/usr/lib"
-else
-  echo "glibc loader not found in package." >&2
-  exit 1
-fi
-
+# Use the same version selector, rollback target and loader as direct invocation.
 CONF="$(resolve_portable_config)"
-exec "$LOADER" --library-path "$LIB_PATH" "$ROOT/subconverter" -f "$CONF"
+cd "$ROOT"
+exec "$ROOT/sce" -f "$CONF"

@@ -26,8 +26,7 @@ RENDER_LAUNCHER="${SCRIPT_DIR}/ci/render-linux-launcher.sh"
 OPENWRT_DIR="${SCRIPT_DIR}/../openwrt"
 OVERLAY_DIR="${OPENWRT_DIR}/root"
 APK_SCRIPTS_DIR="${OPENWRT_DIR}/apk-scripts"
-PACKAGE_DEPENDS="luci-base luci-i18n-base-zh-cn curl jsonfilter ca-bundle libc libgcc1 libstdcpp6 libpcre2"
-if [ "$LINUX_ARCH" = armel ]; then PACKAGE_DEPENDS+=" libatomic1"; fi
+PACKAGE_DEPENDS="libc libgcc1 uci ubus ucode ucode-mod-uci ucode-mod-fs jsonfilter ca-bundle"
 
 if [ ! -d "${SOURCE_DIR}" ]; then
   echo "Package source directory not found: ${SOURCE_DIR}" >&2
@@ -83,13 +82,17 @@ run_mkpkg() {
 
 create_launcher() {
   local path="$1"
-  bash "${RENDER_LAUNCHER}" "${path}" openwrt "/opt/subconverter-extended" "/etc/subconverter"
+  bash "${RENDER_LAUNCHER}" "${path}" openwrt "/opt/subconverter-extended" "/etc/subconverter-extended"
 }
 
 create_readme() {
   local path="$1"
   cat > "${path}" <<'EOF'
 SubConverter-Extended OpenWrt package
+
+The APK updater accepts an in-progress verified upgrade from v1.
+The installed service uses its private download helper. A rollback to v1
+still needs the packages required by that older release.
 
 Install or upgrade on opkg-based OpenWrt:
   opkg install ./<package>.ipk
@@ -121,8 +124,9 @@ The --cache-packages option saves a copy in the cache during installation.
 The OpenWrt converter uses its own libcurl with mbedTLS. It supports HTTP,
 HTTPS, HTTP/2, IDN, HTTP(S) proxies and SOCKS proxies. Custom scripts that
 fetch URLs through the converter cannot use FTP, LDAP, SSH, Kerberos
-authentication, or Brotli and Zstandard decoding. The updater uses the
-system curl independently.
+authentication, or Brotli and Zstandard decoding. The APK updater uses the same private library.
+No system curl executable, loop device, filesystem module or LuCI
+installation is required. LuCI pages are included for systems with LuCI.
 
 Start manually:
   subconverter-extended
@@ -139,36 +143,44 @@ the settings page without a restart. Apply them there or run:
 The first upgrade from UCI overrides keeps a private backup before migrating
 the service settings. The update schedule stays in UCI.
 
-Configuration priority for the launcher:
+New installations use /etc/subconverter-extended. Upgrades from v1 keep
+/etc/subconverter, even if both directories contain preferences. The service
+records the absolute preference path in UCI and keeps the update journal in
+its original directory. A symlinked configuration directory remains usable by
+the service. LuCI editing and automatic updates require real directories.
+The manual launcher checks these locations in order.
   1. PREF_PATH environment variable
-  2. /etc/subconverter/pref.toml
-  3. /etc/subconverter/pref.yml
-  4. /etc/subconverter/pref.ini
+  2. pref.toml in the configuration directory
+  3. pref.yml in the configuration directory
+  4. pref.ini in the configuration directory
   5. /opt/subconverter-extended/base/pref.toml (legacy fallback)
   6. /opt/subconverter-extended/base/pref.yml (legacy fallback)
   7. /opt/subconverter-extended/base/pref.ini (legacy fallback)
 
-On first start, if no user configuration exists, the launcher creates
-/etc/subconverter/pref.toml from pref.example.toml. Existing configuration
-files are never overwritten. Compatibility links resolve the built-in relative
-resource paths and keep older generated configurations working after an
-in-place package upgrade.
+On first start, the launcher copies pref.example.toml to pref.toml in the
+configuration directory if no user configuration exists. Existing files
+are never overwritten. Compatibility links resolve relative resource paths
+and keep older configurations working after an in-place package upgrade.
 
-When upgrading from v1.16.1 or v1.16.2, edits to shipped files reached through the
-default /etc/subconverter/base or snippets link are kept in a private copy
-under /etc/subconverter. The link then points to that copy across upgrades
-and rollbacks. Unmodified directories keep tracking the packaged defaults.
+When upgrading from v1.8 through v1.16.5 or a package with a resource
+manifest, the installer preserves edits made through the default base or
+snippets link. It saves a private copy in the configuration directory and
+points the link to that copy across upgrades and rollbacks. Unmodified
+directories keep tracking the packaged defaults.
 This covers regular files in the two linked directories. Custom directories
 and custom top-level links are left alone. Nested symlinks are copied as
 links without reading their targets. Check relative links outside the copied
 tree after upgrading. Special files stay at their original location.
+For a manual APK downgrade to a package that predates this protection,
+run /usr/libexec/subconverter-extended-update preserve-resources first.
+Stop if it reports an error. The built-in rollback handles this automatically.
 Back up edits made directly under /opt before upgrading. Ensure /etc has
 space for the whole edited directory. APK can replace files even if a hook
 fails. On failure, check /opt/subconverter-extended/.recovery-* for saved
 edits. Copy any /tmp/subconverter-extended-recovery-* directories off the
 device before rebooting. After freeing space, compare the recovered files
-with the installed defaults and merge them into your own base or snippets
-directory under /etc/subconverter. Keep backups until you verify the result.
+with the installed defaults and merge your edits into your own base or
+snippets directory. Keep backups until you verify the result.
 
 The package includes LuCI under Services -> SubConverter-Extended and an
 external updater. LuCI pages provide English and Simplified Chinese and follow
@@ -208,7 +220,9 @@ marker = "exit 1 # @INSTALLED_RESOURCES@"
 script = updater.read_text()
 if not lines or script.count(marker) != 1 or template.count("@FACTORY_HASHES@") != 1:
     raise SystemExit("Cannot embed the OpenWrt resource inventory")
-updater.write_text(script.replace(marker, template.replace("@FACTORY_HASHES@", "\n".join(lines))))
+inventory = "\n".join(lines)
+(base.parent / "BASE-RESOURCES.sha256").write_text(inventory + "\n")
+updater.write_text(script.replace(marker, template.replace("@FACTORY_HASHES@", inventory)))
 PY
 }
 
@@ -228,7 +242,7 @@ normalize_package_modes() {
   find "${root}" -type f -exec chmod 0644 {} +
 
   chmod 0755 \
-    "${root}${ROOT_DIR}/subconverter" "${root}${ROOT_DIR}/subconverter-preferences" \
+    "${root}${ROOT_DIR}/sce" "${root}${ROOT_DIR}/sce-preferences" \
     "${root}/usr/bin/subconverter-extended"
   find "${root}/etc/init.d" "${root}/etc/uci-defaults" \
        "${root}/usr/libexec" "${root}/usr/share/rpcd/ucode" \
@@ -311,9 +325,10 @@ package_arch() (
     "${PKG_ROOT}/usr/bin" \
     "${PKG_ROOT}/usr/share/doc/${PACKAGE_NAME}"
 
-  cp -a "${SOURCE_DIR}/." "${PKG_ROOT}${ROOT_DIR}/"
+  cp -a "${SOURCE_DIR}"/{sce,sce-preferences,lib,licenses,base,BUILD-INFO.json} "${PKG_ROOT}${ROOT_DIR}/"
   install_overlay "${PKG_ROOT}"
   embed_resource_migration "${PKG_ROOT}"
+  sed -i "s/@SCE_APK_VERSION@/${APK_VERSION}/" "${PKG_ROOT}/usr/libexec/subconverter-extended-update"
   create_launcher "${PKG_ROOT}/usr/bin/subconverter-extended"
   create_readme "${PKG_ROOT}/usr/share/doc/${PACKAGE_NAME}/README.OpenWrt"
   mkdir -p "${PKG_ROOT}/usr/share/${PACKAGE_NAME}"
@@ -323,7 +338,10 @@ package_arch() (
     bash "${SCRIPT_DIR}/package-openwrt-ipk.sh" \
       "${VERSION}" "${OPENWRT_ARCH}" "${PKG_ROOT}" "${PKG_DIR}/ipk"
   # The running pre-upgrade worker searches for ld-linux*.so* to probe
-  # the newly installed APK. musl's libc is also its dynamic loader.
+  # the newly installed APK and passes the old executable name to it.
+  # musl's libc is also its dynamic loader.
+  install -m755 "${SOURCE_DIR}/sce-fetch" "${PKG_ROOT}${ROOT_DIR}/sce-fetch"
+  ln -s sce "${PKG_ROOT}${ROOT_DIR}/subconverter"
   ln -s /lib/libc.so "${PKG_ROOT}${ROOT_DIR}/lib/ld-linux-musl.so.1"
   write_conffile_metadata "${PKG_ROOT}"
   write_package_file_list "${PKG_ROOT}"
@@ -333,7 +351,7 @@ package_arch() (
   # service state for post-upgrade. Each hook retains its own set -e and
   # early exits; invoking either as an if/|| condition would disable that.
   {
-    printf '%s\n' '#!/bin/sh' 'set +e' '('
+    printf '%s\n' '#!/bin/sh' 'set +e' '(' 'set -- --apk'
     cat "${PKG_DIR}/ipk/preserve-resources.sh"
     printf '\n%s\n' ')' 'migration_result=$?' '('
     cat "${APK_SCRIPTS_DIR}/pre-upgrade"
@@ -398,7 +416,7 @@ EOF
 
   rm -f "${OUT_FILE}"
   run_mkpkg "${MKPKG_SCRIPT}"
-  test -s "${OUT_FILE}"
+  python3 "${OPENWRT_DIR}/tools/compress.py" apk "${OUT_FILE}"
 )
 
 rm -rf "${WORK_DIR}"

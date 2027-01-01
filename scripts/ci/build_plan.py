@@ -19,7 +19,6 @@ AMD64 = {
     "dockerfile": "./Dockerfile",
     "image_platform": "linux/amd64",
     "threads": "6",
-    "extract_mode": "shared",
     "extract_generated": "true",
 }
 ARM64 = {
@@ -28,16 +27,14 @@ ARM64 = {
     "dockerfile": "./Dockerfile",
     "image_platform": "linux/arm64",
     "threads": "4",
-    "extract_mode": "shared",
     "extract_generated": "false",
 }
 ARMV7 = {
     "arch": "armv7",
     "runner": "ubuntu-latest",
-    "dockerfile": "./docker/Dockerfile.armv7-cross",
+    "dockerfile": "./Dockerfile",
     "image_platform": "linux/arm/v7",
     "threads": "4",
-    "extract_mode": "root",
     "extract_generated": "false",
 }
 MODES = {"dev", "pr", "master", "release", "package"}

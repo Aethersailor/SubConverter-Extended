@@ -5,18 +5,16 @@
 import { access, lstat, mkstemp, popen, readfile } from 'fs';
 import { cursor } from 'uci';
 import { connect } from 'ubus';
-import { init_enabled } from 'luci.sys';
 
 const service_name = 'subconverter-extended';
 const config_name = 'subconverter-extended';
 const updater = '/usr/libexec/subconverter-extended-update';
 const update_state = '/tmp/subconverter-extended/update-state.json';
 const update_lock = '/tmp/subconverter-extended/update.lock';
-const update_pending = '/etc/subconverter/update/pending.json';
-const rollback_info = '/etc/subconverter/update/rollback.json';
+const config_dir = '/usr/libexec/subconverter-extended-config-dir';
+const config_roots = [ '/etc/subconverter-extended', '/etc/subconverter' ];
 const runtime_state = '/tmp/subconverter-extended/runtime.json';
 const active_revision = '/tmp/subconverter-extended/active-pref.md5';
-const preference_files = [ '/etc/subconverter/pref.toml', '/etc/subconverter/pref.yml', '/etc/subconverter/pref.ini' ];
 const service_log = '/tmp/subconverter-extended/service.log';
 const previous_service_log = '/tmp/subconverter-extended/service.log.1';
 const build_info = '/opt/subconverter-extended/BUILD-INFO.json';
@@ -55,8 +53,9 @@ function trusted_runtime_dir() {
 function update_in_progress() {
 	if (manual_updates())
 		return false;
-	if (access(update_pending))
-		return true;
+	for (let dir in config_roots)
+		if (lstat(dir + '/update/pending.json'))
+			return true;
 	if (!trusted_runtime_dir() || !access(update_lock))
 		return false;
 
@@ -65,18 +64,30 @@ function update_in_progress() {
 	return !match(pid, /^[1-9][0-9]*$/) || !!access('/proc/' + pid);
 }
 
+// Computing idle status verifies the retained APK. Avoid hashing it on every
+// LuCI poll, without leaving the installed version on disk across downgrades.
+let idle_status = null;
+
 function updater_status() {
 	if (manual_updates()) {
 		const identity = parse_json(readfile(build_info)) || {};
 		return { ok: true, state: 'manual', current_version: identity.version || null, available: false, locked: false };
 	}
-	let result = null;
+	const trusted = trusted_runtime_dir();
+	let result = trusted ? parse_json(readfile(update_state)) : null;
+	const build = trusted && !result && !update_in_progress() ? readfile(build_info) : null;
+	if (!build || idle_status?.build != build)
+		idle_status = null;
 
-	if (trusted_runtime_dir())
-		result = parse_json(readfile(update_state));
-
-	if (!result && access(updater))
-		result = parse_json(read_command(`${updater} status 2>/dev/null`));
+	if (!result && access(updater)) {
+		if (idle_status)
+			result = { ...idle_status.status };
+		else {
+			result = parse_json(read_command(`${updater} status 2>/dev/null`));
+			if (build && result?.ok && result.state == 'idle')
+				idle_status = { build, status: { ...result } };
+		}
+	}
 
 	if (!result) {
 		return {
@@ -92,13 +103,33 @@ function updater_status() {
 		result.ok = true;
 
 	result.locked = update_in_progress();
-	if (result.rollback_available)
-		result.rollback_version = parse_json(readfile(rollback_info))?.version;
+	if (result.rollback_available && parse_json(readfile(build_info))?.version == 'dev')
+		result.rollback_available = false;
+	if (result.rollback_available) {
+		const dir = trim(read_command(`${config_dir} --update`) || '');
+		if (dir)
+			result.rollback_version = parse_json(readfile(dir + '/rollback.json'))?.version;
+	}
 	return result;
 }
 
 function preference_path(path) {
-	return !path ? preference_files[0] : substr(path, 0, 1) == '/' ? path : '/etc/subconverter/' + path;
+	if (substr(path, 0, 1) == '/')
+		return path;
+	if (path) {
+		const dir = trim(read_command(config_dir) || '');
+		return dir ? dir + '/' + path : '';
+	}
+	return trim(read_command(`${config_dir} --preference`) || '');
+}
+
+function preference_files() {
+	// An external active file remains read-only. Offer the local formats
+	// so a user can switch back without granting access to adjacent files.
+	const dir = trim(read_command(config_dir) || '');
+	if (index(config_roots, dir) < 0)
+		return [];
+	return [ dir + '/pref.toml', dir + '/pref.yml', dir + '/pref.ini' ];
 }
 
 function shellquote(value) {
@@ -142,8 +173,9 @@ function preferences(args, save) {
 	const uci = cursor();
 	const active = preference_path(uci.get(config_name, 'service', 'config_file'));
 	const file = args.file || active;
-	const context = { file, active_file: active, locked: update_in_progress() };
-	if (file != active && index(preference_files, file) < 0)
+	const files = preference_files();
+	const context = { file, files, active_file: active, locked: update_in_progress() };
+	if (!file || (file != active && index(files, file) < 0))
 		return { ...context, ok: false, error_code: 'unsupported_path' };
 	if (uci.get(config_name, 'service', 'config_version') != '2')
 		return { ...context, ok: false, error_code: 'migration_required' };
@@ -200,7 +232,7 @@ function status() {
 		ok: true,
 		service: {
 			running,
-			enabled: init_enabled(service_name),
+			enabled: system([ '/etc/init.d/subconverter-extended', 'enabled' ]) == 0,
 			health: !running ? 'stopped' : configured ? 'configured' : 'starting'
 		},
 		config: {
@@ -296,6 +328,9 @@ const methods = {
 
 			if (!access(updater))
 				return { ok: false, error_code: 'updater_missing', error: 'The SubConverter-Extended updater is unavailable' };
+
+			if (parse_json(readfile(build_info))?.version == 'dev')
+				return { ok: false, error_code: 'manual_update', error: 'Development builds must be updated manually.' };
 
 			// The command contains only a fixed absolute path and an allowlisted token.
 			// Background execution keeps the RPC request alive while its own package,

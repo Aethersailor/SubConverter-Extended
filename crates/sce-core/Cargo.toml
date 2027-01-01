@@ -1,0 +1,11 @@
+[package]
+name = "sce-core"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+base64 = "0.22"
+serde_json = { version = "1", features = ["preserve_order"] }
+percent-encoding = "2"
+sce-regex = {path = "../sce-regex"}
+md5 = "0.8"

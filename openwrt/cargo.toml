@@ -1,0 +1,20 @@
+# Loaded explicitly by rust-openwrt-runtime.sh, never by workspace builds.
+[profile.release]
+lto = "fat"
+codegen-units = 1
+opt-level = "s"
+
+[profile.release.package]
+toml_parser = { opt-level = "z" }
+toml_writer = { opt-level = "z" }
+saphyr = { opt-level = "z" }
+saphyr-parser = { opt-level = "z" }
+sce-preferences = { opt-level = "z" }
+sce-config = { opt-level = "z" }
+winnow = { opt-level = "z" }
+icu_normalizer = { opt-level = "z" }
+icu_properties = { opt-level = "z" }
+rquickjs-sys = { opt-level = "z" }
+pcre2-sys = { opt-level = "z" }
+minijinja = { opt-level = "z" }
+rquickjs-core = { opt-level = "z" }

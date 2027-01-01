@@ -91,11 +91,11 @@ def main():
             listener.bind(("127.0.0.1", 0))
             port = listener.getsockname()[1]
         env = os.environ.copy()
-        env.update(SUBCONVERTER_UPDATE_VALIDATION="1", SUBCONVERTER_SKIP_AUTO_UPDATE="1",
-                   SUBCONVERTER_LISTEN_ADDRESS="127.0.0.1", SUBCONVERTER_LISTEN_PORT=str(port),
-                   PORT=str(port), SUBCONVERTER_SECURITY_PROFILE=profile,
+        env.update(SCE_UPDATE_VALIDATION="1", SCE_SKIP_AUTO_UPDATE="1",
+                   SCE_LISTEN_ADDRESS="127.0.0.1", SCE_LISTEN_PORT=str(port),
+                   PORT=str(port), SCE_SECURITY_PROFILE=profile,
                    PREF_PATH=str(base / "pref.toml"),
-                   SUBCONVERTER_RUNTIME_STATE_FILE=str(work / (name + ".runtime.json")))
+                   SCE_RUNTIME_STATE_FILE=str(work / (name + ".runtime.json")))
         with (work / (name + ".log")).open("w") as log:
             process = subprocess.Popen([str(app / "start.sh")], cwd=app, env=env, stdout=log, stderr=log)
             try:

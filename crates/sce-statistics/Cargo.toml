@@ -1,0 +1,13 @@
+[package]
+name = "sce-statistics"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+http = "1"
+sce-config = { path = "../sce-config" }
+serde_json = { version = "1", features = ["preserve_order"] }
+tempfile = "3"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

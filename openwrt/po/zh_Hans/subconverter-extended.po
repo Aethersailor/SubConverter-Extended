@@ -250,8 +250,8 @@ msgstr "跟随最新日志"
 msgid "Grant access to fixed SubConverter-Extended management actions"
 msgstr "允许管理 SubConverter-Extended 服务和软件更新"
 
-msgid "Hardware-aware maximum"
-msgstr "最大性能（按硬件调整）"
+msgid "Dedicated server (no application quotas)"
+msgstr "专用服务器（不设应用资源配额）"
 
 msgid "IPK packages are updated manually. Download the Release IPK matching the device package architecture, then install it with opkg."
 msgstr "IPK 软件包需手动升级。下载与设备软件包架构匹配的 Release IPK，再使用 opkg 安装。"
@@ -325,8 +325,8 @@ msgstr "日志"
 msgid "Loopback only (127.0.0.1)"
 msgstr "仅路由器本机（127.0.0.1）"
 
-msgid "LuCI can edit regular TOML, YAML and INI files directly under /etc/subconverter only."
-msgstr "LuCI 仅可编辑 /etc/subconverter 目录下的 TOML、YAML 和 INI 普通文件。"
+msgid "LuCI can only edit regular TOML, YAML and INI files directly in /etc/subconverter-extended or the existing /etc/subconverter directory."
+msgstr "LuCI 仅可编辑 /etc/subconverter-extended 或原有 /etc/subconverter 目录下的 TOML、YAML 和 INI 普通文件。"
 
 msgid "Managed configuration prefix"
 msgstr "托管配置地址前缀"

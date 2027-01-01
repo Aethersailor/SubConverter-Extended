@@ -12,14 +12,9 @@ import (
 // the subscription is handed to mihomo's parser.
 func preprocessSubscription(subscription string) string {
 	lines := strings.Split(subscription, "\n")
-	result := make([]string, 0, len(lines))
-
-	for _, line := range lines {
+	changed := false
+	for i, line := range lines {
 		line = strings.TrimRight(line, " \r")
-		if line == "" {
-			result = append(result, line)
-			continue
-		}
 		// Only unwrap a fully URL-encoded link. Ordinary URIs must retain
 		// their '+', escaped credentials and query delimiters for Mihomo.
 		if !strings.Contains(line, "://") {
@@ -30,10 +25,15 @@ func preprocessSubscription(subscription string) string {
 
 		line = normalizeSubscriptionUserinfo(line)
 		line = normalizeLegacyShadowrocketVMess(line)
-		result = append(result, line)
+		if line != lines[i] {
+			lines[i] = line
+			changed = true
+		}
 	}
-
-	return strings.Join(result, "\n")
+	if !changed {
+		return subscription
+	}
+	return strings.Join(lines, "\n")
 }
 
 // Normalize only userinfo. URI queries and escaped plaintext passwords must

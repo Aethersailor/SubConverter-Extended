@@ -63,7 +63,7 @@ async function checked(promise) {
 	const result = await promise;
 	if (!result || result.ok !== true) {
 		const messages = {
-			unsupported_path: _('LuCI can edit regular TOML, YAML and INI files directly under /etc/subconverter only.'),
+			unsupported_path: _('LuCI can only edit regular TOML, YAML and INI files directly in /etc/subconverter-extended or the existing /etc/subconverter directory.'),
 			editor_unavailable: _('The local configuration editor is unavailable. Check the installed package.'),
 			migration_required: _('The previous OpenWrt settings have not been migrated. Check the system log before editing.'),
 			preferences_changed: _('The file has changed. Your edits were not saved. Reset to load the latest settings.'),
@@ -87,6 +87,7 @@ async function checked(promise) {
 		const error = new Error(messages[result?.error_code] || _('Operation failed'));
 		error.detail = result?.error;
 		error.file = result?.file;
+		error.files = result?.files;
 		error.active_file = result?.active_file;
 		throw error;
 	}

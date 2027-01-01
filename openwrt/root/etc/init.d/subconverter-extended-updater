@@ -6,16 +6,19 @@ STOP=11
 
 UPDATER=/usr/libexec/subconverter-extended-update
 ACTIVE_CONFIG=/tmp/subconverter-extended/update.uci
+TRANSACTION=${SCE_UPDATE_TRANSACTION:-${SUBCONVERTER_UPDATE_TRANSACTION:-0}}
 
 start_service() {
-	local enabled
+	local enabled update_dir
 
 	[ "$(cat /usr/share/subconverter-extended/package-manager 2>/dev/null)" != ipk ] || return 0
 	command -v apk >/dev/null 2>&1 || return 0
 	/usr/libexec/subconverter-extended-runtime-dir || return 1
 	config_load 'subconverter-extended'
 	[ -x "$UPDATER" ] || return 1
-	if [ -s /etc/subconverter/update/pending.json ]; then
+	update_dir="$(/usr/libexec/subconverter-extended-config-dir --service-update)" || return 1
+	[ -n "$update_dir" ] || return 0
+	if [ -e "$update_dir/pending.json" ]; then
 		"$UPDATER" recover
 		recovery_result=$?
 		case "$recovery_result" in
@@ -45,9 +48,10 @@ start_service() {
 }
 
 reload_service() {
+	local update_dir
 	/usr/libexec/subconverter-extended-runtime-dir || return 1
 	# An older update worker can still be running when this package lands.
-	if [ "${SUBCONVERTER_UPDATE_TRANSACTION:-0}" = 1 ] &&
+	if [ "$TRANSACTION" = 1 ] &&
 	   grep -q '/services/subconverter-extended-updater/daemon$' /proc/self/cgroup 2>/dev/null; then
 		"$UPDATER" __defer_reload
 		return $?
@@ -56,8 +60,9 @@ reload_service() {
 	   [ "$(uci -q show subconverter-extended.update)" = "$(cat "$ACTIVE_CONFIG")" ]; then
 		return 0
 	fi
-	if [ "${SUBCONVERTER_UPDATE_TRANSACTION:-0}" != '1' ] && \
-	   [ -s /etc/subconverter/update/pending.json ]; then
+	update_dir="$(/usr/libexec/subconverter-extended-config-dir --service-update)" || return 1
+	if [ "$TRANSACTION" != '1' ] && \
+	   [ -n "$update_dir" ] && [ -e "$update_dir/pending.json" ]; then
 		logger -t subconverter-extended-update \
 			'Deferring updater reload while an update transaction is active'
 		touch /tmp/subconverter-extended/deferred-updater-reload

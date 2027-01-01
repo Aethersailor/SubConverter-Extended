@@ -51,7 +51,7 @@ def _request(
     retries: int = 5,
 ) -> tuple[int, Any, bytes]:
     body = None
-    request_headers = {"User-Agent": "subconverter-registry-cleanup/1"}
+    request_headers = {"User-Agent": "sce-registry-cleanup/1"}
     if headers:
         request_headers.update(headers)
     if payload is not None:

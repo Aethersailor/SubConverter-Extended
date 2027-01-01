@@ -5,4 +5,16 @@ root="${IPKG_INSTROOT:-}"
 rm -rf "$root/tmp/subconverter-extended"
 rm -f "$root"/tmp/luci-indexcache.*
 
+# The IPK also uses this hook during upgrades. The new postinst handles
+# reloading in that case. Never signal the host rpcd during image creation.
+if [ -z "$root" ] && [ "${IPKG_NO_SCRIPT:-}" != 1 ] && \
+   [ "${PKG_UPGRADE:-}" != 1 ] && [ "${1:-}" != upgrade ] && \
+   [ ! -e /usr/share/rpcd/ucode/luci.subconverter_extended ]; then
+	rm -f /tmp/luci-indexcache
+	rm -rf /tmp/luci-modulecache
+	if [ -x /etc/init.d/rpcd ] && ubus list luci.subconverter_extended 2>/dev/null | grep -qx luci.subconverter_extended; then
+		/etc/init.d/rpcd reload || exit 1
+	fi
+fi
+
 exit 0

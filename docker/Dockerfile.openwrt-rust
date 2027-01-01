@@ -1,0 +1,39 @@
+# OpenWrt 24.10 SDKs run on x86-64 Linux. Select the device ABI with OPENWRT_ARCH.
+ARG GO_IMAGE=mirror.gcr.io/library/golang@sha256:3e9fdd830830e9c6005d172aefd8a14aa1fd193c9975c6cb244b7810173f6d1a
+ARG RUST_IMAGE=mirror.gcr.io/library/rust:1-slim-trixie@sha256:80ef3a39857119e38e07dec5b547e64e0834a0454a94786fd3b4addf82d18f97
+FROM ${GO_IMAGE} AS go
+FROM ${RUST_IMAGE} AS openwrt-sources
+ARG OPENWRT_ARCH
+WORKDIR /build
+COPY scripts/ci/openwrt-sources.sh ./
+RUN bash openwrt-sources.sh
+
+FROM openwrt-sources AS openwrt-builder
+ARG THREADS=4
+COPY scripts/ci/rust-openwrt-curl.sh scripts/ci/openwrt-atomic.sh ./
+RUN bash rust-openwrt-curl.sh
+ENV PATH=/usr/local/go/bin:$PATH
+COPY --from=go /usr/local/go /usr/local/go
+WORKDIR /src
+COPY scripts/ci/rust-openwrt-runtime.sh scripts/ci/
+RUN bash scripts/ci/rust-openwrt-runtime.sh install
+COPY Cargo.toml Cargo.lock ./
+COPY crates/ crates/
+COPY bridge/go.mod bridge/go.sum bridge/*.go bridge/
+COPY scripts/rust-openwrt-build.sh scripts/generate_*.go scripts/
+COPY openwrt/tools/mieru_wire.py openwrt/tools/
+COPY openwrt/cargo.toml openwrt/sce-fetch.c openwrt/
+COPY resources/ resources/
+COPY base/base/shadowsocks_base.json base/base/
+ARG VERSION=dev
+ARG BUILD_DATE=""
+ARG SHA=""
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/root/go/pkg/mod \
+    --mount=type=cache,target=/root/.cache/go-build \
+    --mount=type=tmpfs,target=/src/target \
+    python3 openwrt/tools/mieru_wire.py /src/bridge && \
+    bash scripts/ci/rust-openwrt-runtime.sh build
+
+FROM scratch AS openwrt-export
+COPY --from=openwrt-builder /openwrt-runtime/ /

@@ -2,12 +2,14 @@ $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $MyInvocation.MyCommand.Path
 $StateRoot = "$Root.update"
 $OriginalLocation = Get-Location
+$OriginalDirectory = [Environment]::CurrentDirectory
+$Validation = $env:SCE_UPDATE_VALIDATION
+if (!$Validation) { $Validation = $env:SUBCONVERTER_UPDATE_VALIDATION }
+$SkipAutoUpdate = $env:SCE_SKIP_AUTO_UPDATE
+if (!$SkipAutoUpdate) { $SkipAutoUpdate = $env:SUBCONVERTER_SKIP_AUTO_UPDATE }
 
 if (-not (Test-Path -LiteralPath $StateRoot)) {
   New-Item -ItemType Directory -Path $StateRoot | Out-Null
-}
-if (-not $env:SUBCONVERTER_RUNTIME_STATE_FILE) {
-  $env:SUBCONVERTER_RUNTIME_STATE_FILE = Join-Path $StateRoot "runtime.json"
 }
 
 function Invoke-UpdateCommand([string]$Command) {
@@ -31,22 +33,6 @@ function Invoke-UpdateRecovery {
   }
   if ($RecoveryResult -ne 0) {
     throw "Portable update recovery failed; refusing to start from an uncertain root."
-  }
-}
-
-if ($env:SUBCONVERTER_UPDATE_VALIDATION -ne "1") {
-  Invoke-UpdateRecovery
-  if ($env:SUBCONVERTER_SKIP_AUTO_UPDATE -ne "1") {
-    $AutomaticResult = Invoke-UpdateCommand "auto"
-    if ($AutomaticResult -eq 10) {
-      Enter-CurrentLauncher
-    }
-    if ($AutomaticResult -ne 0) {
-      if (Test-Path -LiteralPath (Join-Path $StateRoot "pending.json")) {
-        Invoke-UpdateRecovery
-      }
-      Write-Warning "Automatic update failed; starting the currently validated portable version."
-    }
   }
 }
 
@@ -114,11 +100,32 @@ function Resolve-PrefPath {
 }
 
 try {
+  if ($Validation -ne "1") {
+    # Set-Location alone leaves the process holding the old root open.
+    [Environment]::CurrentDirectory = Split-Path -Parent $Root
+    Invoke-UpdateRecovery
+    if ($SkipAutoUpdate -ne "1") {
+      $AutomaticResult = Invoke-UpdateCommand "auto"
+      if ($AutomaticResult -eq 10) {
+        Enter-CurrentLauncher
+      }
+      if ($AutomaticResult -ne 0) {
+        if (Test-Path -LiteralPath (Join-Path $StateRoot "pending.json")) {
+          Invoke-UpdateRecovery
+        }
+        Write-Warning "Automatic update failed; starting the currently validated portable version."
+      }
+    }
+  }
   Set-Location -LiteralPath $Root
   $PrefPath = Resolve-PrefPath
-  & (Join-Path $Root "subconverter.exe") -f $PrefPath
+  # Direct invocation and the scripts must select the same runtime.
+  & (Join-Path $Root 'sce.exe') -f $PrefPath
   exit $LASTEXITCODE
 } finally {
+  if ([IO.Directory]::Exists($OriginalDirectory)) {
+    [Environment]::CurrentDirectory = $OriginalDirectory
+  }
   if (Test-Path -LiteralPath $OriginalLocation.Path) {
     Set-Location -LiteralPath $OriginalLocation.Path
   }

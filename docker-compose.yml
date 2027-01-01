@@ -17,26 +17,27 @@ services:
       TZ: Asia/Shanghai
       # 按需取消注释并修改；环境变量会覆盖 pref.toml 中的对应配置。
       # Uncomment and edit as needed; environment variables override pref.toml.
+      # 同名选项优先读取非空 SCE_*，未设置时仍识别旧版 SUBCONVERTER_*。
+      # Nonempty SCE_* settings take precedence over legacy SUBCONVERTER_* values.
       # MANAGED_CONFIG_PREFIX: "http://your-domain-or-ip:25500"
       # 默认 lan 保持既有内网行为；确认公网可达的部署请显式选择 public 或 strict。
       # Default lan preserves existing LAN behavior. If Internet reachability is
       # confirmed, explicitly select public or strict.
-      # SUBCONVERTER_SECURITY_PROFILE: public
-      # SUBCONVERTER_ALLOW_PUBLIC_UPLOAD: "false"
-      # 默认 Beast 后端下，compat 使用同步有界路径，adaptive 和 force_max 使用协作式异步路径。force_max 要求 CPU、内存、PID 和文件描述符边界可完整探测且启动预算有效，否则拒绝启动。旧指纹已弃用且不会改变容量。所有模式保留有限请求截止时间。
-      # With the default Beast backend, compat uses the bounded synchronous path,
-      # while adaptive and force_max use the cooperative asynchronous path.
-      # force_max requires a complete CPU, memory, PID, and file-limit envelope
-      # plus a valid startup budget, or startup fails. The legacy fingerprint is
-      # deprecated and does not change capacity. Deadlines stay finite.
-      # SUBCONVERTER_RESOURCE_CONTROL: compat
-      # SUBCONVERTER_FORCE_MAX_CURVE_FINGERPRINT: ""
-      # SUBCONVERTER_REQUEST_DEADLINE_MS: "15000"
-      # SUBCONVERTER_RESPONSE_CACHE_MAX_BYTES: "8388608"
+      # SCE_SECURITY_PROFILE: public
+      # SCE_ALLOW_PUBLIC_UPLOAD: "false"
+      # compat 适合低配置设备。adaptive 按负载调整。独占服务器可用 force_max，
+      # 由系统管理资源，不设应用层资源配额。请求超时和显式输入校验仍然生效。
+      # compat suits low-resource devices. adaptive responds to load. On a dedicated
+      # server, force_max relies on system limits without adding application quotas.
+      # Request deadlines and explicit input checks still apply.
+      # SCE_RESOURCE_CONTROL: compat
+      # SCE_FORCE_MAX_CURVE_FINGERPRINT: ""
+      # SCE_REQUEST_DEADLINE_MS: "15000"
+      # SCE_RESPONSE_CACHE_MAX_BYTES: "8388608"
       # Dashboard 防爆破默认只信任 socket peer。只有容器端口不对外直通、且入口代理会覆盖所选头时才同时配置以下两项。
       # Dashboard brute-force protection trusts only the socket peer by default. Set both only when the container is not directly reachable and the edge proxy overwrites the selected header.
-      # SUBCONVERTER_DASHBOARD_CLIENT_IP_HEADER: x-forwarded-for
-      # SUBCONVERTER_DASHBOARD_TRUSTED_PROXY_CIDRS: "172.18.0.0/16"
+      # SCE_DASHBOARD_CLIENT_IP_HEADER: x-forwarded-for
+      # SCE_DASHBOARD_TRUSTED_PROXY_CIDRS: "172.18.0.0/16"
     volumes:
       # 启动前请先创建 ./base/pref.toml；不要将整个 ./base 挂载到 /base，
       # 否则会遮盖镜像内随版本更新的规则和模板。

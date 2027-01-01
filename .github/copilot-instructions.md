@@ -61,7 +61,7 @@ base
 ini
 rules
 converter
-subconverter
+sce
 workflow
 sync
 docker
@@ -78,7 +78,7 @@ release
 Good examples:
 
 ```text
-feat(config): add private subconverter preset support
+feat(config): add private SCE preset support
 fix(workflow): prevent duplicate branch sync jobs
 docs(readme): clarify deployment directory layout
 chore(docker): update container build configuration

@@ -1,0 +1,25 @@
+[package]
+name = "sce-preferences"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[features]
+openwrt = ["sce-config/openwrt"]
+
+[[bin]]
+name = "sce-preferences"
+path = "src/main.rs"
+
+[dependencies]
+md5 = "0.8"
+saphyr = { version = "0.5", default-features = false }
+saphyr-parser = "0.5"
+sce-config = { path = "../sce-config" }
+serde_json = "1"
+tempfile = "3"
+toml = "1"
+url = "2"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1.1.7", features = ["fs", "process"] }

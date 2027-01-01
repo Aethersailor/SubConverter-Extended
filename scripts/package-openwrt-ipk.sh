@@ -7,7 +7,7 @@ SOURCE_ROOT="${3:?staged package root is required}"
 WORK_DIR="${4:?IPK work directory is required}"
 PACKAGE_NAME=subconverter-extended
 PACKAGE_VERSION="${PACKAGE_VERSION:-${VERSION#v}-r0}"
-PACKAGE_DEPENDS="${PACKAGE_DEPENDS:-luci-base luci-i18n-base-zh-cn curl jsonfilter ca-bundle}"
+PACKAGE_DEPENDS="${PACKAGE_DEPENDS:-libc libgcc1 uci ubus ucode ucode-mod-uci ucode-mod-fs jsonfilter ca-bundle}"
 SCRIPT_DIR="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 OUTPUT="${PWD}/SubConverter-Extended-${VERSION}-openwrt-${ARCH}.ipk"
 
@@ -38,7 +38,7 @@ from pathlib import Path
 import sys
 
 root = Path(sys.argv[1])
-inventory = json.loads((root / "bridge/cmd/portable-updater/base-v1.16.1.json").read_text())
+inventory = json.loads((root / "crates/sce-update/base-v1.16.1.json").read_text())
 lines = [f"{digest} {path}" for path, digest in inventory.items()
          if path.startswith(("base/", "snippets/"))]
 template = (root / "openwrt/preserve-resources.sh").read_text()
@@ -59,8 +59,11 @@ cp "${SCRIPT_DIR}/../openwrt/apk-scripts/post-deinstall" "${WORK_DIR}/control/po
 chmod 0644 "${WORK_DIR}/control/control" "${WORK_DIR}/control/conffiles"
 chmod 0755 "${WORK_DIR}/control/preinst" "${WORK_DIR}/control/postinst" "${WORK_DIR}/control/prerm" "${WORK_DIR}/control/postrm"
 
-tar --owner=0 --group=0 --numeric-owner -czf "${WORK_DIR}/control.tar.gz" -C "${WORK_DIR}/control" .
-tar --owner=0 --group=0 --numeric-owner -czf "${WORK_DIR}/data.tar.gz" -C "${WORK_DIR}/root" .
+pack() {
+  tar --owner=0 --group=0 --numeric-owner -cf - "$@" |
+    python3 "${SCRIPT_DIR}/../openwrt/tools/compress.py" gzip
+}
+pack -C "${WORK_DIR}/control" . > "${WORK_DIR}/control.tar.gz"
+pack -C "${WORK_DIR}/root" . > "${WORK_DIR}/data.tar.gz"
 printf '2.0\n' > "${WORK_DIR}/debian-binary"
-tar --owner=0 --group=0 --numeric-owner -czf "${OUTPUT}" -C "${WORK_DIR}" \
-  ./debian-binary ./control.tar.gz ./data.tar.gz
+pack -C "${WORK_DIR}" ./debian-binary ./control.tar.gz ./data.tar.gz > "${OUTPUT}"

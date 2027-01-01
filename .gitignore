@@ -1,3 +1,9 @@
+/sce
+/sce-update
+/sce-launch
+sce.exe
+sce-update.exe
+sce-launch.exe
 subconverter.exe
 .vscode
 cmake-build-debug
@@ -13,6 +19,7 @@ bridge/libmihomo.a
 bridge/libmihomo.so
 bridge/libmihomo.dll
 bridge/libmihomo.dll.a
+/target/
 
 __pycache__/
 *.pyc

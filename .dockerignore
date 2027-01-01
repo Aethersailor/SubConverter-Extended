@@ -2,6 +2,7 @@
 .github
 .vs
 build
+target
 cmake-build-*
 stats
 **/__pycache__
@@ -9,6 +10,12 @@ stats
 *.pyo
 *.log
 build-metadata-*.json
+/sce
+/sce-update
+/sce-launch
+sce.exe
+sce-update.exe
+sce-launch.exe
 subconverter.exe
 SubConverter-Extended/
 SubConverter-Extended-*.tar.gz
@@ -16,7 +23,7 @@ SubConverter-Extended-*.zip
 SubConverter-Extended-*.apk
 SubConverter-Extended-*.ipk
 
-# Release resources. The packagers and CMake install consume these literal paths.
+# The image and portable packagers consume these literal resource paths.
 base/**
 resources/package-defaults/**
 !base/base/all_base.tpl
@@ -51,5 +58,6 @@ resources/package-defaults/**
 !base/snippets/rulesets_remote.txt
 !base/third-party-licenses/yaml-cpp-0.8.LICENSE
 !base/third-party-licenses/yaml-cpp-0.9.LICENSE
+!base/third-party-licenses/mimalloc.LICENSE
 !resources/package-defaults/generate.ini
 !resources/package-defaults/gistconf.ini

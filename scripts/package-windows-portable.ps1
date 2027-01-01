@@ -16,13 +16,15 @@ $ErrorActionPreference = "Stop"
 $Root = (Resolve-Path ".").Path
 $BuildRootPath = Join-Path $Root $BuildRoot
 $PackageDir = Join-Path $Root "SubConverter-Extended"
+$RuntimeDir = Join-Path $PackageDir "SCE-RUNTIME"
 $ZipPath = Join-Path $Root "SubConverter-Extended-$Version-windows-amd64.zip"
-$ExePath = Join-Path $BuildRootPath "build/subconverter.exe"
-$UpdaterPath = Join-Path $BuildRootPath "subconverter-update.exe"
+$ExePath = Join-Path $BuildRootPath "build/sce.exe"
+$UpdaterPath = Join-Path $BuildRootPath "sce-update.exe"
+$LauncherPath = Join-Path $BuildRootPath "sce-launch.exe"
 $DllListPath = Join-Path $BuildRootPath "runtime-dlls.txt"
 $TemplateDir = Join-Path $Root "scripts/templates"
 
-foreach ($RequiredFile in @($ExePath, $UpdaterPath, $DllListPath)) {
+foreach ($RequiredFile in @($ExePath, $UpdaterPath, $LauncherPath, $DllListPath)) {
   if (-not (Test-Path -LiteralPath $RequiredFile -PathType Leaf)) {
     throw "Required Windows build output is missing: $RequiredFile"
   }
@@ -32,8 +34,10 @@ Remove-Item -LiteralPath $PackageDir -Recurse -Force -ErrorAction SilentlyContin
 Remove-Item -LiteralPath $ZipPath -Force -ErrorAction SilentlyContinue
 
 New-Item -ItemType Directory -Path $PackageDir | Out-Null
-Copy-Item -LiteralPath $ExePath -Destination (Join-Path $PackageDir "subconverter.exe")
-Copy-Item -LiteralPath $UpdaterPath -Destination (Join-Path $PackageDir "subconverter-update.exe")
+New-Item -ItemType Directory -Path $RuntimeDir | Out-Null
+Copy-Item -LiteralPath $ExePath -Destination (Join-Path $RuntimeDir "sce.exe")
+Copy-Item -LiteralPath $LauncherPath -Destination (Join-Path $PackageDir "sce.exe")
+Copy-Item -LiteralPath $UpdaterPath -Destination (Join-Path $PackageDir "sce-update.exe")
 function Invoke-PackagePython {
   & python @args
   if ($LASTEXITCODE -ne 0 -and (Get-Command py -ErrorAction SilentlyContinue)) {
@@ -41,7 +45,7 @@ function Invoke-PackagePython {
   }
   if ($LASTEXITCODE -ne 0) { throw "Package preparation failed: $($args[0])" }
 }
-Invoke-PackagePython "scripts/ci/stage_base.py" (Join-Path $PackageDir "base")
+Invoke-PackagePython "scripts/ci/stage_base.py" (Join-Path $PackageDir "base") --portable
 
 $IdentityArgs = @(
   "scripts/ci/write_build_info.py",
@@ -58,7 +62,7 @@ Invoke-PackagePython @IdentityArgs
 
 Get-Content -LiteralPath $DllListPath | ForEach-Object {
   if ($_ -and (Test-Path -LiteralPath $_ -PathType Leaf)) {
-    Copy-Item -LiteralPath $_ -Destination $PackageDir -Force
+    Copy-Item -LiteralPath $_ -Destination $RuntimeDir -Force
   }
 }
 
@@ -70,8 +74,16 @@ $Templates = @{
   "portable-update-readme-windows.txt" = "UPDATE-README.txt"
 }
 foreach ($Entry in $Templates.GetEnumerator()) {
-  Copy-Item -LiteralPath (Join-Path $TemplateDir $Entry.Key) `
-    -Destination (Join-Path $PackageDir $Entry.Value) -Force
+  $Source = Join-Path $TemplateDir $Entry.Key
+  $Destination = Join-Path $PackageDir $Entry.Value
+  if ($Entry.Value.EndsWith(".bat")) {
+    # cmd.exe resumes the replacement batch file at the old byte offset.
+    # Match the CRLF used by released packages even in LF-only source archives.
+    $Text = [IO.File]::ReadAllText($Source) -replace "\r?\n", "`r`n"
+    [IO.File]::WriteAllText($Destination, $Text, [Text.UTF8Encoding]::new($false))
+  } else {
+    Copy-Item -LiteralPath $Source -Destination $Destination -Force
+  }
 }
 
 Set-Content -LiteralPath (Join-Path $PackageDir "README-Windows.txt") -Encoding ASCII -Value @'

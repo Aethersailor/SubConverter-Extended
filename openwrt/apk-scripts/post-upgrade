@@ -14,6 +14,7 @@ export root pkgname
 add_group_and_user
 
 refresh_luci_rpcd() {
+	[ -x /etc/init.d/rpcd ] && [ -f /usr/lib/rpcd/ucode.so ] || return 0
 	rpc_bytecode="$(mktemp /tmp/luci.subconverter_extended.apk.XXXXXX)" || return 1
 	if ! command -v ucode >/dev/null 2>&1 || \
 	   ! command -v ubus >/dev/null 2>&1 || \
@@ -41,7 +42,7 @@ refresh_luci_rpcd() {
 	return 1
 }
 
-if [ "${SUBCONVERTER_UPDATE_TRANSACTION:-0}" = '1' ]; then
+if [ "${SCE_UPDATE_TRANSACTION:-${SUBCONVERTER_UPDATE_TRANSACTION:-0}}" = '1' ]; then
 	filelist="$root/lib/apk/packages/$pkgname.list"
 	if [ -z "$root" ]; then
 		[ -f "$filelist" ] || exit 1
@@ -58,6 +59,9 @@ if [ "${SUBCONVERTER_UPDATE_TRANSACTION:-0}" = '1' ]; then
 		[ "$migration_failed" -eq 0 ] || exit 1
 		rm -f /etc/config/subconverter-extended.apk-new || exit 1
 		refresh_luci_rpcd || exit 1
+		if [ -z "${SCE_UPDATE_TRANSACTION:-}" ] && [ "${SUBCONVERTER_UPDATE_TRANSACTION:-}" = 1 ]; then
+			exec /usr/libexec/subconverter-extended-update __legacy_request
+		fi
 	fi
 	exit 0
 fi
@@ -80,6 +84,10 @@ if [ -z "$root" ]; then
 		false:true:true|false:true:false|false:false:true|false:false:false) ;;
 		*) exit 1 ;;
 	esac
+	# A package-manager upgrade changes the installed build behind the
+	# updater. Discard only its cached status before restarting services.
+	/usr/libexec/subconverter-extended-runtime-dir
+	rm -f /tmp/subconverter-extended/update-state.json
 fi
 
 result=0

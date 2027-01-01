@@ -6,22 +6,32 @@ set -e
 (
 	mode="${1:-}"
 	root=/opt/subconverter-extended
-	dir=/etc/subconverter
-	[ "$(readlink -f "$dir")" = "$dir" ] || exit 0
 	[ "$(readlink -f "$root/base")" = "$root/base" ] || exit 0
-	# The running updater has already verified its own build identity.
-	# Incoming package hooks only know the common v1.16.1/v1.16.2 inventory.
+	# The installed updater embeds its own inventory. Incoming hooks see
+	# the *previous* package before extraction. New packages ship the same
+	# hashes as data so manual upgrades do not need a version allowlist.
+	inventory="$(cat <<'FACTORY_HASHES'
+@FACTORY_HASHES@
+FACTORY_HASHES
+)"
+	legacy=
 	if [ "$mode" != --installed ]; then
 		[ "${IPKG_NO_SCRIPT:-}" != 1 ] && [ -z "${IPKG_INSTROOT:-}" ] || exit 0
 		info="$root/BUILD-INFO.json"
 		[ -f "$info" ] && [ ! -L "$info" ] || exit 0
-		case "$(jsonfilter -i "$info" -e '@.version')" in
-			v1.16.1)
-				[ "$(jsonfilter -i "$info" -e '@.revision')" = cc86ec5413c78220c5fc42ed395f056519cb66cf ] || exit 0
-				;;
-			v1.16.2) ;;
-			*) exit 0 ;;
-		esac
+		installed="$root/BASE-RESOURCES.sha256"
+		if [ -s "$installed" ] && [ ! -L "$installed" ]; then
+			inventory="$(cat "$installed")"
+		else
+			legacy="$(jsonfilter -i "$info" -e '@.version')"
+			case "$legacy" in
+				v1.16.1)
+					[ "$(jsonfilter -i "$info" -e '@.revision')" = cc86ec5413c78220c5fc42ed395f056519cb66cf ] || exit 0
+					;;
+				v1.8.*|v1.9.*|v1.1[0-6].*) ;;
+				*) exit 0 ;;
+			esac
+		fi
 	fi
 	umask 077
 	failed=0
@@ -30,7 +40,7 @@ set -e
 	# Keep just the edits outside its file list. Hard links survive replacement
 	# without allocating a second copy of the data on a nearly full overlay.
 	rescue_edits() {
-		[ "$(cat /usr/share/subconverter-extended/package-manager 2>/dev/null)" = apk ] || return 0
+		[ "$mode" = --apk ] || return 0
 		[ "$(readlink -f "$source")" = "$source" ] || return 0
 		rescue="$(mktemp -d "$root/.recovery-$section.XXXXXX")" || {
 			rescue="$(mktemp -d "/tmp/subconverter-extended-recovery-$section.XXXXXX")" || {
@@ -56,14 +66,37 @@ set -e
 		echo "Recover saved edits from $rescue before using the new $dir/$section." >&2
 	}
 
-	for section in base snippets; do
+	preserve_section() {
 		source="$root/base/$section"
 		link="$dir/$section"
-		[ -L "$link" ] && [ "$(readlink "$link")" = "$source" ] || continue
-		[ ! -L "$source" ] && [ -d "$source" ] || continue
+		[ -L "$link" ] && [ "$(readlink "$link")" = "$source" ] || return 0
+		[ ! -L "$source" ] && [ -d "$source" ] || return 0
 		set --
 		while read -r hash file; do
 			[ "${file%%/*}" = "$section" ] || continue
+			case "${file#*/}" in ''|.|..|*/*) exit 1 ;; esac
+			# All v1.9.7 through v1.16.5 packages share the embedded
+			# factory files. Account for earlier originals, including
+			# transitions where only a single template changed.
+			case "$legacy" in
+				v1.8.*|v1.9.[0-6])
+					case "$file" in
+						base/quanx.conf) hash=890c5881f65dfa1d1db05b7437fded47ed55144ec127a4aed495cc084141e170 ;;
+						snippets/groups.toml) hash=b39614f3e72e45340a917fc8973c2788cdc8dde0d9c02910f65c10af4d491d76 ;;
+						snippets/groups.txt) hash=d2659d1e6ec586d5e83dc5227fcb3deafbd0d5950dd5dbed94750ab329df66c3 ;;
+						snippets/groups_forcerule.toml) hash=0bf737ed1f7a5463be4316dc2fcac4c79a2467d356abe0ee0316da6487c4b4d8 ;;
+						snippets/groups_forcerule.txt) hash=9b725388b841427a5cbdd5a6f944d933e453c9b40dd735803e5e20acb03fdcad ;;
+					esac
+					case "$legacy/$file" in
+						v1.9.6/base/all_base.tpl) hash=cd4ad07b78b1492914198bde106a9ca61bbe8813b008691cce2f715a5c55f469 ;;
+						v1.9.5/base/all_base.tpl) hash=3860cefcd73ed6b099ac031c702a1b72425d1b617eac56c4554b4bb9d0d97bcf ;;
+						*/base/all_base.tpl) hash=b0c2c2abb0a614d93602acf6caf7f1988b5979b1a15db52250d6754ba6e91a31 ;;
+						v1.9.5/base/singbox.json) hash=013cf92b8b9bf3e4c2b62b921366219cff64edec52beec9d2911a449e59095af ;;
+						v1.8.*/base/singbox.json|v1.9.[0-4]/base/singbox.json) hash=653767ac0a00688e830a33e6ac9d513531496410c0a1660eb581d59c4feafa32 ;;
+						v1.8.*/base/stash.yaml|v1.9.[0-3]/base/stash.yaml) hash=632edf4e1947803ca5dbcf3d9879ef272dddc3a8b998d38f7f3db6eb0b998395 ;;
+					esac
+					;;
+			esac
 			file="$root/base/$file"
 			if [ -L "$file" ]; then
 				set -- "$@" "${file##*/}"
@@ -71,10 +104,10 @@ set -e
 				current="$(sha256sum "$file")" || current=
 				[ "${current%% *}" = "$hash" ] || set -- "$@" "${file##*/}"
 			fi
-		done <<'FACTORY_HASHES'
-@FACTORY_HASHES@
+		done <<FACTORY_HASHES
+$inventory
 FACTORY_HASHES
-		[ "$#" -gt 0 ] || continue
+		[ "$#" -gt 0 ] || return 0
 
 		# Keep the edited directory together for relative references. Leave
 		# the original link intact until the private copy has been verified.
@@ -83,7 +116,7 @@ FACTORY_HASHES
 			echo "Cannot save edits under $source: check free space in $dir. APK may replace these files: $*" >&2
 			rescue_edits "$@"
 			failed=1
-			continue
+			return 0
 		}
 		if ! ucode -e '
 			import * as fs from "fs";
@@ -147,9 +180,32 @@ FACTORY_HASHES
 			echo "Migration failed for $source. Check free space and recover edits from $saved/data. APK may continue." >&2
 			rescue_edits "$@"
 			failed=1
-			continue
+			return 0
 		fi
 		echo "Preserved edited OpenWrt resources at $saved/data via $link" >&2
+	}
+
+	# Pre-install hooks run before the new directory helper is available.
+	# A rollback may leave live resource links in both directories.
+	for config in /etc/subconverter-extended /etc/subconverter; do
+		[ -d "$config" ] || continue
+		dir="$(readlink -f "$config")" || continue
+		if [ "$dir" != "$config" ]; then
+			# Some v1 installations put the entire configuration on external
+			# storage. Only migrate the known resource links beneath a path
+			# controlled by root. Keep the configuration symlink itself intact.
+			case "$dir" in /|"$root"/*) continue ;; esac
+			parent="$dir"
+			while [ -n "$parent" ]; do
+				[ -O "$parent" ] || continue 2
+				permissions="$(LC_ALL=C ls -ldn "$parent")" || continue 2
+				case "$permissions" in ?????w*|????????w*) continue 2 ;; esac
+				parent="${parent%/*}"
+			done
+		fi
+		for section in base snippets; do
+			preserve_section
+		done
 	done
 	exit "$failed"
 )

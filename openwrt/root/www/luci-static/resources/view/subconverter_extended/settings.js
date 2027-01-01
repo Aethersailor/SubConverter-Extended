@@ -20,7 +20,7 @@ async function readPreferences(file) {
 		return await api.preferences(file);
 	}
 	catch (error) {
-		return { file: error.file || file, active_file: error.active_file, error };
+		return { file: error.file || file, files: error.files, active_file: error.active_file, error };
 	}
 }
 
@@ -135,7 +135,7 @@ function addAdvanced(s, data, redacted) {
 	let o = s.taboption('advanced', ServiceList, 'resource_control', _('Resource control'));
 	o.value('compat', _('Compatibility'));
 	o.value('adaptive', _('Adaptive'));
-	o.value('force_max', _('Hardware-aware maximum'));
+	o.value('force_max', _('Dedicated server (no application quotas)'));
 
 	o = s.taboption('advanced', form.Value, 'request_deadline_ms', _('Request deadline (seconds)'),
 		_('Enter 0.1 to 300 seconds, with up to three decimal places.'));
@@ -209,7 +209,7 @@ return view.extend({
 			_('Saving selects this file for the service. Switching formats does not convert existing settings.'));
 		if (!data.file)
 			file.value('', _('Unavailable'));
-		for (const path of [ '/etc/subconverter/pref.toml', '/etc/subconverter/pref.yml', '/etc/subconverter/pref.ini' ])
+		for (const path of data.files || [])
 			file.value(path, path);
 		if (data.values) {
 			const redacted = data.redacted || [];

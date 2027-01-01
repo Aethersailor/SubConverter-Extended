@@ -36,7 +36,15 @@ RELOAD_WORKER="${RUNTIME_DIR}/reload-worker"
 DEFERRED_MAIN_RELOAD="${RUNTIME_DIR}/deferred-main-reload"
 DEFERRED_UPDATER_RELOAD="${RUNTIME_DIR}/deferred-updater-reload"
 
-PERSIST_DIR='/etc/subconverter/update'
+# A detached worker can finish reloading after rollback to a v1 APK.
+if [ "${1:-}" = preserve-resources ]; then
+  # The IPK removal hook does not use a journal.
+  PERSIST_DIR=''
+elif [ "${1:-}" = __reload_worker ] && [ ! -x /usr/libexec/subconverter-extended-config-dir ]; then
+  PERSIST_DIR='/etc/subconverter/update'
+else
+  PERSIST_DIR="$(/usr/libexec/subconverter-extended-config-dir --update)" || exit 1
+fi
 PENDING_FILE="${PERSIST_DIR}/pending.json"
 LAST_GOOD_FILE="${PERSIST_DIR}/last-good.json"
 ROLLBACK_FILE="${PERSIST_DIR}/rollback.json"
@@ -48,6 +56,7 @@ DEFAULT_APK_CACHE="${UPDATE_ROOT}/apk-cache"
 STAGING_DIR="${UPDATE_ROOT}/staging"
 ROLLBACK_DIR="${UPDATE_ROOT}/rollback"
 
+HANDOFF_WORKER="${RUNTIME_DIR}/handoff-worker"
 LOCK_HELD=0
 APK_CACHE_DIR=''
 ARCH=''
@@ -112,6 +121,7 @@ log_message() {
 
 refresh_rollback_available() {
   STATE_ROLLBACK_AVAILABLE='false'
+  [ "$STATE_CURRENT_VERSION" != dev ] || return 0
   if [ -s "$ROLLBACK_FILE" ]; then
     rollback_path="$(json_one "$ROLLBACK_FILE" '@.cache_file' 2>/dev/null || :)"
     rollback_sha="$(json_one "$ROLLBACK_FILE" '@.sha256' 2>/dev/null || :)"
@@ -124,13 +134,16 @@ refresh_rollback_available() {
   fi
 }
 
-write_state() {
+print_state() {
   refresh_persistent_summary
-  state_tmp="${STATE_FILE}.$$"
-  cat > "$state_tmp" <<EOF
+  cat <<EOF
 {"ok":${STATE_OK},"state":"$(json_escape "$STATE_NAME")","current_version":"$(json_escape "$STATE_CURRENT_VERSION")","latest_version":"$(json_escape "$STATE_LATEST_VERSION")","architecture":"$(json_escape "$ARCH")","available":${STATE_AVAILABLE},"updated_at":$(now_epoch),"source":"$(json_escape "$STATE_SOURCE")","api_source":"$(json_escape "$STATE_API_SOURCE")","download_source":"$(json_escape "$STATE_DOWNLOAD_SOURCE")","operation":"$(json_escape "$STATE_OPERATION")","message":"$(json_escape "$STATE_MESSAGE")","error":"$(json_escape "$STATE_ERROR")","progress":${STATE_PROGRESS},"rollback_available":${STATE_ROLLBACK_AVAILABLE},"last_good_version":"$(json_escape "$STATE_LAST_GOOD_VERSION")","last_good_at":"$(json_escape "$STATE_LAST_GOOD_AT")","last_failure_version":"$(json_escape "$STATE_LAST_FAILURE_VERSION")","last_failure_at":"$(json_escape "$STATE_LAST_FAILURE_AT")","manual_rollback_cooldown":${STATE_MANUAL_ROLLBACK_COOLDOWN}}
 EOF
-  mv -f "$state_tmp" "$STATE_FILE"
+}
+
+write_state() {
+  state_tmp="${STATE_FILE}.$$"
+  print_state > "$state_tmp" && mv -f "$state_tmp" "$STATE_FILE"
 }
 
 refresh_persistent_summary() {
@@ -157,8 +170,27 @@ set_state() {
 
 emit_state() {
   if [ -s "$STATE_FILE" ] && json_one "$STATE_FILE" '@.state' >/dev/null 2>&1; then
+    # Older workers may still advertise a retained APK on a dev build.
+    # Mask the flag in the reply only, preserving the transaction on disk.
+    if [ "$(json_one "$STATE_FILE" '@.rollback_available' 2>/dev/null)" = true ] &&
+       [ "$(read_build_info version)" = dev ]; then
+      ucode -e 'import { readfile } from "fs";
+        const status = json(readfile(ARGV[0]));
+        status.rollback_available = false;
+        printf("%J\n", status);' -- "$STATE_FILE"
+      return
+    fi
     cat "$STATE_FILE"
     return 0
+  fi
+  # An older package may reuse this directory after an external APK downgrade.
+  # A read must not leave a synthetic status for the next installed version.
+  if ! require_commands; then
+    STATE_OK='false'
+    STATE_NAME='error'
+    STATE_ERROR='Updater runtime dependencies are unavailable.'
+    print_state
+    return
   fi
   [ -n "$ARCH" ] || read_architecture >/dev/null 2>&1 || :
   refresh_current_version
@@ -169,8 +201,7 @@ emit_state() {
   STATE_ERROR=''
   STATE_PROGRESS='0'
   refresh_rollback_available
-  write_state
-  cat "$STATE_FILE"
+  print_state
 }
 
 json_one() {
@@ -231,9 +262,14 @@ refresh_current_version() {
 
 require_commands() {
   missing=''
-  for command_name in apk curl jsonfilter sha256sum uci ucode ubus sync awk sed grep wc df readlink setsid; do
-    if ! command -v "$command_name" >/dev/null 2>&1; then
-      missing="${missing} ${command_name}"
+  # Local recovery must still work when installation stopped before the
+  # download helper was written. It validates the cached recovery APK first.
+  if [ "${1:-}" != recover ] && [ ! -x "$PROGRAM_ROOT/sce-fetch" ]; then
+    missing=' sce-fetch'
+  fi
+  for required_command in apk jsonfilter sha256sum uci ucode ubus sync awk sed grep wc df readlink setsid; do
+    if ! command -v "$required_command" >/dev/null 2>&1; then
+      missing="${missing} ${required_command}"
     fi
   done
   if [ -n "$missing" ]; then
@@ -331,34 +367,38 @@ proxied_download_url() {
   esac
 }
 
-curl_to_file() {
+# Only the updater chooses the temporary file. Use a private, non-clobbering
+# redirection and stream directly into it, without buffering the APK in ash.
+fetch_private() (
+  output="$1"
+  shift
+  case "$output" in
+    "$RUNTIME_DIR"/health.$$|"$RUNTIME_DIR"/version.$$) ;;
+    "$METADATA_DIR"/*.tmp|"$STAGING_DIR"/*.tmp|"$ROLLBACK_DIR"/*.tmp)
+      case "${output%/*}" in
+        "$METADATA_DIR"|"$STAGING_DIR"|"$ROLLBACK_DIR") ;;
+        *) return 1 ;;
+      esac ;;
+    *) return 1 ;;
+  esac
+  [ ! -e "$output" ] && [ ! -L "$output" ] || return 1
+  set -C
+  exec "$PROGRAM_ROOT/sce-fetch" "$@" > "$output"
+)
+
+fetch_to_file() {
   url="$1"
   output_file="$2"
   max_time="$3"
   maximum_size="${4:-0}"
-  error_file="${RUNTIME_DIR}/curl-error.$$"
+  error_file="${RUNTIME_DIR}/fetch-error.$$"
   rm -f "$error_file"
-  set -- \
-    --fail \
-    --location \
-    --silent \
-    --show-error \
-    --connect-timeout 15 \
-    --max-time "$max_time" \
-    --proto '=https' \
-    --proto-redir '=https' \
-    --header 'Accept: application/vnd.github+json' \
-    --header 'X-GitHub-Api-Version: 2022-11-28' \
-    --user-agent "$USER_AGENT" \
-    --output "$output_file"
-  if is_uint "$maximum_size" && [ "$maximum_size" -gt 0 ]; then
-    set -- "$@" --max-filesize "$maximum_size"
-  fi
-  if curl "$@" "$url" 2> "$error_file"; then
+  if fetch_private "$output_file" release "$url" "$max_time" "$maximum_size" \
+      "$USER_AGENT" 2> "$error_file"; then
     rm -f "$error_file"
     return 0
   fi
-  CURL_LAST_ERROR="$(sanitize_text "$(cat "$error_file" 2>/dev/null || :)")"
+  FETCH_LAST_ERROR="$(sanitize_text "$(cat "$error_file" 2>/dev/null || :)")"
   rm -f "$error_file" "$output_file"
   return 1
 }
@@ -628,13 +668,13 @@ fetch_release_json() {
     request_url="$(api_url "$source_name" "$selector")" || continue
     candidate_file="${destination}.${source_name}.tmp"
     rm -f "$candidate_file"
-    if curl_to_file "$request_url" "$candidate_file" 30 && validate_release_json "$candidate_file" "$expected_tag" && \
+    if fetch_to_file "$request_url" "$candidate_file" 30 && validate_release_json "$candidate_file" "$expected_tag" && \
        mv -f "$candidate_file" "$destination"; then
       STATE_API_SOURCE="$source_name"
       STATE_SOURCE="$source_name"
       return 0
     fi
-    api_error="${CURL_LAST_ERROR:-invalid Release metadata}"
+    api_error="${FETCH_LAST_ERROR:-invalid Release metadata}"
     rm -f "$candidate_file"
     log_message warning "Release API source ${source_name} failed validation: ${api_error}"
   done
@@ -654,7 +694,7 @@ download_verified_file() {
     request_url="$(proxied_download_url "$source_name" "$canonical_url")" || continue
     candidate_file="${destination}.${source_name}.tmp"
     rm -f "$candidate_file"
-    if curl_to_file "$request_url" "$candidate_file" "$max_time" "$expected_size"; then
+    if fetch_to_file "$request_url" "$candidate_file" "$max_time" "$expected_size"; then
       actual_size="$(file_size "$candidate_file" 2>/dev/null || :)"
       actual_sha="$(file_sha256 "$candidate_file" 2>/dev/null || :)"
       if [ "$actual_size" = "$expected_size" ] && [ "$actual_sha" = "$expected_sha" ]; then
@@ -669,7 +709,7 @@ download_verified_file() {
       fi
       download_error="integrity mismatch from ${source_name}"
     else
-      download_error="${CURL_LAST_ERROR:-download failed}"
+      download_error="${FETCH_LAST_ERROR:-download failed}"
     fi
     rm -f "$candidate_file"
     log_message warning "Download source ${source_name} failed for $(basename "$destination"): ${download_error}"
@@ -689,7 +729,7 @@ download_bounded_file() {
     request_url="$(proxied_download_url "$source_name" "$canonical_url")" || continue
     candidate_file="${destination}.${source_name}.tmp"
     rm -f "$candidate_file"
-    if curl_to_file "$request_url" "$candidate_file" "$max_time" "$maximum_size"; then
+    if fetch_to_file "$request_url" "$candidate_file" "$max_time" "$maximum_size"; then
       actual_size="$(file_size "$candidate_file" 2>/dev/null || :)"
       if is_uint "$actual_size" && [ "$actual_size" -gt 0 ] && \
          [ "$actual_size" -le "$maximum_size" ]; then
@@ -704,7 +744,7 @@ download_bounded_file() {
       fi
       download_error="invalid or oversized response from ${source_name}"
     else
-      download_error="${CURL_LAST_ERROR:-download failed}"
+      download_error="${FETCH_LAST_ERROR:-download failed}"
     fi
     rm -f "$candidate_file"
     log_message warning "Download source ${source_name} failed for $(basename "$destination"): ${download_error}"
@@ -1024,6 +1064,7 @@ restore_enable_state() {
 }
 
 refresh_luci_rpcd() {
+  [ -x /etc/init.d/rpcd ] && [ -f /usr/lib/rpcd/ucode.so ] || return 0
   rpc_module='/usr/share/rpcd/ucode/luci.subconverter_extended'
   rpc_bytecode="${RUNTIME_DIR}/luci.subconverter_extended.$$"
   if [ ! -x /etc/init.d/rpcd ] || \
@@ -1087,14 +1128,18 @@ reload_after_transaction() {
   ubus call service delete '{"name":"subconverter-extended-reload"}' >/dev/null
 }
 
+# Either end of a package exchange can still be running the v1 scripts.
+in_transaction() {
+  SCE_UPDATE_TRANSACTION=1 SUBCONVERTER_UPDATE_TRANSACTION=1 "$@"
+}
+
 reload_updater_daemon() {
   if grep -q '/services/subconverter-extended-updater/daemon$' /proc/self/cgroup 2>/dev/null; then
     defer_updater_reload
     return $?
   fi
   if [ -x /etc/init.d/subconverter-extended-updater ]; then
-    if ! SUBCONVERTER_UPDATE_TRANSACTION=1 \
-        /etc/init.d/subconverter-extended-updater reload >/dev/null 2>&1; then
+    if ! in_transaction /etc/init.d/subconverter-extended-updater reload >/dev/null 2>&1; then
       touch "$DEFERRED_UPDATER_RELOAD" 2>/dev/null || :
       return 1
     fi
@@ -1117,8 +1162,7 @@ apply_deferred_main_reload() {
   expected_running="$2"
   [ -e "$DEFERRED_MAIN_RELOAD" ] || return 0
 
-  SUBCONVERTER_UPDATE_TRANSACTION=1 \
-    "$SERVICE_INIT" reload >/dev/null 2>&1 || return 1
+  in_transaction "$SERVICE_INIT" reload >/dev/null 2>&1 || return 1
   if [ "$expected_running" = 'true' ]; then
     service_is_running || return 1
     verify_http_runtime "$expected_version" || return 1
@@ -1220,6 +1264,20 @@ verify_build_identity() {
   return 0
 }
 
+probe_http() {
+  if [ -x "$PROGRAM_ROOT/sce-fetch" ]; then
+    fetch_private "$3" "$1" "$2"
+    return $?
+  fi
+  # A worker copied before apk add may just have restored a legacy release.
+  [ -x "$PROGRAM_ROOT/subconverter" ] || [ -x "$PROGRAM_ROOT/sce" ] || return 1
+  if [ "$1" = version ]; then
+    uclient-fetch -q --no-proxy -T 3 --header 'Origin: http://127.0.0.1' -O "$3" "$2"
+  else
+    uclient-fetch -q --no-proxy -T 3 -O "$3" "$2"
+  fi
+}
+
 verify_http_runtime() {
   expected_version="$1"
   revision_prefix="$(read_build_info revision | cut -c1-7)"
@@ -1237,12 +1295,9 @@ verify_http_runtime() {
     fi
     health_file="${RUNTIME_DIR}/health.$$"
     version_file="${RUNTIME_DIR}/version.$$"
-    if curl --fail --silent --show-error --max-time 3 \
-          --noproxy '*' --output "$health_file" "http://${host}:${port}/healthz" 2>/dev/null && \
+    if probe_http health "http://${host}:${port}/healthz" "$health_file" 2>/dev/null && \
        [ "$(tr -d '\r\n' < "$health_file")" = 'ok' ] && \
-       curl --fail --silent --show-error --max-time 3 \
-         --header 'Origin: http://127.0.0.1' \
-          --noproxy '*' --output "$version_file" "http://${host}:${port}/version" 2>/dev/null && \
+       probe_http version "http://${host}:${port}/version" "$version_file" 2>/dev/null && \
        { grep -Fxq "SubConverter-Extended ${expected_version} backend" "$version_file" ||
          grep -Fxq "SubConverter-Extended ${expected_version}-${revision_prefix} backend" "$version_file"; }; then
       rm -f "$health_file" "$version_file"
@@ -1279,9 +1334,12 @@ verify_packaged_conversion() (
              "$PROGRAM_ROOT/lib64" "$PROGRAM_ROOT/lib" "$PROGRAM_ROOT/usr/lib"; do
     [ ! -d "$lib" ] || libpath="${libpath:+$libpath:}$lib"
   done
-  SUBCONVERTER_RESOURCE_CONTROL=compat SUBCONVERTER_STATISTICS_ENABLED=false \
+  service="$PROGRAM_ROOT/sce"
+  [ -x "$service" ] || service="$PROGRAM_ROOT/subconverter"
+  SCE_RESOURCE_CONTROL=compat SCE_STATISTICS_ENABLED=false \
+    SUBCONVERTER_RESOURCE_CONTROL=compat SUBCONVERTER_STATISTICS_ENABLED=false \
     ucode -e 'exit(system(ARGV, 30000) == 0 ? 0 : 1)' -- \
-    "$loader" --library-path "$libpath" "$PROGRAM_ROOT/subconverter" \
+    "$loader" --library-path "$libpath" "$service" \
     -f "$probe/pref.ini" -g --artifact probe >/dev/null 2>&1 &&
     grep -Fq 'name: Smoke' "$probe/nodes.yaml" &&
     grep -Fq 'server: example.com' "$probe/nodes.yaml"
@@ -1350,7 +1408,7 @@ broken-script" ] || return 1
   # Recheck and install using only the local APK and installed database,
   # independent of unavailable feed indexes on an offline router.
   result=0
-  plan="$(SUBCONVERTER_UPDATE_TRANSACTION=1 apk "$@" --no-network --repositories-file /dev/null \
+  plan="$(in_transaction apk "$@" --no-network --repositories-file /dev/null \
     --simulate add "$file" 2>&1)" || result=$?
   [ "$result" = 1 ] || return 1
   printf '%s\n' "$plan" | awk -v pkg="$PACKAGE_NAME" -v from="${target#v}-r0" -v to="${previous#v}-r0" '
@@ -1366,15 +1424,15 @@ install_cached_apk() {
   [ "$operation" != recover ] || install_log="$RUNTIME_DIR/apk-recovery.log"
   set -- --preserve-env --wait 60 --allow-untrusted --force-non-repository --cache-packages
   if [ "$operation" != apply ] &&
-     SUBCONVERTER_UPDATE_TRANSACTION=1 apk "$@" --no-network --simulate add "$apk_file" >/dev/null 2>&1; then
+     in_transaction apk "$@" --no-network --simulate add "$apk_file" >/dev/null 2>&1; then
     set -- "$@" --no-network
   elif [ "$operation" = recover ] && broken_script_recovery "$apk_file" "$@"; then
     set -- "$@" --no-network --repositories-file /dev/null
-  elif ! SUBCONVERTER_UPDATE_TRANSACTION=1 apk "$@" --simulate add "$apk_file" >/dev/null 2>&1; then
+  elif ! in_transaction apk "$@" --simulate add "$apk_file" >/dev/null 2>&1; then
     INSTALL_ERROR='APK simulation rejected the selected local Release package.'
     return 1
   fi
-  if ! SUBCONVERTER_UPDATE_TRANSACTION=1 apk "$@" add "$apk_file" > "$install_log" 2>&1; then
+  if ! in_transaction apk "$@" add "$apk_file" > "$install_log" 2>&1; then
     INSTALL_ERROR="APK installation failed: $(sanitize_text "$(tail -n 8 "$install_log" 2>/dev/null || :)")."
     return 1
   fi
@@ -1400,7 +1458,7 @@ start_for_validation() {
     VERIFY_ERROR='The installed package failed the isolated conversion check.'
     return 1
   }
-  SUBCONVERTER_UPDATE_TRANSACTION=1 "$SERVICE_INIT" start >/dev/null 2>&1 || {
+  in_transaction "$SERVICE_INIT" start >/dev/null 2>&1 || {
     VERIFY_ERROR='Unable to start the installed service for validation.'
     return 1
   }
@@ -1582,7 +1640,7 @@ perform_transaction() {
     return 1
   fi
   if ! preserve_installed_resources > "$RUNTIME_DIR/resource-migration.log" 2>&1; then
-    STATE_ERROR="Cannot save edited resources under /etc/subconverter. Check permissions, free space and $RUNTIME_DIR/resource-migration.log."
+    STATE_ERROR="Cannot save edited resources in the configuration directory. Check permissions, free space and $RUNTIME_DIR/resource-migration.log."
     set_state error false 100 '' "$STATE_ERROR"
     return 1
   fi
@@ -1609,8 +1667,7 @@ perform_transaction() {
     STATE_ERROR="$INSTALL_ERROR"
     restore_enable_state "$was_enabled" || :
     if [ "$was_running" = 'true' ]; then
-      SUBCONVERTER_UPDATE_TRANSACTION=1 \
-        "$SERVICE_INIT" start >/dev/null 2>&1 || {
+      in_transaction "$SERVICE_INIT" start >/dev/null 2>&1 || {
         set_state recovery_failed false 100 '' "$STATE_ERROR"
         return 1
       }
@@ -1631,8 +1688,7 @@ perform_transaction() {
     restore_failed=0
     restore_enable_state "$was_enabled" || restore_failed=1
     if [ "$was_running" = 'true' ]; then
-      SUBCONVERTER_UPDATE_TRANSACTION=1 \
-        "$SERVICE_INIT" start >/dev/null 2>&1 || restore_failed=1
+      in_transaction "$SERVICE_INIT" start >/dev/null 2>&1 || restore_failed=1
     fi
     if [ "$restore_failed" -ne 0 ] || ! remove_pending_durably; then
       set_state recovery_failed false 100 '' "$STATE_ERROR"
@@ -1649,6 +1705,181 @@ perform_transaction() {
     return $?
   fi
 
+  finish_transaction
+}
+
+# v1 processes call the system curl after apk has removed it. Reuse the
+# verified v1 journal, handing off only while that exact worker waits on apk.
+legacy_request() {
+  local installer="$PPID" owner token attempt pid action
+  [ "${SUBCONVERTER_UPDATE_TRANSACTION:-}" = 1 ] &&
+    [ -z "${SCE_UPDATE_TRANSACTION:-}" ] || return 1
+  action="$(json_one "$PENDING_FILE" '@.operation')"
+  case "$action" in apply|rollback) ;; *) return 1 ;; esac
+  # Interrupted downgrade: v1 recover is restoring this package, not
+  # applying it as a new target. It owns recovery and uses no HTTP probes.
+  if [ "$(read_build_info version)" = "$(json_one "$PENDING_FILE" '@.recovery_version')" ]; then
+    legacy_restore "$installer"
+    return $?
+  fi
+  owner="$(awk '/^PPid:/ {print $2}' "/proc/$installer/status")" || return 1
+  is_uint "$owner" && [ "$owner" -gt 1 ] || return 1
+  legacy_owner "$installer" "$owner" || return 1
+  token="$(file_sha256 "$PENDING_FILE")"
+  is_sha256 "$token" || return 1
+  rm -f "$RUNTIME_DIR/handoff.ready" "$RUNTIME_DIR/handoff.go" || return 1
+  cp "$SELF_PATH" "$HANDOFF_WORKER" && chmod 0700 "$HANDOFF_WORKER" || return 1
+  ubus call service add '{
+    "name":"subconverter-extended-handoff",
+    "instances":{"handoff":{"command":["/tmp/subconverter-extended/handoff-worker","__legacy_worker","'"$token"'","'"$owner"'"]}}
+  }' >/dev/null || return 1
+  attempt=0
+  while [ "$attempt" -lt 45 ]; do
+    pid="$(cat "$RUNTIME_DIR/handoff.ready" 2>/dev/null || :)"
+    if is_uint "$pid" && kill -0 "$pid" 2>/dev/null; then
+      [ "$(file_sha256 "$PENDING_FILE")" = "$token" ] &&
+        legacy_owner "$installer" "$owner" || return 1
+      # The old shell's TERM trap runs on return from apk, releasing its
+      # lock. Never signal apk, a daemon, or a PID read from disk alone.
+      kill -TERM "$owner" || return 1
+      mv "$RUNTIME_DIR/handoff.ready" "$RUNTIME_DIR/handoff.go" || return 1
+      return 0
+    fi
+    sleep 1
+    attempt=$((attempt + 1))
+  done
+  return 1
+}
+
+legacy_restore() {
+  local version file sha
+  version="$(read_build_info version)"
+  read_architecture && is_release_tag "$version" || return 1
+  file="$ROLLBACK_DIR/$DISPLAY_NAME-$version-openwrt-$ARCH.apk"
+  sha="$(json_one "$PENDING_FILE" '@.recovery_sha256')"
+  [ "$(json_one "$PENDING_FILE" '@.schema')" = 1 ] &&
+  [ "$(json_one "$PENDING_FILE" '@.previous_version')" = "$version" ] &&
+  [ "$(json_one "$PENDING_FILE" '@.recovery_cache_file')" = "$file" ] &&
+  [ "$(readlink -f "$file")" = "$file" ] &&
+  [ "$(readlink "/proc/$1/exe")" = "$(readlink -f "$(command -v apk)")" ] &&
+  [ "$(tr '\000' '\n' <"/proc/$1/cmdline" | tail -n 2)" = "add
+$file" ] &&
+  verify_build_identity "$version" "$(json_one "$PENDING_FILE" '@.recovery_revision')" \
+    "$(json_one "$PENDING_FILE" '@.recovery_build_date')" &&
+  is_sha256 "$sha" && verify_cached_apk "$file" "$(json_one "$PENDING_FILE" '@.recovery_size')" "$sha"
+}
+
+legacy_owner() {
+  [ "$(cat "$LOCK_DIR/pid")" = "$2" ] &&
+  [ -f "$WORKER_PATH" ] && [ ! -L "$WORKER_PATH" ] && [ -O "$WORKER_PATH" ] &&
+  [ "$(awk '/^Uid:/ {print $2}' "/proc/$2/status")" = 0 ] &&
+  [ "$(awk '/^PPid:/ {print $2}' "/proc/$1/status")" = "$2" ] &&
+  [ "$(readlink "/proc/$1/exe")" = "$(readlink -f "$(command -v apk)")" ] &&
+  [ "$(tr '\000' ' ' <"/proc/$2/cmdline")" = "/bin/sh $WORKER_PATH __${action}_worker " ] &&
+  [ "$(tr '\000' '\n' <"/proc/$1/cmdline" | tail -n 2)" = "add
+$(json_one "$PENDING_FILE" '@.target_cache_file')" ]
+}
+
+legacy_journal() {
+  [ "$PERSIST_DIR" = /etc/subconverter/update ] &&
+    [ "$(json_one "$PENDING_FILE" '@.schema')" = 1 ] &&
+    [ "$(json_one "$PENDING_FILE" '@.phase')" = installing ] || return 1
+  local from
+  operation="$(json_one "$PENDING_FILE" '@.operation')"
+  case "$operation" in
+    apply) from=$STAGING_DIR ;;
+    rollback) from=$ROLLBACK_DIR ;;
+    *) return 1 ;;
+  esac
+  target_version="$(json_one "$PENDING_FILE" '@.target_version')"
+  target_cache_file="$(json_one "$PENDING_FILE" '@.target_cache_file')"
+  target_size="$(json_one "$PENDING_FILE" '@.target_size')"
+  target_sha="$(json_one "$PENDING_FILE" '@.target_sha256')"
+  target_revision="$(json_one "$PENDING_FILE" '@.target_revision')"
+  target_build_date="$(json_one "$PENDING_FILE" '@.target_build_date')"
+  recovery_version="$(json_one "$PENDING_FILE" '@.recovery_version')"
+  recovery_cache_file="$(json_one "$PENDING_FILE" '@.recovery_cache_file')"
+  recovery_size="$(json_one "$PENDING_FILE" '@.recovery_size')"
+  recovery_sha="$(json_one "$PENDING_FILE" '@.recovery_sha256')"
+  recovery_revision="$(json_one "$PENDING_FILE" '@.recovery_revision')"
+  recovery_build_date="$(json_one "$PENDING_FILE" '@.recovery_build_date')"
+  was_running="$(json_one "$PENDING_FILE" '@.was_running')"
+  was_enabled="$(json_one "$PENDING_FILE" '@.was_enabled')"
+  world_before="$(json_one "$PENDING_FILE" '@.world_before')"
+  case "$was_running:$was_enabled" in
+    true:true|true:false|false:true|false:false) ;;
+    *) return 1 ;;
+  esac
+  case "$recovery_version" in v1.*) ;; *) return 1 ;; esac
+  is_release_tag "$target_version" && is_release_tag "$recovery_version" &&
+    [ "$(json_one "$PENDING_FILE" '@.previous_version')" = "$recovery_version" ] &&
+    [ "$(compare_versions "$recovery_version" "$target_version")" = '<' ] &&
+    [ "$target_cache_file" = "$from/$DISPLAY_NAME-$target_version-openwrt-$ARCH.apk" ] &&
+    [ "$recovery_cache_file" = "$ROLLBACK_DIR/$DISPLAY_NAME-$recovery_version-openwrt-$ARCH.apk" ] &&
+    [ "$(readlink -f "$target_cache_file")" = "$target_cache_file" ] &&
+    [ "$(readlink -f "$recovery_cache_file")" = "$recovery_cache_file" ] &&
+    is_sha256 "$target_sha" && is_sha256 "$recovery_sha" &&
+    is_revision "$target_revision" && is_revision "$recovery_revision" &&
+    [ -n "$recovery_build_date" ] &&
+    verify_build_identity "$target_version" "$target_revision" "$target_build_date" &&
+    verify_cached_apk "$target_cache_file" "$target_size" "$target_sha" &&
+    verify_cached_apk "$recovery_cache_file" "$recovery_size" "$recovery_sha"
+}
+
+legacy_worker() {
+  local token="$1" owner="$2" attempt=0 holder installed
+  is_sha256 "$token" && is_uint "$owner" && [ "$owner" -gt 1 ] &&
+    [ "$(cat "$LOCK_DIR/pid")" = "$owner" ] &&
+    [ "$(file_sha256 "$PENDING_FILE")" = "$token" ] &&
+    initialize && legacy_journal || return 1
+  printf '%s\n' "$$" >"$RUNTIME_DIR/handoff.ready" || return 1
+  # Requester confirms the TERM delivery before returning control to apk.
+  while [ "$attempt" -lt 20 ] && [ ! -e "$RUNTIME_DIR/handoff.go" ]; do
+    sleep 1
+    attempt=$((attempt+1))
+  done
+  [ "$(cat "$RUNTIME_DIR/handoff.go" 2>/dev/null)" = "$$" ] || return 1
+  attempt=0
+  while [ "$attempt" -lt 120 ]; do
+    if [ ! -d "$LOCK_DIR" ]; then break; fi
+    # v1 unlinks pid and removes its directory in separate system calls.
+    holder="$(cat "$LOCK_DIR/pid" 2>/dev/null || :)"
+    [ -z "$holder" ] || [ "$holder" = "$owner" ] || return 1
+    sleep 1
+    attempt=$((attempt+1))
+  done
+  if [ -d "$LOCK_DIR" ]; then
+    set_state recovery_failed false 100 '' 'Previous update worker did not release its lock.'
+    return 1
+  fi
+  acquire_lock || return 1
+  if [ "$(file_sha256 "$PENDING_FILE")" != "$token" ] || ! legacy_journal; then
+    set_state recovery_failed false 100 '' 'Update journal or staged package changed during handoff.'
+    return 1
+  fi
+  STATE_OPERATION="$operation"
+  STATE_CURRENT_VERSION="$recovery_version"
+  STATE_LATEST_VERSION="$target_version"
+  STATE_API_SOURCE="$(json_one "$STATE_FILE" '@.api_source' || :)"
+  STATE_DOWNLOAD_SOURCE="$(json_one "$STATE_FILE" '@.download_source' || :)"
+  STATE_SOURCE="$STATE_API_SOURCE"
+  log_message info "Resuming the verified $recovery_version update after apk."
+  installed="$(apk --no-network --repositories-file /dev/null query --from installed \
+    --format json --fields version,commit,status "$PACKAGE_NAME" |
+    jsonfilter -e '@[0].version' -e '@[0].commit' -e '@[0].status[*]')" || installed=''
+  if ! tail -n 1 "$RUNTIME_DIR/apk-install.log" | grep -q '^OK: ' ||
+     [ "$installed" != "@SCE_APK_VERSION@
+$target_revision
+installed" ] || ! verify_package_database || ! cached_package_copy_matches "$target_sha"; then
+    rollback_transaction "$recovery_cache_file" "$recovery_size" "$recovery_sha" \
+      "$recovery_version" "$recovery_revision" "$recovery_build_date" \
+      "$was_running" "$was_enabled" 'Legacy apk transaction did not complete.'
+    return 1
+  fi
+  finish_transaction
+}
+
+finish_transaction() {
   if ! write_pending validating "$operation" "$recovery_version" "$target_version" \
     "$target_cache_file" "$target_size" "$target_sha" "$target_revision" "$target_build_date" \
     "$recovery_cache_file" "$recovery_size" "$recovery_sha" "$recovery_version" "$recovery_revision" "$recovery_build_date" \
@@ -1986,7 +2217,7 @@ rollback_worker() {
 recover_impl() {
   STATE_OPERATION='recover'
   refresh_current_version
-  if [ ! -s "$PENDING_FILE" ]; then
+  if [ ! -e "$PENDING_FILE" ]; then
     return 0
   fi
 
@@ -2014,9 +2245,6 @@ recover_impl() {
     log_message crit "$STATE_ERROR"
     return 1
   fi
-  case "$was_running" in true|false) ;; *) was_running='true' ;; esac
-  case "$was_enabled" in true|false) ;; *) was_enabled='true' ;; esac
-
   # If installation never changed the package, clearing the transaction is safe.
   if [ "$pending_phase" = 'ready' ] && \
      [ "$STATE_CURRENT_VERSION" = "$pending_previous" ] && \
@@ -2192,6 +2420,7 @@ daemon_loop() {
   while [ "$daemon_stop" = '0' ]; do
     enabled="$(uci_get enabled 0)"
     auto_check="$(uci_get auto_check 1)"
+    [ "$STATE_CURRENT_VERSION" != dev ] || auto_check=0
     auto_install="$(uci_get auto_install 0)"
     interval="$(uci_get check_interval 86400)"
     valid_interval "$interval" || interval=86400
@@ -2226,7 +2455,7 @@ daemon_loop() {
 
 initialize() {
   mkdir -p "$METADATA_DIR" "$PERSIST_DIR" || return 1
-  require_commands || return 1
+  require_commands "$@" || return 1
   read_architecture || return 1
   read_proxy_mode || return 1
   ensure_apk_cache || return 1
@@ -2235,18 +2464,49 @@ initialize() {
 }
 
 command_name="${1:-status}"
-if ! /usr/libexec/subconverter-extended-runtime-dir; then
+# The IPK removal hook and manual APK downgrades have no update transaction.
+# Use the running installation's embedded hashes without initializing APK.
+if [ "$command_name" = preserve-resources ]; then
+  preserve_installed_resources
+  exit $?
+fi
+if [ "$command_name" = __reload_worker ] && [ "$0" = "$RELOAD_WORKER" ] && [ ! -x /usr/libexec/subconverter-extended-runtime-dir ]; then
+  [ -d "$RUNTIME_DIR" ] && [ ! -L "$RUNTIME_DIR" ] && [ -O "$RUNTIME_DIR" ] || exit 1
+  case "$(LC_ALL=C ls -ldn "$RUNTIME_DIR")" in drwx------*) ;; *) exit 1 ;; esac
+elif ! /usr/libexec/subconverter-extended-runtime-dir; then
   printf '%s\n' '{"ok":false,"state":"error","error":"Cannot use the private runtime directory."}'
+  exit 1
+fi
+# Do not start another download or replace the recorded state before recovery.
+case "$command_name" in
+  check|apply|rollback)
+    if [ -e "$PENDING_FILE" ]; then
+      emit_state
+      exit 1
+    fi
+    ;;
+esac
+# Development builds have no formal Release to back up. Reject unsupported
+# requests without queuing a worker or overwriting a transaction's status.
+if { [ "$command_name" = check ] || [ "$command_name" = apply ] || [ "$command_name" = rollback ]; } &&
+   [ "$(read_build_info version)" = dev ]; then
+  if [ -d "$LOCK_DIR" ]; then
+    emit_state
+    exit 1
+  fi
+  read_architecture || :
+  STATE_OPERATION="$command_name"
+  STATE_CURRENT_VERSION=dev
+  STATE_OK='false'
+  STATE_NAME='error'
+  STATE_PROGRESS=100
+  STATE_ERROR='Installed build identity dev is not an upgradable formal version.'
+  refresh_rollback_available
+  print_state
   exit 1
 fi
 case "$command_name" in
   status)
-    if ! require_commands; then
-      STATE_OK='false'
-      STATE_NAME='error'
-      STATE_ERROR='Updater runtime dependencies are unavailable.'
-      write_state
-    fi
     emit_state
     ;;
   check)
@@ -2283,7 +2543,7 @@ case "$command_name" in
     exit $?
     ;;
   recover)
-    if ! initialize; then
+    if ! initialize recover; then
       set_state recovery_failed false 100 '' "$STATE_ERROR"
       exit 1
     fi
@@ -2301,6 +2561,20 @@ case "$command_name" in
       exit 1
     fi
     daemon_loop
+    ;;
+  __legacy_request)
+    [ "$0" = "$SELF_PATH" ] || exit 1
+    legacy_request || { log_message err 'Legacy handoff preparation failed.'; exit 1; }
+    ;;
+  __legacy_worker)
+    [ "$0" = "$HANDOFF_WORKER" ] || exit 1
+    legacy_worker "$2" "$3"
+    result=$?
+    if [ "$result" != 0 ]; then log_message err 'Handoff worker did not commit the upgrade. Check the transaction state.'; fi
+    rm -f "$HANDOFF_WORKER" "$RUNTIME_DIR/handoff.ready" "$RUNTIME_DIR/handoff.go"
+    release_lock
+    ubus call service delete '{"name":"subconverter-extended-handoff"}' >/dev/null
+    exit "$result"
     ;;
   __defer_reload)
     [ "$0" = "$SELF_PATH" ] && [ -d "$LOCK_DIR" ] || exit 1
@@ -2331,7 +2605,7 @@ case "$command_name" in
     exit $?
     ;;
   *)
-    printf 'Usage: %s {status|check|apply|rollback|recover|daemon}\n' "$0" >&2
+    printf 'Usage: %s {status|check|apply|rollback|recover|daemon|preserve-resources}\n' "$0" >&2
     exit 2
     ;;
 esac

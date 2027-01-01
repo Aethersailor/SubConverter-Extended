@@ -7,9 +7,29 @@ enum { MRS_OK, MRS_INVALID, MRS_OUTPUT_LIMIT, MRS_DECODE_LIMIT };
 import "C"
 import (
 	"encoding/json"
+	"os"
+	"runtime"
 	"runtime/debug"
 	"unsafe"
 )
+
+// ConfigureConversionRuntime runs once before preload. Allow the Go heap
+// to grow between collections during dedicated-server bursts. Match the
+// single conversion lane on routers. Preserve explicit runtime settings.
+//
+//export ConfigureConversionRuntime
+func ConfigureConversionRuntime(dedicated C.int) {
+	if dedicated == 0 && os.Getenv("GOMAXPROCS") == "" {
+		runtime.GOMAXPROCS(1)
+	}
+	if os.Getenv("GOGC") == "" {
+		if dedicated != 0 {
+			debug.SetGCPercent(500)
+		} else {
+			debug.SetGCPercent(50)
+		}
+	}
+}
 
 // ReleaseUnusedMemory forces the embedded Go runtime to return unused heap
 // pages after an unusually large subscription parse.
@@ -100,7 +120,7 @@ func DecodeMrsRulesetWithBudget(data *C.char, size C.size_t, ipcidr C.int, textL
 	if data == nil || uint64(size) > uint64(^uint(0)>>1) {
 		return C.MRS_INVALID
 	}
-	// The C++ owner keeps this binary buffer alive for the synchronous call.
+	// The Rust owner keeps this binary buffer alive for the synchronous call.
 	input := unsafe.Slice((*byte)(unsafe.Pointer(data)), int(size))
 	text, err := decodeMrsRulesetWithBudget(input, ipcidr != 0, uint64(textLimit), uint64(decodeLimit))
 	if err == errMrsOutputLimit {
@@ -117,7 +137,7 @@ func DecodeMrsRulesetWithBudget(data *C.char, size C.size_t, ipcidr C.int, textL
 	return C.MRS_OK
 }
 
-// FreeString frees memory allocated by Go (must be called from C++ after using the result)
+// FreeString releases a bridge allocation once the caller has consumed it.
 //
 //export FreeString
 func FreeString(s *C.char) {

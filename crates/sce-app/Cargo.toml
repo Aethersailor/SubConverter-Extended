@@ -1,0 +1,55 @@
+[package]
+name = "sce-app"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+openwrt = ["sce-native/openwrt"]
+
+[[bin]]
+name = "sce"
+path = "src/main.rs"
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+sce-runtime = {path="../sce-runtime"}
+sce-script = {path="../sce-script"}
+sce-statistics = {path="../sce-statistics"}
+subtle = "2"
+ipnet = "2"
+fs2 = "0.4"
+sha2 = "0.10"
+percent-encoding = "2"
+tempfile = "3"
+sce-core = {path="../sce-core"}
+sce-native = {path="../sce-native"}
+sce-links = {path="../sce-links"}
+sce-formats = {path="../sce-formats"}
+sce-config = {path="../sce-config"}
+base64 = "0.22"
+serde_json = { version = "1", features = ["preserve_order"] }
+tokio = { version = "1", features = ["rt-multi-thread","macros","net","time","signal","sync","fs"] }
+hyper = { version="=1.13.1", features=["http1","server"] }
+hyper-util = { version="0.1", features=["tokio"] }
+http-body-util = "0.1"
+url = "2"
+minijinja = { version = "=2.24.0", features = ["loader", "custom_syntax", "fuel", "unstable_machinery"] }
+serde = "1"
+serde_yaml_ng = "0.10"
+md5 = "0.8"
+
+# GNU/Linux uses the distribution libcurl, OpenWrt supplies libsce-curl with
+# mbedTLS. No second TLS implementation should be selected by curl-sys.
+[target.'cfg(not(windows))'.dependencies]
+curl = { version = "0.4", default-features = false }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs", "stdio", "process"] }
+
+[target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
+mimalloc = "3.7"
+
+[target.'cfg(windows)'.dependencies]
+sce-platform = {path="../sce-platform"}
+curl = "0.4"
+winreg = "0.56"

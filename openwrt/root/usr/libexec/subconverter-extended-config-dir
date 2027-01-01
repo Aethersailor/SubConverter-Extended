@@ -1,0 +1,101 @@
+#!/bin/sh
+
+# v1 resolved every relative path below /etc/subconverter. The package
+# manager may replace its stock UCI file before running uci-defaults.
+current=/etc/subconverter-extended
+legacy=/etc/subconverter
+case "${1:-}" in
+	--update|--service-update|--preference) mode="$1"; file='' ;;
+	*) mode=dir; file="${1:-}" ;;
+esac
+[ -n "$file" ] || file="$(uci -q get subconverter-extended.service.config_file || :)"
+has_preference() {
+	case "$file" in
+		''|/*) [ -f "$1/pref.toml" ] || [ -f "$1/pref.yml" ] || [ -f "$1/pref.ini" ] ;;
+		*) [ -f "$1/$file" ] ;;
+	esac
+}
+
+case "$file" in
+	"$legacy"/*) dir=$legacy ;;
+	"$current"/*) dir=$current ;;
+	*)
+		dir=$current
+		# APK removes the empty v1 directory before post-upgrade. A pre-LuCI
+		# service may still be using the launcher's /opt fallback.
+		if [ "${PKG_UPGRADE:-}" = 1 ] && ! uci -q get subconverter-extended.update.directory >/dev/null; then
+			dir=$legacy
+		elif [ -d "$legacy" ] && { has_preference "$legacy" || ! has_preference "$current"; }; then
+			dir=$legacy
+		fi
+		;;
+esac
+
+case "$mode" in
+	--update|--service-update)
+		# A worker can outlive the package that launched it. Keep its journal
+		# even after it removes pending.json or the selected preference changes.
+		journal="$(uci -q get subconverter-extended.update.directory || :)"
+		pending=''
+		for candidate in "$legacy/update" "$current/update"; do
+			record="$candidate/pending.json"
+			[ -e "$record" ] || [ -L "$record" ] || continue
+			if [ -n "$pending" ] || [ -L "${candidate%/*}" ] || [ -L "$candidate" ] ||
+			   [ -L "$record" ] || [ ! -f "$record" ] || [ ! -s "$record" ] ||
+			   ! ucode -e '
+				import { readfile } from "fs";
+				const p = json(readfile(ARGV[0]));
+				exit(p?.schema === 1 && index(["ready", "installing", "validating"], p.phase) >= 0 &&
+				     type(p.was_running) == "bool" && type(p.was_enabled) == "bool" ? 0 : 1);
+			   ' -- "$record" 2>/dev/null; then
+				echo "Conflicting or invalid update journal: $record" >&2
+				exit 1
+			fi
+			pending=$candidate
+		done
+		case "$journal" in
+			"$legacy/update"|"$current/update") ;;
+			'')
+				journal="$dir/update"
+				if [ -f "$legacy/update/rollback.json" ]; then
+					journal="$legacy/update"
+				elif [ -f "$current/update/rollback.json" ]; then
+					journal="$current/update"
+				elif [ -d "$legacy/update" ] && [ ! -d "$current/update" ]; then
+					journal="$legacy/update"
+				fi
+				;;
+			*) exit 1 ;;
+		esac
+		[ -z "$pending" ] || journal=$pending
+		# An external configuration root remains usable by the service, but
+		# never let the updater create or follow a journal through a symlink.
+		if [ -L "${journal%/*}" ]; then
+			[ "$mode" = --service-update ] && exit 0
+			exit 1
+		fi
+		[ ! -L "$journal" ] || exit 1
+		printf '%s\n' "$journal"
+		;;
+	--preference)
+		case "$file" in
+			/*) ;;
+			'')
+				# Before LuCI, the launcher also accepted a preference left
+				# under /opt by earlier installations.
+				file="$dir/pref.toml"
+				for base in "$dir" /opt/subconverter-extended/base; do
+					for ext in toml yml ini; do
+						if [ -f "$base/pref.$ext" ]; then
+							file="$base/pref.$ext"
+							break 2
+						fi
+					done
+				done
+				;;
+			*) file="$dir/$file" ;;
+		esac
+		printf '%s\n' "$file"
+		;;
+	*) printf '%s\n' "$dir" ;;
+esac

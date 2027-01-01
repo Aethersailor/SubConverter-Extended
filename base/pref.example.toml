@@ -20,11 +20,10 @@ prepend_insert_url = true
 
 # 是否启用 JavaScript 节点过滤器；关闭时 filter_script 不会读取或执行。
 enable_filter = false
-# 过滤脚本可为多行内联 JavaScript 或 path:/path/to/script.js；须定义 filter(node) 并返回真值以保留节点。
+# 过滤脚本可为多行内联 JavaScript 或 path:/path/to/script.js；filter(node) 返回真值会移除该节点。
 #filter_script = '''
 #function filter(node) {
-#    const info = JSON.parse(node.ProxyInfo);
-#    if(info.EncryptMethod.includes('chacha20'))
+#    if((node.EncryptMethod || "").includes('chacha20'))
 #	    return true;
 #    return false;
 #}
@@ -119,7 +118,7 @@ match = '^过期时间：(\d+)-(\d+)-(\d+) (\d+):(\d+):(\d+)$'
 replace = '$1:$2:$3:$4:$5:$6'
 
 [[userinfo.time_rule]]
-match = '^到期时间:(\d+)-(\d+)-(\d+)$'
+match = '^到期时间[:：](\d+)-(\d+)-(\d+)$'
 replace = '$1:$2:$3:0:0:0'
 
 [[userinfo.time_rule]]
@@ -135,10 +134,10 @@ replace = '$1:$2:$3:0:0:0'
 
 # 是否按名称排序节点；启用后使用 sort_script（如已配置），否则使用内置排序行为。
 sort_flag = false
-# 排序脚本可为多行内联 JavaScript 或 path:/path/to/script.js；定义 compare(node_a, node_b) 作为节点比较器。
+# 排序脚本可为多行内联 JavaScript 或 path:/path/to/script.js；compare(a, b) 返回 true 或负数表示 a 排在 b 前面。脚本仅可使用纯 JavaScript。
 #sort_script = '''
 #function compare(node_a, node_b) {
-#   return info_a.Remark > info_b.Remark;
+#   return node_a.Remark > node_b.Remark;
 #}
 #'''
 
@@ -146,18 +145,18 @@ sort_flag = false
 filter_deprecated_nodes = false
 # 是否把上游 Subscription-UserInfo 流量/到期信息附加到生成响应头。
 append_sub_userinfo = true
-# Clash 输出是否使用新字段名（如 proxy-groups、rules）；关闭时兼容旧字段名。
+# 保留旧配置键。Clash 和 ClashR 始终输出 proxy-groups、rules 等新字段。
 clash_use_new_field_name = true
 
 # Clash 节点列表的 YAML 样式：block（多行块）、flow（每节点行内映射）或 compact（整个列表紧凑行内）。
 clash_proxies_style = "flow"
-# 当前版本保留的兼容字段；偏好设置读取器尚未应用它，策略组样式仍使用程序内置值。
+# 为兼容旧配置，flow 和 block 均沿用原有策略组布局。compact 将整个列表写在一行。
 clash_proxy_groups_style = "flow"
 
 # 是否为 sing-box 规则加入 Clash 模式，并在 outbounds 末尾添加 GLOBAL 出站组。
 singbox_add_clash_modes = true
 
-# 节点重命名规则按数组顺序执行；match/replace 为正则替换，也可改用 script 或 import 表项。
+# 节点重命名规则按数组顺序执行；match/replace 为正则替换，也可用 import 导入规则。此处不执行脚本。
 #[[node_pref.rename_node]]
 #match = '\(?((x|X)?(\d+)(\.?\d+)?)((\s?倍率?)|(x|X))\)?'
 #replace = "$1x"
@@ -166,7 +165,7 @@ singbox_add_clash_modes = true
 # 是否在 Surge 与 Surfboard 输出中写入 #!MANAGED-CONFIG 元信息。
 write_managed_config = true
 
-# MANAGED-CONFIG 与 /getruleset、/qx-rewrite、/qx-script 生成地址的服务前缀，不含末尾斜杠。
+# MANAGED-CONFIG 与 /getruleset 生成地址的服务前缀，不含末尾斜杠。
 managed_config_prefix = "http://127.0.0.1:25500"
 
 # 托管配置建议更新间隔，单位秒；Surfboard 要求至少 900 秒。
@@ -175,7 +174,7 @@ config_update_interval = 86400
 # true 时 Surge 在超过更新间隔后要求强制更新；false 仅按普通托管配置更新。
 config_update_strict = false
 
-# 写入部分 Quantumult X 重写脚本的设备 ID；不需要时留空。
+# 保留 Quantumult X 设备 ID 的兼容设置，供 dev_id 参数诊断使用。当前不生成重写脚本。
 quanx_device_id = ""
 
 [surge_external_proxy]
@@ -201,10 +200,10 @@ snell_outbound = false
 
 [security]
 # 安全档位：lan 保留局域网兼容行为并允许本地/私网/fake-ip 资源；public 限制公开请求控制的不受信任抓取；strict 另行强制禁止公开上传。
-# 环境变量 SUBCONVERTER_SECURITY_PROFILE=lan|public|strict 优先于文件；无效值为兼容旧部署仍回退到 lan，并输出 SECURITY_PROFILE_INVALID_FALLBACK 告警，不代表适合公网暴露。
-# SUBCONVERTER_SECURITY_PROFILE=lan|public|strict overrides the file; invalid values still fall back to lan for compatibility and emit SECURITY_PROFILE_INVALID_FALLBACK, which does not imply Internet-safe exposure.
+# 环境变量 SCE_SECURITY_PROFILE=lan|public|strict 优先于文件。新变量无效时沿用有效的旧环境变量，否则拒绝启动。
+# SCE_SECURITY_PROFILE=lan|public|strict overrides the file. An invalid override requires a valid legacy environment value or startup fails.
 profile = "lan"
-# 仅决定 public 档位是否允许公开上传；lan 始终保留旧上传行为，strict 始终禁止。环境变量 SUBCONVERTER_ALLOW_PUBLIC_UPLOAD 优先。
+# 仅决定 public 档位是否允许公开上传；lan 始终保留旧上传行为，strict 始终禁止。环境变量 SCE_ALLOW_PUBLIC_UPLOAD 优先。
 allow_public_upload = false
 
 [statistics]
@@ -220,6 +219,8 @@ flush_interval = 5
 provider = "header"
 # 按顺序查找国家代码的请求头名称；只应信任由反向代理/CDN 清洗并覆盖的请求头。
 country_headers = ["CF-IPCountry", "X-Geo-Country", "X-Vercel-IP-Country", "CloudFront-Viewer-Country"]
+# 国家为 CN 时，按顺序读取省级行政区代码。
+china_region_headers = ["CF-Region-Code", "cf-region-code", "X-Geo-Subdivision"]
 
 [statistics.dashboard_auth]
 # 是否为 /dashboard 与 /dashboard/data 启用 HTTP Basic 认证；仅在 statistics.enabled=true 时有意义。
@@ -250,7 +251,7 @@ add_emoji = false
 # 添加新 Emoji 前是否移除节点名称中已有的 Emoji；启用节点预处理时，Quantumult X 远程订阅会保留 Legacy 路径。
 remove_old_emoji = false
 
-# Emoji 规则按数组顺序处理：match/emoji 为正则映射，也可使用 script 或 import 表项。
+# Emoji 规则按数组顺序处理：match/emoji 为正则映射，也可用 import 导入规则。此处不执行脚本。
 [[emojis.emoji]]
 #match = '(流量|时间|应急)'
 #emoji = '🏳️‍🌈'
@@ -421,21 +422,21 @@ serve_file_root = "web"
 log_level = "info"
 # 是否强制输出详细调试信息；true 会覆盖 log_level 并使用 verbose 级别，可能包含敏感配置细节。
 print_debug_info = false
-# 资源控制模式：默认 Beast 后端下，compat 使用同步有界转换路径，adaptive 和 force_max 使用协作式异步路径；显式 httplib 后端始终使用同步兼容路径。force_max 按 CPU、内存、PID 和文件描述符边界派生预算；工作集、下载、缓存与脚本按实际增长共享内存额度，不在启动时分配全部物理内存。边界探测不完整或启动预算无效时拒绝启动，未知值也会拒绝启动。
+# 资源模式。compat 适合低配置设备，串行计算并允许并行下载。adaptive 根据负载动态调整。force_max 面向独占服务器，按可用 CPU 并行调度，慢下载让出计算位置。
 resource_control = "compat"
 # 已弃用的诊断兼容项。新部署应留空；是否填写或匹配均不会改变 force_max 容量。
 force_max_curve_fingerprint = ""
-# 普通模式的 HTTP 等待队列上限；force_max 会忽略此静态值，按可用内存和文件描述符上限计算。
+# 普通模式的 HTTP 等待队列上限。force_max 忽略此设置。
 max_pending_connections = 10240
-# HTTP 工作线程数，最小为 1，可用 SUBCONVERTER_MAX_CONCURRENT_THREADS 覆盖。force_max 按资源预算自动设置。
+# HTTP 工作线程数，最小为 1，可用 SCE_MAX_CONCURRENT_THREADS 覆盖。force_max 由运行时调度，忽略此设置。
 max_concurrent_threads = 16
-# 整个 HTTP 请求的绝对截止时间，单位毫秒；所有资源模式使用同一有限截止时间。SUBCONVERTER_REQUEST_DEADLINE_MS 可覆盖，允许范围 100～300000。
+# HTTP 请求时限（毫秒），可用 SCE_REQUEST_DEADLINE_MS 覆盖，范围 100～300000。仅 force_max 下无请求体的 /sub GET 和 HEAD 可额外排队最多 300 秒。
 request_deadline_ms = 15000
 # 单次配置允许的规则集数量上限；0 表示不限制。
 max_allowed_rulesets = 256
 # 转换时允许生成的规则数量上限；0 表示不限制。
 max_allowed_rules = 0
-# 单次远程下载允许的字节数上限；0 表示不设置静态上限。force_max 仍会按硬件内存账本派生安全上限。过大值会增加内存与带宽风险。
+# 单次远程下载允许的字节数上限；0 表示不设置静态上限。force_max 不会另外按硬件容量缩小该值。过大值会增加内存与带宽风险。
 max_allowed_download_size = 0
 # 是否启用订阅、配置和规则集的磁盘缓存；关闭后下列三个 TTL 都按 0 处理。
 # 写入时自动清理下载缓存，上限取 256 MiB 与缓存所在文件系统容量的 1/8 中的较小值。允许失败时使用旧缓存的条目优先保留到容量不足时。
@@ -448,17 +449,17 @@ cache_config = 300
 cache_ruleset = 21600
 # 下载失败时允许使用仍保留的旧缓存，可能返回过期的节点或规则。
 serve_cache_on_fetch_fail = false
-# 每次执行后是否清理脚本上下文；更隔离但可能失去跨请求脚本状态。
+# compat 和 adaptive 需显式设为 true 才运行启用的节点过滤脚本。force_max 不受此开关影响。每次执行均使用独立上下文。
 script_clean_context = true
 # 是否并行抓取多个规则集；可降低生成延迟，但会增加瞬时连接与资源占用。
 async_fetch_ruleset = true
 # 多订阅转换中某个链接失败时是否跳过并继续；false 会让失败影响整次转换。
 skip_failed_links = true
-# 是否合并内容相同的并发 GET /sub 请求，让它们共享一次转换结果；上传请求不会参与合并。SUBCONVERTER_DISABLE_COALESCING=true 可关闭。
+# 是否合并内容相同的并发 GET /sub 请求，让它们共享一次转换结果；上传请求不会参与合并。SCE_DISABLE_COALESCING=true 可关闭。
 enable_request_coalescing = true
-# 合并请求首次得到 5xx 时是否在服务端内部重试一次；SUBCONVERTER_COALESCE_RETRY_ON_5XX 可覆盖。
+# 合并请求首次得到 5xx 时是否在服务端内部重试一次；SCE_COALESCE_RETRY_ON_5XX 可覆盖。
 coalesce_retry_on_5xx = true
 # 默认验证远程 TLS 证书。仅在受控兼容场景临时设为 true；不要把它作为网络错误的常规修复手段。
 allow_insecure_tls = false
-# 符合请求合并条件且未启用 Age 加密的 200 /sub 响应微缓存秒数；0 关闭，正值最大收敛为 5。SUBCONVERTER_RESPONSE_CACHE_TTL 可覆盖。
+# 符合请求合并条件且未启用 Age 加密的 200 /sub 响应微缓存秒数；0 关闭，正值最大收敛为 5。SCE_RESPONSE_CACHE_TTL 可覆盖。
 response_cache_ttl = 0
