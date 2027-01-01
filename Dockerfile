@@ -40,6 +40,12 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=tmpfs,target=/src/target \
     bash docker/rust-build.sh build
 
+# Keep the two original command paths for existing container overrides.
+# Only the image may contain symlinks. v1 portable installers reject them.
+RUN mkdir -p /aliases/usr/bin /aliases/usr/local/bin && \
+    ln -s sce /aliases/usr/bin/subconverter && \
+    ln -s start-sce /aliases/usr/local/bin/start-subconverter
+
 FROM scratch AS ci-export
 COPY --from=builder /out/sce /out/sce-update /out/sce-launch /src/
 COPY --from=builder /out/bridge/ /src/bridge/
@@ -65,6 +71,7 @@ LABEL \
 
 ENV TZ=Asia/Shanghai
 COPY --from=builder /runtime/ /
+COPY --from=builder /aliases/ /
 COPY --from=builder /out/sce /usr/bin/sce
 COPY base/ /base/
 COPY resources/package-defaults/generate.ini resources/package-defaults/gistconf.ini /base/
