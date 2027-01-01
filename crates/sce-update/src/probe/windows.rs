@@ -18,7 +18,8 @@ use windows_sys::Win32::{
 pub(super) struct Probe {
     process: OwnedHandle,
     pid: u32,
-    _job: OwnedHandle,
+    job: OwnedHandle,
+    service: Option<OwnedHandle>,
 }
 
 fn wide(s: &OsStr) -> Vec<u16> {
@@ -101,7 +102,8 @@ impl Probe {
             let probe = Self {
                 process,
                 pid: info.dwProcessId,
-                _job: job,
+                job,
+                service: None,
             };
             if AssignProcessToJobObject(handle, info.hProcess) == 0
                 || ResumeThread(thread.as_raw_handle()) == u32::MAX
@@ -118,23 +120,32 @@ impl Probe {
 
     // The v1 compatibility launcher starts the service as a child. Require
     // the actual reported PID to belong to this probe's private job.
-    pub(super) fn owns(&self, pid: u32) -> bool {
+    pub(super) fn owns(&mut self, pid: u32) -> bool {
         if self.pid == pid {
             return true;
         }
         unsafe {
-            let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            let process = OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+                0,
+                pid,
+            );
             if process.is_null() {
                 return false;
             }
             let process = OwnedHandle::from_raw_handle(process);
             let mut member = 0;
-            IsProcessInJob(
+            if IsProcessInJob(
                 process.as_raw_handle(),
-                self._job.as_raw_handle(),
+                self.job.as_raw_handle(),
                 &mut member,
-            ) != 0
-                && member != 0
+            ) == 0
+                || member == 0
+            {
+                return false;
+            }
+            self.service = Some(process);
+            true
         }
     }
 
@@ -149,13 +160,27 @@ impl Probe {
     pub(super) fn stop(&mut self) -> Result<()> {
         let process = self.process.as_raw_handle();
         unsafe {
-            if TerminateProcess(process, 1) == 0 {
+            // The outer launcher can exit before its service releases the
+            // validation directory. Stop the private job and wait on the
+            // verified child handle as well, before TempDir cleanup.
+            let stopped = if self.service.is_some() {
+                TerminateJobObject(self.job.as_raw_handle(), 1)
+            } else {
+                TerminateProcess(process, 1)
+            };
+            if stopped == 0 {
                 return Err(io::Error::last_os_error().into());
             }
             ensure!(
                 WaitForSingleObject(process, 20_000) == WAIT_OBJECT_0,
                 "validation server shutdown timed out"
             );
+            if let Some(service) = &self.service {
+                ensure!(
+                    WaitForSingleObject(service.as_raw_handle(), 20_000) == WAIT_OBJECT_0,
+                    "validation child shutdown timed out"
+                );
+            }
         }
         Ok(())
     }
