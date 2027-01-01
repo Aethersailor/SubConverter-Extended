@@ -2,12 +2,9 @@
 // No shell configuration, netrc, or curlrc is parsed.
 #include <curl/curl.h>
 #include <errno.h>
-#include <fcntl.h>
-#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
 
 static long number(const char *s) {
     char *end;
@@ -21,15 +18,18 @@ static long number(const char *s) {
 #define SET(opt, val) do { rc = curl_easy_setopt(easy, CURLOPT_##opt, val); if (rc) goto done; } while (0)
 
 int main(int argc, char **argv) {
-    const int download = argc == 7 && !strcmp(argv[1], "release");
-    const int version = argc == 4 && !strcmp(argv[1], "version");
-    const int health = argc == 4 && !strcmp(argv[1], "health");
+    const int download = argc == 6 && !strcmp(argv[1], "release");
+    const int version = argc == 3 && !strcmp(argv[1], "version");
+    const int health = argc == 3 && !strcmp(argv[1], "health");
     if (!download && !version && !health)
         return 2;
-    if (download ? strncmp(argv[2], "https://", 8) : strncmp(argv[2], "http://", 7))
+    // Require an explicit scheme. libcurl enforces the protocol at transfer
+    // time, including every redirect, using the allowlists below.
+    const char *scheme = download ? "https://" : "http://";
+    if (strstr(argv[2], scheme) != argv[2])
         return 2;
-    const long timeout = download ? number(argv[4]) : 3;
-    const long limit = download ? number(argv[5]) : 0;
+    const long timeout = download ? number(argv[3]) : 3;
+    const long limit = download ? number(argv[4]) : 0;
     if (timeout < 1 || limit < 0)
         return 2;
 
@@ -39,7 +39,6 @@ int main(int argc, char **argv) {
     if (!easy)
         return 1;
     CURLcode rc;
-    FILE *out = NULL;
     struct curl_slist *headers = NULL;
     SET(URL, argv[2]);
     SET(FAILONERROR, 1L);
@@ -50,7 +49,7 @@ int main(int argc, char **argv) {
         SET(FOLLOWLOCATION, 1L);
         SET(MAXREDIRS, 50L);
         SET(REDIR_PROTOCOLS_STR, "https");
-        SET(USERAGENT, argv[6]);
+        SET(USERAGENT, argv[5]);
         if (limit)
             SET(MAXFILESIZE_LARGE, (curl_off_t)limit);
         headers = curl_slist_append(NULL, "Accept: application/vnd.github+json");
@@ -68,21 +67,14 @@ int main(int argc, char **argv) {
     if (headers)
         SET(HTTPHEADER, headers);
 
-    int fd = open(argv[3], O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600);
-    if (fd < 0) { rc = CURLE_WRITE_ERROR; goto done; }
-    out = fdopen(fd, "wb");
-    if (!out) { close(fd); unlink(argv[3]); rc = CURLE_WRITE_ERROR; goto done; }
-    SET(WRITEDATA, out);
+    // The updater owns the destination and cleanup. Never accept a path.
+    SET(WRITEDATA, stdout);
     rc = curl_easy_perform(easy);
 done:
     curl_easy_cleanup(easy);
     curl_slist_free_all(headers);
-    if (out) {
-        if (fclose(out) && !rc)
-            rc = CURLE_WRITE_ERROR;
-        if (rc)
-            unlink(argv[3]);
-    }
+    if (fclose(stdout) && !rc)
+        rc = CURLE_WRITE_ERROR;
     if (rc)
         fprintf(stderr, "SCE update request failed (%d): %s\n", (int)rc, curl_easy_strerror(rc));
     return rc ? 1 : 0;

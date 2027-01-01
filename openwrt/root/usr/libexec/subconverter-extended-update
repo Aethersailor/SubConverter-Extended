@@ -367,6 +367,25 @@ proxied_download_url() {
   esac
 }
 
+# Only the updater chooses the temporary file. Use a private, non-clobbering
+# redirection and stream directly into it, without buffering the APK in ash.
+fetch_private() (
+  output="$1"
+  shift
+  case "$output" in
+    "$RUNTIME_DIR"/health.$$|"$RUNTIME_DIR"/version.$$) ;;
+    "$METADATA_DIR"/*.tmp|"$STAGING_DIR"/*.tmp|"$ROLLBACK_DIR"/*.tmp)
+      case "${output%/*}" in
+        "$METADATA_DIR"|"$STAGING_DIR"|"$ROLLBACK_DIR") ;;
+        *) return 1 ;;
+      esac ;;
+    *) return 1 ;;
+  esac
+  [ ! -e "$output" ] && [ ! -L "$output" ] || return 1
+  set -C
+  exec "$PROGRAM_ROOT/sce-fetch" "$@" > "$output"
+)
+
 fetch_to_file() {
   url="$1"
   output_file="$2"
@@ -374,7 +393,7 @@ fetch_to_file() {
   maximum_size="${4:-0}"
   error_file="${RUNTIME_DIR}/fetch-error.$$"
   rm -f "$error_file"
-  if "$PROGRAM_ROOT/sce-fetch" release "$url" "$output_file" "$max_time" "$maximum_size" \
+  if fetch_private "$output_file" release "$url" "$max_time" "$maximum_size" \
       "$USER_AGENT" 2> "$error_file"; then
     rm -f "$error_file"
     return 0
@@ -1247,7 +1266,7 @@ verify_build_identity() {
 
 probe_http() {
   if [ -x "$PROGRAM_ROOT/sce-fetch" ]; then
-    "$PROGRAM_ROOT/sce-fetch" "$1" "$2" "$3"
+    fetch_private "$3" "$1" "$2"
     return $?
   fi
   # A worker copied before apk add may just have restored a legacy release.
