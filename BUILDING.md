@@ -98,12 +98,20 @@ Distribution packages include templates, libraries and build metadata. Use the r
 packagers in a clean build directory. Do not run packaging commands against
 a live installation. Launch extracted packages with `start.sh` on Linux or
 `start.ps1` / `start.bat` on Windows. For migration and rollback see the
-bundled `UPDATE-README.txt`.
+bundled `UPDATE-README.txt`. Use the same verified release archive for a fresh install
+or an offline migration. After extracting it separately, run
+`sce-update migrate --from <old-installation>` there with the old service stopped.
+The stable entries delegate to the selected runtime. Custom launcher files
+remain under operator control. The two catalogs in `crates/sce-update` identify
+official v1 executables and unchanged factory resources. To reproduce them
+from verified archives, see `scripts/ci/legacy_portable.py` and
+`scripts/ci/legacy_resources.py`.
 
 ## Containers and OpenWrt
 
 The container starts `/usr/local/bin/start-sce` and runs `/usr/bin/sce`.
-Update any custom command overrides that specify an executable path.
+The original executable and startup paths remain available as compatibility
+links in the image for existing command overrides.
 The image name, port and volume paths are unchanged. Nonempty `SCE_*`
 settings take precedence over corresponding v1 environment variables.
 
