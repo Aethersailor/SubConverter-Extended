@@ -86,8 +86,9 @@ fn generate_one(
     group: &Group<'_>,
     nodes: &[Node],
     providers: &[Provider],
-    stash: bool,
+    aliases: Option<&super::stash::Aliases>,
 ) -> Result<Value, String> {
+    let stash = aliases.is_some();
     let kind = if group.kind == "smart" {
         "url-test"
     } else {
@@ -114,7 +115,7 @@ fn generate_one(
         };
     }
     let mut members = group.members(nodes);
-    let (selected, filter) = if stash {
+    let (selected, filter) = if let Some(aliases) = aliases {
         if matches!(group.kind, "ssid" | "smart") {
             return Err("Invalid request: the selected Stash target cannot represent a Smart or SSID custom proxy group without changing its semantics.\n无效请求：Stash 目标无法在不改变语义的前提下表示 Smart 或 SSID 自定义策略组。".into());
         }
@@ -132,7 +133,7 @@ fn generate_one(
         {
             v["benchmark-timeout"] = json!(timeout);
         }
-        let selected = super::stash::selection(group, providers)?;
+        let selected = super::stash::selection(group, providers, aliases)?;
         if !members.is_empty() {
             v["proxies"] = super::strings(std::mem::take(&mut members));
         } else if selected.0.is_empty() {
@@ -391,8 +392,9 @@ pub(super) fn generate(
     nodes: &[Node],
     providers: &[Provider],
     base: Value,
-    stash: bool,
+    aliases: Option<&super::stash::Aliases>,
 ) -> Result<Value, String> {
+    let stash = aliases.is_some();
     let mut groups = Vec::with_capacity(p.groups().len());
     let mut seen = HashSet::with_capacity(p.groups().len());
     let mut defaults = HashMap::new();
@@ -416,7 +418,7 @@ pub(super) fn generate(
         if (!stash && group.kind == "ssid") || !seen.insert(group.name) {
             continue;
         }
-        let mut entry = generate_one(p, line, &group, nodes, providers, stash)?;
+        let mut entry = generate_one(p, line, &group, nodes, providers, aliases)?;
         if let Some(Some(default)) = defaults.get(group.name) {
             inherit_health(&mut entry, default);
         }

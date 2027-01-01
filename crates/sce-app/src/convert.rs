@@ -754,7 +754,7 @@ fn generate(
             p,
             &base,
             &mut batch.nodes,
-            &batch.providers,
+            &mut batch.providers,
             rules,
             &mut batch.unsupported,
         )

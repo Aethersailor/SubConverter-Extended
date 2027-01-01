@@ -7,7 +7,10 @@ use sce_core::{
     Node, Provider, Source, Target,
     group::{Group, Selector, pattern},
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+
+const OLD_REMOTE: &str = "SubConverter_Remote_";
+const OLD_FILTER: &str = "SubConverter_Filter_";
 
 /// Decide before downloading a source whether every selector can be
 /// represented natively. The caller applies request and preference overrides.
@@ -38,14 +41,16 @@ pub fn supports_remote(target: Target, sources: &[Source], groups: &[String]) ->
     if remotes.is_empty() || !loon && !quanx && remotes.len() != 1 {
         return false;
     }
-    let aliases = if loon {
+    let aliases = std::cell::LazyCell::new(|| {
+        let explicit = remotes.iter().map(|(_, source)| {
+            (!source.provider.trim().is_empty()).then(|| source.provider_name())
+        });
         loon_aliases(
-            remotes.iter().map(|(_, source)| *source),
+            explicit,
             &mut HashSet::new(),
+            groups.iter().any(|s| s.contains(OLD_REMOTE)),
         )
-    } else {
-        Vec::new()
-    };
+    });
     let mut referenced = quanx;
     for g in groups.iter().filter_map(|s| Group::parse(s)) {
         let unsupported = matches!(g.kind, "smart" | "ssid" | "relay");
@@ -74,18 +79,33 @@ pub fn supports_remote(target: Target, sources: &[Source], groups: &[String]) ->
                 referenced = true;
             }
         }
+        if loon && !referenced && !unsupported {
+            referenced = g
+                .selectors
+                .iter()
+                .filter_map(|s| s.strip_prefix("[]"))
+                .any(|n| {
+                    (n.starts_with(OLD_REMOTE) || n.starts_with("SCE_Remote_"))
+                        && aliases
+                            .iter()
+                            .any(|(name, old)| n == name || old.as_deref() == Some(n))
+                });
+        }
         let named = selected(&g).next().is_some();
         if !loon && named && dynamic > 0 || unsupported && (dynamic > 0 || named) {
             return false;
         }
-        if selected(&g).any(|p| {
-            remotes
-                .iter()
-                .any(|(_, r)| !r.provider.is_empty() && p == r.provider)
-                || aliases
+        if !referenced
+            && selected(&g).any(|p| {
+                remotes
                     .iter()
-                    .any(|(name, old)| name == p || old.as_deref() == Some(p))
-        }) {
+                    .any(|(_, r)| !r.provider.is_empty() && p == r.provider)
+                    || loon
+                        && aliases
+                            .iter()
+                            .any(|(name, old)| name == p || old.as_deref() == Some(p))
+            })
+        {
             referenced = true;
         }
     }
@@ -100,12 +120,17 @@ struct Remote<'a> {
 pub(crate) struct Remotes<'a> {
     resources: Vec<Remote<'a>>,
     used: HashSet<String>,
+    old_filters: HashMap<String, String>,
 }
 
 fn alias(used: &mut HashSet<String>, name: &str) -> String {
+    allocate(name, |candidate| used.insert(candidate.to_owned()))
+}
+
+fn allocate(name: &str, mut reserve: impl FnMut(&str) -> bool) -> String {
     let mut candidate = name[..name.floor_char_boundary(64)].to_owned();
     let mut i = 1;
-    while !used.insert(candidate.clone()) {
+    while !reserve(&candidate) {
         let suffix = format!("_{i}");
         candidate = format!(
             "{}{suffix}",
@@ -116,24 +141,31 @@ fn alias(used: &mut HashSet<String>, name: &str) -> String {
     candidate
 }
 
-fn loon_aliases<'a>(
-    sources: impl Iterator<Item = &'a Source>,
+fn loon_aliases<S: AsRef<str>>(
+    sources: impl Iterator<Item = Option<S>>,
     used: &mut HashSet<String>,
+    legacy: bool,
 ) -> Vec<(String, Option<String>)> {
-    // Replay v1 numbering in source order, independently of the new
-    // explicit-name reservations. Never shadow a real name with an alias.
-    let mut previous = used.clone();
+    // Only names in the old namespace can change v1's suffix allocation.
+    let mut previous = legacy.then(|| {
+        used.iter()
+            .filter(|s| s.starts_with(OLD_REMOTE))
+            .cloned()
+            .collect()
+    });
     let mut next = 0;
     let names: Vec<_> = sources
-        .map(|s| {
-            if s.provider.trim().is_empty() {
-                next += 1;
-                let old = alias(&mut previous, &format!("SubConverter_Remote_{next}"));
-                (None, old)
-            } else {
-                let name = s.provider_name().replace([',', '='], "_");
-                (Some(alias(used, &name)), alias(&mut previous, &name))
-            }
+        .map(|explicit| {
+            let name = explicit.map(|s| s.as_ref().replace([',', '='], "_"));
+            let old = previous.as_mut().and_then(|set| match name.as_deref() {
+                Some(s) if s.starts_with(OLD_REMOTE) => Some(alias(set, s)),
+                Some(_) => None,
+                None => {
+                    next += 1;
+                    Some(alias(set, &format!("{OLD_REMOTE}{next}")))
+                }
+            });
+            (name.map(|s| alias(used, &s)), old)
         })
         .collect();
     next = 0;
@@ -144,8 +176,7 @@ fn loon_aliases<'a>(
                 next += 1;
                 alias(used, &format!("SCE_Remote_{next}"))
             });
-            let legacy = (!used.contains(&old)).then_some(old);
-            (name, legacy)
+            (name, old)
         })
         .collect()
 }
@@ -174,6 +205,15 @@ fn selected<'a>(group: &'a Group<'a>) -> impl Iterator<Item = &'a str> {
         .flat_map(|s| s.split(','))
 }
 
+fn loon_selectors<'a>(group: &'a Group<'a>) -> impl Iterator<Item = Selector<'a>> {
+    group
+        .selectors
+        .iter()
+        .filter(|s| regex_rule(s) && !s.starts_with("script:"))
+        .map(|s| Selector::new(s))
+        .filter(|s| !s.filter.contains('"'))
+}
+
 impl Remote<'_> {
     fn named(&self, name: &str) -> bool {
         self.alias == name
@@ -195,6 +235,13 @@ impl<'a> Remotes<'a> {
         nodes: &[Node],
         groups: &[Group],
     ) -> Self {
+        if providers.is_empty() {
+            return Self {
+                resources: Vec::new(),
+                used: HashSet::new(),
+                old_filters: HashMap::new(),
+            };
+        }
         let mut used = HashSet::new();
         if target == "loon" {
             for section in ["Remote Proxy", "Remote Filter", "Proxy", "Proxy Group"] {
@@ -214,8 +261,27 @@ impl<'a> Remotes<'a> {
                 }
             }
         }
-        let mut aliases = if target == "loon" {
-            loon_aliases(providers.iter().map(|p| &p.source), &mut used).into_iter()
+        let loon = target == "loon";
+        let literal = |prefix: &str| {
+            groups
+                .iter()
+                .flat_map(|g| &g.selectors)
+                .any(|s| s.strip_prefix("[]").is_some_and(|s| s.starts_with(prefix)))
+        };
+        let mut aliases = if loon {
+            let legacy = literal(OLD_REMOTE)
+                || groups
+                    .iter()
+                    .flat_map(selected)
+                    .any(|s| s.starts_with(OLD_REMOTE));
+            loon_aliases(
+                providers
+                    .iter()
+                    .map(|p| (!p.source.provider.trim().is_empty()).then_some(&p.name)),
+                &mut used,
+                legacy,
+            )
+            .into_iter()
         } else {
             Vec::new().into_iter()
         };
@@ -257,7 +323,32 @@ impl<'a> Remotes<'a> {
                 legacy,
             });
         }
-        Self { resources, used }
+        let mut old_filters = HashMap::new();
+        if loon && literal(OLD_FILTER) {
+            let available = |name: &str| allocate(name, |s| !used.contains(s));
+            // A literal can refer to a later group's filter. Each emitted
+            // (group, filter) pair has its own distinct numeric stem.
+            for (i, group) in groups.iter().enumerate() {
+                if matches!(group.kind, "ssid" | "smart") {
+                    continue;
+                }
+                let filters = loon_selectors(group).filter(|s| {
+                    !matches!(s.filter, "" | ".*") && resources.iter().any(|r| r.matches(s))
+                });
+                for (j, _) in filters.enumerate() {
+                    let id = format!("{}_{}", i + 1, j + 1);
+                    old_filters.insert(
+                        available(&format!("{OLD_FILTER}{id}")),
+                        available(&format!("SCE_Filter_{id}")),
+                    );
+                }
+            }
+        }
+        Self {
+            resources,
+            used,
+            old_filters,
+        }
     }
 
     fn selection<'b>(&self, g: &'b Group, surge: bool) -> (Vec<&Remote<'a>>, &'b str) {
@@ -290,6 +381,22 @@ impl<'a> Remotes<'a> {
     }
 
     fn loon_members(&mut self, g: &Group, idx: usize, ini: &mut Ini, names: &mut Vec<String>) {
+        if self.resources.is_empty() {
+            return;
+        }
+        for name in names.iter_mut() {
+            if let Some(current) = self.old_filters.get(name) {
+                name.clone_from(current);
+            } else if name.starts_with(OLD_REMOTE)
+                && !self.used.contains(name)
+                && let Some(remote) = self
+                    .resources
+                    .iter()
+                    .find(|r| r.legacy.as_ref() == Some(name))
+            {
+                name.clone_from(&remote.alias);
+            }
+        }
         let mut add = |name: &str| {
             if !names.iter().any(|n| n == name) {
                 names.push(name.into());
@@ -303,19 +410,14 @@ impl<'a> Remotes<'a> {
             }
         }
         let mut index = 0;
-        for rule in g
-            .selectors
-            .iter()
-            .filter(|s| regex_rule(s) && !s.starts_with("script:"))
-        {
-            let selector = Selector::new(rule);
+        for selector in loon_selectors(g) {
             let found: Vec<_> = self
                 .resources
                 .iter()
                 .filter(|r| r.matches(&selector))
                 .map(|r| r.alias.as_str())
                 .collect();
-            if found.is_empty() || selector.filter.contains('"') {
+            if found.is_empty() {
                 continue;
             }
             if matches!(selector.filter, "" | ".*") {

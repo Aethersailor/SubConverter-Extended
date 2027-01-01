@@ -314,6 +314,9 @@ fn write_rules(
     rules: &mut crate::rules::RulePlan,
     stash: bool,
 ) -> Result<bool, String> {
+    if stash {
+        crate::rule_provider::resolve_stash_names(root, rules);
+    }
     let script = p.target.mihomo() && p.rule_gen && p.q.yes("script") && !p.q.yes("expand");
     let managed = p.target.mihomo()
         && p.rule_gen
@@ -403,7 +406,7 @@ pub fn export(
     p: &Plan,
     base: &str,
     nodes: &mut [Node],
-    providers: &[Provider],
+    providers: &mut [Provider],
     rules: &mut crate::rules::RulePlan,
     unsupported: &mut BTreeMap<String, usize>,
 ) -> Result<String, String> {
@@ -449,18 +452,22 @@ pub fn export(
     };
     let mut trailing_line = false;
     if !list {
+        let mut aliases = stash.then(stash::Aliases::default);
         if stash || !providers.is_empty() {
             let base = root.entry("proxy-providers").or_insert(Value::Null);
+            if let Some(aliases) = &mut aliases {
+                aliases.avoid_base_conflicts(providers, base);
+            }
             merge_providers(p, base, providers, stash)?;
         }
         let mut base = root
             .get_mut("proxy-groups")
             .map(Value::take)
             .unwrap_or_default();
-        if stash && !providers.is_empty() {
-            stash::resolve_legacy_uses(&mut base, &root["proxy-providers"], providers);
+        if let Some(aliases) = &aliases {
+            aliases.resolve_uses(&mut base, &root["proxy-providers"], providers);
         }
-        let groups = groups::generate(p, nodes, providers, base, stash)?;
+        let groups = groups::generate(p, nodes, providers, base, aliases.as_ref())?;
         if stash {
             let mut entries = Vec::new();
             if let Some(Value::Array(items)) = root.get_mut("proxies") {

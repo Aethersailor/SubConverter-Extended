@@ -6,7 +6,10 @@ use crate::{
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde_json::{Map, Value, json};
-use std::{collections::HashSet, fmt::Write};
+use std::{
+    collections::{HashMap, HashSet},
+    fmt::Write,
+};
 
 pub struct Reference {
     name: String,
@@ -43,6 +46,132 @@ fn normalized(v: &str) -> String {
     v.replace('\\', "/")
         .trim_start_matches("./")
         .to_ascii_lowercase()
+}
+
+fn extension(format: &str) -> &'static str {
+    match format {
+        "mrs" => "mrs",
+        "text" => "txt",
+        _ => "yaml",
+    }
+}
+
+const OLD_RULE: &str = "SubConverter_Rule";
+
+fn stash_name(stem: &str, mut available: impl FnMut(&str) -> bool) -> String {
+    let mut name = stem.to_owned();
+    let mut suffix = 2;
+    while !available(&name) {
+        name = format!("{stem}_{suffix}");
+        suffix += 1;
+    }
+    name
+}
+
+// Rules can contain nested RULE-SET expressions. Only the provider field
+// is a reference, even if the same name occurs in the policy or a regex.
+fn rename_stash_rules(text: &mut String, aliases: &HashMap<String, &str>) {
+    let mut edits = Vec::new();
+    let mut start = 0;
+    for part in text.split('(') {
+        if let Some((kind, rest)) = part.split_once(',')
+            && kind.trim().eq_ignore_ascii_case("RULE-SET")
+        {
+            let name = rest.split([',', ')']).next().unwrap_or_default().trim();
+            if let Some(new) = aliases.get(name) {
+                let pos = start + kind.len() + 1 + rest.len() - rest.trim_start().len();
+                edits.push((pos..pos + name.len(), new));
+            }
+        }
+        start += part.len() + 1;
+    }
+    for (range, new) in edits.into_iter().rev() {
+        text.replace_range(range, new);
+    }
+}
+
+pub(crate) fn resolve_stash_names(root: &mut Map<String, Value>, rules: &mut RulePlan) {
+    if !rules.references.iter().any(|pr| pr.stem.is_empty()) {
+        return;
+    }
+    let base = root.get("rule-providers").and_then(Value::as_object);
+    let mut names: HashSet<_> = rules
+        .references
+        .iter()
+        .filter(|pr| !pr.stem.is_empty())
+        .map(|pr| pr.name.to_ascii_lowercase())
+        .collect();
+    let mut paths = HashSet::new();
+    if let Some(base) = base {
+        for (name, value) in base {
+            names.insert(name.to_ascii_lowercase());
+            if let Some(path) = value["path"].as_str() {
+                paths.insert(normalized(path));
+            }
+        }
+    }
+    // Only plan() creates RULE-SET lines for Stash. Its empty provider
+    // fields are placeholders for names that depend on the chosen base.
+    let mut pending = rules
+        .generated
+        .iter_mut()
+        .filter(|s| s.starts_with("RULE-SET,,"));
+    for pr in rules.references.iter_mut().filter(|pr| pr.stem.is_empty()) {
+        let ext = extension(pr.format);
+        pr.name = stash_name("SCE_Rule", |name| {
+            let key = name.to_ascii_lowercase();
+            !paths.contains(&format!("rules/{key}.{ext}")) && names.insert(key)
+        });
+        pending
+            .next()
+            .expect("anonymous Stash rule")
+            .insert_str("RULE-SET,".len(), &pr.name);
+    }
+    // Replay v1 source order only for templates with old references.
+    // Existing definitions, including real filenames, own their names.
+    let inherited: HashSet<_> = base.into_iter().flat_map(|map| map.keys().cloned()).collect();
+    let aliases = std::cell::LazyCell::new(|| {
+        let mut used = HashSet::new();
+        let defined: HashSet<_> = rules
+            .references
+            .iter()
+            .map(|pr| pr.name.as_str())
+            .chain(inherited.iter().map(String::as_str))
+            .collect();
+        let mut map = HashMap::new();
+        for pr in &rules.references {
+            let stem = if pr.stem.is_empty() {
+                OLD_RULE
+            } else {
+                &pr.stem
+            };
+            let old = stash_name(stem, |s| used.insert(s.to_ascii_lowercase()));
+            if !defined.contains(old.as_str()) {
+                map.insert(old, pr.name.as_str());
+            }
+        }
+        map
+    });
+    let rewrite = |items: &mut Value| {
+        if let Value::Array(items) = items {
+            for item in items {
+                if let Value::String(line) = item
+                    && line
+                        .as_bytes()
+                        .windows(OLD_RULE.len())
+                        .any(|s| s.eq_ignore_ascii_case(OLD_RULE.as_bytes()))
+                {
+                    rename_stash_rules(line, &aliases);
+                }
+            }
+        }
+    };
+    if let Some(items) = root.get_mut("rules") {
+        rewrite(items);
+    }
+    if let Some(Value::Object(sub)) = root.get_mut("sub-rules") {
+        sub.values_mut().for_each(rewrite);
+    }
 }
 
 // Only the exact template resource may inherit credentials. Another path
@@ -99,11 +228,7 @@ pub fn apply(
         .collect();
     for pr in items {
         let base = filename(&pr.stem);
-        let ext = match pr.format {
-            "mrs" => "mrs",
-            "text" => "txt",
-            _ => "yaml",
-        };
+        let ext = extension(pr.format);
         if stash {
             let path = format!("./rules/{}.{ext}", pr.name);
             if !used.insert(normalized(&path))
@@ -273,17 +398,16 @@ pub fn plan(
             }
         }
         let safe = safe.trim_end_matches('_');
-        let safe = if safe.is_empty() { "SCE_Rule" } else { safe };
-        let mut name = safe.to_string();
-        let mut suffix = 2;
-        while out
-            .references
-            .iter()
-            .any(|v| v.name.eq_ignore_ascii_case(&name))
-        {
-            name = format!("{safe}_{suffix}");
-            suffix += 1;
-        }
+        // Resolve empty stems after reserving every real filename.
+        let name = if safe.is_empty() {
+            String::new()
+        } else {
+            stash_name(safe, |name| {
+                !out.references
+                    .iter()
+                    .any(|v| v.name.eq_ignore_ascii_case(name))
+            })
+        };
         let tail = if no_resolve && behavior == "ipcidr" {
             ",no-resolve"
         } else {

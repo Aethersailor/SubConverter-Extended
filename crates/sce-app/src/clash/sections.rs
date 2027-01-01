@@ -47,7 +47,7 @@ pub(crate) fn store(p: &Plan, rules: &crate::rules::RulePlan) {
         interval: 0,
         direct: false,
     };
-    let Ok(groups) = groups::generate(p, &[], &[anonymous], Value::Null, false) else {
+    let Ok(groups) = groups::generate(p, &[], &[anonymous], Value::Null, None) else {
         return;
     };
     let mut root = Map::new();
