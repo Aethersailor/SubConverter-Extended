@@ -1,6 +1,6 @@
 # Build SubConverter-Extended
 
-The Rust development build uses Cargo for the `subconverter` service, the
+The Rust development build uses Cargo for the `sce` service, the
 portable updater and the OpenWrt preference editor. It retains the Mihomo
 Go module. Run the build commands from the repository root.
 
@@ -37,7 +37,7 @@ work=$(mktemp -d)
 printf '%s\n' '[common]' 'default_external_config=local.ini' '[server]' \
   'listen=127.0.0.1' 'port=25500' > "$work/pref.ini"
 printf '%s\n' '[custom]' 'enable_rule_generator=false' > "$work/local.ini"
-cargo run --locked -p sce-app --bin subconverter -- -f "$work/pref.ini"
+cargo run --locked -p sce-app --bin sce -- -f "$work/pref.ini"
 ```
 
 From a second terminal, request a node list.
@@ -82,20 +82,35 @@ their deadline.
 ## Portable staging
 
 On GNU/Linux, use `bash scripts/build-rust-linux.sh ./build/rust` to stage
-the service, the updater and the matching Go library when shared. The
-script forwards additional Cargo build arguments. On Windows, run
+`sce`, `sce-update`, `sce-launch` and the matching Go library when shared.
+The script forwards additional Cargo build arguments. On Windows, run
 `./scripts/build-rust-windows.ps1 -OutputDirectory ./build/windows-amd64`
 from PowerShell. The Windows helper sets `PCRE2_SYS_STATIC=1` so a MinGW
 PCRE2 DLL does not have to be installed on the target.
 
-These are build outputs. Distribution packages additionally carry a launcher,
-templates, library dependencies and identity metadata. Use the repository's
+The packagers place the service in `SCE-RUNTIME` and provide a stable
+`sce` entry point in the installation directory. The updater is
+`sce-update`. On Windows both programs use the `.exe` suffix. Keep the
+compatibility entries in the package. Flat v1 installers verify the original
+names in the root and v1.16.2 also looks for them inside `SCE-RUNTIME`.
+
+Distribution packages include templates, libraries and build metadata. Use the repository's
 packagers in a clean build directory. Do not run packaging commands against
 a live installation. Launch extracted packages with `start.sh` on Linux or
 `start.ps1` / `start.bat` on Windows. For migration and rollback see the
 bundled `UPDATE-README.txt`.
 
 ## Containers and OpenWrt
+
+The container starts `/usr/local/bin/start-sce` and runs `/usr/bin/sce`.
+Update any custom command overrides that specify an executable path.
+The image name, port and volume paths are unchanged. Nonempty `SCE_*`
+settings take precedence over corresponding v1 environment variables.
+
+OpenWrt keeps `/usr/bin/subconverter-extended` as the public command.
+It dispatches to `sce` or `sce-preferences`. New installations use
+`/etc/subconverter-extended`. Existing installations retain their original
+configuration directory, including edited resources and update state.
 
 ```sh
 docker buildx build --load --platform linux/amd64 -t sce-local .
